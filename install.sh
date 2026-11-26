@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+app="$HOME/Applications/Local Models.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp -R scripts "$app/Contents/Resources/"
+xcrun swiftc -swift-version 5 -O main.swift CatalogUI.swift Hub.swift -o "$app/Contents/MacOS/LocalModels"
+/usr/bin/plutil -create xml1 "$app/Contents/Info.plist"
+p="$app/Contents/Info.plist"
+/usr/bin/plutil -insert CFBundleIdentifier -string local.doorman-training.model-controls "$p"
+/usr/bin/plutil -insert CFBundleExecutable -string LocalModels "$p"
+/usr/bin/plutil -insert CFBundleName -string 'Local Models' "$p"
+/usr/bin/plutil -insert CFBundlePackageType -string APPL "$p"
+/usr/bin/plutil -insert LSUIElement -bool YES "$p"
+/usr/bin/codesign --force --sign - "$app"
+/usr/bin/open "$app"
