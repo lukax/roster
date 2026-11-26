@@ -1,10 +1,19 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-app="$HOME/Applications/Local Models.app"
+mode=${1:-install}
+if [ "$#" -gt 1 ]; then echo "Usage: $0 [--package-only|--no-open]" >&2; exit 2; fi
+case "$mode" in install|--package-only|--no-open) ;; *) echo "Usage: $0 [--package-only|--no-open]" >&2; exit 2;; esac
+dist="$(pwd -P)/dist"
+mkdir -p "$dist"
+work=$(mktemp -d "$dist/.package.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+app="$work/Local Models.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp -R scripts "$app/Contents/Resources/"
-xcrun swiftc -swift-version 5 -O main.swift CatalogUI.swift Hub.swift -o "$app/Contents/MacOS/LocalModels"
+/bin/sh packaging/bundle-runtime.sh "$app" "$work"
+minimum=14.0
+xcrun swiftc -target "arm64-apple-macosx$minimum" -swift-version 5 -O main.swift Dashboard.swift StarterModels.swift CatalogUI.swift Hub.swift WorkspaceChat.swift WorkspaceFolder.swift -o "$app/Contents/MacOS/LocalModels"
 /usr/bin/plutil -create xml1 "$app/Contents/Info.plist"
 p="$app/Contents/Info.plist"
 /usr/bin/plutil -insert CFBundleIdentifier -string local.doorman-training.model-controls "$p"
@@ -12,5 +21,25 @@ p="$app/Contents/Info.plist"
 /usr/bin/plutil -insert CFBundleName -string 'Local Models' "$p"
 /usr/bin/plutil -insert CFBundlePackageType -string APPL "$p"
 /usr/bin/plutil -insert LSUIElement -bool YES "$p"
-/usr/bin/codesign --force --sign - "$app"
-/usr/bin/open "$app"
+/usr/bin/plutil -insert LSMinimumSystemVersion -string "$minimum" "$p"
+/usr/bin/plutil -insert CFBundleShortVersionString -string '1.0' "$p"
+/usr/bin/plutil -insert CFBundleVersion -string '1' "$p"
+/usr/bin/codesign --force --options runtime --sign "${CODESIGN_IDENTITY:--}" "$app"
+archive="$dist/Local Models-macOS-arm64.zip"
+/usr/bin/ditto -c -k --norsrc --keepParent "$app" "$work/archive.zip"
+mv -f "$work/archive.zip" "$archive"
+printf 'Portable app: %s (Apple Silicon, macOS %s+)\n' "$archive" "$minimum"
+[ "$mode" != --package-only ] || exit 0
+mkdir -p "$HOME/Applications"
+destination="$HOME/Applications/Local Models.app"
+# Replace the complete bundle; never merge old scripts or dylibs into signed code.
+stage=$(mktemp -d "$HOME/Applications/.local-models.XXXXXXXX")
+trap 'rm -rf "$work"; rmdir "$stage" 2>/dev/null || :' EXIT
+/usr/bin/ditto "$app" "$stage/Local Models.app"
+if [ -e "$destination" ]; then mv "$destination" "$stage/previous.app"; fi
+if ! mv "$stage/Local Models.app" "$destination"; then
+  if [ -e "$stage/previous.app" ]; then mv "$stage/previous.app" "$destination"; fi
+  exit 1
+fi
+rm -rf "$stage/previous.app"
+if [ "$mode" = install ]; then /usr/bin/open "$destination"; fi

@@ -130,16 +130,18 @@ enum Hub {
         return req
     }
 
-    private static func session() -> URLSession {
+    private static func session(delegate: HubRedirects) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil; config.httpCookieStorage = nil; config.urlCredentialStorage = nil
         config.timeoutIntervalForRequest = 120
-        return URLSession(configuration: config)
+        // The request timeout is for idle connections; a single shard can take hours.
+        config.timeoutIntervalForResource = 7 * 24 * 60 * 60
+        return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
     }
 
     private static func metadata<T: Decodable>(_ parts: [String], _ query: [URLQueryItem], as type: T.Type) async throws -> T {
-        let session = session(); defer { session.invalidateAndCancel() }
-        let (data, response) = try await session.data(for: request(parts, query, token: token()), delegate: HubRedirects())
+        let session = session(delegate: HubRedirects()); defer { session.invalidateAndCancel() }
+        let (data, response) = try await session.data(for: request(parts, query, token: token()))
         try checkResponse(response, for: parts.count == 2 ? "model search" : parts.dropFirst(2).joined(separator: "/"))
         return try JSONDecoder().decode(type, from: data)
     }
@@ -201,7 +203,7 @@ enum Hub {
         return attrs.st_size
     }
 
-    private static func download(_ file: HubFile, _ dest: URL, request: URLRequest, session: URLSession,
+    private static func download(_ file: HubFile, _ dest: URL, request: URLRequest,
                                  update: @escaping @Sendable (Int64) -> Void) async throws {
         let temp = dest.deletingLastPathComponent().appendingPathComponent(".download-" + UUID().uuidString)
         let fd = Darwin.open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -209,18 +211,30 @@ enum Hub {
         defer { _ = unlink(temp.path) }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         let stream = AsyncThrowingStream<Void, Error> { done in
+            // Use a session data delegate, not a completion handler that accumulates the response.
+            let session = session(delegate: HubReceiver(file, handle, done, update))
             let task = session.dataTask(with: request)
-            let receiver = HubReceiver(file, handle, done, update)
-            task.delegate = receiver
-            done.onTermination = { @Sendable [receiver] reason in
+            done.onTermination = { @Sendable reason in
                 if case .cancelled = reason { task.cancel() }
-                withExtendedLifetime(receiver) {}
             }
             task.resume()
+            session.finishTasksAndInvalidate()
         }
         for try await _ in stream {}
         try Task.checkCancellation()
         guard rename(temp.path, dest.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    }
+
+    static func installStarter(_ model: StarterModel, progress: @escaping @Sendable (String) -> Void) async throws -> URL {
+        let repo = try repoParts(model.repo)
+        try checkSHA(model.revision)
+        guard try validate(model.folder).count == 1, !model.artifacts.isEmpty else { throw HubError("Invalid starter model layout.") }
+        let root = models.appendingPathComponent(model.folder, isDirectory: true)
+        try directory(models); try directory(root)
+        let files = model.artifacts.map { HubFile(path: $0.file, bytes: $0.bytes) }
+        try await fetch(files, repo: repo, sha: model.revision, root: root, progress: progress)
+        // Starters are already in the app's catalog; only custom Hub entries need registration.
+        return root
     }
 
     static func install(_ revision: HubRevision, paths: [String], progress: @escaping @Sendable (String) -> Void) async throws -> URL {
@@ -241,42 +255,12 @@ enum Hub {
         var root = models
         try directory(root)
         for component in ["Hub"] + repo + [revision.sha] { root.appendPathComponent(component, isDirectory: true); try directory(root) }
-        var destinations = [String: URL](), missing = [(HubFile, URL)](), required: Int64 = 0
-        var spellings = [String: String](), directories = Set([root.path])
-        for file in revision.files where wanted.contains(file.path) {
-            let components = try validate(file.path)
-            var dest = root
-            for (i, component) in components.enumerated() {
-                dest.appendPathComponent(component)
-                let spelling = dest.path, key = spelling.folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
-                if let other = spellings.updateValue(spelling, forKey: key), other != spelling { throw HubError("Paths collide on macOS: \(other) and \(spelling)") }
-                if i + 1 < components.count, directories.insert(spelling).inserted { try directory(dest) }
-            }
-            destinations[file.path] = dest
-            if try existingSize(dest) != file.bytes {
-                let (sum, overflow) = required.addingReportingOverflow(file.bytes)
-                guard !overflow else { throw HubError("This selection is too large.") }
-                required = sum; missing.append((file, dest))
-            }
-        }
-        let capacity = try root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
-        let free = capacity.volumeAvailableCapacityForImportantUsage ?? capacity.volumeAvailableCapacity.map { Int64($0) }
-        if let free, required > free { throw HubError("Not enough disk space: need \(size(required)), but only \(size(free)) is available.") }
-        let session = session(), auth = token(), total = size(required)
-        defer { session.invalidateAndCancel() }
-        var complete: Int64 = 0
-        for (index, entry) in missing.enumerated() {
-            try Task.checkCancellation()
-            let (file, dest) = entry, prefix = "\(index + 1)/\(missing.count) · \(file.path)", baseline = complete
-            let req = try request(repo + ["resolve", revision.sha] + file.path.components(separatedBy: "/"), token: auth)
-            progress("\(prefix) · \(size(baseline)) of \(total)")
-            try await download(file, dest, request: req, session: session) { received in progress("\(prefix) · \(size(baseline + received)) of \(total)") }
-            complete += file.bytes
-        }
-        try Task.checkCancellation()
+        let files = revision.files.filter { wanted.contains($0.path) }
+        try await fetch(files, repo: repo, sha: revision.sha, root: root, progress: progress)
         progress("Checking installed GGUF models…")
-        for file in revision.files where wanted.contains(file.path) && file.path.lowercased().hasSuffix(".gguf") {
-            guard let url = destinations[file.path], !url.lastPathComponent.lowercased().contains("mmproj") else { continue }
+        for file in files where file.path.lowercased().hasSuffix(".gguf") {
+            let url = root.appendingPathComponent(file.path)
+            guard !url.lastPathComponent.lowercased().contains("mmproj") else { continue }
             let piece = shards[file.path]
             if let piece {
                 guard piece.index == 1, let members = families[piece.family], members.count == piece.total,
@@ -286,6 +270,49 @@ enum Hub {
             try register(url, name: "\(revision.repo) · \(file.path) (\(revision.sha.prefix(8)))")
         }
         return root
+    }
+
+    private static func fetch(_ files: [HubFile], repo: [String], sha: String, root: URL,
+                              progress: @escaping @Sendable (String) -> Void) async throws {
+        var missing = [(HubFile, URL)](), required: Int64 = 0
+        var seen = [String: (spelling: String, isDirectory: Bool)]()
+        for file in files {
+            guard file.bytes >= 0 else { throw HubError("Invalid file size: \(file.path)") }
+            let components = try validate(file.path)
+            var dest = root
+            for (i, component) in components.enumerated() {
+                let isDirectory = i + 1 < components.count
+                dest.appendPathComponent(component, isDirectory: isDirectory)
+                let spelling = dest.path, key = spelling.folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+                if let other = seen[key] {
+                    guard other.spelling.utf8.elementsEqual(spelling.utf8), other.isDirectory, isDirectory else {
+                        throw HubError("Paths collide on macOS: \(other.spelling) and \(spelling)")
+                    }
+                } else {
+                    seen[key] = (spelling, isDirectory)
+                    if isDirectory { try directory(dest) }
+                }
+            }
+            if try existingSize(dest) != file.bytes {
+                let (sum, overflow) = required.addingReportingOverflow(file.bytes)
+                guard !overflow else { throw HubError("This selection is too large.") }
+                required = sum; missing.append((file, dest))
+            }
+        }
+        let capacity = try root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        let free = capacity.volumeAvailableCapacityForImportantUsage ?? capacity.volumeAvailableCapacity.map { Int64($0) }
+        if let free, required > free { throw HubError("Not enough disk space: need \(size(required)), but only \(size(free)) is available.") }
+        let auth = token(), total = size(required)
+        var complete: Int64 = 0
+        for (index, entry) in missing.enumerated() {
+            try Task.checkCancellation()
+            let (file, dest) = entry, prefix = "\(index + 1)/\(missing.count) · \(file.path)", baseline = complete
+            let req = try request(repo + ["resolve", sha] + file.path.components(separatedBy: "/"), token: auth)
+            progress("\(prefix) · \(size(baseline)) of \(total)")
+            try await download(file, dest, request: req) { received in progress("\(prefix) · \(size(baseline + received)) of \(total)") }
+            complete += file.bytes
+        }
+        try Task.checkCancellation()
     }
 
     private static func size(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }

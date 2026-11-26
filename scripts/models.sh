@@ -2,7 +2,7 @@
 # Interactive controls for this user's launchd-managed inference servers.
 set -u
 root="$HOME/Models"
-scripts=$(dirname "$(realpath "$0")")
+scripts=$(dirname "$(/usr/bin/realpath "$0")")
 qjob=local.doorman-training.qwen
 djob=local.doorman-training.deepseek-flash
 qdir="$root/Qwen3.6-35B-A3B"
@@ -34,7 +34,12 @@ stop_job() {
 }
 start_model() {
   if registered "$job"; then printf '%s already registered.\n' "$name"; return; fi
-  server=$(command -v llama-server) || { echo 'llama-server is missing.'; return 1; }
+  case "$scripts" in
+    */Contents/Resources/scripts)
+      server="${scripts%/Resources/scripts}/Helpers/llama-server"
+      [ -x "$server" ] || { echo 'Bundled llama-server is missing. Reinstall the complete app.'; return 1; };;
+    *) server=$(command -v llama-server) || { echo 'llama-server is missing from PATH.'; return 1; };;
+  esac
   if [ "$job" = "$qjob" ] && [ ! -s "$weights" ]; then echo 'Qwen weights are not downloaded yet.'; return 1; fi
   if [ "$port" = 8090 ]; then
     weights=$(/usr/bin/plutil -extract path raw "$record") || return 1
@@ -58,7 +63,9 @@ start_model() {
     if [ "$job" = "$qjob" ]; then alias_name=qwen; logfile="$dir/server.log"; fi
     launchctl submit -l "$job" -o "$logfile" -e "$logfile" -- "$server" --model "$weights" --alias "$alias_name" --host 127.0.0.1 --port "$port" --ctx-size 8192 --parallel 1 --gpu-layers all || return 1
   else
-    "$scripts/deepseek/start.sh" || return 1
+    # The worker waits for shards and launches inference. GPU memory limits
+    # belong to the user's settings and are never changed as a side effect.
+    launchctl submit -l "$job" -o "$dir/server.log" -e "$dir/server.log" -- /bin/sh "$scripts/deepseek/run.sh" "$server" "$dir" || return 1
   fi
   printf '%s submitted: http://127.0.0.1:%s/v1\n' "$name" "$port"
 }
