@@ -2,12 +2,12 @@ import Foundation
 import CryptoKit
 import Darwin
 
-struct HubFile: Sendable {
+struct HubFile: Sendable, Codable {
     let path: String
     let bytes: Int64
 }
 
-struct HubRevision: Sendable {
+struct HubRevision: Sendable, Codable {
     let repo: String
     let sha: String
     let files: [HubFile]
@@ -25,6 +25,9 @@ private class HubRedirects: NSObject, URLSessionTaskDelegate, @unchecked Sendabl
         guard let url = request.url, url.scheme == "https" else { completionHandler(nil); return }
         var next = request
         if url.host != "huggingface.co" || (url.port ?? 443) != 443 { next.setValue(nil, forHTTPHeaderField: "Authorization") }
+        for header in ["Range", "Accept-Encoding"] {
+            if let value = task.originalRequest?.value(forHTTPHeaderField: header) { next.setValue(value, forHTTPHeaderField: header) }
+        }
         completionHandler(next)
     }
 }
@@ -40,45 +43,101 @@ private func checkResponse(_ response: URLResponse?, for item: String) throws {
     }
 }
 
-// One receiver per task. Foundation delivers its callbacks on the session's serial delegate queue.
+// Cancellation can arrive before the URLSession task is created. Always start/complete that
+// task, and only release its writer after the delegate has received its terminal callback.
+private final class HubCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: URLSessionTask?
+    private var cancelled = false
+    var isCancelled: Bool { lock.withLock { cancelled } }
+    func start(_ task: URLSessionTask) {
+        lock.withLock {
+            self.task = task
+            task.resume()
+            if cancelled { task.cancel() }
+        }
+    }
+    func cancel() {
+        lock.withLock { cancelled = true; task?.cancel() }
+    }
+}
+
+// All receiver callbacks run on the session's serial delegate queue.
 private final class HubReceiver: HubRedirects, URLSessionDataDelegate, @unchecked Sendable {
-    let file: HubFile
-    let handle: FileHandle
-    let done: AsyncThrowingStream<Void, Error>.Continuation
+    let file: HubFile, handle: FileHandle
+    let saved: Int64, start: Int64
+    let cancellation: HubCancellation
+    let done: CheckedContinuation<Void, Error>
     let update: @Sendable (Int64) -> Void
-    var received: Int64 = 0
+    var position: Int64 = 0
+    var accepted = false
     var lastUpdate: TimeInterval = 0
     var failure: Error?
 
-    init(_ file: HubFile, _ handle: FileHandle, _ done: AsyncThrowingStream<Void, Error>.Continuation,
-         _ update: @escaping @Sendable (Int64) -> Void) {
-        self.file = file; self.handle = handle; self.done = done; self.update = update
+    init(_ file: HubFile, handle: FileHandle, saved: Int64, start: Int64, cancellation: HubCancellation,
+         done: CheckedContinuation<Void, Error>, update: @escaping @Sendable (Int64) -> Void) {
+        self.file = file; self.handle = handle; self.saved = saved; self.start = start
+        self.cancellation = cancellation; self.done = done; self.update = update
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        do { try checkResponse(response, for: file.path); completionHandler(.allow) }
-        catch { failure = error; completionHandler(.cancel) }
+        do {
+            guard let http = response as? HTTPURLResponse else { throw HubError("No HTTP response for \(file.path).") }
+            let range = http.value(forHTTPHeaderField: "Content-Range")
+            if http.statusCode == 206 {
+                guard saved > 0, range?.lowercased() == "bytes \(start)-\(file.bytes - 1)/\(file.bytes)" else {
+                    throw HubError("Invalid Content-Range for \(file.path).")
+                }
+                position = start
+            } else {
+                try checkResponse(http, for: file.path)
+                guard range == nil else { throw HubError("Unexpected Content-Range on a full response for \(file.path).") }
+                position = 0
+            }
+            if let encoding = http.value(forHTTPHeaderField: "Content-Encoding"), encoding.lowercased() != "identity" {
+                throw HubError("Unexpected content encoding for \(file.path).")
+            }
+            if let length = http.value(forHTTPHeaderField: "Content-Length") {
+                guard length.utf8.allSatisfy({ (48...57).contains($0) }), Int64(length) == file.bytes - position else {
+                    throw HubError("Unexpected Content-Length for \(file.path).")
+                }
+            }
+            try handle.seek(toOffset: UInt64(position))
+            accepted = true
+            completionHandler(.allow)
+        } catch { failure = error; completionHandler(.cancel) }
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard failure == nil else { return }
+        guard accepted, failure == nil, !cancellation.isCancelled else { return }
         do {
-            guard Int64(data.count) <= file.bytes - received else { throw HubError("\(file.path) exceeds its advertised size.") }
-            try handle.write(contentsOf: data)
-            received += Int64(data.count)
+            guard Int64(data.count) <= file.bytes - position else { throw HubError("\(file.path) exceeds its advertised size.") }
+            // A server can ignore Range and return 200. Compare its prefix in place rather
+            // than truncating verified progress, double-allocating the file, or appending twice.
+            let overlap = Int(min(Int64(data.count), max(0, saved - position)))
+            if overlap > 0 {
+                guard let prior = try handle.read(upToCount: overlap), prior == data.prefix(overlap) else {
+                    throw HubError("The response differs from the saved partial for \(file.path).")
+                }
+            }
+            if overlap < data.count { try handle.write(contentsOf: data.dropFirst(overlap)) }
+            position += Int64(data.count)
             let now = ProcessInfo.processInfo.systemUptime
-            if now - lastUpdate >= 0.3 { lastUpdate = now; update(received) }
-        } catch { failure = error; dataTask.cancel() }
+            if position > saved, now - lastUpdate >= 0.3 { lastUpdate = now; update(position) }
+        } catch let writeError {
+            // A response that violates its byte limit must not become a resumable prefix.
+            do { try handle.truncate(atOffset: UInt64(saved)); failure = writeError }
+            catch { failure = error }
+            dataTask.cancel()
+        }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        do {
-            try handle.close()
-            if let cause = failure ?? error { throw cause }
-            guard received == file.bytes else { throw HubError("Incomplete download of \(file.path): received \(received) of \(file.bytes) bytes.") }
-            done.finish()
-        } catch { done.finish(throwing: error) }
+        if cancellation.isCancelled { done.resume(throwing: CancellationError()) }
+        else if let cause = failure ?? error { done.resume(throwing: cause) }
+        else if !accepted || position != file.bytes { done.resume(throwing: HubError("Incomplete download of \(file.path).")) }
+        else { done.resume() }
     }
 }
 
@@ -130,8 +189,7 @@ enum Hub {
         return req
     }
 
-    private static func session(delegate: HubRedirects) -> URLSession {
-        let config = URLSessionConfiguration.ephemeral
+    private static func session(delegate: HubRedirects, configuration config: URLSessionConfiguration = .ephemeral) -> URLSession {
         config.urlCache = nil; config.httpCookieStorage = nil; config.urlCredentialStorage = nil
         config.timeoutIntervalForRequest = 120
         // The request timeout is for idle connections; a single shard can take hours.
@@ -182,50 +240,92 @@ enum Hub {
 
     // Do not traverse symlinks, including dangling ones, in any installation or registry path.
     private static func info(_ url: URL) throws -> stat? {
+        let parent = try openDirectory(url.deletingLastPathComponent())
+        defer { try? parent.close() }
         var result = stat()
-        if lstat(url.path, &result) == 0 { return result }
+        if fstatat(parent.fileDescriptor, url.lastPathComponent, &result, AT_SYMLINK_NOFOLLOW) == 0 { return result }
         if errno == ENOENT { return nil }
         throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }
 
+    private static func posixError() -> POSIXError { POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+
+    private static func openDirectory(_ url: URL) throws -> FileHandle {
+        let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW_ANY)
+        guard fd >= 0 else { throw posixError() }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+
     private static func directory(_ url: URL) throws {
-        if let attrs = try info(url) {
-            guard (attrs.st_mode & S_IFMT) == S_IFDIR else { throw HubError("Refusing to use non-directory or symlink: \(url.path)") }
-        } else if mkdir(url.path, 0o700) != 0 {
-            if errno == EEXIST, let attrs = try info(url), (attrs.st_mode & S_IFMT) == S_IFDIR { return }
-            throw HubError("Cannot create directory: \(url.path)")
-        }
+        let parent = try openDirectory(url.deletingLastPathComponent())
+        defer { try? parent.close() }
+        if mkdirat(parent.fileDescriptor, url.lastPathComponent, 0o700) != 0 && errno != EEXIST { throw posixError() }
+        try openDirectory(url).close()
     }
 
     private static func existingSize(_ url: URL) throws -> Int64? {
         guard let attrs = try info(url) else { return nil }
-        guard (attrs.st_mode & S_IFMT) == S_IFREG else { throw HubError("Refusing to overwrite non-file or symlink: \(url.path)") }
+        guard (attrs.st_mode & S_IFMT) == S_IFREG, attrs.st_nlink == 1 else { throw HubError("Refusing to use linked or non-regular file: \(url.path)") }
         return attrs.st_size
     }
 
-    private static func download(_ file: HubFile, _ dest: URL, request: URLRequest,
-                                 update: @escaping @Sendable (Int64) -> Void) async throws {
-        let temp = dest.deletingLastPathComponent().appendingPathComponent(".download-" + UUID().uuidString)
-        let fd = Darwin.open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        defer { _ = unlink(temp.path) }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        let stream = AsyncThrowingStream<Void, Error> { done in
-            // Use a session data delegate, not a completion handler that accumulates the response.
-            let session = session(delegate: HubReceiver(file, handle, done, update))
-            let task = session.dataTask(with: request)
-            done.onTermination = { @Sendable reason in
-                if case .cancelled = reason { task.cancel() }
-            }
-            task.resume()
-            session.finishTasksAndInvalidate()
-        }
-        for try await _ in stream {}
-        try Task.checkCancellation()
-        guard rename(temp.path, dest.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    private static let stageName = ".localmodels-partials"
+
+    private static func partialName(repo: [String], sha: String, file: HubFile) -> String {
+        // None of these validated fields can contain NUL. Include the exact UTF-8 spelling.
+        let identity = (repo + [sha, file.path, String(file.bytes)]).joined(separator: "\0")
+        return SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined() + ".part"
     }
 
-    static func installStarter(_ model: StarterModel, progress: @escaping @Sendable (String) -> Void) async throws -> URL {
+    private static func download(_ file: HubFile, _ dest: URL, stage: FileHandle, name: String, saved: Int64,
+                                 request: URLRequest, configuration: URLSessionConfiguration,
+                                 update: @escaping @Sendable (Int64) -> Void) async throws {
+        let stageFD = stage.fileDescriptor
+        let fd = openat(stageFD, name, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw posixError() }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var opened = stat()
+        guard fstat(fd, &opened) == 0 else { throw posixError() }
+        guard (opened.st_mode & S_IFMT) == S_IFREG, opened.st_nlink == 1, opened.st_uid == geteuid(),
+              opened.st_mode & 0o022 == 0, opened.st_size == saved else { throw HubError("Unsafe or changed partial for \(file.path).") }
+
+        // Even a full-sized partial might have been interrupted before transport completion.
+        // Request and compare its last byte before publication; never send bytes=<length>-.
+        let start = min(saved, max(0, file.bytes - 1))
+        var req = request
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if saved > 0 { req.setValue("bytes=\(start)-", forHTTPHeaderField: "Range") }
+        let cancellation = HubCancellation()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+                let receiver = HubReceiver(file, handle: handle, saved: saved, start: start, cancellation: cancellation, done: done, update: update)
+                let session = session(delegate: receiver, configuration: configuration)
+                cancellation.start(session.dataTask(with: req))
+                session.finishTasksAndInvalidate()
+            }
+        } onCancel: { cancellation.cancel() }
+
+        try Task.checkCancellation()
+        try handle.synchronize()
+        var current = stat()
+        guard fstatat(stageFD, name, &current, AT_SYMLINK_NOFOLLOW) == 0, current.st_ino == opened.st_ino,
+              current.st_dev == opened.st_dev, current.st_nlink == 1, current.st_size == file.bytes else {
+            throw HubError("Partial changed during download: \(file.path)")
+        }
+        let parent = try openDirectory(dest.deletingLastPathComponent())
+        defer { try? parent.close() }
+        try Task.checkCancellation()
+        guard renameatx_np(stageFD, name, parent.fileDescriptor, dest.lastPathComponent, UInt32(RENAME_EXCL)) == 0 else { throw posixError() }
+    }
+
+    struct Transfer: Sendable, Codable {
+        let file: String
+        let received: Int64, total: Int64
+        var fraction: Double { total > 0 ? min(1, Double(received) / Double(total)) : 0 }
+        var amount: String { "\(Hub.size(received)) / \(Hub.size(total))" }
+    }
+    static func installStarter(_ model: StarterModel, progress: @escaping @Sendable (Transfer) -> Void) async throws -> URL {
         let repo = try repoParts(model.repo)
         try checkSHA(model.revision)
         guard try validate(model.folder).count == 1, !model.artifacts.isEmpty else { throw HubError("Invalid starter model layout.") }
@@ -237,7 +337,7 @@ enum Hub {
         return root
     }
 
-    static func install(_ revision: HubRevision, paths: [String], progress: @escaping @Sendable (String) -> Void) async throws -> URL {
+    static func install(_ revision: HubRevision, paths: [String], progress: @escaping @Sendable (Transfer) -> Void) async throws -> URL {
         let repo = try repoParts(revision.repo)
         try checkSHA(revision.sha)
         var wanted = Set(paths), families = [String: [HubFile]](), shards = [String: Shard]()
@@ -256,8 +356,7 @@ enum Hub {
         try directory(root)
         for component in ["Hub"] + repo + [revision.sha] { root.appendPathComponent(component, isDirectory: true); try directory(root) }
         let files = revision.files.filter { wanted.contains($0.path) }
-        try await fetch(files, repo: repo, sha: revision.sha, root: root, progress: progress)
-        progress("Checking installed GGUF models…")
+        try await fetch(files, repo: repo, sha: revision.sha, root: root, namespace: revision.files, progress: progress)
         for file in files where file.path.lowercased().hasSuffix(".gguf") {
             let url = root.appendingPathComponent(file.path)
             guard !url.lastPathComponent.lowercased().contains("mmproj") else { continue }
@@ -272,13 +371,31 @@ enum Hub {
         return root
     }
 
-    private static func fetch(_ files: [HubFile], repo: [String], sha: String, root: URL,
-                              progress: @escaping @Sendable (String) -> Void) async throws {
-        var missing = [(HubFile, URL)](), required: Int64 = 0
+    static func fetch(_ files: [HubFile], repo: [String], sha: String, root: URL,
+                      namespace: [HubFile]? = nil, configuration: URLSessionConfiguration = .ephemeral,
+                      progress: @escaping @Sendable (Transfer) -> Void) async throws {
+        let staging = root.appendingPathComponent(stageName, isDirectory: true)
+        try directory(staging)
+        let stage = try openDirectory(staging)
+        defer { try? stage.close() }
+        var attrs = stat()
+        guard fstat(stage.fileDescriptor, &attrs) == 0, attrs.st_uid == geteuid(), attrs.st_mode & 0o077 == 0 else {
+            throw HubError("Unsafe partial directory: \(staging.path)")
+        }
+        let lockFD = openat(stage.fileDescriptor, ".lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard lockFD >= 0 else { throw posixError() }
+        defer { Darwin.close(lockFD) }
+        guard fstat(lockFD, &attrs) == 0, (attrs.st_mode & S_IFMT) == S_IFREG, attrs.st_nlink == 1,
+              attrs.st_uid == geteuid() else { throw HubError("Unsafe download lock in \(staging.path).") }
+        guard flock(lockFD, LOCK_EX | LOCK_NB) == 0 else { throw HubError("Another download is using \(root.path).") }
+        var pending = [(file: HubFile, dest: URL, name: String, saved: Int64, index: Int)]()
+        var total: Int64 = 0, required: Int64 = 0
         var seen = [String: (spelling: String, isDirectory: Bool)]()
-        for file in files {
+        for (index, file) in files.enumerated() {
+            try Task.checkCancellation()
             guard file.bytes >= 0 else { throw HubError("Invalid file size: \(file.path)") }
             let components = try validate(file.path)
+            guard components[0].caseInsensitiveCompare(stageName) != .orderedSame else { throw HubError("Reserved installation path: \(file.path)") }
             var dest = root
             for (i, component) in components.enumerated() {
                 let isDirectory = i + 1 < components.count
@@ -293,24 +410,52 @@ enum Hub {
                     if isDirectory { try directory(dest) }
                 }
             }
-            if try existingSize(dest) != file.bytes {
-                let (sum, overflow) = required.addingReportingOverflow(file.bytes)
-                guard !overflow else { throw HubError("This selection is too large.") }
-                required = sum; missing.append((file, dest))
+            let (sum, overflow) = total.addingReportingOverflow(file.bytes)
+            guard !overflow else { throw HubError("This selection is too large.") }
+            total = sum
+            if let size = try existingSize(dest) {
+                guard size == file.bytes else { throw HubError("Refusing to overwrite an existing file of a different size: \(dest.path)") }
+            } else {
+                let name = partialName(repo: repo, sha: sha, file: file)
+                let saved = try existingSize(staging.appendingPathComponent(name)) ?? 0
+                guard saved <= file.bytes else { throw HubError("Oversized partial for \(file.path).") }
+                required += file.bytes - saved
+                pending.append((file, dest, name, saved, index))
+            }
+        }
+        // Look for unselected aliases too. Two separate selections must not silently reuse
+        // different same-sized objects named Weights.bin and weights.bin on a default APFS volume.
+        if let namespace, namespace.count > files.count {
+            let selected = Set(files.map(\.path))
+            for other in namespace where !selected.contains(other.path) {
+                let components = other.path.components(separatedBy: "/")
+                var path = root.path
+                for (i, component) in components.enumerated() {
+                    path += "/" + component
+                    let key = path.folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+                    guard let match = seen[key] else { break }
+                    if !match.isDirectory || i + 1 == components.count || !match.spelling.utf8.elementsEqual(path.utf8) {
+                        throw HubError("Paths collide on macOS: \(match.spelling) and \(path)")
+                    }
+                }
             }
         }
         let capacity = try root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
         let free = capacity.volumeAvailableCapacityForImportantUsage ?? capacity.volumeAvailableCapacity.map { Int64($0) }
         if let free, required > free { throw HubError("Not enough disk space: need \(size(required)), but only \(size(free)) is available.") }
-        let auth = token(), total = size(required)
-        var complete: Int64 = 0
-        for (index, entry) in missing.enumerated() {
+        let auth = token(), selectionBytes = total
+        var complete = total - required
+        if pending.isEmpty { progress(Transfer(file: "Complete", received: complete, total: total)) }
+        for entry in pending {
             try Task.checkCancellation()
-            let (file, dest) = entry, prefix = "\(index + 1)/\(missing.count) · \(file.path)", baseline = complete
+            let file = entry.file, prefix = "\(entry.index + 1)/\(files.count) · \(file.path)", baseline = complete - entry.saved
             let req = try request(repo + ["resolve", sha] + file.path.components(separatedBy: "/"), token: auth)
-            progress("\(prefix) · \(size(baseline)) of \(total)")
-            try await download(file, dest, request: req) { received in progress("\(prefix) · \(size(baseline + received)) of \(total)") }
-            complete += file.bytes
+            progress(Transfer(file: prefix, received: complete, total: total))
+            try await download(file, entry.dest, stage: stage, name: entry.name, saved: entry.saved, request: req, configuration: configuration) {
+                progress(Transfer(file: prefix, received: baseline + $0, total: selectionBytes))
+            }
+            complete = baseline + file.bytes
+            progress(Transfer(file: prefix, received: complete, total: total))
         }
         try Task.checkCancellation()
     }

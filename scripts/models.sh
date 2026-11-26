@@ -1,90 +1,221 @@
 #!/bin/sh
-# Interactive controls for this user's launchd-managed inference servers.
+# Controls for this user's launchd-managed inference servers.
 set -u
 root="$HOME/Models"
-scripts=$(dirname "$(/usr/bin/realpath "$0")")
-qjob=local.doorman-training.qwen
-djob=local.doorman-training.deepseek-flash
-qdir="$root/Qwen3.6-35B-A3B"
-ddir="$root/DeepSeek-V4-Flash-0731"
-weights="$qdir/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"
-registered() { launchctl list "$1" >/dev/null 2>&1; }
-status() {
-  info=$(launchctl list "$1" 2>/dev/null) || { printf 'stopped'; return; }
-  if ! printf '%s\n' "$info" | grep -q '"PID"'; then printf 'not running (check log)'; return; fi
-  if curl -fsS --max-time 1 "http://127.0.0.1:$2/health" >/dev/null 2>&1; then printf 'ready'; else printf 'queued/loading (see server.log)'; fi
-}
-choose() {
-  printf '  1) Qwen3.6-35B-A3B\n  2) DeepSeek V4 Flash\n  Enter) Back\nModel: '
-  IFS= read -r choice || exit 0
-  select_model "$choice"
-}
+control="$root/LocalModels"
+scripts=$(/bin/zsh -fc 'print -r -- ${1:A:h}' _ "$0") || exit 1
+prefix=local.doorman-training.
+case "$scripts" in
+  */Contents/Resources/scripts) helpers="${scripts%/Resources/scripts}/Helpers"; bundled=yes;;
+  *) helpers="$HOME/Applications/Local Models.app/Contents/Helpers"; bundled=no;;
+esac
+
 select_model() {
-  case "$1" in
-    1|qwen) job=$qjob; name=Qwen; dir=$qdir; port=8089;;
-    2|deepseek) job=$djob; name=DeepSeek; dir=$ddir; port=8088;;
-    hub-*) key=${1#hub-}; case "$key" in ''|*[!a-zA-Z0-9_-]*) return 1;; esac
-      job="local.doorman-training.hub-$key"; dir="$root/LocalModels/installed"; name="$1"; port=8090
-      record="$dir/$key.json"; [ -f "$record" ] || return 1;;
+  id=$1
+  case "$id" in
+    qwen) label=${prefix}qwen; port=8089; dir="$root/Qwen3.6-35B-A3B"
+      weights="$dir/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"; log="$dir/server.log";;
+    deepseek) label=${prefix}deepseek-flash; port=8088; dir="$root/DeepSeek-V4-Flash-0731"; log="$dir/server.log";;
+    hub-*)
+      key=${id#hub-}
+      case "$key" in *[!a-zA-Z0-9_-]*) return 1;; esac
+      case "$key" in [[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]]*) ;; *) return 1;; esac
+      first=${key%"${key#????}"}; port=$((8091 + 0x$first % 20000))
+      label=$prefix$id; dir="$control/installed"; record="$dir/$key.json"; log="$dir/$label.log";;
     *) return 1;;
   esac
 }
-stop_job() {
-  if registered "$1"; then launchctl remove "$1" || return 1; fi
+
+# A registered service reserves its entire working set, even with no PID yet
+# or while its worker waits for shards. A failed listing is not an empty one.
+snapshot() {
+  listing=$(launchctl list) || return 1
+  jobs=$(printf '%s\n' "$listing" | awk '
+    NR == 1 { if ($1 != "PID" || $2 != "Status" || $3 != "Label") exit 1; next }
+    $3 ~ /^local\.doorman-training\.(qwen$|deepseek-flash$|hub-)/ {
+      if (NF != 3 || $1 !~ /^(-|[1-9][0-9]*)$/ || $2 !~ /^-?[0-9]+$/ ||
+          $3 !~ /^local\.doorman-training\.(qwen|deepseek-flash|hub-[a-zA-Z0-9_-]+)$/) exit 1
+      print $1, $3
+    }')
 }
-start_model() {
-  if registered "$job"; then printf '%s already registered.\n' "$name"; return; fi
-  case "$scripts" in
-    */Contents/Resources/scripts)
-      server="${scripts%/Resources/scripts}/Helpers/llama-server"
-      [ -x "$server" ] || { echo 'Bundled llama-server is missing. Reinstall the complete app.'; return 1; };;
-    *) server=$(command -v llama-server) || { echo 'llama-server is missing from PATH.'; return 1; };;
+lookup_pid() {
+  # Empty: not registered. A dash: registered, not currently executing.
+  printf '%s\n' "$jobs" | awk -v label="$1" '$2 == label {print $1}'
+}
+submitted_port() {
+  case "$1" in
+    "${prefix}qwen") echo 8089;;
+    "${prefix}deepseek-flash") echo 8088;;
+    *)
+      # Read the actual submitted argv, not the current hash mapping. Previously
+      # installed apps submitted every Hub job on 8090, including loading jobs.
+      args=$(launchctl list "$1") || return 1
+      printf '%s\n' "$args" | awk '
+        /^[[:space:]]*"ProgramArguments" = \($/ {args=1; next}
+        /^[[:space:]]*\);$/ {args=0}
+        args && /^[[:space:]]*"--port";$/ {
+          if (getline <= 0 || $0 !~ /^[[:space:]]*"[0-9]+";$/) exit 1
+          gsub(/[^0-9]/,""); port=$0; count++
+        }
+        END {if (count != 1 || port < 1 || port+0 > 65535) exit 1; print port+0}'
+      ;;
   esac
-  if [ "$job" = "$qjob" ] && [ ! -s "$weights" ]; then echo 'Qwen weights are not downloaded yet.'; return 1; fi
-  if [ "$port" = 8090 ]; then
-    weights=$(/usr/bin/plutil -extract path raw "$record") || return 1
-    case "$weights" in "$root"/Hub/*.[gG][gG][uU][fF]) ;; *) echo 'Invalid model location.'; return 1;; esac
-    [ -s "$weights" ] || { echo 'Installed weights are missing.'; return 1; }
-  fi
-  others=$(launchctl list | awk -v own="$job" '$3 ~ /^local\.doorman-training\.(hub-[A-Za-z0-9_-]+|qwen|deepseek-flash)$/ && $3 != own {print $3}')
-  if [ -n "$others" ]; then
-    othername=${others#local.doorman-training.}
-    case "${1:-prompt}" in
-      switch) ;;
-      start) echo "$othername is active. Use Switch instead."; return 1;;
-      *) printf 'Stop %s and start %s instead? [y/N] ' "$othername" "$name"
-         IFS= read -r answer || exit 0
-         case "$answer" in y|Y|yes|YES) :;; *) echo 'No changes.'; return;; esac;;
-    esac
-    for other in $others; do stop_job "$other" || return 1; done
-  fi
-  if [ "$job" != "$djob" ]; then
-    alias_name=$name; logfile="$dir/$job.log"
-    if [ "$job" = "$qjob" ]; then alias_name=qwen; logfile="$dir/server.log"; fi
-    launchctl submit -l "$job" -o "$logfile" -e "$logfile" -- "$server" --model "$weights" --alias "$alias_name" --host 127.0.0.1 --port "$port" --ctx-size 8192 --parallel 1 --gpu-layers all || return 1
+}
+
+status() {
+  actual=0; state='unknown (cannot read launchd)'
+  snapshot || return
+  pid=$(lookup_pid "$label")
+  if [ -z "$pid" ]; then actual=$port; state=stopped; return; fi
+  actual=$(submitted_port "$label") || { actual=0; state='unknown (cannot verify endpoint)'; return; }
+  if [ "$pid" = - ]; then state='not running (check log)'; return; fi
+  # Never route chat to a different server that happens to occupy this port.
+  if /usr/sbin/lsof -nP -a -p "$pid" -iTCP:"$actual" -sTCP:LISTEN >/dev/null 2>&1 &&
+     curl -fsS --max-time 1 "http://127.0.0.1:$actual/health" >/dev/null 2>&1; then
+    state=ready
   else
-    # The worker waits for shards and launches inference. GPU memory limits
-    # belong to the user's settings and are never changed as a side effect.
-    launchctl submit -l "$job" -o "$dir/server.log" -e "$dir/server.log" -- /bin/sh "$scripts/deepseek/run.sh" "$server" "$dir" || return 1
+    state='queued/loading (see server.log)'
   fi
-  printf '%s submitted: http://127.0.0.1:%s/v1\n' "$name" "$port"
+}
+
+# launchctl remove can return before its process exits. Remember the old PID
+# across timeouts, interrupted switches and app upgrades until it really exits.
+drain="$control/stopping.pid"
+drained() {
+  [ -e "$drain" ] || return 0
+  IFS= read -r stopping < "$drain" || return 1
+  case "$stopping" in ''|0*|*[!0-9]*) return 1;; esac
+  ! kill -0 "$stopping" 2>/dev/null
+}
+
+plan() {
+  verdict='blocked Cannot inspect managed jobs.'
+  snapshot || return
+  drained || { verdict='blocked A previous server is still stopping, or its PID cannot be verified.'; return; }
+  existing=$(lookup_pid "$label")
+  if [ -n "$existing" ]; then verdict='start Already registered; no change needed.'; return; fi
+  server="$helpers/llama-server"
+  if [ "$bundled" = no ] && [ ! -x "$server" ]; then server=$(command -v llama-server) || server=; fi
+  [ -x "$helpers/model-admission" ] && [ -x "$server" ] || {
+    verdict='blocked The inference runtime or admission helper is missing. Install the complete Local Models app.'; return;
+  }
+  case "$id" in
+    qwen) [ -s "$weights" ] || { verdict='blocked Qwen weights are not installed.'; return; };;
+    hub-*)
+      weights=$(/usr/bin/plutil -extract path raw "$record" 2>/dev/null) || { verdict='blocked Cannot read installed model record.'; return; }
+      case "$weights" in "$root"/Hub/*.[gG][gG][uU][fF]) ;; *) verdict='blocked Invalid model location.'; return;; esac
+      [ -s "$weights" ] || { verdict='blocked Installed weights are missing.'; return; };;
+  esac
+
+  set -- "$id"
+  first_active=
+  used=" $port "
+  while read -r pid service; do
+    [ -n "$service" ] || continue
+    active=${service#"$prefix"}; [ "$active" != deepseek-flash ] || active=deepseek
+    other_port=$(submitted_port "$service") || { verdict="blocked Cannot verify the endpoint for $active."; return; }
+    case "$used" in *" $other_port "*) verdict="blocked Managed endpoints collide on port $other_port. Stop the conflicting model first."; return;; esac
+    used="$used$other_port "
+    set -- "$@" "$active"
+    [ -n "$first_active" ] || first_active=$service
+  done <<EOF
+$jobs
+EOF
+  # Include listeners outside this app (the server itself still has to bind).
+  listeners=$(/usr/sbin/netstat -an -p tcp) || { verdict='blocked Cannot inspect listening ports.'; return; }
+  if ! printf '%s\n' "$listeners" | awk -v port="$port" '$NF == "LISTEN" && $4 ~ ("[.:]" port "$") {exit 1}'; then
+    verdict="blocked Port $port is already in use."; return
+  fi
+  result=$("$helpers/model-admission" "$@") || { verdict='blocked Cannot estimate model memory.'; return; }
+  case "$result" in
+    'start '?*|'blocked '?*) verdict=$result;;
+    'switch '?*) if [ -n "$first_active" ]; then verdict=$result; else verdict='blocked Insufficient available memory.'; fi;;
+    *) verdict='blocked Invalid response from memory admission helper.';;
+  esac
+}
+
+stop_job() {
+  snapshot || { echo 'Cannot inspect managed jobs.'; return 1; }
+  old_pid=$(lookup_pid "$1")
+  if [ -z "$old_pid" ]; then
+    drained || { echo 'A previous server is still stopping.'; return 1; }
+    return 0
+  fi
+  if ! drained && [ "${stopping:-}" != "$old_pid" ]; then echo 'A previous server is still stopping.'; return 1; fi
+  if [ "$old_pid" != - ]; then
+    printf '%s\n' "$old_pid" > "$drain.new" && mv -f "$drain.new" "$drain" || return 1
+  fi
+  launchctl remove "$1" || return 1
+  tries=0
+  while [ "$tries" -lt 60 ]; do
+    snapshot || { echo 'Cannot verify server shutdown.'; return 1; }
+    if [ -z "$(lookup_pid "$1")" ] && drained; then rm -f "$drain"; return $?; fi
+    sleep 0.25; tries=$((tries + 1))
+  done
+  echo 'Server is still stopping. No replacement was launched.'; return 1
+}
+
+mutate() (
+  umask 077
+  mkdir -p "$control" || exit 1
+  exec 9>>"$control/lifecycle.lock" || exit 1
+  /usr/bin/lockf -s -t 30 9 || { echo 'Another model operation is in progress, or the lock is unavailable.'; exit 1; }
+  if [ "$1" = stop ]; then stop_job "$label"; exit $?; fi
+  while :; do
+    plan
+    case "$verdict" in
+      'blocked '*) echo "$verdict"; exit 1;;
+      'start '*) if [ -n "$existing" ]; then echo "$verdict"; exit 0; fi;;
+      'switch '*) if [ "$1" != switch ]; then echo "$verdict Use Switch to stop other models."; exit 1; fi;;
+    esac
+    mkdir -p "$dir" && : >> "$log" || { echo 'Cannot write the model log.'; exit 1; }
+    case "$verdict" in
+      'start '*) break;;
+      # Re-read both live capacity and registrations after each removal. Never
+      # stop another job once the candidate fits, even with switch consent.
+      *) stop_job "$first_active" || exit 1;;
+    esac
+  done
+  if [ "$id" = deepseek ]; then
+    launchctl submit -l "$label" -o "$log" -e "$log" -- /bin/sh "$scripts/deepseek/run.sh" "$server" "$dir" || exit 1
+  else
+    launchctl submit -l "$label" -o "$log" -e "$log" -- "$server" --model "$weights" --alias "$id" --host 127.0.0.1 --port "$port" --ctx-size 8192 --parallel 1 --gpu-layers all || exit 1
+  fi
+  printf '%s submitted: http://127.0.0.1:%s/v1\n' "$id" "$port"
+)
+
+choose() {
+  printf '  1) Qwen3.6-35B-A3B\n  2) DeepSeek V4 Flash\n  Enter) Back\nModel: '
+  IFS= read -r choice || exit 0
+  case "$choice" in 1) select_model qwen;; 2) select_model deepseek;; *) return 1;; esac
 }
 if [ "$#" -gt 0 ]; then
-  [ "$#" -eq 2 ] && select_model "$2" || exit 2
+  [ "$#" -eq 2 ] && select_model "$2" || { echo 'Unknown model or invalid arguments.' >&2; exit 2; }
   case "$1" in
-    state) status "$job" "$port";;
-    start|switch) start_model "$1";;
-    stop) stop_job "$job";;
+    state) status; printf '%s\n' "$state";;
+    endpoint) status; printf '%s %s\n' "$actual" "$state";;
+    plan) plan; printf '%s\n' "$verdict";;
+    start|switch|stop) mutate "$1";;
     *) exit 2;;
   esac
   exit $?
 fi
 while :; do
-  printf '\nLocal models\n  Qwen     : %s\n  DeepSeek : %s\n\n  1) Start / switch\n  2) Stop\n  3) Refresh status\n  4) Quit (leave jobs alone)\nAction: ' "$(status "$qjob" 8089)" "$(status "$djob" 8088)"
+  select_model qwen; status; qstate=$state
+  select_model deepseek; status
+  printf '\nLocal models\n  Qwen     : %s\n  DeepSeek : %s\n\n  1) Start / switch\n  2) Stop\n  3) Refresh status\n  4) Quit (leave jobs alone)\nAction: ' "$qstate" "$state"
   IFS= read -r action || exit 0
   case "$action" in
-    1) choose && start_model;;
-    2) if choose && stop_job "$job"; then printf '%s stopped.\n' "$name"; fi;;
+    1) choose || continue
+       plan
+       case "$verdict" in
+         'start '*) mutate start;;
+         'switch '*) printf '%s\nStop other managed models as needed to start %s? [y/N] ' "$verdict" "$id"
+            IFS= read -r answer || exit 0
+            case "$answer" in y|Y|yes|YES) mutate switch;; *) echo 'No changes.';; esac;;
+         *) echo "$verdict";;
+       esac;;
+    2) if choose && mutate stop; then printf '%s stopped.\n' "$id"; fi;;
     3) :;;
     4|q|Q) exit 0;;
     *) echo 'Choose 1–4.';;

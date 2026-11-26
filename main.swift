@@ -6,8 +6,10 @@ import Metal
 
 private let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Models")
 private struct LocalModel: Equatable {
-    let id: String, name: String, port: Int
+    let id: String, name: String
+    var port: Int
     var needsSetup = false
+    var plan = ""
     static func library() -> [Self] {
         var result = StarterModel.defaults.map { model in
             Self(id: model.id, name: model.name, port: model.id == "qwen" ? 8089 : 8088, needsSetup: !model.installed(in: root))
@@ -17,7 +19,9 @@ private struct LocalModel: Equatable {
         let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
         for file in files.filter({ $0.pathExtension == "json" }).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
             guard let data = try? Data(contentsOf: file), let entry = try? JSONDecoder().decode(Entry.self, from: data) else { continue }
-            result.append(Self(id: "hub-" + file.deletingPathExtension().lastPathComponent, name: entry.name, port: 8090))
+            let key = file.deletingPathExtension().lastPathComponent
+            guard let hash = Int(key.prefix(4), radix: 16) else { continue }
+            result.append(Self(id: "hub-" + key, name: entry.name, port: 8091 + hash % 20000))
         }
         return result
     }
@@ -27,7 +31,9 @@ private func control(_ verb: String, _ model: LocalModel) -> (Bool, String) {
     task.executableURL = Bundle.main.resourceURL?.appendingPathComponent("scripts/models.sh")
     task.arguments = [verb, model.id]
     task.environment = ProcessInfo.processInfo.environment.merging(["PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"]) { _, new in new }
-    task.standardInput = FileHandle.nullDevice; task.standardOutput = pipe; task.standardError = pipe
+    task.standardInput = FileHandle.nullDevice; task.standardOutput = pipe
+    // Endpoint and plan stdout are protocols. Never parse a diagnostic as a port or decision.
+    task.standardError = (verb == "endpoint" || verb == "plan") ? FileHandle.standardError : pipe.fileHandleForWriting
     do { try task.run() } catch { return (false, error.localizedDescription) }
     let data = pipe.fileHandleForReading.readDataToEndOfFile(); task.waitUntilExit()
     return (task.terminationStatus == 0, String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
@@ -37,10 +43,11 @@ private func control(_ verb: String, _ model: LocalModel) -> (Bool, String) {
 final class Controls: NSObject, NSApplicationDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let panel = NSPopover()
-    private var host: NSHostingController<Dashboard>?
+    private var host: NSHostingController<ModelPanel>?
     @MainActor private lazy var catalog = CatalogWindow(onInstall: { [weak self] in self?.refresh() })
     private lazy var setup = StarterSetup(root: root, onInstall: { [weak self] in self?.refresh() })
-    private var setupWindow: NSWindow?
+    private var showingSetup = false
+    private var preferredModel: String?
     private var workspace: (id: String, window: WorkspaceChatWindow)?
     private var models = [LocalModel](), states = [String]()
     private var busy = false, refreshing = false
@@ -72,14 +79,11 @@ final class Controls: NSObject, NSApplicationDelegate {
         }
         UserDefaults.standard.set(true, forKey: "didCheckStarterModels")
     }
+    func applicationWillTerminate(_ notification: Notification) { Downloads.shared.save() }
     @MainActor @objc private func browse() { catalog.show() }
     private func showSetup() {
-        if setupWindow == nil {
-            let guide = StarterGuide(setup: setup, settings: Self.readSettings, memory: { [weak self] in self?.checkMemory() }, login: { [weak self] in self?.loginOptions() }, browse: { [weak self] in self?.browse() })
-            let window = NSWindow(contentViewController: NSHostingController(rootView: guide))
-            window.title = "Setup checklist"; window.isReleasedWhenClosed = false; window.center(); setupWindow = window
-        }
-        NSApp.activate(ignoringOtherApps: true); setupWindow?.makeKeyAndOrderFront(nil)
+        showingSetup = true
+        if panel.isShown { render() } else { showPanel() }
     }
     @objc private func showPanel() {
         guard let button = item.button else { return }
@@ -88,19 +92,32 @@ final class Controls: NSObject, NSApplicationDelegate {
         panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
     }
     private func render() {
-        let active = states.firstIndex(of: "ready"), waiting = states.contains { $0 != "stopped" } || states.isEmpty
+        let active = models.indices.first { models[$0].id == preferredModel && states[$0] == "ready" } ?? states.firstIndex(of: "ready")
+        let waiting = states.contains { $0 != "stopped" } || states.isEmpty
         let label = active.map { "Serving " + models[$0].name } ?? (waiting ? "Checking / waiting" : "No model running")
         let color: NSColor = active != nil ? .systemGreen : waiting ? .systemOrange : .systemRed
         item.button?.attributedTitle = NSAttributedString(string: "●", attributes: [.foregroundColor: color, .font: NSFont.systemFont(ofSize: 11)])
         item.button?.toolTip = label; item.button?.setAccessibilityLabel("Local Models: " + label)
-        let rows = zip(models, states).map { PanelModel(id: $0.0.id, name: $0.0.name, state: $0.1, port: $0.0.port, needsSetup: $0.0.needsSetup) }
-        let dashboard = Dashboard(models: rows, busy: busy, settings: settings) { [weak self] action in self?.perform(action) }
-        if let host { host.rootView = dashboard }
-        else { let controller = NSHostingController(rootView: dashboard); host = controller; panel.contentViewController = controller }
+        let rows = zip(models, states).map { PanelModel(id: $0.0.id, name: $0.0.name, state: $0.1, port: $0.0.port, needsSetup: $0.0.needsSetup, plan: $0.0.plan) }
+        let dashboard = Dashboard(models: rows, busy: busy, settings: settings, preferred: preferredModel) { [weak self] action in self?.perform(action) }
+        let guide = StarterGuide(setup: setup, settings: Self.readSettings, memory: { [weak self] in self?.checkMemory() }, login: { [weak self] in self?.loginOptions() }, browse: { [weak self] in self?.browse() })
+        let content = ModelPanel(showSetup: showingSetup, dashboard: dashboard, guide: guide) { [weak self] in
+            self?.showingSetup = false; self?.render(); self?.refresh()
+        }
+        if let host { host.rootView = content }
+        else { let controller = NSHostingController(rootView: content); host = controller; panel.contentViewController = controller }
         if let host { panel.contentSize = host.view.fittingSize }
+        #if PANEL_TEST
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { checkPanel(self.panel, self.item.button?.toolTip) }
+        #endif
     }
     private func perform(_ action: PanelAction) {
         switch action {
+        case .focus(let i): preferredModel = models[i].id; render()
+        case .explain(let i):
+            let alert = NSAlert(); alert.messageText = "Cannot start \(models[i].name)"
+            alert.informativeText = String(models[i].plan.drop(while: { !$0.isWhitespace }).dropFirst())
+            alert.runModal()
         case .chat(let i): panel.performClose(nil); openChat(i)
         case .workspace(let i):
             panel.performClose(nil)
@@ -114,7 +131,7 @@ final class Controls: NSObject, NSApplicationDelegate {
         case .toggle(let i): toggle(i)
         case .log(let i): showLog(i)
         case .browse: panel.performClose(nil); browse()
-        case .setup: panel.performClose(nil); showSetup()
+        case .setup: showSetup()
         case .memory: checkMemory()
         case .login: loginOptions(); settings = Self.readSettings(); render()
         case .quit: NSApp.terminate(nil)
@@ -182,7 +199,20 @@ final class Controls: NSObject, NSApplicationDelegate {
     @objc private func refresh() {
         guard !busy && !refreshing else { return }; refreshing = true
         queue.async {
-            let list = LocalModel.library(), values = list.map { let (ok, text) = control("state", $0); return ok ? text : "Unavailable" }
+            let snapshots = LocalModel.library().map { entry -> (LocalModel, String) in
+                var m = entry
+                let (ok, output) = control("endpoint", m)
+                let parts = output.split(separator: " ", maxSplits: 1)
+                guard ok, parts.count == 2, let port = Int(parts[0]) else { return (m, "Unavailable") }
+                m.port = port
+                let state = String(parts[1])
+                if state == "stopped" && !m.needsSetup {
+                    let (known, plan) = control("plan", m)
+                    m.plan = known ? plan : "blocked Could not check available memory."
+                }
+                return (m, state == "ready" && !(1...65535).contains(port) ? "Unavailable" : state)
+            }
+            let list = snapshots.map(\.0), values = snapshots.map(\.1)
             DispatchQueue.main.async {
                 self.refreshing = false; guard !self.busy else { return }
                 let latest = Self.readSettings()
@@ -198,12 +228,12 @@ final class Controls: NSObject, NSApplicationDelegate {
     private func toggle(_ i: Int) {
         let model = models[i]; let off = states[i] == "stopped"
         let running = models.indices.filter { $0 != i && states[$0] != "stopped" && states[$0] != "Unavailable" }
-        let switching = off && !running.isEmpty
+        let switching = off && model.plan.split(separator: " ").first == "switch"
         if switching {
-            let ask = NSAlert(); ask.messageText = "Switch to \(model.name)?"; ask.informativeText = "Stop \(running.map { models[$0].name }.joined(separator: ", ")) and its active requests?"
+            let ask = NSAlert(); ask.messageText = "Switch to \(model.name)?"; ask.informativeText = "\(model.plan.drop(while: { !$0.isWhitespace }).dropFirst())\n\nAllow stopping other managed models as needed? Active requests on those models will end.\n\nCurrently registered: \(running.map { models[$0].name }.joined(separator: ", "))."
             ask.addButton(withTitle: "Switch"); ask.addButton(withTitle: "Cancel"); guard ask.runModal() == .alertFirstButtonReturn else { return }
         }
-        closeWorkspace()
+        if switching || (!off && workspace?.id == model.id) { closeWorkspace() }
         let verb = off ? (switching ? "switch" : "start") : "stop"; busy = true; render()
         queue.async {
             let (ok, text) = control(verb, model)

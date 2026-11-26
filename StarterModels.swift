@@ -26,62 +26,64 @@ struct StarterModel: Identifiable {
 final class StarterSetup: ObservableObject {
     let root: URL
     let onInstall: () -> Void
-    @Published private(set) var current: String?
     @Published private(set) var status = ""
-    private var transfer: Task<Void, Never>?
     init(root: URL, onInstall: @escaping () -> Void) { self.root = root; self.onInstall = onInstall }
     static var hasRuntime: Bool {
         guard let url = Bundle.main.executableURL?.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Helpers/llama-server") else { return false }
         return FileManager.default.isExecutableFile(atPath: url.path)
     }
     func install(_ model: StarterModel) {
-        guard current == nil else { return }
+        guard !Downloads.shared.items.contains(where: { $0.source.matches(.starter(model.id)) }) else { return }
         let a = NSAlert(); a.messageText = "Download \(model.name)?"
         let roomy = model.bytes < Int64(ProcessInfo.processInfo.physicalMemory)
-        a.informativeText = "\(model.size) of weights · ~/Models/\(model.folder)\n\nCompleted files are reused. No server will start." + (roomy ? "" : "\n\nThese weights exceed this Mac’s physical memory. Choose a smaller GGUF for local inference.")
+        a.informativeText = "\(model.size) of weights · ~/Models/\(model.folder)\n\nPause or resume from the dashboard. No server will start." + (roomy ? "" : "\n\nThese weights exceed this Mac’s physical memory. Choose a smaller GGUF for local inference.")
+        if let cache = DownloadActivity.cache(model) {
+            if ExternalTransfer.state(modelDirectory: cache.directory, partialFiles: cache.files) != nil {
+                status = "This model already has an external download. Use its Pause or Resume control below."; return
+            }
+            a.informativeText += "\n\nAn external cache has \(cache.progress.amount) on disk. Starting here does not reuse another downloader’s incomplete shard."
+        }
         a.addButton(withTitle: "Download"); a.addButton(withTitle: "Cancel"); guard a.runModal() == .alertFirstButtonReturn else { return }
-        current = model.id; status = "Checking disk space…"
-        transfer = Task { [self] in
-            defer { current = nil; transfer = nil }
-            do {
-                _ = try await Hub.installStarter(model) { text in Task { @MainActor in if self.current == model.id { self.status = text } } }
-                status = "\(model.name) is installed."; onInstall()
-            } catch { status = Task.isCancelled ? "Download canceled. Completed files are kept." : error.localizedDescription }
+        status = ""
+        Downloads.shared.start(.starter(model.id)) { [weak self] _ in
+            self?.status = "\(model.name) is installed."; self?.onInstall()
         }
     }
-    func cancel() { transfer?.cancel() }
 }
 
 struct StarterGuide: View {
     @ObservedObject var setup: StarterSetup
+    @ObservedObject private var downloads = Downloads.shared
     let settings: () -> SettingsStatus
     let memory: () -> Void, login: () -> Void, browse: () -> Void
     var body: some View {
         TimelineView(.periodic(from: .now, by: 3)) { _ in
             let prefs = settings()
-            VStack(alignment: .leading, spacing: 16) {
-                Label("LOCAL MODELS   /   SETUP", systemImage: "cpu").font(.caption.bold()).tracking(1).foregroundStyle(.secondary)
-                Text("Make this Mac ready").font(.largeTitle.bold())
+            VStack(alignment: .leading, spacing: 12) {
+                Label("LOCAL MODELS   /   SETUP", systemImage: "checklist").font(.caption.bold()).tracking(1).foregroundStyle(.secondary)
+                Text("Set up this Mac").font(.title.bold())
                 Label(StarterSetup.hasRuntime ? "Inference runtime included" : "Runtime missing · reinstall the complete app bundle", systemImage: StarterSetup.hasRuntime ? "checkmark.circle.fill" : "exclamationmark.triangle.fill").foregroundStyle(StarterSetup.hasRuntime ? Color.green : Color.orange)
                 Divider()
-                HStack { Text("Choose a model").font(.headline); Spacer(); Button("Browse smaller models…", action: browse).buttonStyle(.link) }
+                HStack { Text("Default models").font(.headline); Spacer(); Button("Browse alternatives", action: browse).buttonStyle(.link) }
                 ForEach(StarterModel.defaults) { m in
                     let installed = m.installed(in: setup.root)
                     HStack(spacing: 12) {
                         Image(systemName: installed ? "checkmark.circle.fill" : "arrow.down.circle").font(.title2).foregroundStyle(installed ? Color.green : Color.accentColor)
                         VStack(alignment: .leading, spacing: 4) { Text(m.name).font(.headline); Text("\(m.size) · \(installed ? "Installed" : "Optional download")").font(.caption).foregroundStyle(.secondary) }
                         Spacer()
-                        if setup.current == m.id { ProgressView().controlSize(.small); Button("Cancel") { setup.cancel() } }
-                        else if !installed { Button("Download…") { setup.install(m) }.disabled(setup.current != nil) }
+                        if !installed && !downloads.items.contains(where: { $0.source.matches(.starter(m.id)) }) {
+                            Button("Download…") { setup.install(m) }
+                        }
                     }.padding(12).background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
                 }
+                DownloadActivity(includeExternal: true)
                 if !setup.status.isEmpty { Text(setup.status).font(.caption).lineLimit(3).textSelection(.enabled) }
                 Divider()
                 Text("Mac preferences").font(.headline)
                 HStack { Label("Open at login", systemImage: "person.crop.circle"); Spacer(); Button(prefs.login + "…", action: login) }
                 HStack { Label("Wired GPU budget", systemImage: "memorychip"); Spacer(); Button(prefs.wiredLabel + "…", action: memory) }
-                Text("Start a model from the menu bar when you’re ready. Closing this window keeps downloads running while the app is open.").font(.callout).foregroundStyle(.secondary)
-            }.padding(24).frame(width: 510, alignment: .leading)
+                Text("Both downloads are optional. You can return here from ••• at any time.").font(.caption).foregroundStyle(.secondary)
+            }.padding(16).frame(width: 404, alignment: .leading)
         }
     }
 }

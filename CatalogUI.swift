@@ -47,20 +47,16 @@ private final class CatalogModel: ObservableObject {
     @Published private(set) var chosen: Set<String> = []
     @Published private var totalBytes: Int64 = 0
     @Published private var unknownSizes = 0
-    @Published private(set) var installing = false
-    @Published private(set) var status = ""
-    @Published private(set) var installError: String?
     @Published private(set) var destination: URL?
     private var searchTask: Task<Void, Never>?
     private var fileTask: Task<Void, Never>?
-    private var installID: UUID?
     private let onInstall: () -> Void
 
     init(onInstall: @escaping () -> Void) { self.onInstall = onInstall }
 
     func search() {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !term.isEmpty, !installing else { return }
+        guard !term.isEmpty else { return }
         searchTask?.cancel()
         select(nil)
         submitted = term
@@ -89,12 +85,10 @@ private final class CatalogModel: ObservableObject {
     }
 
     func select(_ id: String?) {
-        guard !installing else { return }
         fileTask?.cancel()
         repo = id
         revision = nil
         fileError = nil
-        installError = nil
         destination = nil
         clearSelection()
         loading = id != nil
@@ -148,27 +142,14 @@ private final class CatalogModel: ObservableObject {
     }
 
     func install() {
-        guard let revision, !chosen.isEmpty, !installing else { return }
+        guard let revision, !chosen.isEmpty else { return }
         let paths = revision.files.compactMap { chosen.contains($0.path) ? $0.path : nil }
-        let id = UUID()
-        installID = id
-        installing = true
-        installError = nil
         destination = nil
-        status = "Preparing download…"
-        Task { [self] in
-            do {
-                destination = try await Hub.install(revision, paths: paths) { [weak self] message in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.installID == id else { return }
-                        self.status = message
-                    }
-                }
-                onInstall()
-            } catch { installError = error.localizedDescription }
-            installID = nil
-            installing = false
+        Downloads.shared.start(.catalog(revision, paths)) { [weak self] url in
+            if self?.revision?.sha == revision.sha && self?.repo == revision.repo { self?.destination = url }
+            self?.onInstall()
         }
+        clearSelection()
     }
 }
 
@@ -187,7 +168,7 @@ private struct CatalogBrowser: View {
                 Button("Search") { model.search() }
                     .disabled(model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            .padding().disabled(model.installing)
+            .padding()
             Divider()
             HSplitView {
                 VStack(alignment: .leading, spacing: 0) {
@@ -216,7 +197,7 @@ private struct CatalogBrowser: View {
                     } else { notice("magnifyingglass", "No matches", "Try a shorter name or paste the exact repository ID.") }
                     Spacer(minLength: 0)
                 }.frame(minWidth: 200, idealWidth: 250, maxWidth: 370, maxHeight: .infinity, alignment: .topLeading)
-                    .background(Color(nsColor: .controlBackgroundColor)).disabled(model.installing)
+                    .background(Color(nsColor: .controlBackgroundColor))
                 detail.frame(minWidth: 410, maxWidth: .infinity, maxHeight: .infinity)
             }
             Divider()
@@ -269,16 +250,13 @@ private struct CatalogBrowser: View {
                     }
                 }
                 Spacer(minLength: 0)
-            }.disabled(model.installing)
+            }
         } else { notice("square.and.arrow.down", "Browse Hugging Face", "Search by model name or paste an owner/repository ID. Choose individual files or install a whole revision.") }
     }
 
     private var footer: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let error = model.installError {
-                Label("Installation failed: \(error)", systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.red).font(.callout).textSelection(.enabled)
-            }
+            DownloadActivity()
             if let url = model.destination {
                 HStack {
                     Label("Installed on this Mac", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
@@ -286,14 +264,11 @@ private struct CatalogBrowser: View {
                 }.font(.callout)
             }
             HStack(spacing: 10) {
-                if model.installing {
-                    ProgressView().controlSize(.small)
-                    Text(model.status).lineLimit(2).truncationMode(.middle).help(model.status)
-                } else if model.chosen.isEmpty { Text("Select files to install").foregroundStyle(.secondary) }
+                if model.chosen.isEmpty { Text("Select files to install").foregroundStyle(.secondary) }
                 else { Text(model.summary).fontWeight(.medium) }
                 Spacer()
-                Button(model.installing ? "Installing…" : "Install…") { model.confirming = true }
-                    .buttonStyle(.borderedProminent).disabled(model.installing || model.chosen.isEmpty)
+                Button("Install…") { model.confirming = true }
+                    .buttonStyle(.borderedProminent).disabled(model.chosen.isEmpty)
             }
         }
     }
