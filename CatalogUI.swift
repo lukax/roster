@@ -1,45 +1,25 @@
 import AppKit
 import SwiftUI
 
-@MainActor
-final class CatalogWindow: NSWindowController {
-    init(onInstall: @escaping () -> Void) {
-        let browser = CatalogBrowser(model: CatalogModel(onInstall: onInstall))
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 940, height: 630),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                              backing: .buffered, defer: false)
-        window.title = "Model Catalog"
-        window.contentMinSize = NSSize(width: 710, height: 480)
-        window.contentViewController = NSHostingController(rootView: browser)
-        window.setContentSize(NSSize(width: 940, height: 630))
-        window.isReleasedWhenClosed = false
-        window.setFrameAutosaveName("LocalModels.Catalog")
-        if !window.setFrameUsingName("LocalModels.Catalog") { window.center() }
-        super.init(window: window)
-    }
-
-    required init?(coder: NSCoder) { return nil }
-
-    func show() {
-        NSApp.activate()
-        showWindow(nil)
-        window?.makeKeyAndOrderFront(nil)
-    }
-}
-
 private func catalogSize(_ bytes: Int64) -> String {
     bytes < 0 ? "Unknown size" : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
 }
 
 @MainActor
-private final class CatalogModel: ObservableObject {
+final class CatalogModel: ObservableObject {
     @Published var query = ""
-    @Published var filter = ""
+    @Published var filter = "" {
+        didSet { updateVisibleFiles() }
+    }
     @Published var confirming = false
+    @Published var inspectedDownload: UUID?
     @Published private(set) var submitted = ""
     @Published private(set) var repos: [String] = []
     @Published private(set) var repo: String?
-    @Published private(set) var revision: HubRevision?
+    @Published private(set) var revision: HubRevision? {
+        didSet { updateVisibleFiles() }
+    }
+    private(set) var visibleFiles: [HubFile] = []
     @Published private(set) var searching = false
     @Published private(set) var loading = false
     @Published private(set) var searchError: String?
@@ -75,7 +55,6 @@ private final class CatalogModel: ObservableObject {
                 let matches = try await Hub.search(term)
                 guard !Task.isCancelled else { return }
                 repos = matches
-                if let first = matches.first { select(first) }
             } catch {
                 guard !Task.isCancelled else { return }
                 searchError = error.localizedDescription
@@ -90,6 +69,9 @@ private final class CatalogModel: ObservableObject {
         revision = nil
         fileError = nil
         destination = nil
+        confirming = false
+        inspectedDownload = nil
+        filter = ""
         clearSelection()
         loading = id != nil
         guard let id else { return }
@@ -104,6 +86,11 @@ private final class CatalogModel: ObservableObject {
             }
             loading = false
         }
+    }
+
+    private func updateVisibleFiles() {
+        let files = revision?.files ?? []
+        visibleFiles = filter.isEmpty ? files : files.filter { $0.path.localizedCaseInsensitiveContains(filter) }
     }
 
     func set(_ file: HubFile, selected: Bool) {
@@ -143,10 +130,11 @@ private final class CatalogModel: ObservableObject {
 
     func install() {
         guard let revision, !chosen.isEmpty else { return }
+        confirming = false
         let paths = revision.files.compactMap { chosen.contains($0.path) ? $0.path : nil }
         destination = nil
         Downloads.shared.start(.catalog(revision, paths)) { [weak self] url in
-            if self?.revision?.sha == revision.sha && self?.repo == revision.repo { self?.destination = url }
+            if self?.revision?.sha == revision.sha && self?.revision?.repo == revision.repo { self?.destination = url }
             self?.onInstall()
         }
         clearSelection()
@@ -154,136 +142,236 @@ private final class CatalogModel: ObservableObject {
 }
 
 @MainActor
-private struct CatalogBrowser: View {
+struct CatalogBrowser: View {
     @ObservedObject var model: CatalogModel
-    @FocusState private var searchFocused: Bool
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search Hugging Face models or enter owner/repository", text: $model.query)
-                    .textFieldStyle(.plain).focused($searchFocused).onSubmit { model.search() }
-                    .accessibilityLabel("Search Hugging Face models or open a repository ID")
+        VStack(alignment: .leading, spacing: 0) {
+            if model.confirming, let revision = model.revision { confirmation(revision) }
+            else if let repo = model.repo { repository(repo) }
+            else { search }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private var search: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                TextField("Model name or owner/repository", text: $model.query)
+                    .textFieldStyle(.roundedBorder).onSubmit { model.search() }
+                    .accessibilityLabel("Search Hugging Face models or enter a repository ID")
                 Button("Search") { model.search() }
                     .disabled(model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-            .padding()
+            }.padding()
             Divider()
-            HSplitView {
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("REPOSITORIES").font(.caption.bold()).foregroundStyle(.secondary).padding()
-                    if model.searching { loading("Searching Hugging Face…") }
-                    else if let error = model.searchError {
-                        notice("wifi.exclamationmark", "Search unavailable", error) { model.search() }
-                    } else if !model.repos.isEmpty {
-                        List(model.repos, id: \.self, selection: Binding(get: { model.repo }, set: { id in
-                            if let id, id != model.repo { model.select(id) }
-                        })) { id in
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(id.components(separatedBy: "/").last ?? id).fontWeight(.medium)
-                                Text(id).font(.caption).foregroundStyle(.secondary)
-                            }.lineLimit(1).truncationMode(.middle).padding(.vertical, 3).help(id).tag(id)
-                        }.listStyle(.sidebar)
-                    } else if model.submitted.isEmpty {
-                        VStack(alignment: .leading, spacing: 12) {
-                            Text("Try a search").font(.headline)
+            if model.searching { loading("Searching Hugging Face…") }
+            else if let error = model.searchError {
+                notice("Search unavailable", error) { model.search() }
+            } else if !model.repos.isEmpty {
+                Text("Repositories · \(model.repos.count)").font(.headline)
+                    .padding(.horizontal).padding(.top, 10)
+                CatalogResults(repos: model.repos) { model.select($0) }
+            } else if model.submitted.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Browse Hugging Face").font(.headline)
+                        Text("Search by name, or open an exact repository ID to choose files to install.")
+                            .font(.callout).foregroundStyle(.secondary)
+                        HStack {
                             ForEach(["GGUF", "MLX", "Qwen", "Gemma"], id: \.self) { term in
-                                Button { model.query = term; model.search() } label: {
-                                    Label(term, systemImage: "magnifyingglass")
-                                }.buttonStyle(.link)
+                                Button(term) { model.query = term; model.search() }
+                                    .accessibilityLabel("Search for \(term)")
                             }
-                        }.padding(.horizontal)
-                    } else { notice("magnifyingglass", "No matches", "Try a shorter name or paste the exact repository ID.") }
-                    Spacer(minLength: 0)
-                }.frame(minWidth: 200, idealWidth: 250, maxWidth: 370, maxHeight: .infinity, alignment: .topLeading)
-                    .background(Color(nsColor: .controlBackgroundColor))
-                detail.frame(minWidth: 410, maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding()
+                }
+            } else {
+                notice("No matching repositories", "Try a shorter name or enter the exact repository ID.")
+            }
+        }
+    }
+
+    private func repository(_ repo: String) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 6) {
+                CatalogRepoHeader(repo: model.revision?.repo ?? repo, sha: model.revision?.sha,
+                                  destination: model.destination, inspected: $model.inspectedDownload)
+            }.padding(.horizontal).padding(.vertical, 10)
+            Divider()
+            if model.loading { loading("Loading repository files…") }
+            else if let error = model.fileError {
+                notice("Couldn’t open repository", error) { model.select(repo) }
+            } else if let revision = model.revision {
+                if revision.files.isEmpty {
+                    notice("No files", "This revision doesn’t contain downloadable files.")
+                } else { filePicker(revision) }
+            }
+        }
+    }
+
+    private func filePicker(_ revision: HubRevision) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                TextField("Filter \(revision.files.count) files", text: $model.filter)
+                    .textFieldStyle(.roundedBorder).accessibilityLabel("Filter files")
+                Button("Select All") { model.selectAll() }
+                    .help("Select the entire repository, including files hidden by the filter")
+                    .accessibilityHint("Includes files hidden by the filter")
+                    .disabled(model.chosen.count == revision.files.count)
+                Button("Clear") { model.clearSelection() }.disabled(model.chosen.isEmpty)
+            }.padding(.horizontal).padding(.vertical, 8)
+            if model.visibleFiles.isEmpty {
+                notice("No matching files", "Change the filter. Your selections are kept.")
+            } else {
+                List(model.visibleFiles, id: \.path) { file in
+                    Toggle(isOn: Binding(get: { model.chosen.contains(file.path) },
+                                         set: { model.set(file, selected: $0) })) {
+                        HStack {
+                            Text(file.path).lineLimit(1).truncationMode(.middle).help(file.path)
+                            Spacer()
+                            Text(catalogSize(file.bytes)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        }
+                    }.toggleStyle(.checkbox).padding(.vertical, 2)
+                }.listStyle(.inset)
             }
             Divider()
-            footer.padding(.horizontal, 16).padding(.vertical, 12)
-        }
-        .onAppear { searchFocused = true }
-        .onChange(of: model.repo) { model.filter = "" }
-        .alert("Install selected files?", isPresented: $model.confirming) {
-            Button("Cancel", role: .cancel) {}
-            Button("Install") { model.install() }
-        } message: {
-            if let r = model.revision {
-                Text("\(r.repo)\n\(model.summary) selected. Related shards may add to this size.\n\nSave to ~/Models/Hub/\(r.repo)/\(r.sha)/. Files are downloaded, not run.")
-            }
-        }
-    }
-
-    @ViewBuilder private var detail: some View {
-        if model.loading { loading("Loading repository files…") }
-        else if let error = model.fileError {
-            notice("exclamationmark.triangle", "Couldn’t open repository", error) { model.select(model.repo) }
-        } else if let revision = model.revision {
-            VStack(alignment: .leading, spacing: 0) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(revision.repo).font(.title2.bold()).lineLimit(2).textSelection(.enabled)
-                    Label("Revision \(revision.sha.prefix(12))", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
-                        .font(.caption.monospaced()).foregroundStyle(.secondary).help(revision.sha)
-                }.padding()
-                if revision.files.isEmpty { notice("doc", "No files", "This revision doesn’t contain downloadable files.") }
-                else {
-                    HStack {
-                        TextField("Filter \(revision.files.count) files", text: $model.filter).textFieldStyle(.roundedBorder)
-                        Button("Select All") { model.selectAll() }.help("Select the entire repository, including files hidden by the filter")
-                            .disabled(model.chosen.count == revision.files.count)
-                        Button("Clear") { model.clearSelection() }.disabled(model.chosen.isEmpty)
-                    }.padding(.horizontal).padding(.bottom, 10)
-                    Divider()
-                    let files = model.filter.isEmpty ? revision.files : revision.files.filter { $0.path.localizedCaseInsensitiveContains(model.filter) }
-                    if files.isEmpty { notice("line.3.horizontal.decrease.circle", "No matching files", "Change the file filter. Your selections are kept.") }
-                    else {
-                        List(files, id: \.path) { file in
-                            Toggle(isOn: Binding(get: { model.chosen.contains(file.path) }, set: { model.set(file, selected: $0) })) {
-                                HStack {
-                                    Text(file.path).lineLimit(1).truncationMode(.middle).help(file.path)
-                                    Spacer()
-                                    Text(catalogSize(file.bytes)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                                }
-                            }.toggleStyle(.checkbox).padding(.vertical, 2)
-                        }.listStyle(.inset)
-                    }
-                }
-                Spacer(minLength: 0)
-            }
-        } else { notice("square.and.arrow.down", "Browse Hugging Face", "Search by model name or paste an owner/repository ID. Choose individual files or install a whole revision.") }
-    }
-
-    private var footer: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            DownloadActivity()
-            if let url = model.destination {
-                HStack {
-                    Label("Installed on this Mac", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-                    Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }.buttonStyle(.link)
-                }.font(.callout)
-            }
-            HStack(spacing: 10) {
-                if model.chosen.isEmpty { Text("Select files to install").foregroundStyle(.secondary) }
-                else { Text(model.summary).fontWeight(.medium) }
+            HStack {
+                Text(model.chosen.isEmpty ? "Select files to install" : model.summary).font(.callout)
                 Spacer()
-                Button("Install…") { model.confirming = true }
+                Button("Review Install…") { model.confirming = true }
                     .buttonStyle(.borderedProminent).disabled(model.chosen.isEmpty)
+            }.padding(.horizontal).padding(.vertical, 10)
+        }
+    }
+
+    private func confirmation(_ revision: HubRevision) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Install selected files?").font(.headline)
+                    Text(revision.repo).fontWeight(.medium)
+                    Text(model.summary)
+                    Text("Related shards may add to the download size. Files are downloaded, not run.")
+                        .foregroundStyle(.secondary)
+                    Text("Save to").font(.caption.bold())
+                    Text("~/Models/Hub/\(revision.repo)/\(revision.sha)/")
+                        .font(.caption.monospaced()).textSelection(.enabled)
+                }.frame(maxWidth: .infinity, alignment: .leading).padding()
             }
+            Divider()
+            HStack {
+                Button("Cancel") { model.confirming = false }
+                Spacer()
+                Button("Install") { model.install() }.buttonStyle(.borderedProminent)
+            }.padding()
         }
     }
 
     private func loading(_ text: String) -> some View {
-        VStack(spacing: 10) { ProgressView().controlSize(.small); Text(text).foregroundStyle(.secondary) }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        HStack { ProgressView().controlSize(.small); Text(text).foregroundStyle(.secondary) }
+            .padding().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
-    private func notice(_ icon: String, _ title: String, _ message: String, retry: (() -> Void)? = nil) -> some View {
-        VStack(spacing: 9) {
-            Image(systemName: icon).font(.title).foregroundStyle(.secondary)
-            Text(title).font(.headline)
-            Text(message).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-            if let retry { Button("Try Again", action: retry) }
-        }.multilineTextAlignment(.center).padding().frame(maxWidth: .infinity, maxHeight: .infinity)
+    private func notice(_ title: String, _ message: String, retry: (() -> Void)? = nil) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(title).font(.headline)
+                Text(message).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                if let retry { Button("Try Again", action: retry) }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding()
+        }
+    }
+}
+
+private extension Downloads.Item {
+    func belongs(to repo: String, sha: String? = nil) -> Bool {
+        guard case .catalog(let revision, _) = source else { return false }
+        return revision.repo.caseInsensitiveCompare(repo) == .orderedSame && (sha == nil || revision.sha == sha)
+    }
+
+    var catalogStatus: String {
+        switch state {
+        case .running:
+            if let progress { return "\(Int(progress.fraction * 100))%" }
+            return "Downloading"
+        case .pausing: return "Pausing…"
+        case .paused: return "Paused"
+        case .failed: return "Interrupted"
+        }
+    }
+}
+
+@MainActor private struct CatalogResults: View {
+    let repos: [String]
+    let open: (String) -> Void
+    @ObservedObject private var downloads = Downloads.shared
+
+    init(repos: [String], open: @escaping (String) -> Void) {
+        self.repos = repos
+        self.open = open
+    }
+
+    var body: some View {
+        List(repos, id: \.self) { id in
+            Button { open(id) } label: {
+                HStack {
+                    Text(id).lineLimit(2).truncationMode(.middle)
+                    Spacer()
+                    if let job = downloads.items.first(where: { $0.belongs(to: id) }) {
+                        Label(job.catalogStatus, systemImage: "arrow.down.circle").font(.caption)
+                    }
+                    Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }.padding(.vertical, 4).contentShape(Rectangle())
+            }.buttonStyle(.plain).help(id).accessibilityHint("Browse repository files")
+        }.listStyle(.inset)
+    }
+}
+
+@MainActor private struct CatalogRepoHeader: View {
+    let repo: String
+    let sha: String?
+    let destination: URL?
+    @Binding var inspected: UUID?
+    @ObservedObject private var downloads = Downloads.shared
+
+    init(repo: String, sha: String?, destination: URL?, inspected: Binding<UUID?>) {
+        self.repo = repo
+        self.sha = sha
+        self.destination = destination
+        _inspected = inspected
+    }
+
+    var body: some View {
+        let jobs = downloads.items.filter { $0.belongs(to: repo, sha: sha) }
+        VStack(alignment: .leading, spacing: 4) {
+            if !jobs.isEmpty {
+                let index = jobs.firstIndex { $0.id == inspected } ?? 0
+                DownloadActivity.nativeRow(jobs[index], title: repo)
+                if jobs.count > 1 {
+                    Button("Download \(index + 1) of \(jobs.count) · Next") {
+                        inspected = jobs[(index + 1) % jobs.count].id
+                    }.controlSize(.small)
+                }
+            } else {
+                Text(repo).font(.headline).lineLimit(2).truncationMode(.middle).help(repo)
+            }
+            if let sha {
+                Text("Revision \(sha.prefix(12))").font(.caption.monospaced()).foregroundStyle(.secondary).help(sha)
+            }
+            if let destination {
+                HStack {
+                    Label("Installed", systemImage: "checkmark.circle")
+                    Text(destination.path).lineLimit(1).truncationMode(.middle).help(destination.path)
+                    Spacer(minLength: 0)
+                    Button("Copy Path") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(destination.path, forType: .string)
+                    }.accessibilityLabel("Copy installation path")
+                }.font(.caption)
+            }
+            if let error = downloads.storageError {
+                Text(error).font(.caption).foregroundStyle(.red).lineLimit(2).help(error)
+            }
+        }
     }
 }

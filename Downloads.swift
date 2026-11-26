@@ -2,24 +2,11 @@ import SwiftUI
 import CryptoKit
 
 
-@MainActor struct DownloadActivity: View {
-    @ObservedObject private var downloads = Downloads.shared
-    var includeExternal = false
-    var body: some View {
-        if let error = downloads.storageError { Text(error).foregroundStyle(.red).font(.caption) }
-        if downloads.items.count > 2 {
-            ScrollView { VStack(spacing: 10) { nativeRows } }.frame(height: 140)
-        } else { nativeRows }
-        if includeExternal {
-            ForEach(StarterModel.defaults) { model in
-                if !downloads.items.contains(where: { $0.source.matches(.starter(model.id)) }) { ExternalActivity(model: model) }
-            }
-        }
-    }
-    private var nativeRows: some View {
-        ForEach(downloads.items) { item in
-                VStack(alignment: .leading, spacing: 4) {
-                    Self.row(item.source.name, item.progress, state: item.state == .paused ? "Paused" : item.state == .failed ? "Interrupted" : "Downloading") {
+@MainActor enum DownloadActivity {
+    static func nativeRow(_ item: Downloads.Item, title: String? = nil) -> some View {
+        let downloads = Downloads.shared
+        return VStack(alignment: .leading, spacing: 4) {
+                    Self.row(title ?? item.source.name, item.progress, state: item.state == .paused ? "Paused" : item.state == .failed ? "Interrupted" : "Downloading") {
                         switch item.state {
                         case .running: Button("Pause") { downloads.pause(item.id) }
                         case .pausing: Text("Pausing…")
@@ -30,12 +17,11 @@ import CryptoKit
                     }
                     if let error = item.error { Text(error).font(.caption).foregroundStyle(.red).lineLimit(3).help(error) }
                 }
-        }
     }
     static func row<Actions: View>(_ title: String, _ p: Hub.Transfer?, state: String, @ViewBuilder actions: () -> Actions) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Label(title, systemImage: "arrow.down.circle").font(.caption.bold()).lineLimit(1)
+                Label(title, systemImage: "arrow.down.circle").font(.body.weight(.medium)).foregroundStyle(.primary).lineLimit(1)
                 Spacer()
                 if let p { Text("\(Int(p.fraction * 100))%").font(.caption.monospacedDigit()) }
                 actions().controlSize(.small)
@@ -71,8 +57,14 @@ import CryptoKit
     }
 }
 
-@MainActor private struct ExternalActivity: View {
+@MainActor struct ModelInstallRow<Idle: View>: View {
     let model: StarterModel
+    @ObservedObject private var downloads = Downloads.shared
+    let idle: () -> Idle
+    let restart: () -> Void
+    init(_ model: StarterModel, restart: @escaping () -> Void, @ViewBuilder idle: @escaping () -> Idle) {
+        self.model = model; self.restart = restart; self.idle = idle
+    }
     private final class Monitor: ObservableObject {
         @Published var progress: Hub.Transfer?
         @Published var state: ExternalTransfer.State?
@@ -82,7 +74,9 @@ import CryptoKit
     @StateObject private var monitor = Monitor()
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            if let progress = monitor.progress {
+            if let item = downloads.items.first(where: { $0.source.matches(.starter(model.id)) }) {
+                DownloadActivity.nativeRow(item)
+            } else if let progress = monitor.progress {
                 DownloadActivity.row(model.name, progress, state: monitor.state == .paused ? "External · paused" : monitor.state == .running ? "External download" : "Partial cache") {
                     if let state = monitor.state {
                         Button(state == .paused ? "Resume" : "Pause") {
@@ -96,9 +90,9 @@ import CryptoKit
                                 monitor.error = message; await refresh(); monitor.busy = false
                             }
                         }.disabled(monitor.busy)
-                    }
+                    } else { Button("Set up…", action: restart) }
                 }
-            }
+            } else { idle() }
             if let error = monitor.error { Text(error).font(.caption).foregroundStyle(.red) }
         }.task(id: model.id) {
             while !Task.isCancelled {

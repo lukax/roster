@@ -1,44 +1,6 @@
 import AppKit
 import SwiftUI
 
-@MainActor
-final class WorkspaceChatWindow: NSWindowController, NSWindowDelegate {
-    private let chat: WorkspaceChat
-
-    init(port: Int, modelName: String) {
-        let chat = WorkspaceChat(port: port, modelName: modelName)
-        self.chat = chat
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 750, height: 610),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                              backing: .buffered, defer: false)
-        window.title = "Workspace Chat"
-        window.contentViewController = NSHostingController(rootView: WorkspaceChatView(chat: chat))
-        window.contentMinSize = NSSize(width: 510, height: 390)
-        window.setContentSize(NSSize(width: 750, height: 610))
-        window.isReleasedWhenClosed = false
-        window.setFrameAutosaveName("LocalModels.WorkspaceChat")
-        if !window.setFrameUsingName("LocalModels.WorkspaceChat") { window.center() }
-        super.init(window: window)
-        chat.window = window
-        window.delegate = self
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    func show() {
-        guard !chat.invalidated else { return }
-        NSApp.activate()
-        showWindow(nil)
-        window?.makeKeyAndOrderFront(nil)
-    }
-
-    func windowWillClose(_ notification: Notification) { chat.stopInteraction() }
-
-    func invalidate() {
-        chat.invalidate()
-        close()
-    }
-}
 
 private struct ChatFailure: LocalizedError {
     let message: String
@@ -158,14 +120,16 @@ struct ChatEntry: Identifiable {
 @MainActor
 final class WorkspaceChat: ObservableObject {
     let modelName: String
-    weak var window: NSWindow?
     @Published private(set) var folder: WorkspaceFolder?
     @Published private(set) var entries: [ChatEntry] = []
     @Published private(set) var status: String?
     @Published var draft = ""
     private(set) var invalidated = false
     private let api: LocalChatAPI
-    private var panel: NSOpenPanel?
+    @Published private(set) var browsing: URL?
+    @Published private(set) var directories: [URL] = []
+    @Published private(set) var browseError: String?
+    private var listing: Task<Void, Never>?
     private var task: Task<Void, Never>?
     private var servedModel: String?
     // Only complete turns enter subsequent requests; raw tool results last one turn.
@@ -184,22 +148,32 @@ final class WorkspaceChat: ObservableObject {
     private func append(_ kind: ChatEntry.Kind, _ text: String) { entries.append(ChatEntry(kind: kind, text: text)) }
 
     func chooseFolder() {
-        guard !invalidated, panel == nil, let window else { return }
-        let picker = NSOpenPanel()
-        picker.canChooseDirectories = true
-        picker.canChooseFiles = false
-        picker.allowsMultipleSelection = false
-        picker.canCreateDirectories = false
-        picker.prompt = "Allow Read Access"
-        picker.message = "Choose the one folder this chat can list and read. Changing folders clears this conversation."
-        panel = picker
-        picker.beginSheetModal(for: window) { [weak self, weak picker] result in
-            guard let self, let picker, self.panel === picker else { return }
-            self.panel = nil
-            guard result == .OK, !self.invalidated, let url = picker.url else { return }
-            do { try self.approveFolder(url) }
-            catch { self.append(.error, "Couldn’t approve that folder: " + error.localizedDescription) }
+        browse(FileManager.default.homeDirectoryForCurrentUser)
+    }
+
+    // Directory listings here are user navigation, never input to the model.
+    func browse(_ url: URL) {
+        guard !invalidated else { return }
+        listing?.cancel(); browsing = url; directories = []; browseError = nil
+        listing = Task {
+            do {
+                let children = try await Task.detached(priority: .userInitiated) {
+                    let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+                    return try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles, .skipsPackageDescendants]).filter {
+                        let info = try? $0.resourceValues(forKeys: keys)
+                        return info?.isDirectory == true && info?.isSymbolicLink != true
+                    }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+                }.value
+                if !Task.isCancelled { directories = children }
+            } catch { if !Task.isCancelled { browseError = error.localizedDescription } }
         }
+    }
+
+    func finishBrowsing(grant: Bool) {
+        if grant, let url = browsing {
+            do { try approveFolder(url) } catch { browseError = error.localizedDescription; return }
+        }
+        listing?.cancel(); listing = nil; browsing = nil; directories = []; browseError = nil
     }
 
     func approveFolder(_ url: URL) throws {
@@ -231,9 +205,7 @@ final class WorkspaceChat: ObservableObject {
     }
 
     func stopInteraction() {
-        let picker = panel
-        panel = nil
-        picker?.cancel(nil)
+        finishBrowsing(grant: false)
         cancel()
     }
 
@@ -367,11 +339,32 @@ final class WorkspaceChat: ObservableObject {
     }
 }
 
-private struct WorkspaceChatView: View {
+struct WorkspaceChatView: View {
     @ObservedObject var chat: WorkspaceChat
     @FocusState private var composing: Bool
 
     var body: some View {
+        if let dir = chat.browsing {
+            VStack(alignment: .leading, spacing: 10) {
+                Label("Choose a read-only folder", systemImage: "folder").font(.headline)
+                HStack {
+                    Button { chat.browse(dir.deletingLastPathComponent()) } label: { Image(systemName: "arrow.up") }
+                        .disabled(dir.path == "/").help("Parent directory")
+                    Text(verbatim: dir.path).font(.caption).lineLimit(2).truncationMode(.head).textSelection(.enabled)
+                }
+                List(chat.directories, id: \.self) { url in
+                    Button { chat.browse(url) } label: {
+                        HStack { Label(url.lastPathComponent, systemImage: "folder"); Spacer(); Image(systemName: "chevron.right") }.contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                }
+                if let error = chat.browseError { Text(error).font(.caption).foregroundStyle(.red) }
+                Text("Only this folder is shared, and only when you send a message. Changing folders clears the conversation.").font(.caption).foregroundStyle(.secondary)
+                HStack { Button("Cancel") { chat.finishBrowsing(grant: false) }; Spacer(); Button("Allow read access") { chat.finishBrowsing(grant: true) }.buttonStyle(.borderedProminent) }
+            }.padding(14)
+        } else { conversation }
+    }
+
+    private var conversation: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "folder.badge.gearshape").font(.title2).foregroundStyle(.secondary)

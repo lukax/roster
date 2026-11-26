@@ -27,6 +27,7 @@ final class StarterSetup: ObservableObject {
     let root: URL
     let onInstall: () -> Void
     @Published private(set) var status = ""
+    @Published private(set) var pending: (model: StarterModel, detail: String)?
     init(root: URL, onInstall: @escaping () -> Void) { self.root = root; self.onInstall = onInstall }
     static var hasRuntime: Bool {
         guard let url = Bundle.main.executableURL?.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Helpers/llama-server") else { return false }
@@ -34,16 +35,21 @@ final class StarterSetup: ObservableObject {
     }
     func install(_ model: StarterModel) {
         guard !Downloads.shared.items.contains(where: { $0.source.matches(.starter(model.id)) }) else { return }
-        let a = NSAlert(); a.messageText = "Download \(model.name)?"
+        status = ""
         let roomy = model.bytes < Int64(ProcessInfo.processInfo.physicalMemory)
-        a.informativeText = "\(model.size) of weights · ~/Models/\(model.folder)\n\nPause or resume from the dashboard. No server will start." + (roomy ? "" : "\n\nThese weights exceed this Mac’s physical memory. Choose a smaller GGUF for local inference.")
+        var detail = "\(model.size) · ~/Models/\(model.folder). No server will start." + (roomy ? "" : " The weights exceed this Mac’s physical memory.")
         if let cache = DownloadActivity.cache(model) {
             if ExternalTransfer.state(modelDirectory: cache.directory, partialFiles: cache.files) != nil {
                 status = "This model already has an external download. Use its Pause or Resume control below."; return
             }
-            a.informativeText += "\n\nAn external cache has \(cache.progress.amount) on disk. Starting here does not reuse another downloader’s incomplete shard."
+            detail += " An external cache has \(cache.progress.amount) on disk. An incomplete external shard cannot be reused."
         }
-        a.addButton(withTitle: "Download"); a.addButton(withTitle: "Cancel"); guard a.runModal() == .alertFirstButtonReturn else { return }
+        pending = (model, detail)
+    }
+    func cancelReview() { pending = nil }
+    func confirm() {
+        guard let model = pending?.model else { return }
+        pending = nil
         status = ""
         Downloads.shared.start(.starter(model.id)) { [weak self] _ in
             self?.status = "\(model.name) is installed."; self?.onInstall()
@@ -51,39 +57,110 @@ final class StarterSetup: ObservableObject {
     }
 }
 
+enum APISetup: String {
+    case checking = "Checking", serving = "Serving", stopped = "Stopped", starting = "Starting"
+    case missingRuntime = "Runtime missing", needsModel = "Needs a model", failed = "Launch failed", unknown = "Unverified"
+
+    init(models: [PanelModel], runtime: Bool) {
+        if models.contains(where: { $0.running && (1...65535).contains($0.port) }) { self = .serving }
+        else if !runtime { self = .missingRuntime }
+        else if models.isEmpty { self = .checking }
+        else if models.contains(where: { $0.unavailable || $0.running }) { self = .unknown }
+        else if models.contains(where: { !$0.stopped && !$0.failed }) { self = .starting }
+        else if models.contains(where: \.failed) { self = .failed }
+        else if models.allSatisfy(\.needsSetup) { self = .needsModel }
+        else { self = .stopped }
+    }
+    var detail: String {
+        switch self {
+        case .checking: return "Reading local server status."
+        case .serving: return "Verified local API endpoints:"
+        case .stopped: return "No managed server is running. Start an installed model from the library."
+        case .starting: return "The server is loading; its API is not ready yet."
+        case .missingRuntime: return "Reinstall the complete app bundle to restore the inference runtime."
+        case .needsModel: return "Install model weights below, then start the model from the library."
+        case .failed: return "Open the model’s launch log in the library."
+        case .unknown: return "The app could not verify the local endpoint."
+        }
+    }
+}
+
 struct StarterGuide: View {
     @ObservedObject var setup: StarterSetup
     @ObservedObject private var downloads = Downloads.shared
+    let models: [PanelModel]
     let settings: () -> SettingsStatus
-    let memory: () -> Void, login: () -> Void, browse: () -> Void
+    let memory: () -> Void, login: () -> Void, browse: () -> Void, quit: () -> Void
     var body: some View {
         TimelineView(.periodic(from: .now, by: 3)) { _ in
             let prefs = settings()
             VStack(alignment: .leading, spacing: 12) {
-                Label("LOCAL MODELS   /   SETUP", systemImage: "checklist").font(.caption.bold()).tracking(1).foregroundStyle(.secondary)
-                Text("Set up this Mac").font(.title.bold())
-                Label(StarterSetup.hasRuntime ? "Inference runtime included" : "Runtime missing · reinstall the complete app bundle", systemImage: StarterSetup.hasRuntime ? "checkmark.circle.fill" : "exclamationmark.triangle.fill").foregroundStyle(StarterSetup.hasRuntime ? Color.green : Color.orange)
+                Label("Settings", systemImage: "gearshape").font(.title.bold())
+                Text("Components").font(.headline)
+                VStack(alignment: .leading, spacing: 9) {
+                    component("Menu bar UI", status: "Running", icon: "menubar.rectangle", color: .green)
+                    Text("Dashboard, chat and workspace controls. Quitting the UI leaves model servers running.").font(.caption).foregroundStyle(.secondary)
+                    Divider()
+                    let runtime = StarterSetup.hasRuntime
+                    let api = APISetup(models: models, runtime: runtime)
+                    component("Model server / API", status: api.rawValue, icon: "server.rack", color: api == .serving ? .green : api == .failed || api == .missingRuntime ? .red : .secondary)
+                    Text("\(runtime ? "Runtime bundled" : "Runtime missing") · \(api.detail)").font(.caption).foregroundStyle(.secondary)
+                    ForEach(models.filter { $0.running && (1...65535).contains($0.port) }) { model in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(model.name).lineLimit(1)
+                            Text(verbatim: "http://127.0.0.1:\(model.port)/v1").font(.caption.monospaced()).textSelection(.enabled)
+                        }.font(.caption)
+                    }
+                }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+                Text("Preferences").font(.headline)
+                VStack(alignment: .leading, spacing: 6) {
+                    setting("Open at login", value: prefs.login, icon: "person.crop.circle", action: login)
+                    setting("GPU budget", value: prefs.wiredLabel, icon: "memorychip", action: memory)
+                }
                 Divider()
                 HStack { Text("Default models").font(.headline); Spacer(); Button("Browse alternatives", action: browse).buttonStyle(.link) }
                 ForEach(StarterModel.defaults) { m in
                     let installed = m.installed(in: setup.root)
+                    ModelInstallRow(m, restart: { setup.install(m) }) {
                     HStack(spacing: 12) {
                         Image(systemName: installed ? "checkmark.circle.fill" : "arrow.down.circle").font(.title2).foregroundStyle(installed ? Color.green : Color.accentColor)
                         VStack(alignment: .leading, spacing: 4) { Text(m.name).font(.headline); Text("\(m.size) · \(installed ? "Installed" : "Optional download")").font(.caption).foregroundStyle(.secondary) }
                         Spacer()
-                        if !installed && !downloads.items.contains(where: { $0.source.matches(.starter(m.id)) }) {
+                        if !installed {
                             Button("Download…") { setup.install(m) }
                         }
-                    }.padding(12).background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                    }
+                    }.padding(12).background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
                 }
-                DownloadActivity(includeExternal: true)
+                if let pending = setup.pending {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Download \(pending.model.name)?").font(.headline)
+                        Text(pending.detail).font(.caption).foregroundStyle(.secondary)
+                        HStack { Button("Cancel", action: setup.cancelReview); Button("Download", action: setup.confirm).buttonStyle(.borderedProminent) }
+                    }
+                }
+                if let error = downloads.storageError { Text(error).font(.caption).foregroundStyle(.red) }
                 if !setup.status.isEmpty { Text(setup.status).font(.caption).lineLimit(3).textSelection(.enabled) }
                 Divider()
-                Text("Mac preferences").font(.headline)
-                HStack { Label("Open at login", systemImage: "person.crop.circle"); Spacer(); Button(prefs.login + "…", action: login) }
-                HStack { Label("Wired GPU budget", systemImage: "memorychip"); Spacer(); Button(prefs.wiredLabel + "…", action: memory) }
-                Text("Both downloads are optional. You can return here from ••• at any time.").font(.caption).foregroundStyle(.secondary)
+                Button(action: quit) { Label("Quit Local Models", systemImage: "power") }
+                    .help("Quit the menu bar app. Running model servers stay online.")
             }.padding(16).frame(width: 404, alignment: .leading)
         }
+    }
+    private func component(_ title: String, status: String, icon: String, color: Color) -> some View {
+        HStack(spacing: 8) {
+            Label(title, systemImage: icon).fontWeight(.medium)
+            Text(status).font(.caption.bold()).foregroundStyle(color)
+        }.accessibilityElement(children: .combine)
+    }
+    private func setting(_ name: String, value: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: icon).frame(width: 20).foregroundStyle(.secondary)
+                Text(name); Text(value).fontWeight(.semibold).monospacedDigit()
+                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+            }.padding(.vertical, 4).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel("\(name): \(value)")
     }
 }

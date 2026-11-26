@@ -15,7 +15,7 @@ cp -R scripts "$app/Contents/Resources/"
 minimum=14.0
 xcrun swiftc -target "arm64-apple-macosx$minimum" -swift-version 5 -O packaging/admission.swift -o "$app/Contents/Helpers/model-admission"
 /usr/bin/codesign --force --options runtime --sign "${CODESIGN_IDENTITY:--}" "$app/Contents/Helpers/model-admission"
-xcrun swiftc -target "arm64-apple-macosx$minimum" -swift-version 5 -O main.swift Dashboard.swift DownloadQueue.swift Downloads.swift ExternalTransfer.swift StarterModels.swift CatalogUI.swift Hub.swift WorkspaceChat.swift WorkspaceFolder.swift -o "$app/Contents/MacOS/LocalModels"
+xcrun swiftc -target "arm64-apple-macosx$minimum" -swift-version 5 -O main.swift Dashboard.swift PanelRoutes.swift PanelPreferences.swift DownloadQueue.swift Downloads.swift ExternalTransfer.swift StarterModels.swift CatalogUI.swift Hub.swift WorkspaceChat.swift WorkspaceFolder.swift -o "$app/Contents/MacOS/LocalModels"
 /usr/bin/plutil -create xml1 "$app/Contents/Info.plist"
 p="$app/Contents/Info.plist"
 /usr/bin/plutil -insert CFBundleIdentifier -string local.doorman-training.model-controls "$p"
