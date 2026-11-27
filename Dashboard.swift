@@ -1,6 +1,6 @@
 import SwiftUI
 
-enum PanelAction { case chat(Int), workspace(Int), copy(Int), toggle(Int), log(Int), focus(Int), explain(Int), browse, settings, memory }
+enum PanelAction { case chat(Int), selectChat(String), workspace(Int), copy(Int), toggle(Int), log(Int), focus(Int), explain(Int), browse, settings, memory }
 
 struct PanelModel: Identifiable {
     let id: String, name: String, state: String, port: Int

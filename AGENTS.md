@@ -4,6 +4,8 @@ Show installation progress and Pause/Resume in the model’s existing row. Do no
 
 Open chat renders native text over the popover backdrop and calls the verified loopback API directly. Only Workspace may use a folder or offer file tools. Resizing must preserve drafts and in-flight replies. Keep the transcript clear and use a solid background for Reduce Transparency.
 
+Open on chat when a verified model is ready, otherwise show the model library. The chat header selects the model and copies its OpenAI-compatible base URL. Model selection must respect the same memory checks and switch confirmation as the library.
+
 Chat rendering checks on macOS:
 
 - After `./install.sh --no-open`, run `sh tests/check-panel.sh MODEL_ID PORT OUTPUT_DIRECTORY` with a ready model. The test sends a native chat message and checks the draft and reply survive Back and resizing.

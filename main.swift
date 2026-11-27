@@ -50,7 +50,11 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var notice: PanelNotice?
     private var preferredModel: String?
     private typealias Session = (id: String, port: Int, chat: ChatSession)
-    private var localChat: Session?
+    private var conversations = [String: Session]()
+    private enum ChatLanding { case firstReady, model(String) }
+    private var landing: ChatLanding?
+    private let pasteboard: NSPasteboard
+    init(pasteboard: NSPasteboard) { self.pasteboard = pasteboard; super.init() }
     private var expanded = UserDefaults.standard.bool(forKey: "panelExpanded")
     private var workspace: Session?
     private var models = [LocalModel](), states = [String]()
@@ -89,11 +93,13 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func applicationWillTerminate(_ notification: Notification) { Downloads.shared.save() }
     @objc private func browse() { navigate(.catalog) }
     private func navigate(_ page: PanelRoute) {
+        landing = nil
         notice = nil
         if route != page { path.append(page) }
-        if panel.isShown { render() } else { showPanel() }
+        if panel.isShown { render() } else { presentPanel() }
     }
     private func back() {
+        landing = nil
         if notice != nil { notice = nil }
         else if route == .catalog && catalog.confirming { catalog.confirming = false }
         else if route == .catalog && catalog.repo != nil { catalog.select(nil) }
@@ -110,18 +116,38 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if route == .workspace { workspace?.chat.stopInteraction() }
     }
     @objc private func showPanel() {
-        guard let button = item.button else { return }
         if panel.isShown { panel.performClose(nil); return }
+        if landing == nil { landing = .firstReady }
+        path = [.dashboard]
+        presentPanel()
+    }
+    private func presentPanel() {
+        guard let button = item.button else { return }
         settings = Self.readSettings(); render(); refresh()
         NSApp.activate()
         panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
     }
     private func render() {
-        let active = activeIndex.map { models[$0] }
-        if let session = localChat, session.id != active?.id || session.port != active?.port {
-            session.chat.invalidate(); localChat = nil
-            path.removeAll { if case .chat = $0 { return true }; return false }
+        // Resolve navigation only from a verified ready endpoint.
+        for (id, session) in conversations where !models.indices.contains(where: { models[$0].id == id && models[$0].port == session.port && states[$0] == "ready" }) {
+            session.chat.invalidate(); conversations.removeValue(forKey: id)
         }
+        if case .chat(let id, _, _) = route, conversations[id] == nil { path = [.dashboard] }
+        if notice == nil, let landing {
+            let target: Int?
+            switch landing {
+            case .firstReady: target = activeIndex
+            case .model(let id): target = models.indices.first { models[$0].id == id && states[$0] == "ready" }
+            }
+            if let target {
+                self.landing = nil
+                let m = models[target]
+                preferredModel = m.id
+                if conversations[m.id] == nil { conversations[m.id] = (m.id, m.port, ChatSession(port: m.port, modelName: m.name, mode: .general)) }
+                path = [.dashboard, .chat(id: m.id, name: m.name, port: m.port)]
+            }
+        }
+        let active = activeIndex.map { models[$0] }
         let failed = states.contains { $0.hasPrefix("not running") }
         let waiting = states.isEmpty || states.contains { $0 != "stopped" && !$0.hasPrefix("not running") }
         let label = active.map { "Serving " + $0.name } ?? (waiting ? "Checking model readiness" : failed ? "Model launch failed" : "No model running")
@@ -132,7 +158,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let dashboard = Dashboard(models: rows, busy: busy, settings: settings, preferred: preferredModel) { [weak self] action in self?.perform(action) }
         let guide = StarterGuide(setup: setup, models: rows, settings: Self.readSettings, memory: { [weak self] in self?.navigate(.memory) }, login: { [weak self] in self?.navigate(.login) }, browse: { [weak self] in self?.browse() }, quit: { NSApp.terminate(nil) })
         let screen = item.button?.window?.screen ?? NSScreen.main
-        let content = ModelPanel(route: route, dashboard: dashboard, guide: guide, catalog: catalog, workspace: workspace?.chat, localChat: localChat?.chat, settings: Self.readSettings, changed: { [weak self] in self?.settings = Self.readSettings(); self?.render() }, notice: notice, back: { [weak self] in self?.back() }, confirm: { [weak self] in
+        let content = ModelPanel(route: route, dashboard: dashboard, guide: guide, catalog: catalog, workspace: workspace?.chat, localChat: active.flatMap { conversations[$0.id]?.chat }, settings: Self.readSettings, changed: { [weak self] in self?.settings = Self.readSettings(); self?.render() }, notice: notice, back: { [weak self] in self?.back() }, confirm: { [weak self] in
             let action = self?.notice?.action; self?.notice = nil; action?(); self?.render()
         }, expanded: expanded, available: screen?.visibleFrame.size ?? CGSize(width: 1024, height: 768), toggleSize: { [weak self] in
             guard let self else { return }
@@ -151,13 +177,16 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         case .explain(let i):
             notice = PanelNotice(title: "Cannot start \(models[i].name)", detail: String(models[i].plan.drop(while: { !$0.isWhitespace }).dropFirst())); render()
         case .chat(let i):
-            guard i == activeIndex else { return }
-            let model = models[i]
-            preferredModel = model.id // Another model coming online shouldn't evict the open conversation.
-            if localChat == nil {
-                localChat = (model.id, model.port, ChatSession(port: model.port, modelName: model.name, mode: .general))
+            guard models.indices.contains(i), states[i] == "ready" else { return }
+            landing = .model(models[i].id); render()
+        case .selectChat(let id):
+            guard !busy, let i = models.firstIndex(where: { $0.id == id }) else { return }
+            if states[i] == "ready" { perform(.chat(i)) }
+            else if states[i] == "stopped" {
+                if models[i].needsSetup { navigate(.settings) }
+                else if ["start", "switch"].contains(models[i].plan.split(separator: " ").first.map(String.init) ?? "") { toggle(i, openChat: true) }
+                else { perform(.explain(i)) }
             }
-            navigate(.chat(id: model.id, name: model.name, port: model.port))
         case .workspace(let i):
             let model = models[i]
             if workspace?.id != model.id || workspace?.port != model.port {
@@ -166,7 +195,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
             navigate(.workspace)
         case .copy(let i): copyURL(i)
-        case .toggle(let i): toggle(i)
+        case .toggle(let i): toggle(i, openChat: activeIndex == nil && states[i] == "stopped")
         case .log(let i): showLog(i)
         case .browse: browse()
         case .settings: navigate(.settings)
@@ -181,7 +210,11 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let file = id == "qwen" ? "Qwen3.6-35B-A3B/server.log" : id == "deepseek" ? "DeepSeek-V4-Flash-0731/server.log" : "LocalModels/installed/local.doorman-training.\(id).log"
         navigate(.log(name: models[i].name, url: root.appendingPathComponent(file)))
     }
-    private func copyURL(_ i: Int) { let p = NSPasteboard.general; p.clearContents(); p.setString("http://127.0.0.1:\(models[i].port)/v1", forType: .string) }
+    private func copyURL(_ i: Int) {
+        guard models.indices.contains(i), states[i] == "ready" else { return }
+        pasteboard.clearContents()
+        pasteboard.setString("http://127.0.0.1:\(models[i].port)/v1", forType: .string)
+    }
     @objc private func refresh() {
         guard !busy && !refreshing else { return }; refreshing = true
         queue.async {
@@ -202,6 +235,10 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             DispatchQueue.main.async {
                 self.refreshing = false; guard !self.busy else { return }
                 let latest = Self.readSettings()
+                if case .model(let id) = self.landing,
+                   !zip(list, values).contains(where: { $0.0.id == id && !$0.1.hasPrefix("not running") && $0.1 != "Unavailable" && $0.1 != "stopped" }) {
+                    self.landing = nil
+                }
                 if self.models != list || self.states != values || self.settings != latest {
                     if let session = self.workspace, !zip(list, values).contains(where: { $0.0.id == session.id && $0.0.port == session.port && $0.1 == "ready" }) {
                         self.closeWorkspace()
@@ -211,18 +248,19 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
         }
     }
-    private func toggle(_ i: Int) {
+    private func toggle(_ i: Int, openChat: Bool = false) {
         let model = models[i]; let off = states[i] == "stopped"
         let running = models.indices.filter { $0 != i && states[$0] != "stopped" && states[$0] != "Unavailable" }
         let switching = off && model.plan.split(separator: " ").first == "switch"
         if switching {
-            notice = PanelNotice(title: "Switch to \(model.name)?", detail: "\(model.plan.drop(while: { !$0.isWhitespace }).dropFirst())\n\nStop other models as needed? Their active requests will end.\n\nCurrently registered: \(running.map { models[$0].name }.joined(separator: ", ")).", button: "Switch", action: { [weak self] in self?.mutate(model, verb: "switch") })
+            notice = PanelNotice(title: "Switch to \(model.name)?", detail: "\(model.plan.drop(while: { !$0.isWhitespace }).dropFirst())\n\nStop other models as needed? Their active requests will end.\n\nCurrently registered: \(running.map { models[$0].name }.joined(separator: ", ")).", button: "Switch", action: { [weak self] in self?.mutate(model, verb: "switch", openChat: openChat) })
             render(); return
         }
-        mutate(model, verb: off ? "start" : "stop")
+        mutate(model, verb: off ? "start" : "stop", openChat: openChat)
     }
-    private func mutate(_ model: LocalModel, verb: String) {
+    private func mutate(_ model: LocalModel, verb: String, openChat: Bool) {
         guard !busy else { return }
+        if openChat { landing = .model(model.id); path = [.dashboard] }
         if verb == "switch" || (verb == "stop" && workspace?.id == model.id) { closeWorkspace() }
         // These endpoints are no longer verified until the post-operation refresh.
         if verb == "stop" || verb == "switch" {
@@ -234,11 +272,17 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         queue.async {
             let (ok, text) = control(verb, model)
             DispatchQueue.main.async {
-                if !ok { self.notice = PanelNotice(title: "Could not \(verb) \(model.name)", detail: text) }
+                if !ok { self.landing = nil; self.notice = PanelNotice(title: "Could not \(verb) \(model.name)", detail: text) }
                 self.busy = false; self.render(); self.refresh()
             }
         }
     }
 }
-let app = NSApplication.shared, controls = MainActor.assumeIsolated { Controls() }
+let app = NSApplication.shared, controls = MainActor.assumeIsolated {
+    #if PANEL_TEST
+    Controls(pasteboard: panelTestPasteboard)
+    #else
+    Controls(pasteboard: .general)
+    #endif
+}
 app.delegate = controls; app.setActivationPolicy(.accessory); app.run()

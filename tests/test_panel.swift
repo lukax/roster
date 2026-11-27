@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 
 @MainActor private var inspecting = false
+@MainActor let panelTestPasteboard = NSPasteboard.withUniqueName()
 @MainActor private var openedForTest = false
 
 // Compiled into a temporary copy of the app with -D PANEL_TEST. Does not mutate server jobs.
@@ -17,7 +18,7 @@ import SwiftUI
         // Automation is not a mouse click. Keep the popover open when the invoking terminal takes focus.
         panel.behavior = .applicationDefined; openPanel(); return
     }
-    guard !inspecting, content.route == .dashboard, panel.isShown, let window = host.view.window, window.isVisible,
+    guard !inspecting, panel.isShown, let window = host.view.window, window.isVisible,
           let ready = dashboard.models.first(where: { $0.id == expectedID && $0.running && $0.port == expectedPort }), label == "Serving " + ready.name else { return }
     inspecting = true
     Task { @MainActor in
@@ -34,6 +35,18 @@ import SwiftUI
             try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: output + suffix))
         }
         do {
+            verify(.chat(id: expectedID, name: ready.name, port: expectedPort))
+            let firstChat = host.rootView.localChat
+            dashboard.act(.selectChat(expectedID))
+            require(firstChat != nil && host.rootView.localChat === firstChat, "selecting the running model reset its conversation")
+            dashboard.act(.copy(dashboard.models.firstIndex { $0.id == expectedID }!))
+            require(panelTestPasteboard.string(forType: .string) == "http://127.0.0.1:\(expectedPort)/v1", "wrong API base URL")
+            if let blocked = dashboard.models.first(where: { $0.stopped && !$0.needsSetup && $0.decision == "blocked" }) {
+                dashboard.act(.selectChat(blocked.id))
+                require(host.rootView.notice?.action == nil && host.rootView.notice != nil, "blocked model offered a launch")
+                host.rootView.back(); verify(.chat(id: expectedID, name: ready.name, port: expectedPort))
+            }
+            host.rootView.back()
             verify(.dashboard); try capture("")
             let index = dashboard.models.firstIndex { $0.id == expectedID }!
             dashboard.act(.workspace(index)); verify(.workspace)

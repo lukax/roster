@@ -43,11 +43,29 @@ struct ModelPanel: View {
                         .buttonStyle(.bordered).keyboardShortcut("[", modifiers: .command)
                 }
                 if route == .dashboard { Label(route.title, systemImage: "cpu").font(.title3.weight(.semibold)) }
+                else if notice == nil, case .chat(let id, let name, _) = route {
+                    Menu {
+                        ForEach(dashboard.models) { model in
+                            Button {
+                                dashboard.act(.selectChat(model.id))
+                            } label: {
+                                if model.id == id { Label(model.name, systemImage: "checkmark") }
+                                else { Text("\(model.name) · \(model.running ? "Ready" : model.caption)") }
+                            }.disabled(dashboard.busy || (!model.running && !model.stopped))
+                        }
+                    } label: { Text(verbatim: name).lineLimit(1).truncationMode(.middle).font(.headline) }
+                    .menuStyle(.borderlessButton).help("Switch chat model")
+                }
                 else { Text(route.title).font(.headline).lineLimit(1).truncationMode(.middle) }
                 Spacer()
                 if route == .dashboard && notice == nil {
                     Button { dashboard.act(.settings) } label: { Image(systemName: "gearshape") }
                         .help("Settings").accessibilityLabel("Settings")
+                }
+                if notice == nil, case .chat(let id, _, let port) = route,
+                   let i = dashboard.models.firstIndex(where: { $0.id == id && $0.port == port && $0.running }) {
+                    Button { dashboard.act(.copy(i)) } label: { Label("Copy API", systemImage: "doc.on.doc") }
+                        .help("Copy http://127.0.0.1:\(port)/v1")
                 }
                 Button(action: toggleSize) {
                     Image(systemName: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
