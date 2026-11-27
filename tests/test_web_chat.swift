@@ -48,6 +48,16 @@ import WebKit
     }
     guard try await status("state", bearer: UUID().uuidString) >= 400,
           try await status("stop", method: "POST", origin: "https://example.org") >= 400 else { throw Failure("Unauthorized browser request accepted") }
+    guard session.sendMessage("Write a numbered list of 150 distinct animals, one per line.") else { throw Failure("Could not start telemetry check") }
+    let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+    var displayed = ""
+    repeat {
+        displayed = try await page.evaluateJavaScript("document.querySelector('#status').textContent") as? String ?? ""
+        if displayed.contains("tokens · "), displayed.contains("tok/s") { break }
+        try await Task.sleep(for: .milliseconds(50))
+    } while session.status != nil && ContinuousClock.now < deadline
+    guard displayed.contains("tok/s") else { throw Failure("Browser did not show live generation metrics: \(displayed)") }
+    print("Live web status: \(displayed)")
     session.clear()
     guard try await status("state") == 410 else { throw Failure("Old browser session followed New conversation") }
     print("Web chat continued native history in both directions, preserved the unsent draft, and expired on New conversation.")

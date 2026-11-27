@@ -22,7 +22,7 @@ import Foundation
     }
 
     private struct Message: Encodable { let id: UUID, kind: String, text: String, blocks: [ChatMarkdown.Block]? }
-    private struct State: Encodable { let revision: String, model: String, busy: Bool, entries: [Message] }
+    private struct State: Encodable { let revision: String, model: String, busy: Bool, status: String?, entries: [Message] }
     private struct Send: Decodable { let text: String }
 
     private func respond(_ method: String, _ target: String, _ token: String, _ body: Data) -> (Int, Data) {
@@ -32,10 +32,10 @@ import Foundation
         switch (method, target.split(separator: "?", maxSplits: 1).first) {
         case ("GET", "/state"):
             let last = session.entries.last
-            let revision = "\(session.entries.count)-\(last?.id.uuidString ?? "empty")-\(last?.revision ?? 0)-\(busy ? 1 : 0)"
+            let revision = "\(session.entries.count)-\(last?.id.uuidString ?? "empty")-\(last?.revision ?? 0)-\(session.statusRevision)"
             if target == "/state?since=" + revision { return (204, Data()) }
             let entries = session.entries.map { Message(id: $0.id, kind: $0.kind.rawValue, text: $0.text, blocks: $0.blocks) }
-            do { return (200, try JSONEncoder().encode(State(revision: revision, model: session.modelName, busy: busy, entries: entries))) }
+            do { return (200, try JSONEncoder().encode(State(revision: revision, model: session.modelName, busy: busy, status: session.status, entries: entries))) }
             catch { return (500, Data()) }
         case ("POST", "/send"):
             guard !busy else { return (409, Data()) }

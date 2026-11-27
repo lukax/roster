@@ -179,7 +179,9 @@ mutate() (
   if [ "$id" = deepseek ]; then
     launchctl submit -l "$label" -o "$log" -e "$log" -- /bin/sh "$scripts/deepseek/run.sh" "$server" "$dir" || exit 1
   else
-    launchctl submit -l "$label" -o "$log" -e "$log" -- "$server" --model "$weights" --alias "$id" --host 127.0.0.1 --port "$port" --ctx-size 8192 --parallel 1 --gpu-layers all || exit 1
+    ctx=$("$helpers/model-admission" --context "$id") || { echo 'Cannot choose a context size.'; exit 1; }
+    case "$ctx" in ''|0*|*[!0-9]*) echo 'Invalid context size from memory admission helper.'; exit 1;; esac
+    launchctl submit -l "$label" -o "$log" -e "$log" -- "$server" --model "$weights" --alias "$id" --host 127.0.0.1 --port "$port" --ctx-size "$ctx" --parallel 1 --gpu-layers all || exit 1
   fi
   printf '%s submitted: http://127.0.0.1:%s/v1\n' "$id" "$port"
 )

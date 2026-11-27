@@ -100,6 +100,17 @@ private struct VisibleChatContent {
     var tail: String { hidden ? "" : carry }
 }
 
+private struct ChatTiming: Decodable {
+    let predicted_n: Int
+    let predicted_per_second: Double?
+
+    var label: String {
+        let count = "\(predicted_n) \(predicted_n == 1 ? "token" : "tokens")"
+        guard let rate = predicted_per_second, rate.isFinite, rate > 0 else { return count }
+        return count + String(format: " · %.1f tok/s", rate)
+    }
+}
+
 private struct ChatStreamReply {
     private struct Chunk: Decodable {
         struct Choice: Decodable {
@@ -113,6 +124,7 @@ private struct ChatStreamReply {
             let finish_reason: String?
         }
         let choices: [Choice]
+        let timings: ChatTiming?
     }
     let capabilities: ChatTools
     private let decoder = JSONDecoder()
@@ -126,6 +138,7 @@ private struct ChatStreamReply {
         guard let chunk = try? decoder.decode(Chunk.self, from: event) else {
             throw ChatFailure("The local model returned an invalid streaming completion.")
         }
+        if let timing = chunk.timings, timing.predicted_n > 0 { output.append("", timing: timing) }
         for choice in chunk.choices where choice.index == nil || choice.index == 0 {
             guard finishReason == nil else { throw ChatFailure("The model sent content after its completion finished.") }
             if capabilities == .none && (choice.delta?.tool_calls?.isEmpty == false || choice.finish_reason == "tool_calls") {
@@ -164,15 +177,17 @@ private struct ChatStreamReply {
 private final class ChatTextBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private var pending = "", scheduled = false
+    private var pendingTiming: ChatTiming?
     private var nextDelivery = DispatchTime.now()
-    private let receive: @MainActor (String) -> Void
+    private let receive: @MainActor (String, ChatTiming?) -> Void
 
-    init(receive: @escaping @MainActor (String) -> Void) { self.receive = receive }
+    init(receive: @escaping @MainActor (String, ChatTiming?) -> Void) { self.receive = receive }
 
-    func append(_ delta: String) {
-        guard !delta.isEmpty else { return }
+    func append(_ delta: String, timing: ChatTiming? = nil) {
+        guard !delta.isEmpty || timing != nil else { return }
         let deadline = lock.withLock { () -> DispatchTime? in
             pending.append(delta)
+            if let timing { pendingTiming = timing }
             guard !scheduled else { return nil }
             scheduled = true
             return nextDelivery
@@ -181,14 +196,15 @@ private final class ChatTextBuffer: @unchecked Sendable {
     }
 
     @MainActor func flush() {
-        let text = lock.withLock {
-            let text = pending
+        let (text, timing) = lock.withLock {
+            let update = (pending, pendingTiming)
+            pendingTiming = nil
             pending = ""
             scheduled = false
             nextDelivery = .now() + .milliseconds(45)
-            return text
+            return update
         }
-        if !text.isEmpty { receive(text) }
+        if !text.isEmpty || timing != nil { receive(text, timing) }
     }
 }
 
@@ -217,6 +233,8 @@ private final class LocalChatAPI {
     deinit { session.invalidateAndCancel() }
 
     private static let responseLimit = 512 * 1024
+    // Each of up to 1536 tokens can carry its own JSON envelope and timings.
+    private static let streamLimit = 2 * 1024 * 1024
 
     private func open(_ route: String, body: Data? = nil) async throws -> URLSession.AsyncBytes {
         try Task.checkCancellation()
@@ -234,7 +252,8 @@ private final class LocalChatAPI {
         do {
             guard let http = response as? HTTPURLResponse else { throw ChatFailure("Invalid local server response.") }
             if (300..<400).contains(http.statusCode) { throw ChatFailure("The local server requested a redirect. No redirect was followed.") }
-            guard response.expectedContentLength <= Self.responseLimit else { throw ChatFailure("The local server response was too large.") }
+            let limit = body != nil && (200..<300).contains(http.statusCode) ? Self.streamLimit : Self.responseLimit
+            guard response.expectedContentLength <= limit else { throw ChatFailure("The local server response was too large.") }
             guard (200..<300).contains(http.statusCode) else {
                 struct APIError: Decodable { struct Detail: Decodable { let message: String }; let error: Detail }
                 let data = try await collect(bytes)
@@ -288,7 +307,7 @@ private final class LocalChatAPI {
     ]
 
     func complete(model: String, messages: [[String: Any]], tools: ChatTools, into output: ChatTextBuffer) async throws -> [ChatToolCall] {
-        var payload: [String: Any] = ["model": model, "messages": messages, "max_tokens": 1536, "stream": true]
+        var payload: [String: Any] = ["model": model, "messages": messages, "max_tokens": 1536, "stream": true, "timings_per_token": true]
         switch tools {
         case .none: break
         case .readOnly: payload["tools"] = Self.tools
@@ -300,7 +319,7 @@ private final class LocalChatAPI {
             var reader = ChatEventReader(), reply = ChatStreamReply(capabilities: tools), count = 0
             for try await byte in bytes {
                 count += 1
-                guard count <= Self.responseLimit else { throw ChatFailure("The local server response was too large.") }
+                guard count <= Self.streamLimit else { throw ChatFailure("The local model response was too large.") }
                 guard let event = reader.consume(byte) else { continue }
                 try Task.checkCancellation()
                 if event.elementsEqual("[DONE]".utf8) { return try reply.finish(into: output) }
@@ -374,7 +393,8 @@ final class ChatSession: ObservableObject {
         }
     }
     @Published private(set) var entries: [ChatEntry] = []
-    @Published private(set) var status: String?
+    private(set) var statusRevision = 0
+    @Published private(set) var status: String? { didSet { statusRevision += 1 } }
     @Published private(set) var allowsFileCreation = false
     @Published private(set) var pendingFile: ProposedFile?
     private var fileReply: CheckedContinuation<String, Never>?
@@ -591,13 +611,24 @@ final class ChatSession: ObservableObject {
         var callsUsed = 0, rounds = 0, outputBudget = 24 * 1024
         while true {
             try Task.checkCancellation()
-            status = callsUsed == 0 ? "Thinking locally…" : "Reviewing tool results…"
+            let waiting = callsUsed == 0 ? "Thinking locally" : "Reviewing tool results"
+            status = waiting + "…"
             let entry = ChatEntry(kind: .assistant, text: "")
             provisional = entry
-            let output = ChatTextBuffer { [weak self, weak entry] delta in
+            var nextStatus = ContinuousClock.now
+            let output = ChatTextBuffer { [weak self, weak entry] delta, timing in
                 guard let self, let entry, self.provisional === entry else { return }
-                entry.extend(delta)
-                if self.entries.last !== entry { self.entries.append(entry) }
+                let startsAnswer = !delta.isEmpty && self.entries.last !== entry
+                if !delta.isEmpty {
+                    entry.extend(delta)
+                    if startsAnswer { self.entries.append(entry) }
+                }
+                if let timing, startsAnswer || ContinuousClock.now >= nextStatus {
+                    self.status = (self.entries.last === entry ? "Responding" : waiting) + " · " + timing.label
+                    nextStatus = .now.advanced(by: .milliseconds(200))
+                } else if startsAnswer {
+                    self.status = "Responding…"
+                }
             }
             let calls = try await api.complete(model: model, messages: messages, tools: tools, into: output)
             try Task.checkCancellation()
@@ -814,7 +845,7 @@ struct NativeChatView: View {
                     if let status = chat.status {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
-                            Text(verbatim: status).font(.callout).foregroundStyle(.secondary)
+                            Text(verbatim: status).font(.callout).monospacedDigit().foregroundStyle(.secondary)
                         }
                     }
                     Color.clear.frame(height: 1).id("bottom")
@@ -825,7 +856,7 @@ struct NativeChatView: View {
             .scrollContentBackground(.hidden)
             .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
             .onChange(of: chat.entries.last?.id) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
-            .onChange(of: chat.status) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
+            .onChange(of: chat.status != nil) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
         }
     }
 

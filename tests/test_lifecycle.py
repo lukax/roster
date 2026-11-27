@@ -18,7 +18,7 @@ class Lifecycle(unittest.TestCase):
             bindir.mkdir()
             for location, program in [
                 (helpers / 'llama-server', 'exit 90'),
-                (helpers / 'model-admission', 'if [ "$#" = 1 ]; then sleep .15; echo "start fits"; else echo "switch one model fits"; fi'),
+                (helpers / 'model-admission', 'if [ "$1" = --context ]; then echo 65536; elif [ "$#" = 1 ]; then sleep .15; echo "start fits"; else echo "switch one model fits"; fi'),
                 (bindir / 'launchctl', '''if [ "$1" = list ] && [ "$#" = 2 ]; then
   k=${2##*hub-}; port=$((8091 + 0x${k%?} % 20000)); printf '"ProgramArguments" = (\\n"--port";\\n"%s";\\n);\\n' "$port"; exit 0
 fi

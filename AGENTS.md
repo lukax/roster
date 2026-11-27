@@ -8,11 +8,15 @@ Web chat is a browser view of the same native general conversation. It must send
 
 Format completed assistant replies from one Markdown representation on both surfaces. Streaming text, tool output and file reviews stay literal. Never execute embedded markup or fetch linked images.
 
+While generating, show llama.cpp’s cumulative output tokens and decode rate on both chat surfaces. Never infer token counts from text or stream events, or expose reasoning text.
+
 Open on chat when a verified model is ready, otherwise show the model library. The chat header selects the model and copies its OpenAI-compatible base URL. Model selection must respect the same memory checks and switch confirmation as the library.
 
 The library shows Chat on each serving model and identifies its read-only Workspace folder separately. Key saved grants by stable model ID, never by display name or port. A legacy bookmark without a model owner must not restore access.
 
 Workspace may request a new `.txt` or `.md` file only after the user opts in for the open workspace. Preview the exact destination and complete text in the popover. A matching, explicit approval authorizes one create, never an overwrite, shell command, or standing write permission.
+
+Launch llama.cpp models with up to a 64K context so coding agents fit. Size the attention cache from GGUF metadata in memory admission; when it cannot be sized, keep the 8K context the base estimate covers.
 
 Chat rendering checks on macOS:
 

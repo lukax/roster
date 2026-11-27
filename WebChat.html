@@ -110,6 +110,7 @@
     const validToken = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(token);
     const rows = new Map();
     let phase = validToken ? 'connecting' : 'expired', revision = null, busy = false;
+    let generationStatus = '';
     let action = null, activePoll = null, timer, failures = 0;
 
     function setText(element, text) {
@@ -242,7 +243,7 @@
         : phase === 'connecting' ? 'Connecting to the Mac app…'
         : phase === 'syncing' ? 'Updating the shared conversation…'
         : action === 'stop' ? 'Stopping the response…' : action === 'send' ? 'Sending…'
-        : busy ? 'Generating a response…' : 'Connected to the Mac app';
+        : busy ? generationStatus || 'Generating a response…' : 'Connected to the Mac app';
       setText(byId('status'), status);
       byId('empty').hidden = !ready || rows.size !== 0;
       message.readOnly = !ready;
@@ -287,6 +288,7 @@
       byId('empty').hidden = rows.size !== 0;
       if (follow) historyPane.scrollTop = historyPane.scrollHeight;
       revision = state.revision; busy = state.busy;
+      generationStatus = state.status || '';
     }
 
     function request(path, signal, body) {

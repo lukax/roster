@@ -94,6 +94,11 @@ import Foundation
         precondition(general.folder == nil)
 
         send("general-stream", to: general)
+        try await waitFor("decoder metrics before visible output", in: general) {
+            general.status?.contains("37 tokens") == true && general.status?.contains("58.2 tok/s") == true
+        }
+        precondition(general.entries.last?.kind == .user)
+        try release("observed-timings")
         try await waitFor("general first chunk", in: general) { general.entries.last?.text == "First " && general.status != nil }
         let generalID = general.entries.last!.id
         try release("general-stream")

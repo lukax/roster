@@ -27,22 +27,29 @@ class Stream(BaseHTTPRequestHandler):
         self.server.requests.append((question, payload))
         self.send_response(200); self.send_header('Content-Type', 'text/event-stream'); self.end_headers()
 
-        def event(delta, reason=None):
+        def event(delta, reason=None, timings=None):
             body = {'choices': [{'index': 0, 'delta': delta, 'finish_reason': reason}]}
+            if timings is not None: body['timings'] = timings
             self.wfile.write(('data: ' + json.dumps(body) + '\r\n\r\n').encode()); self.wfile.flush()
 
         def finish(reason='stop'):
             event({}, reason); self.wfile.write(b'data: [DONE]\n\n'); self.wfile.flush()
 
-        def release():
+        def release(label=None):
             from time import monotonic, sleep
             limit = monotonic() + 4
-            while not (self.server.home / question).exists():
+            while not (self.server.home / (label or question)).exists():
                 if monotonic() > limit: raise TimeoutError('UI never observed the provisional answer')
                 sleep(.005)
 
         if question in ('stream', 'cancel', 'general-stream', 'general-cancel'):
-            event({'reasoning_content': 'private reasoning'}); event({'content': 'First '}); release()
+            if question == 'general-stream':
+                assert payload['timings_per_token']
+                event({'reasoning_content': 'private reasoning'}, timings={'predicted_n': 37, 'predicted_per_second': 58.25})
+                release('observed-timings')
+            else:
+                event({'reasoning_content': 'private reasoning'})
+            event({'content': 'First '}); release()
             try: event({'content': 'second.'}); finish()
             except (BrokenPipeError, ConnectionResetError): pass  # Cancel legitimately closes the socket.
         elif question == 'tool' and messages[-1]['role'] == 'user':
