@@ -181,7 +181,13 @@ mutate() (
   else
     ctx=$("$helpers/model-admission" --context "$id") || { echo 'Cannot choose a context size.'; exit 1; }
     case "$ctx" in ''|0*|*[!0-9]*) echo 'Invalid context size from memory admission helper.'; exit 1;; esac
-    launchctl submit -l "$label" -o "$log" -e "$log" -- "$server" --model "$weights" --alias "$id" --host 127.0.0.1 --port "$port" --ctx-size "$ctx" --parallel 1 --gpu-layers all || exit 1
+    # Clients see the weights' file name, not the internal registry hash.
+    alias=$id
+    case "$id" in hub-*)
+      alias=${weights##*/}; alias=${alias%.[gG][gG][uU][fF]}
+      case "$alias" in *-[0-9]*-of-[0-9]*) alias=${alias%-*-of-*};; esac;;
+    esac
+    launchctl submit -l "$label" -o "$log" -e "$log" -- "$server" --model "$weights" --alias "$alias" --host 127.0.0.1 --port "$port" --ctx-size "$ctx" --parallel 1 --gpu-layers all || exit 1
   fi
   printf '%s submitted: http://127.0.0.1:%s/v1\n' "$id" "$port"
 )

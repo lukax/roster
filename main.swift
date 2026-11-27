@@ -14,13 +14,16 @@ private struct LocalModel: Equatable {
             Self(id: model.id, name: model.name, port: model.id == "qwen" ? 8089 : 8088, needsSetup: !model.installed(in: root))
         }
         let dir = root.appendingPathComponent("LocalModels/installed")
-        struct Entry: Decodable { let name: String }
+        struct Entry: Decodable { let name: String; let path: String? }
         let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
         for file in files.filter({ $0.pathExtension == "json" }).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
             guard let data = try? Data(contentsOf: file), let entry = try? JSONDecoder().decode(Entry.self, from: data) else { continue }
             let key = file.deletingPathExtension().lastPathComponent
             guard let hash = Int(key.prefix(4), radix: 16) else { continue }
-            result.append(Self(id: "hub-" + key, name: entry.name, port: 8091 + hash % 20000))
+            // Show the weights' file name; the repository and revision stay in the registry record.
+            let stem = entry.path.map { URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent }
+            let name = stem.map { $0.replacingOccurrences(of: #"-[0-9]+-of-[0-9]+$"#, with: "", options: .regularExpression) } ?? entry.name
+            result.append(Self(id: "hub-" + key, name: name, port: 8091 + hash % 20000))
         }
         return result
     }
