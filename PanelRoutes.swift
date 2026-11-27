@@ -89,16 +89,22 @@ struct ModelPanel: View {
                         .frame(width: 26, height: 24).contentShape(Rectangle())
                 }.help(expanded ? "Restore compact size" : "Expand panel")
                     .accessibilityLabel(expanded ? "Restore compact size" : "Expand panel")
-                if notice == nil, case .chat = route, let localChat {
-                    Button {
+                if notice == nil, case .chat(_, _, let port) = route, let localChat {
+                    // Click continues this conversation; the menu also offers the server's own separate UI.
+                    Menu {
+                        if let url = URL(string: "http://127.0.0.1:\(port)/") {
+                            Link(destination: url) { Label("Open llama.cpp chat (separate history)", systemImage: "safari") }
+                        }
+                    } label: { Label("Web chat", systemImage: "arrow.up.right.square") } primaryAction: {
                         Task { @MainActor in
                             do {
                                 let url = try await webLocation(localChat)
                                 if !NSWorkspace.shared.open(url) { webFailure("Your default browser could not open this conversation.") }
                             } catch { webFailure(error.localizedDescription) }
                         }
-                    } label: { Label("Web chat", systemImage: "arrow.up.right.square") }
-                    .help("Continue this same conversation in your browser")
+                    }
+                    .menuStyle(.borderlessButton).fixedSize()
+                    .help("Continue this same conversation in your browser; the arrow opens llama.cpp's own chat")
                 }
             }.buttonStyle(.borderless).padding(.horizontal, 14).padding(.vertical, 8)
             Divider()

@@ -1,4 +1,4 @@
-Keep app-owned UI in the menu-bar popover, with Back at the leading edge of the shared header. Only explicit macOS permission requests and the user’s Web chat link may leave the panel.
+Keep app-owned UI in the menu-bar popover, with Back at the leading edge of the shared header. Only explicit macOS permission requests and the user’s Web chat links may leave the panel.
 
 Show installation progress and Pause/Resume in the model’s existing row. Do not repeat the model in a separate downloads section.
 
