@@ -6,15 +6,17 @@ private struct WorkspaceAccessError: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
-// Only the directory descriptor and its display name survive selection. Each operation
-// owns its own file/directory cursor, including concurrent listings of the root.
+// The descriptor is the capability. The selected path and name are for display only.
+// Each operation owns its own cursor, including concurrent listings of the root.
 final class WorkspaceFolder: @unchecked Sendable {
+    let path: String
     let name: String
     private let root: Int32
     private let device: dev_t
     private let inode: ino_t
 
-    private static let bookmarkKey = "WorkspaceFolderGrant"
+    // The old unsuffixed key had no owner. Never restore it for any model.
+    private static func bookmarkKey(_ modelID: String) -> String { "WorkspaceFolderGrant.\(modelID)" }
     private static let flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY | O_NOFOLLOW_ANY
     private static let maxFileBytes = 32 * 1024
     private static let denied = WorkspaceAccessError("Only visible local folders and ordinary, singly linked files in the approved folder are accessible. Links, special files, cloud placeholders and sensitive names are excluded.")
@@ -27,8 +29,7 @@ final class WorkspaceFolder: @unchecked Sendable {
     init(url: URL) throws {
         let path = url.path
         guard url.isFileURL, url.host == nil || url.host == "" || url.host == "localhost",
-              path.hasPrefix("/"), !path.utf8.contains(0),
-              path.split(separator: "/").allSatisfy({ Self.allowedName(String($0)) }) else { throw Self.denied }
+              Self.allowedPath(path) else { throw Self.denied }
         let (fd, info) = try Self.localAccess { () throws -> (Int32, stat) in
             let fd = url.withUnsafeFileSystemRepresentation { ptr in
                 ptr.map { Darwin.open($0, Self.flags | O_DIRECTORY) } ?? -1
@@ -42,40 +43,53 @@ final class WorkspaceFolder: @unchecked Sendable {
         root = fd
         device = info.st_dev
         inode = info.st_ino
+        self.path = path
         name = url.lastPathComponent.isEmpty ? "/" : url.lastPathComponent
     }
 
     deinit { close(root) }
 
-    static func grant(_ url: URL) throws -> WorkspaceFolder {
+    static func grant(_ url: URL, modelID: String) throws -> WorkspaceFolder {
+        guard !modelID.isEmpty else { throw bookmarkError }
         let folder = try WorkspaceFolder(url: url)
-        try folder.saveBookmark(for: url)
+        let data: Data
+        do { data = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) }
+        catch { throw bookmarkError }
+        UserDefaults.standard.set(["bookmark": data, "identity": folder.identity, "path": folder.path] as [String: Any],
+                                  forKey: bookmarkKey(modelID))
         return folder
     }
 
-    static func restore() throws -> WorkspaceFolder? {
-        guard let record = UserDefaults.standard.object(forKey: bookmarkKey) else { return nil }
-        guard let grant = record as? [String: Any], let data = grant["bookmark"] as? Data else { throw bookmarkError }
+    static func restore(modelID: String) throws -> WorkspaceFolder? {
+        guard !modelID.isEmpty else { throw bookmarkError }
+        guard let record = UserDefaults.standard.object(forKey: bookmarkKey(modelID)) else { return nil }
+        guard let grant = record as? [String: Any], let data = grant["bookmark"] as? Data,
+              let path = grant["path"] as? String, let identity = grant["identity"] as? String else { throw bookmarkError }
         var stale = false
         let url: URL
         do { url = try URL(resolvingBookmarkData: data, options: [.withoutUI, .withoutMounting], relativeTo: nil, bookmarkDataIsStale: &stale) }
         catch { throw bookmarkError }
+        guard !stale, url.path == path else { throw bookmarkError }
         let folder = try WorkspaceFolder(url: url)
         // A bookmark may resolve by path after deletion. Never silently grant its replacement.
-        guard grant["identity"] as? String == folder.identity else { throw bookmarkError }
-        if stale { try folder.saveBookmark(for: url) }
+        guard folder.identity == identity else { throw bookmarkError }
         return folder
     }
 
-    static func forget() { UserDefaults.standard.removeObject(forKey: bookmarkKey) }
+    static func forget(modelID: String) { UserDefaults.standard.removeObject(forKey: bookmarkKey(modelID)) }
+
+    // Library rows can show the last approval without resolving or opening anything.
+    static func savedPath(modelID: String) -> String? {
+        guard !modelID.isEmpty,
+              let path = UserDefaults.standard.dictionary(forKey: bookmarkKey(modelID))?["path"] as? String,
+              allowedPath(path) else { return nil }
+        return path
+    }
 
     private var identity: String { "\(device):\(inode)" }
 
-    private func saveBookmark(for url: URL) throws {
-        let data: Data
-        do { data = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) }
-        catch { throw Self.bookmarkError }
-        UserDefaults.standard.set(["bookmark": data, "identity": identity] as [String: Any], forKey: Self.bookmarkKey)
+    private static func allowedPath(_ path: String) -> Bool {
+        path.hasPrefix("/") && !path.utf8.contains(0) && path.split(separator: "/").allSatisfy { allowedName(String($0)) }
     }
 
     private static func visible(_ info: stat) -> Bool {

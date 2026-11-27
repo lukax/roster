@@ -1,11 +1,12 @@
 import SwiftUI
 
-enum PanelAction { case chat(Int), selectChat(String), workspace(Int), copy(Int), toggle(Int), log(Int), focus(Int), explain(Int), browse, settings, memory }
+enum PanelAction { case chat(Int), selectChat(String), workspace(Int), revokeFolder(String), copy(Int), toggle(Int), log(Int), explain(Int), browse, settings, memory }
 
 struct PanelModel: Identifiable {
     let id: String, name: String, state: String, port: Int
     var needsSetup = false
     var plan = ""
+    var sharedFolderPath: String? = nil
     var decision: String { String(plan.prefix { !$0.isWhitespace }) }
     var running: Bool { state == "ready" }
     var stopped: Bool { state == "stopped" }
@@ -36,18 +37,7 @@ struct Dashboard: View {
     @ObservedObject private var downloads = Downloads.shared
     let models: [PanelModel], busy: Bool
     let settings: SettingsStatus
-    var preferred: String? = nil
     let act: (PanelAction) -> Void
-    private var ready: Int? { models.firstIndex { $0.running && $0.id == preferred } ?? models.firstIndex(where: \.running) }
-    private var status: (badge: String, title: String, detail: String, tint: Color) {
-        if let ready { return ("READY TO CHAT", models[ready].name, "", .green) }
-        if models.isEmpty { return ("CHECKING", "Checking local servers", "Reading the model library and listening ports.", .orange) }
-        if let m = models.first(where: { !$0.stopped && !$0.failed && !$0.unavailable }) { return ("STARTING", m.name, "Waiting for its local endpoint to become ready.", .orange) }
-        if let m = models.first(where: \.failed) { return ("LAUNCH FAILED", m.name, "Open the launch log in the library for details.", .red) }
-        if models.contains(where: \.unavailable) { return ("STATUS UNKNOWN", "Cannot verify a server", "Status refreshes automatically. No unverified endpoint will be opened.", .orange) }
-        if models.allSatisfy(\.needsSetup) { return ("OFFLINE", "Install your first model", "Choose a default in Settings or browse the catalog.", .red) }
-        return ("OFFLINE", "No model running", "Start a model in the library to chat with it.", .red)
-    }
     private func transferRows() -> (matched: [String: Downloads.Item], pending: [Downloads.Item]) {
         var matched = [String: Downloads.Item](), pending = [Downloads.Item]()
         for item in downloads.items {
@@ -62,50 +52,35 @@ struct Dashboard: View {
         return (matched, pending)
     }
     var body: some View {
-        let (matched, pending) = transferRows(), summary = status
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 9) {
-                HStack(spacing: 6) {
-                    Circle().fill(summary.tint).frame(width: 8, height: 8).accessibilityHidden(true)
-                    Text(summary.badge).font(.caption2.bold()).tracking(1)
-                    if models.filter(\.running).count > 1 {
-                        Spacer()
-                        Menu("Choose model") {
-                            ForEach(Array(models.enumerated()), id: \.element.id) { i, m in
-                                if m.running { Button(m.name) { act(.focus(i)) } }
-                            }
-                        }.menuStyle(.borderlessButton).fixedSize()
-                    }
-                }.foregroundStyle(.secondary)
-                Text(summary.title).font(.title2.bold()).lineLimit(2).truncationMode(.middle)
-                if let i = ready {
-                    HStack {
-                        Button { act(.chat(i)) } label: { Label("Open chat", systemImage: "bubble.left.and.bubble.right") }.buttonStyle(.borderedProminent)
-                        Button { act(.workspace(i)) } label: { Label("Workspace", systemImage: "folder") }.help("Chat with read-only access to a folder you choose")
-                        Spacer(minLength: 0)
-                        Button { act(.copy(i)) } label: { Image(systemName: "doc.on.doc") }.accessibilityLabel("Copy API URL").help("Copy http://127.0.0.1:\(models[i].port)/v1")
-                    }
-                } else { Text(summary.detail).font(.callout).foregroundStyle(.secondary) }
-            }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
+        let (matched, pending) = transferRows()
+        let count = models.count + pending.count
+        VStack(alignment: .leading, spacing: 10) {
             if let error = downloads.storageError { Text(error).font(.caption).foregroundStyle(.red) }
             HStack {
-                Text("Library").font(.headline); Text("\(models.count + pending.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Text("Library").font(.headline); Text("\(count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 Spacer(); Button { act(.browse) } label: { Label("Browse models", systemImage: "plus.magnifyingglass") }.buttonStyle(.link)
             }
-            LibraryViewport(scrolls: models.count + pending.count > 5) {
+            if count == 0 { Text("Checking local servers…").font(.callout).foregroundStyle(.secondary) }
+            LibraryViewport(scrolls: count > 3) {
                 VStack(spacing: 0) {
                     ForEach(Array(models.enumerated()), id: \.element.id) { i, m in
-                        Group {
+                        VStack(alignment: .leading, spacing: 5) {
                             if let starter = StarterModel.defaults.first(where: { $0.id == m.id }), m.needsSetup && m.stopped {
                                 ModelInstallRow(starter, restart: { act(.settings) }) { modelRow(i, m) }
                             } else if let job = matched[m.id] {
                                 DownloadActivity.nativeRow(job, title: m.name)
                             } else { modelRow(i, m) }
-                        }.frame(minHeight: 54)
+                            folderStatus(m)
+                        }.padding(.vertical, 8).accessibilityElement(children: .contain)
                         if i + 1 < models.count || !pending.isEmpty { Divider() }
                     }
-                    ForEach(pending) { job in DownloadActivity.nativeRow(job).frame(minHeight: 54) }
+                    ForEach(pending) { job in
+                        VStack(alignment: .leading, spacing: 5) {
+                            DownloadActivity.nativeRow(job)
+                            noFolder
+                        }.padding(.vertical, 8)
+                        if job.id != pending.last?.id { Divider() }
+                    }
                 }
             }
             Divider()
@@ -122,25 +97,56 @@ struct Dashboard: View {
         }.padding(16)
     }
     private func modelRow(_ i: Int, _ m: PanelModel) -> some View {
-        HStack(spacing: 10) {
-                            Image(systemName: m.running ? "waveform" : "shippingbox").foregroundStyle(m.tint).frame(width: 26)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(m.name).font(.body.weight(.medium)).lineLimit(1).truncationMode(.middle).help(m.name)
-                                if m.failed { Button("Launch failed · Show log") { act(.log(i)) }.buttonStyle(.link).font(.caption) }
-                                else { Text(m.caption).font(.caption).foregroundStyle(.secondary) }
-                            }; Spacer(minLength: 4)
-                            if m.needsSetup && m.stopped {
-                                Button("Install…") { act(.settings) }.controlSize(.small)
-                            } else if m.stopped && m.decision == "blocked" {
-                                Button("Why?") { act(.explain(i)) }.controlSize(.small).accessibilityLabel("Why can't \(m.name) start?")
-                            } else {
-                                let title = !m.stopped ? "Stop" : m.decision == "switch" ? "Switch…" : "Start"
-                                Button(title) { act(.toggle(i)) }.controlSize(.small)
-                                    .disabled(busy || m.unavailable || (m.stopped && m.decision != "start" && m.decision != "switch"))
-                                    .help(m.stopped ? String(m.plan.drop(while: { !$0.isWhitespace }).dropFirst()) : "Stop \(m.name)")
-                                    .accessibilityLabel("\(title) \(m.name)")
-                            }
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: m.running ? "waveform" : "shippingbox").foregroundStyle(m.tint).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(m.name).font(.body.weight(.medium)).lineLimit(1).truncationMode(.middle).help(m.name)
+                    if m.failed { Button("Launch failed · Show log") { act(.log(i)) }.buttonStyle(.link).font(.caption) }
+                    else { Text(m.caption).font(.caption).foregroundStyle(.secondary) }
+                }
+                Spacer(minLength: 4)
+                if m.needsSetup && m.stopped {
+                    Button("Install…") { act(.settings) }.controlSize(.small)
+                } else if m.stopped && m.decision == "blocked" {
+                    Button("Why?") { act(.explain(i)) }.controlSize(.small).accessibilityLabel("Why can't \(m.name) start?")
+                } else {
+                    let title = !m.stopped ? "Stop" : m.decision == "switch" ? "Switch…" : "Start"
+                    Button(title) { act(.toggle(i)) }.controlSize(.small)
+                        .disabled(busy || m.unavailable || (m.stopped && m.decision != "start" && m.decision != "switch"))
+                        .help(m.stopped ? String(m.plan.drop(while: { !$0.isWhitespace }).dropFirst()) : "Stop \(m.name)")
+                        .accessibilityLabel("\(title) \(m.name)")
+                }
+            }
+            if m.running {
+                HStack {
+                    Button { act(.chat(i)) } label: { Label("Chat", systemImage: "bubble.left.and.bubble.right") }
+                        .buttonStyle(.borderedProminent).accessibilityLabel("Chat with \(m.name)")
+                        .help("Open chat without folder access")
+                    Button { act(.workspace(i)) } label: { Label("Workspace", systemImage: "folder") }
+                        .accessibilityLabel("Open Workspace for \(m.name)").help("Chat with read-only access to a folder you choose")
+                    Spacer()
+                    Button { act(.copy(i)) } label: { Image(systemName: "doc.on.doc") }
+                        .accessibilityLabel("Copy API URL for \(m.name)").help("Copy http://127.0.0.1:\(m.port)/v1")
+                }.controlSize(.small)
+            }
         }
+    }
+
+    private var noFolder: some View {
+        Label("No folder shared", systemImage: "folder").font(.caption).foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder private func folderStatus(_ m: PanelModel) -> some View {
+        if let path = m.sharedFolderPath {
+            HStack(spacing: 5) {
+                Label("Workspace · Read-only:", systemImage: "folder").fixedSize()
+                Text(verbatim: path).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 0)
+                Button("Revoke") { act(.revokeFolder(m.id)) }.buttonStyle(.link)
+                    .accessibilityLabel("Revoke folder access for \(m.name)")
+            }.font(.caption).foregroundStyle(.secondary).help("Read-only Workspace folder: \(path)")
+        } else { noFolder }
     }
 }
 

@@ -4,7 +4,7 @@ import Foundation
     @MainActor static func main() async throws {
         let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"]!, isDirectory: true)
         let port = Int(CommandLine.arguments[1])!
-        let chat = ChatSession(port: port, modelName: "Stream check", mode: .workspace)
+        let chat = ChatSession(port: port, modelID: "model-a", modelName: "Stream check", mode: .workspace)
         try "fixture note".write(to: root.appendingPathComponent("note.txt"), atomically: true, encoding: .utf8)
         try chat.approveFolder(root)
         defer { chat.revoke() }
@@ -44,10 +44,30 @@ import Foundation
         precondition(chat.entries.filter { $0.kind == .assistant }.map(\.text) == ["First second.", "Read the note."])
 
         // The same persisted grant is available to a new workspace, never to a general session.
-        let restored = ChatSession(port: port, modelName: "Stream check", mode: .workspace)
+        let restored = ChatSession(port: port, modelID: "model-a", modelName: "Stream check", mode: .workspace)
         precondition(restored.folder?.name == root.lastPathComponent)
         restored.invalidate()
-        let general = ChatSession(port: port, modelName: "Stream check", mode: .general)
+        let otherRoot = root.appendingPathComponent("other-scope")
+        try FileManager.default.createDirectory(at: otherRoot, withIntermediateDirectories: false)
+        let other = ChatSession(port: port, modelID: "model-b", modelName: "Stream check", mode: .workspace)
+        precondition(other.folder == nil, "a different model inherited the persisted grant")
+        try other.approveFolder(otherRoot)
+        guard let limited = other.folder else { fatalError("missing isolated grant") }
+        let outside = root.appendingPathComponent("note.txt")
+        try FileManager.default.createSymbolicLink(at: otherRoot.appendingPathComponent("linked-file"), withDestinationURL: outside)
+        try FileManager.default.createSymbolicLink(at: otherRoot.appendingPathComponent("linked-dir"), withDestinationURL: root)
+        try FileManager.default.linkItem(at: outside, to: otherRoot.appendingPathComponent("hard-link"))
+        for path in ["../note.txt", outside.path, "linked-file", "linked-dir/note.txt", "hard-link"] {
+            precondition((try? limited.read(path)) == nil, "unexpected outside read: \(path)")
+        }
+        for path in ["..", root.path, "linked-dir"] {
+            precondition((try? limited.list(path)) == nil, "unexpected outside listing: \(path)")
+        }
+        try FileManager.default.removeItem(at: otherRoot.appendingPathComponent("hard-link"))
+        other.revoke()
+        precondition(WorkspaceFolder.savedPath(modelID: "model-b") == nil && WorkspaceFolder.savedPath(modelID: "model-a") == root.path)
+        print("Verified separate grants for models with the same name; parent paths, absolute paths, symlinks and hard links denied.")
+        let general = ChatSession(port: port, modelID: "model-a", modelName: "Stream check", mode: .general)
         precondition(general.folder == nil && general.entries.isEmpty)
         general.chooseFolder()
         general.browse(root)

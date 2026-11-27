@@ -6,6 +6,8 @@ Open chat renders native text over the popover backdrop and calls the verified l
 
 Open on chat when a verified model is ready, otherwise show the model library. The chat header selects the model and copies its OpenAI-compatible base URL. Model selection must respect the same memory checks and switch confirmation as the library.
 
+The library shows Chat on each serving model and identifies its read-only Workspace folder separately. Key saved grants by stable model ID, never by display name or port. A legacy bookmark without a model owner must not restore access.
+
 Chat rendering checks on macOS:
 
 - After `./install.sh --no-open`, run `sh tests/check-panel.sh MODEL_ID PORT OUTPUT_DIRECTORY` with a ready model. The test sends a native chat message and checks the draft and reply survive Back and resizing.

@@ -143,7 +143,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.landing = nil
                 let m = models[target]
                 preferredModel = m.id
-                if conversations[m.id] == nil { conversations[m.id] = (m.id, m.port, ChatSession(port: m.port, modelName: m.name, mode: .general)) }
+                if conversations[m.id] == nil { conversations[m.id] = (m.id, m.port, ChatSession(port: m.port, modelID: m.id, modelName: m.name, mode: .general)) }
                 path = [.dashboard, .chat(id: m.id, name: m.name, port: m.port)]
             }
         }
@@ -154,8 +154,8 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let color: NSColor = active != nil ? .systemGreen : waiting ? .systemOrange : .systemRed
         item.button?.attributedTitle = NSAttributedString(string: "●", attributes: [.foregroundColor: color, .font: NSFont.systemFont(ofSize: 11)])
         item.button?.toolTip = label; item.button?.setAccessibilityLabel("Local Models: " + label)
-        let rows = zip(models, states).map { PanelModel(id: $0.0.id, name: $0.0.name, state: $0.1, port: $0.0.port, needsSetup: $0.0.needsSetup, plan: $0.0.plan) }
-        let dashboard = Dashboard(models: rows, busy: busy, settings: settings, preferred: preferredModel) { [weak self] action in self?.perform(action) }
+        let rows = zip(models, states).map { PanelModel(id: $0.0.id, name: $0.0.name, state: $0.1, port: $0.0.port, needsSetup: $0.0.needsSetup, plan: $0.0.plan, sharedFolderPath: WorkspaceFolder.savedPath(modelID: $0.0.id)) }
+        let dashboard = Dashboard(models: rows, busy: busy, settings: settings) { [weak self] action in self?.perform(action) }
         let guide = StarterGuide(setup: setup, models: rows, settings: Self.readSettings, memory: { [weak self] in self?.navigate(.memory) }, login: { [weak self] in self?.navigate(.login) }, browse: { [weak self] in self?.browse() }, quit: { NSApp.terminate(nil) })
         let screen = item.button?.window?.screen ?? NSScreen.main
         let content = ModelPanel(route: route, dashboard: dashboard, guide: guide, catalog: catalog, workspace: workspace?.chat, localChat: active.flatMap { conversations[$0.id]?.chat }, settings: Self.readSettings, changed: { [weak self] in self?.settings = Self.readSettings(); self?.render() }, notice: notice, back: { [weak self] in self?.back() }, confirm: { [weak self] in
@@ -173,7 +173,13 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
     private func perform(_ action: PanelAction) {
         switch action {
-        case .focus(let i): preferredModel = models[i].id; render()
+        case .revokeFolder(let id):
+            guard let model = models.first(where: { $0.id == id }), let folder = WorkspaceFolder.savedPath(modelID: id) else { return }
+            notice = PanelNotice(title: "Remove \(model.name)’s folder access?", detail: "\(folder)\n\nThis removes only this model’s saved Workspace permission.", button: "Remove access", action: { [weak self] in
+                if let workspace = self?.workspace, workspace.id == id { workspace.chat.revoke() }
+                else { WorkspaceFolder.forget(modelID: id) }
+            })
+            render()
         case .explain(let i):
             notice = PanelNotice(title: "Cannot start \(models[i].name)", detail: String(models[i].plan.drop(while: { !$0.isWhitespace }).dropFirst())); render()
         case .chat(let i):
@@ -188,10 +194,11 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 else { perform(.explain(i)) }
             }
         case .workspace(let i):
+            guard models.indices.contains(i), states[i] == "ready" else { return }
             let model = models[i]
             if workspace?.id != model.id || workspace?.port != model.port {
                 closeWorkspace()
-                workspace = (model.id, model.port, ChatSession(port: model.port, modelName: model.name, mode: .workspace))
+                workspace = (model.id, model.port, ChatSession(port: model.port, modelID: model.id, modelName: model.name, mode: .workspace))
             }
             navigate(.workspace)
         case .copy(let i): copyURL(i)

@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Vision
 
 @MainActor private var inspecting = false
 @MainActor let panelTestPasteboard = NSPasteboard.withUniqueName()
@@ -34,6 +35,45 @@ import SwiftUI
             v.cacheDisplay(in: v.bounds, to: bitmap)
             try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: output + suffix))
         }
+        @MainActor func checkReadyRows() async throws {
+            // Exercise two native ready rows without starting another memory-intensive server.
+            let models = [PanelModel(id: "a", name: "Model A", state: "ready", port: 8001),
+                          PanelModel(id: "b", name: "Model B", state: "ready", port: 8002)]
+            var selected: [String] = []
+            let view = NSHostingView(rootView: Dashboard(models: models, busy: false, settings: dashboard.settings) { action in
+                switch action {
+                case .chat(let i): selected.append(models[i].id)
+                case .selectChat(let id): selected.append(id)
+                default: break
+                }
+            })
+            host.view.addSubview(view); view.frame = host.view.bounds
+            defer { view.removeFromSuperview() }
+            view.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(100))
+            // Locate the visible button captions rather than depending on SwiftUI's private view hierarchy.
+            let image = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
+            view.cacheDisplay(in: view.bounds, to: image)
+            let request = VNRecognizeTextRequest()
+            try VNImageRequestHandler(cgImage: image.cgImage!).perform([request])
+            let hits = try (request.results ?? []).compactMap { observation -> CGPoint? in
+                guard let line = observation.topCandidates(1).first,
+                      let word = line.string.range(of: #"\bChat\b"#, options: .regularExpression),
+                      let box = try line.boundingBox(for: word)?.boundingBox else { return nil }
+                let y = view.isFlipped ? 1 - box.midY : box.midY
+                return view.convert(NSPoint(x: box.midX * view.bounds.width, y: y * view.bounds.height), to: nil)
+            }.sorted { $0.y > $1.y }
+            require(hits.count == models.count, "expected two visible Chat buttons: \(request.results?.compactMap { $0.topCandidates(1).first?.string } ?? [])")
+            for (index, point) in hits.enumerated() {
+                for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                    let click = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+                    NSApp.postEvent(click, atStart: false)
+                }
+                for _ in 0..<50 where selected.count <= index { try await Task.sleep(for: .milliseconds(10)) }
+            }
+            require(selected == ["a", "b"], "Chat buttons targeted the wrong model: \(selected)")
+            print("Verified native Chat buttons for two ready rows.")
+        }
         do {
             verify(.chat(id: expectedID, name: ready.name, port: expectedPort))
             let firstChat = host.rootView.localChat
@@ -48,6 +88,7 @@ import SwiftUI
             }
             host.rootView.back()
             verify(.dashboard); try capture("")
+            try await checkReadyRows()
             let index = dashboard.models.firstIndex { $0.id == expectedID }!
             dashboard.act(.workspace(index)); verify(.workspace)
             let chat = host.rootView.workspace!
@@ -73,7 +114,15 @@ import SwiftUI
                   access.contains(where: { $0.hasPrefix("Listed ") }), access.contains(where: { $0.hasPrefix("Read ") && $0.contains(record) })
             else { require(false, "workspace tool round trip failed: \(chat.entries.map(\.text))"); return }
             print("Live workspace access: \(access); verified model reply: \(reply.text)")
-            chat.revoke(); require(chat.folder == nil, "revocation failed")
+            host.rootView.back(); verify(.dashboard)
+            let library = host.rootView.dashboard
+            require(library.models.first(where: { $0.id == expectedID })?.sharedFolderPath == fixture.path, "library did not identify the shared folder")
+            try capture(".sharing.png")
+            library.act(.revokeFolder(expectedID)); host.rootView.back()
+            require(chat.folder != nil, "canceling the confirmation revoked the grant")
+            library.act(.revokeFolder(expectedID)); host.rootView.confirm()
+            require(chat.folder == nil && host.rootView.dashboard.models[index].sharedFolderPath == nil, "library revocation did not clear saved and live access")
+            host.rootView.dashboard.act(.workspace(index))
             chat.draft = "Read the shipment record again."; chat.send()
             require(chat.status == nil && chat.entries.isEmpty, "workspace accepted a request after revocation")
             try FileManager.default.removeItem(at: fixture)

@@ -53,6 +53,14 @@ struct ModelPanel: View {
                                 else { Text("\(model.name) · \(model.running ? "Ready" : model.caption)") }
                             }.disabled(dashboard.busy || (!model.running && !model.stopped))
                         }
+                        if let i = dashboard.models.firstIndex(where: { $0.id == id && $0.running }) {
+                            Divider()
+                            Button { dashboard.act(.workspace(i)) } label: {
+                                if let path = dashboard.models[i].sharedFolderPath {
+                                    Label("Workspace: \(URL(fileURLWithPath: path).lastPathComponent) (read-only)", systemImage: "folder")
+                                } else { Label("Share a folder in Workspace…", systemImage: "folder.badge.plus") }
+                            }
+                        }
                     } label: { Text(verbatim: name).lineLimit(1).truncationMode(.middle).font(.headline) }
                     .menuStyle(.borderlessButton).help("Switch chat model")
                 }
