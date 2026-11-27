@@ -9,7 +9,7 @@ trap 'rm -rf "$work"' EXIT
 app="$work/Panel Check.app"
 /usr/bin/ditto "$HOME/Applications/Local Models.app" "$app"
 /usr/bin/plutil -replace CFBundleIdentifier -string local.models.panel-check "$app/Contents/Info.plist"
-xcrun swiftc -D PANEL_TEST main.swift Dashboard.swift PanelRoutes.swift PanelPreferences.swift DownloadQueue.swift Downloads.swift ExternalTransfer.swift StarterModels.swift CatalogUI.swift Hub.swift WorkspaceChat.swift WorkspaceFolder.swift tests/test_panel.swift -o "$app/Contents/MacOS/LocalModels"
+xcrun swiftc -D PANEL_TEST main.swift Dashboard.swift PanelRoutes.swift PanelPreferences.swift DownloadQueue.swift Downloads.swift ExternalTransfer.swift StarterModels.swift CatalogUI.swift Hub.swift ChatMarkdown.swift WorkspaceChat.swift WorkspaceFolder.swift SharedWebChat.swift WebChatHTTP.swift tests/test_web_chat.swift tests/test_panel.swift -o "$app/Contents/MacOS/LocalModels"
 /usr/bin/codesign -fs - "$app"
 PANEL_TEST_MODEL="$1" PANEL_TEST_PORT="$2" PANEL_TEST_OUTPUT="$3/dashboard.png" /usr/bin/python3 - "$app/Contents/MacOS/LocalModels" <<'PY'
 import subprocess, sys

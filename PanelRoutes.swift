@@ -29,10 +29,11 @@ struct ModelPanel: View {
     let settings: () -> SettingsStatus, changed: () -> Void
     let notice: PanelNotice?, back: () -> Void, confirm: () -> Void
     let expanded: Bool, available: CGSize, toggleSize: () -> Void
+    let webLocation: (ChatSession) async throws -> URL, webFailure: (String) -> Void
     private var height: CGFloat { min(expanded ? 720 : 465, max(1, available.height - 148)) }
     private var width: CGFloat {
         let compact: CGFloat
-        switch route { case .chat, .workspace, .catalog, .log: compact = 490; default: compact = 404 }
+        switch route { case .chat, .workspace, .catalog, .log: compact = 538; case .dashboard: compact = 448; default: compact = 404 }
         return min(expanded ? 900 : compact, max(1, available.width - 40))
     }
     var body: some View {
@@ -42,7 +43,10 @@ struct ModelPanel: View {
                     Button(action: back) { Label("Back", systemImage: "chevron.backward") }
                         .buttonStyle(.bordered).keyboardShortcut("[", modifiers: .command)
                 }
-                if route == .dashboard { Label(route.title, systemImage: "cpu").font(.title3.weight(.semibold)) }
+                if route == .dashboard {
+                    Label(route.title, systemImage: "square.grid.2x2.fill").font(.headline)
+                        .foregroundStyle(.primary)
+                }
                 else if notice == nil, case .chat(let id, let name, _) = route {
                     Menu {
                         ForEach(dashboard.models) { model in
@@ -61,7 +65,12 @@ struct ModelPanel: View {
                                 } else { Label("Share a folder in Workspace…", systemImage: "folder.badge.plus") }
                             }
                         }
-                    } label: { Text(verbatim: name).lineLimit(1).truncationMode(.middle).font(.headline) }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("ACTIVE MODEL").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                            Text(verbatim: name).lineLimit(1).truncationMode(.middle).font(.headline)
+                        }
+                    }
                     .menuStyle(.borderlessButton).help("Switch chat model")
                 }
                 else { Text(route.title).font(.headline).lineLimit(1).truncationMode(.middle) }
@@ -80,10 +89,16 @@ struct ModelPanel: View {
                         .frame(width: 26, height: 24).contentShape(Rectangle())
                 }.help(expanded ? "Restore compact size" : "Expand panel")
                     .accessibilityLabel(expanded ? "Restore compact size" : "Expand panel")
-                if notice == nil, case .chat(_, _, let port) = route,
-                   let url = URL(string: "http://127.0.0.1:\(port)/") {
-                    Link(destination: url) { Label("Web chat", systemImage: "arrow.up.right.square") }
-                        .help("Open this model’s website in your default browser")
+                if notice == nil, case .chat = route, let localChat {
+                    Button {
+                        Task { @MainActor in
+                            do {
+                                let url = try await webLocation(localChat)
+                                if !NSWorkspace.shared.open(url) { webFailure("Your default browser could not open this conversation.") }
+                            } catch { webFailure(error.localizedDescription) }
+                        }
+                    } label: { Label("Web chat", systemImage: "arrow.up.right.square") }
+                    .help("Continue this same conversation in your browser")
                 }
             }.buttonStyle(.borderless).padding(.horizontal, 14).padding(.vertical, 8)
             Divider()
@@ -94,7 +109,7 @@ struct ModelPanel: View {
                 }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 switch route {
-                case .dashboard: dashboard
+                case .dashboard: dashboard.frame(height: height)
                 case .settings: ScrollView { guide }.frame(height: height)
                 case .workspace: if let workspace { NativeChatView(chat: workspace).frame(height: height) }
                 case .catalog: CatalogBrowser(model: catalog).frame(height: height)

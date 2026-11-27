@@ -313,12 +313,13 @@ private final class LocalChatAPI {
 
 @MainActor
 final class ChatEntry: ObservableObject, Identifiable {
-    enum Kind { case user, assistant, access, error, notice }
+    enum Kind: String { case user, assistant, access, error, notice }
     let id = UUID()
     let kind: Kind
     private var completeText: String
+    private(set) var blocks: [ChatMarkdown.Block]?
     fileprivate private(set) var liveText: NSTextStorage?
-    @Published fileprivate private(set) var revision = 0
+    @Published private(set) var revision = 0
     private static let liveAttributes: [NSAttributedString.Key: Any] = [
         .font: NSFont.preferredFont(forTextStyle: .body), .foregroundColor: NSColor.labelColor
     ]
@@ -335,6 +336,7 @@ final class ChatEntry: ObservableObject, Identifiable {
 
     fileprivate func finish(_ answer: String) {
         completeText = answer
+        blocks = ChatMarkdown.parse(answer)
         liveText = nil
         revision += 1
     }
@@ -353,6 +355,7 @@ final class ChatSession: ObservableObject {
     let mode: Mode
     let modelID: String
     let modelName: String
+    private(set) var conversationID = UUID()
     private enum Grant { case none, approved(WorkspaceFolder), unavailable(path: String?) }
     @Published private var grant: Grant = .none
     var folder: WorkspaceFolder? {
@@ -497,6 +500,7 @@ final class ChatSession: ObservableObject {
     }
 
     func clear() {
+        conversationID = UUID() // Old browser capabilities must not follow New conversation.
         cancel(announce: false)
         history.removeAll()
         entries.removeAll()
@@ -528,10 +532,13 @@ final class ChatSession: ObservableObject {
     }
 
     func send() {
-        let question = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !invalidated, task == nil, browsing == nil, !question.isEmpty, mode == .general || folder != nil else { return }
-        guard question.utf8.count <= 8192 else { append(.error, "Shorten your question to 8 KB or less."); return }
-        draft = ""
+        if sendMessage(draft) { draft = "" }
+    }
+
+    @discardableResult func sendMessage(_ message: String) -> Bool {
+        let question = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !invalidated, task == nil, browsing == nil, !question.isEmpty, mode == .general || folder != nil else { return false }
+        guard question.utf8.count <= 8192 else { append(.error, "Shorten your question to 8 KB or less."); return false }
         append(.user, question)
         status = "Contacting local model…"
         let tools: ChatTools = mode == .general ? .none : (allowsFileCreation ? .fileProposals : .readOnly)
@@ -559,6 +566,7 @@ final class ChatSession: ObservableObject {
             status = nil
             task = nil
         }
+        return true
     }
 
     private func answer(_ question: String, model: String, folder: WorkspaceFolder?, tools: ChatTools) async throws -> String {
@@ -713,135 +721,263 @@ struct NativeChatView: View {
     }
 
     var body: some View {
-        if workspace, let dir = chat.browsing {
-            VStack(alignment: .leading, spacing: 10) {
-                Label("Choose a read-only folder", systemImage: "folder").font(.headline)
-                Text(verbatim: "Share with \(modelIdentity)").font(.subheadline).textSelection(.enabled)
-                HStack {
-                    Button { chat.browse(dir.deletingLastPathComponent()) } label: { Image(systemName: "arrow.up") }
-                        .disabled(dir.path == "/").help("Parent directory")
-                    Text(verbatim: dir.path).font(.caption).lineLimit(2).truncationMode(.head).textSelection(.enabled)
+        Group {
+            if workspace, let directory = chat.browsing {
+                folderPicker(directory)
+            } else if let file = chat.pendingFile, let folder = chat.folder {
+                fileReview(file, in: folder)
+            } else {
+                VStack(spacing: 0) {
+                    if workspace && chat.hasSavedGrant {
+                        folderContext
+                        Divider()
+                    }
+                    if chat.entries.isEmpty && chat.status == nil {
+                        welcome
+                    } else {
+                        transcript
+                    }
+                    composer
                 }
-                List(chat.directories, id: \.self) { url in
-                    Button { chat.browse(url) } label: {
-                        HStack { Label(url.lastPathComponent, systemImage: "folder"); Spacer(); Image(systemName: "chevron.right") }.contentShape(Rectangle())
-                    }.buttonStyle(.plain)
-                }
-                if let error = chat.browseError { Text(error).font(.caption).foregroundStyle(.red) }
-                Text("Only this folder is shared, and only when you send a message. Changing folders clears the conversation.").font(.caption).foregroundStyle(.secondary)
-                HStack { Button("Cancel") { chat.finishBrowsing(grant: false) }; Spacer(); Button("Allow read access") { chat.finishBrowsing(grant: true) }.buttonStyle(.borderedProminent) }
-            }.padding(14)
-        } else if let proposal = chat.pendingFile, let folder = chat.folder {
-            VStack(alignment: .leading, spacing: 10) {
-                Label("Review new file", systemImage: "doc.badge.plus").font(.headline)
-                Text(verbatim: modelIdentity).font(.caption).foregroundStyle(.secondary)
-                Text(verbatim: URL(fileURLWithPath: folder.path).appendingPathComponent(proposal.name).path)
-                    .font(.callout.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                Divider()
-                ScrollView {
-                    Text(verbatim: proposal.content).font(.body.monospaced()).textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                Divider()
-                Text("Nothing has been written. Create saves exactly this text and never replaces an existing file.")
-                    .font(.caption).foregroundStyle(.secondary)
-                HStack {
-                    Button("Decline") { chat.decideFile(id: proposal.id, allow: false) }
-                    Spacer()
-                    Button("Create file") { chat.decideFile(id: proposal.id, allow: true) }.buttonStyle(.borderedProminent)
-                }
-            }.padding(16)
-        } else { conversation }
+            }
+        }
+        // On the normal path the popover itself supplies the material, including behind every turn.
+        .background { if reduceTransparency { Color(nsColor: .windowBackgroundColor) } }
     }
 
-    private var conversation: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Image(systemName: workspace ? "folder" : "bubble.left.and.bubble.right").foregroundStyle(.secondary)
-                if workspace {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(verbatim: modelIdentity).font(.headline).lineLimit(2).help(modelIdentity)
-                        if let path = chat.savedFolderPath {
-                            Text(verbatim: path).font(.callout).lineLimit(2).truncationMode(.middle)
-                                .textSelection(.enabled).help(path)
-                        }
-                        Text(chat.folder != nil ? (chat.allowsFileCreation ? "Read access · Review each new file" : "Read-only access") : (chat.hasSavedGrant ? "Saved folder unavailable · No access" : "No folder approved"))
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                } else {
-                    Text("Local chat").font(.headline)
-                }
-                Spacer()
-                if workspace && chat.hasSavedGrant {
-                    Menu("Folder") {
-                        if chat.folder != nil {
-                            Toggle("Allow file creation requests", isOn: Binding(get: { chat.allowsFileCreation }, set: chat.setFileCreation))
-                            Divider()
-                        }
-                        Button("Change Folder…", action: chat.chooseFolder)
-                        Button("Remove Access", role: .destructive, action: chat.revoke)
-                    }.fixedSize()
-                } else if needsFolder { Button("Choose Folder…", action: chat.chooseFolder) }
-                if !needsFolder {
-                    Button { chat.clear(); composing = true } label: { Image(systemName: "square.and.pencil") }
-                        .help("Start a new conversation").accessibilityLabel("New conversation")
-                }
-            }.padding(16)
-            Divider()
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 14) {
-                        if chat.entries.isEmpty {
-                            VStack(alignment: .leading, spacing: 8) {
-                                if workspace, let folder = chat.folder {
-                                    Text(verbatim: "Ask about \(folder.name)").font(.title2.weight(.semibold))
-                                } else {
-                                    Text(workspace ? "Ask about your workspace" : "Start a conversation").font(.title2.weight(.semibold))
-                                }
-                                Text(workspace
-                                     ? (needsFolder ? "Choose a folder to start." : "Ask about a file or directory. To review proposed new files, enable file creation requests in Folder.")
-                                     : "Messages go directly to the model on this Mac. No folders are shared.")
-                                    .foregroundStyle(.secondary)
-                            }.padding(.vertical, 22)
-                        }
-                        ForEach(chat.entries) { entry in
-                            NativeChatRow(entry: entry, modelName: chat.modelName) { proxy.scrollTo("bottom", anchor: .bottom) }
-                                .id(entry.id)
-                        }
-                        if let status = chat.status {
-                            HStack { ProgressView().controlSize(.small); Text(verbatim: status).lineLimit(2) }
-                                .font(.callout).foregroundStyle(.secondary)
-                        }
-                        Color.clear.frame(height: 1).id("bottom")
-                    }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.vertical, 14)
-                }
-                .scrollContentBackground(.hidden)
-                .onChange(of: chat.entries.last?.id) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
-                .onChange(of: chat.status) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
-            }.background {
-                if reduceTransparency { Color(nsColor: .windowBackgroundColor) }
-                // The transcript itself draws nothing behind the text; the popover supplies the backdrop.
-                else { Color.clear }
+    private var folderContext: some View {
+        HStack(spacing: 10) {
+            ChatGlyph(symbol: needsFolder ? "folder.badge.questionmark" : "folder", size: 32)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: chat.savedFolderPath ?? "Folder unavailable")
+                    .font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.middle)
+                    .textSelection(.enabled).help(chat.savedFolderPath ?? "")
+                Text(verbatim: "\(chat.modelName) · \(needsFolder ? "No access" : chat.allowsFileCreation ? "Review each new file" : "Read only")")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(2)
             }
-            Divider()
-            HStack(alignment: .bottom, spacing: 12) {
-                TextField(workspace ? (needsFolder ? "Choose a folder to enable chat" : "Ask about this folder…") : "Message the model…", text: $chat.draft, axis: .vertical)
-                    .lineLimit(1...6).textFieldStyle(.roundedBorder).focused($composing).disabled(needsFolder)
-                    .onSubmit { chat.send() }
-                    .task(id: needsFolder) {
-                        guard !needsFolder else { return }
-                        await Task.yield()
-                        if !Task.isCancelled { composing = true }
+            Spacer(minLength: 5)
+            Menu("Access") {
+                if !needsFolder {
+                    Toggle("Allow new file requests", isOn: Binding(get: { chat.allowsFileCreation }, set: chat.setFileCreation))
+                    Divider()
+                }
+                Button("Change Folder…", action: chat.chooseFolder)
+                Button("Remove Access", role: .destructive, action: chat.revoke)
+            }.fixedSize().help("Manage access to this folder")
+        }
+        .frame(maxWidth: 664).padding(.horizontal, 20).padding(.vertical, 10)
+    }
+
+    private var welcome: some View {
+        GeometryReader { area in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    ChatGlyph(symbol: workspace ? "folder" : "bubble.left.and.bubble.right", size: 44)
+                    VStack(alignment: .leading, spacing: 6) {
+                        ChatEyebrow(text: workspace ? "Workspace" : "On this Mac")
+                        Text(verbatim: workspace ? chat.folder.map { "Explore \($0.name)" } ?? "Choose a workspace" : "What’s on your mind?")
+                            .font(.title.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+                        Text(verbatim: workspace
+                             ? (needsFolder ? "Give \(chat.modelName) read access to one folder. Nothing is shared until you choose it and send a message." : "Ask about the files in this folder. You decide whether to allow requests to create new files.")
+                             : "Think through an idea, untangle a question, or draft something new. Your model runs here, without access to your files.")
+                            .font(.body).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
+                    if needsFolder {
+                        Button(action: chat.chooseFolder) { Label("Choose Folder…", systemImage: "folder.badge.plus") }
+                            .buttonStyle(.borderedProminent)
+                    } else if chat.draft.isEmpty {
+                        HStack(spacing: 8) {
+                            starter(workspace ? "Folder overview" : "Brainstorm", draft: workspace ? "Give me an overview of this folder." : "Help me brainstorm ideas for ")
+                            starter(workspace ? "Find a file" : "Explain a topic", draft: workspace ? "Help me find the file that " : "Explain this in simple terms: ")
+                        }
+                    }
+                }
+                .frame(maxWidth: 490, alignment: .leading).padding(24)
+                .frame(maxWidth: .infinity, minHeight: area.size.height, alignment: .center)
+            }.scrollContentBackground(.hidden)
+        }
+    }
+
+    private func starter(_ title: String, draft: String) -> some View {
+        Button { chat.draft = draft; composing = true } label: {
+            HStack(spacing: 5) { Text(verbatim: title); Image(systemName: "arrow.down.left").imageScale(.small) }
+        }.controlSize(.small).buttonStyle(.bordered)
+    }
+
+    private var transcript: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 20) {
+                    ForEach(chat.entries) { entry in
+                        NativeChatRow(entry: entry, modelName: chat.modelName) { proxy.scrollTo("bottom", anchor: .bottom) }
+                    }
+                    if let status = chat.status {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(verbatim: status).font(.callout).foregroundStyle(.secondary)
+                        }
+                    }
+                    Color.clear.frame(height: 1).id("bottom")
+                }
+                .frame(maxWidth: 620, alignment: .leading).padding(.horizontal, 22).padding(.top, 22)
+                .frame(maxWidth: .infinity)
+            }
+            .scrollContentBackground(.hidden)
+            .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
+            .onChange(of: chat.entries.last?.id) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
+            .onChange(of: chat.status) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
+        }
+    }
+
+    private func send() { chat.send(); composing = true }
+
+    private var composer: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            TextField(needsFolder ? "Choose a folder to write a message" : workspace ? "Ask about this folder…" : "Write a message…", text: $chat.draft, axis: .vertical)
+                .font(.body).lineLimit(1...5).textFieldStyle(.plain).focused($composing).disabled(needsFolder)
+                .accessibilityLabel("Message").onSubmit(send)
+                .task(id: needsFolder) {
+                    guard !needsFolder else { return }
+                    await Task.yield()
+                    if !Task.isCancelled { composing = true }
+                }
+            HStack {
+                Button { chat.clear(); composing = true } label: {
+                    Label("New chat", systemImage: "square.and.pencil")
+                }
+                .buttonStyle(.borderless).controlSize(.small)
+                .disabled(chat.entries.isEmpty && chat.draft.isEmpty && chat.status == nil)
+                .help("Clear the conversation and start again")
+                Spacer()
                 if chat.status != nil {
-                    Button { chat.cancel() } label: { Label("Stop", systemImage: "stop.fill") }
+                    Button { chat.cancel(); composing = true } label: { Label("Stop", systemImage: "stop.fill") }
+                        .buttonStyle(.bordered)
                 } else {
-                    Button { chat.send(); composing = true } label: { Label("Send", systemImage: "arrow.up") }
+                    Button(action: send) { Label("Send", systemImage: "arrow.up") }
                         .buttonStyle(.borderedProminent).keyboardShortcut(.return, modifiers: .command)
                         .disabled(needsFolder || chat.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .help("Send message (⌘Return)")
                 }
-            }.padding(14)
+            }
         }
+        .padding(.horizontal, 13).padding(.vertical, 10)
+        .background {
+            let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
+            if reduceTransparency { shape.fill(Color(nsColor: .controlBackgroundColor)) }
+            else { shape.fill(.regularMaterial) }
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(composing ? Color.accentColor.opacity(0.65) : Color(nsColor: .separatorColor), lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .frame(maxWidth: 664).padding(.horizontal, 14).padding(.top, 6).padding(.bottom, 14)
+    }
+
+    private func folderPicker(_ directory: URL) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            reviewHeading(symbol: "folder.badge.plus", eyebrow: "Workspace access", title: "Choose a folder")
+            HStack(spacing: 8) {
+                Button { chat.browse(directory.deletingLastPathComponent()) } label: { Image(systemName: "arrow.up") }
+                    .disabled(directory.path == "/").accessibilityLabel("Parent folder").help("Go to parent folder")
+                Text(verbatim: directory.path).font(.callout.monospaced()).lineLimit(2).truncationMode(.middle)
+                    .textSelection(.enabled).help(directory.path)
+            }
+            Divider()
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(chat.directories, id: \.self) { url in
+                        Button { chat.browse(url) } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "folder.fill").foregroundStyle(Color.accentColor)
+                                Text(verbatim: url.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                            }.padding(.vertical, 7).padding(.horizontal, 4).contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                    if let error = chat.browseError {
+                        Label(error, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else if chat.directories.isEmpty {
+                        Text("No subfolders to show").font(.callout).foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 8)
+                    }
+                }
+            }
+            Divider()
+            Text("The model can read this folder when you send a message. Changing folders clears the conversation.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("Cancel") { chat.finishBrowsing(grant: false) }
+                Spacer()
+                Button("Allow read access") { chat.finishBrowsing(grant: true) }.buttonStyle(.borderedProminent)
+            }
+        }.frame(maxWidth: 664).padding(18).frame(maxWidth: .infinity)
+    }
+
+    private func fileReview(_ file: ProposedFile, in folder: WorkspaceFolder) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            reviewHeading(symbol: "doc.badge.plus", eyebrow: "Approval required", title: "Review new file")
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 7) {
+                    ChatEyebrow(text: "Destination")
+                    Text(verbatim: URL(fileURLWithPath: folder.path).appendingPathComponent(file.name).path)
+                        .font(.callout.monospaced()).textSelection(.enabled)
+                    HStack {
+                        ChatEyebrow(text: "Exact contents")
+                        Spacer()
+                        Text(verbatim: "\(file.content.utf8.count) UTF-8 bytes").font(.caption).foregroundStyle(.secondary)
+                    }.padding(.top, 6)
+                    if file.content.isEmpty {
+                        Text("Empty file").font(.body.italic()).foregroundStyle(.secondary)
+                    } else {
+                        Text(verbatim: file.content).font(.body.monospaced()).lineLimit(nil)
+                            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Divider()
+            Text("Nothing has been written. Create saves exactly this text and never replaces an existing file.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("Decline") { chat.decideFile(id: file.id, allow: false) }
+                Spacer()
+                Button("Create file") { chat.decideFile(id: file.id, allow: true) }.buttonStyle(.borderedProminent)
+            }
+        }.frame(maxWidth: 664).padding(18).frame(maxWidth: .infinity)
+    }
+
+    private func reviewHeading(symbol: String, eyebrow: String, title: String) -> some View {
+        HStack(spacing: 12) {
+            ChatGlyph(symbol: symbol, size: 38)
+            VStack(alignment: .leading, spacing: 3) {
+                ChatEyebrow(text: eyebrow)
+                Text(verbatim: title).font(.title3.weight(.semibold))
+                Text(verbatim: modelIdentity).font(.callout).foregroundStyle(.secondary)
+                    .lineLimit(2).truncationMode(.middle).textSelection(.enabled).help(modelIdentity)
+            }
+        }
+    }
+}
+
+private struct ChatGlyph: View {
+    let symbol: String
+    let size: CGFloat
+
+    var body: some View {
+        Image(systemName: symbol).font(.system(size: size * 0.46, weight: .medium))
+            .foregroundStyle(Color.accentColor).frame(width: size, height: size)
+            .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: size * 0.28, style: .continuous))
+            .accessibilityHidden(true)
+    }
+}
+
+private struct ChatEyebrow: View {
+    let text: String
+    var body: some View {
+        Text(verbatim: text.uppercased()).font(.caption2.weight(.semibold)).tracking(1).foregroundStyle(.secondary)
     }
 }
 
@@ -852,21 +988,38 @@ private struct NativeChatRow: View {
 
     @ViewBuilder var body: some View {
         switch entry.kind {
-        case .user, .assistant:
-            VStack(alignment: .leading, spacing: 5) {
-                Text(verbatim: entry.kind == .user ? "You" : modelName).font(.caption.bold()).foregroundStyle(.secondary)
+        case .user:
+            HStack(spacing: 0) {
+                Spacer(minLength: 32)
+                VStack(alignment: .trailing, spacing: 5) {
+                    ChatEyebrow(text: "You")
+                    Text(verbatim: entry.text).font(.body).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 12).padding(.vertical, 8)
+                        .overlay { RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color(nsColor: .separatorColor)).allowsHitTesting(false) }
+                }.frame(maxWidth: 480, alignment: .trailing)
+            }
+        case .assistant:
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 6) {
+                    Image(systemName: "cpu").foregroundStyle(Color.accentColor).accessibilityHidden(true)
+                    Text(verbatim: modelName).fontWeight(.semibold).foregroundStyle(.secondary)
+                }.font(.caption)
                 if let storage = entry.liveText {
                     LiveAssistantText(storage: storage, revision: entry.revision)
+                } else if let blocks = entry.blocks {
+                    ChatMarkdownView(blocks: blocks)
                 } else {
-                    Text(verbatim: entry.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    Text(verbatim: entry.text).font(.body).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
                 .onChange(of: entry.revision) { _, _ in scroll() }
         case .access, .error, .notice:
-            HStack(alignment: .top, spacing: 7) {
-                Image(systemName: entry.kind == .error ? "exclamationmark.circle" : entry.kind == .access ? "eye" : "info.circle")
-                Text(verbatim: entry.text).textSelection(.enabled)
-            }.font(.callout).foregroundStyle(entry.kind == .error ? Color.orange : Color.secondary)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: entry.kind == .error ? "exclamationmark.triangle" : entry.kind == .access ? "doc.text.magnifyingglass" : "info.circle")
+                    .foregroundStyle(entry.kind == .error ? Color.orange : Color.secondary)
+                Text(verbatim: entry.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }.font(.callout).foregroundStyle(.secondary)
         }
     }
 }

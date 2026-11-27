@@ -51,6 +51,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var preferredModel: String?
     private typealias Session = (id: String, port: Int, chat: ChatSession)
     private var conversations = [String: Session]()
+    private let sharedWebChat = SharedWebChat()
     private enum ChatLanding { case firstReady, model(String) }
     private var landing: ChatLanding?
     private let pasteboard: NSPasteboard
@@ -163,6 +164,11 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }, expanded: expanded, available: screen?.visibleFrame.size ?? CGSize(width: 1024, height: 768), toggleSize: { [weak self] in
             guard let self else { return }
             self.expanded.toggle(); UserDefaults.standard.set(self.expanded, forKey: "panelExpanded"); self.render()
+        }, webLocation: { [weak self] session in
+            guard let self, self.conversations[session.modelID]?.chat === session else { throw URLError(.cancelled) }
+            return try await self.sharedWebChat.url(for: session)
+        }, webFailure: { [weak self] message in
+            self?.notice = PanelNotice(title: "Couldn’t open Web chat", detail: message); self?.render()
         })
         if let host { host.rootView = content }
         else { let controller = NSHostingController(rootView: content); host = controller; panel.contentViewController = controller }

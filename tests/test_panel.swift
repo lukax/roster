@@ -110,7 +110,7 @@ import Vision
             let access = chat.entries.filter { $0.kind == .access }.map(\.text)
             guard chat.status == nil, let reply = chat.entries.last, reply.kind == .assistant,
                   reply.text.localizedCaseInsensitiveContains(receipt),
-                  reply.text.range(of: #"\b(?:3|three)\s+cartons?\b|cartons?[^a-z0-9]{1,12}(?:3|three)\b"#, options: [.caseInsensitive, .regularExpression]) != nil,
+                  reply.text.range(of: #"\b(?:3|three)\s+cartons?\b|cartons?(?:\s+count)?[^a-z0-9]{1,12}(?:3|three)\b"#, options: [.caseInsensitive, .regularExpression]) != nil,
                   access.contains(where: { $0.hasPrefix("Listed ") }), access.contains(where: { $0.hasPrefix("Read ") && $0.contains(record) })
             else { require(false, "workspace tool round trip failed: \(chat.entries.map(\.text))"); return }
             print("Live workspace access: \(access); verified model reply: \(reply.text)")
@@ -165,7 +165,7 @@ import Vision
             require((window.firstResponder as? NSTextView)?.isEditable == true, "chat composer did not receive keyboard focus")
             if host.rootView.expanded { host.rootView.toggleSize() }
             let compact = panel.contentSize
-            conversation.draft = "Reply with one word: glacier."
+            conversation.draft = "Reply in Markdown: a level-two heading called Example, then a fenced text code block containing only the word glacier."
             conversation.send()
             require(conversation.status != nil, "chat did not send without a folder")
             conversation.draft = "An unsent follow-up"
@@ -187,6 +187,8 @@ import Vision
             try await Task.sleep(for: .milliseconds(250))
             require(panel.contentSize == compact && host.rootView.localChat === conversation && conversation.entries.last === answer, "Restore lost native conversation")
             print("Native reply rendered in the original popover; draft and transcript survived Back and resize: \(compact) → \(large).")
+            let sharedURL = try await host.rootView.webLocation(conversation)
+            try await checkWebChat(sharedURL, session: conversation, host: host.view, capture: URL(fileURLWithPath: output + ".web.png"))
             host.rootView.back(); verify(.dashboard)
             print("One popover verified: \(label); workspace, folder navigation, catalog, preferences, log and native chat.")
             exit(0)

@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="x-dns-prefetch-control" content="off">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+  <title>Local LLM · Chat</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --canvas: #f6f7f8; --surface: #fff; --ink: #1b232b; --muted: #54616c;
+      --line: #cdd4d9; --accent: #175f53; --accent-ink: #fff; --warning: #943d22;
+      font: 100%/1.5 system-ui, sans-serif; background: var(--canvas); color: var(--ink);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root { --canvas: #161b1e; --surface: #20272b; --ink: #f0f4f6; --muted: #b1bec5;
+        --line: #48545c; --accent: #94decc; --accent-ink: #10382e; --warning: #ffb295; }
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; }
+    main { max-width: 54rem; height: 100vh; height: 100dvh; margin: auto; display: flex;
+      flex-direction: column; background: var(--surface); border-inline: 1px solid var(--line); }
+    header, footer, #history { padding: 1rem clamp(1rem, 4vw, 2.5rem); }
+    header { border-bottom: 1px solid var(--line); padding-top: max(1rem, env(safe-area-inset-top)); }
+    .eyebrow { margin: 0; font-size: .75rem; letter-spacing: .08em; text-transform: uppercase; color: var(--accent); font-weight: 700; }
+    h1 { margin: .2rem 0; font-size: clamp(1.2rem, 3.5vw, 1.6rem); line-height: 1.25; overflow-wrap: anywhere; }
+    #status, #empty, #hint { margin: 0; color: var(--muted); }
+    #status { font-size: .92rem; }
+    #history { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+    #transcript { padding: 0; margin: 0; list-style: none; }
+    #transcript > li { padding-block: .8rem; }
+    .speaker { font-weight: 650; font-size: .85rem; color: var(--muted); overflow-wrap: anywhere; }
+    .body { margin: .18rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .body.rich { white-space: normal; }
+    .rich > * { margin: 0; }
+    .rich > * + * { margin-top: .7rem; }
+    .rich :is(p, li, blockquote, th, td) { white-space: pre-wrap; }
+    .rich :is(h1, h2, h3, h4, h5, h6) { line-height: 1.25; }
+    .rich h1 { font-size: 1.45rem; }
+    .rich h2 { font-size: 1.25rem; }
+    .rich h3 { font-size: 1.1rem; }
+    .rich :is(h4, h5, h6) { font-size: 1rem; }
+    .rich :is(ul, ol) { padding-inline-start: 2.4rem; }
+    .rich li + li { margin-top: .2rem; }
+    .rich blockquote { border-inline-start: .2rem solid var(--accent); padding-inline-start: .85rem; color: var(--muted); }
+    .rich a { color: var(--accent); text-underline-offset: .15em; }
+    .rich code { font: .92em/1.45 ui-monospace, monospace; }
+    .rich :not(pre) > code { background: var(--canvas); border: 1px solid var(--line); border-radius: .25em; padding: 0 .22em; }
+    .rich figure { border: 1px solid var(--line); border-radius: .5rem; background: var(--canvas); }
+    .rich figcaption { padding: .35rem .65rem; display: flex; align-items: center; gap: .7rem;
+      border-bottom: 1px solid var(--line); color: var(--muted); font-size: .82rem; }
+    .rich .copy { margin-inline-start: auto; min-height: 2rem; padding: .2rem .65rem;
+      border-color: var(--line); background: var(--surface); color: var(--accent); font-size: inherit; }
+    .rich pre { margin: 0; padding: .75rem; overflow-x: auto; white-space: pre; overflow-wrap: normal; }
+    .rich .table-scroll { overflow-x: auto; }
+    .rich table { border-collapse: collapse; }
+    .rich :is(th, td) { border: 1px solid var(--line); padding: .3rem .65rem; text-align: start; vertical-align: top; }
+    .rich th { background: var(--canvas); }
+    .rich hr { border: 0; border-top: 1px solid var(--line); }
+    li[data-kind="error"] .speaker, #feedback { color: var(--warning); }
+    footer { border-top: 1px solid var(--line); padding-bottom: max(1rem, env(safe-area-inset-bottom)); }
+    #composer { display: grid; gap: .45rem; }
+    label { font-size: .9rem; font-weight: 650; }
+    textarea { resize: vertical; width: 100%; min-height: 2.8rem; max-height: 28vh; padding: .6rem .8rem;
+      background: var(--canvas); color: var(--ink); font: inherit; border: 1px solid var(--line); border-radius: .5rem; }
+    .actions { display: flex; gap: .6rem; align-items: center; justify-content: flex-end; }
+    #hint { margin-inline-end: auto; font-size: .8rem; }
+    button { color: var(--accent-ink); background: var(--accent); border: 1px solid transparent;
+      padding: .5rem 1.05rem; min-height: 2.75rem; border-radius: .5rem; font: inherit; font-weight: 650; cursor: pointer; }
+    button:disabled { opacity: .48; cursor: default; }
+    :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+    #feedback { font-size: .9rem; margin: 0; overflow-wrap: anywhere; }
+    #feedback:not(:empty) { margin-bottom: .5rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="eyebrow">Local LLM · Shared chat</p>
+      <h1 id="model">Chat</h1>
+      <p id="status" role="status">Connecting to the Mac app…</p>
+    </header>
+    <section id="history" aria-label="Conversation" tabindex="0">
+      <ol id="transcript" aria-label="Messages"></ol>
+      <p id="empty" hidden>No messages yet. Start here or in the Mac app.</p>
+    </section>
+    <footer>
+      <p id="feedback" role="alert"></p>
+      <form id="composer" autocomplete="off">
+        <label for="message">Message</label>
+        <textarea id="message" rows="2" aria-describedby="hint" readonly></textarea>
+        <div class="actions">
+          <p id="hint">Enter to send · Shift+Enter for a new line</p>
+          <button id="send" type="submit" disabled>Send</button>
+          <button id="stop" type="button" hidden disabled>Stop</button>
+        </div>
+      </form>
+      <noscript>Enable JavaScript to connect to the shared chat.</noscript>
+    </footer>
+  </main>
+  <script>
+    'use strict';
+    const byId = id => document.getElementById(id);
+    const message = byId('message'), send = byId('send'), stop = byId('stop');
+    const historyPane = byId('history'), transcript = byId('transcript');
+    const token = location.hash.slice(1);
+    const validToken = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(token);
+    const rows = new Map();
+    let phase = validToken ? 'connecting' : 'expired', revision = null, busy = false;
+    let action = null, activePoll = null, timer, failures = 0;
+
+    function setText(element, text) {
+      if (element.textContent !== text) element.textContent = text;
+    }
+
+    function webLink(href) {
+      if (typeof href !== 'string' || !/^https?:\/\//i.test(href) || /[\s\\\x00-\x1f\x7f]/.test(href)) return null;
+      try {
+        const url = new URL(href);
+        if ((url.protocol === 'http:' || url.protocol === 'https:') && url.hostname && !url.username && !url.password) return url.href;
+      } catch { /* Keep invalid destinations as plain text. */ }
+      return null;
+    }
+
+    function wrap(tag, child) {
+      const element = document.createElement(tag);
+      element.append(child);
+      return element;
+    }
+
+    function appendRuns(element, runs) {
+      for (const run of runs) {
+        let node = document.createTextNode(run.text);
+        if (run.code) node = wrap('code', node);
+        if (run.italic) node = wrap('em', node);
+        if (run.bold) node = wrap('strong', node);
+        const href = webLink(run.href);
+        if (href) {
+          node = wrap('a', node); node.href = href;
+          node.target = '_blank'; node.rel = 'noopener noreferrer'; node.referrerPolicy = 'no-referrer';
+        }
+        element.append(node);
+      }
+    }
+
+    function codeBlock(block) {
+      const code = document.createElement('code');
+      for (const run of block.runs) code.append(document.createTextNode(run.text));
+      const pre = wrap('pre', code), figure = document.createElement('figure');
+      pre.tabIndex = 0;
+      if (block.label || navigator.clipboard?.writeText) {
+        const caption = document.createElement('figcaption');
+        caption.textContent = block.label || 'Code';
+        if (navigator.clipboard?.writeText) {
+          const copy = document.createElement('button');
+          copy.type = 'button'; copy.className = 'copy'; copy.textContent = 'Copy code';
+          copy.addEventListener('click', async () => {
+            try { await navigator.clipboard.writeText(code.textContent); copy.textContent = 'Copied'; }
+            catch { copy.textContent = 'Copy failed'; }
+          });
+          caption.append(copy);
+        }
+        figure.append(caption);
+      }
+      figure.append(pre);
+      return figure;
+    }
+
+    function tableBlock(rows) {
+      const table = document.createElement('table');
+      const head = table.createTHead(), body = table.createTBody();
+      rows.forEach((cells, index) => {
+        const row = (index === 0 ? head : body).insertRow();
+        for (const runs of cells) {
+          const cell = document.createElement(index === 0 ? 'th' : 'td');
+          if (index === 0) cell.scope = 'col';
+          appendRuns(cell, runs); row.append(cell);
+        }
+      });
+      const scroll = wrap('div', table);
+      scroll.className = 'table-scroll'; scroll.tabIndex = 0;
+      return scroll;
+    }
+
+    function richBody(blocks) {
+      const fragment = document.createDocumentFragment();
+      let list = null;
+      for (const block of blocks) {
+        if (block.kind === 'bullet' || block.kind === 'ordered') {
+          const tag = block.kind === 'bullet' ? 'ul' : 'ol';
+          if (list?.localName !== tag) { list = document.createElement(tag); fragment.append(list); }
+          const item = document.createElement('li');
+          if (tag === 'ol' && /^\d{1,9}[.)]?$/.test(block.label)) item.value = parseInt(block.label, 10);
+          appendRuns(item, block.runs); list.append(item);
+          continue;
+        }
+        list = null;
+        let element;
+        switch (block.kind) {
+          case 'rule': fragment.append(document.createElement('hr')); continue;
+          case 'code': fragment.append(codeBlock(block)); continue;
+          case 'table': fragment.append(tableBlock(block.rows)); continue;
+          case 'heading': {
+            const level = Number.isInteger(block.level) && block.level >= 1 && block.level <= 6 ? block.level : 2;
+            element = document.createElement('h' + level); break;
+          }
+          case 'quote': element = document.createElement('blockquote'); break;
+          case 'paragraph': element = document.createElement('p'); break;
+          default: return null;
+        }
+        appendRuns(element, block.runs); fragment.append(element);
+      }
+      return fragment;
+    }
+
+    function updateBody(row, entry) {
+      // Blocks are derived solely from completed assistant text; snapshots
+      // deserialize fresh arrays, but unchanged rows keep their DOM and selection.
+      const formatted = entry.kind === 'assistant' && Array.isArray(entry.blocks) && entry.blocks.length > 0;
+      if (row.formatted === formatted && row.previous === entry.text) return;
+      const fragment = formatted ? richBody(entry.blocks) : null;
+      if (fragment) {
+        row.body.replaceChildren(fragment); row.text = null;
+      } else if (!row.text) {
+        row.text = document.createTextNode(entry.text); row.body.replaceChildren(row.text);
+      } else if (entry.text.startsWith(row.previous)) {
+        row.text.appendData(entry.text.slice(row.previous.length));
+      } else {
+        row.text.data = entry.text;
+      }
+      row.body.classList.toggle('rich', !!fragment);
+      row.previous = entry.text; row.formatted = formatted;
+    }
+
+    function updateControls() {
+      const ready = phase === 'ready';
+      const status = phase === 'expired' ? 'This chat link is no longer available. Open Web Chat again in the Mac app.'
+        : phase === 'offline' ? 'Disconnected from the Mac app. Reconnecting…'
+        : phase === 'connecting' ? 'Connecting to the Mac app…'
+        : phase === 'syncing' ? 'Updating the shared conversation…'
+        : action === 'stop' ? 'Stopping the response…' : action === 'send' ? 'Sending…'
+        : busy ? 'Generating a response…' : 'Connected to the Mac app';
+      setText(byId('status'), status);
+      byId('empty').hidden = !ready || rows.size !== 0;
+      message.readOnly = !ready;
+      send.hidden = busy;
+      send.disabled = !ready || !!action || busy || !message.value.trim();
+      stop.hidden = !busy;
+      stop.disabled = !ready || !!action || !busy;
+    }
+
+    function render(state) {
+      if (!state || typeof state.revision !== 'string' || typeof state.model !== 'string' ||
+          typeof state.busy !== 'boolean' || !Array.isArray(state.entries) ||
+          !state.entries.every(e => e && typeof e.id === 'string' && typeof e.kind === 'string' && typeof e.text === 'string')) {
+        throw new Error('Invalid chat state');
+      }
+      const model = state.model || 'Local model';
+      setText(byId('model'), model);
+      if (document.title !== model + ' · Local LLM') document.title = model + ' · Local LLM';
+      const follow = historyPane.scrollHeight - historyPane.clientHeight - historyPane.scrollTop < 48;
+      let next = transcript.firstElementChild;
+      for (const entry of state.entries) {
+        let row = rows.get(entry.id);
+        if (!row) {
+          const el = document.createElement('li'), speaker = document.createElement('div');
+          const body = document.createElement('div');
+          speaker.className = 'speaker'; body.className = 'body';
+          el.dataset.id = entry.id; el.append(speaker, body);
+          row = { el, speaker, body, text: null, previous: '', formatted: null }; rows.set(entry.id, row);
+        }
+        if (row.el === next) next = next.nextElementSibling;
+        else transcript.insertBefore(row.el, next);
+        if (row.el.dataset.kind !== entry.kind) row.el.dataset.kind = entry.kind;
+        const speaker = entry.kind === 'user' ? 'You' : entry.kind === 'assistant' ? model
+          : entry.kind === 'error' ? 'Error' : entry.kind === 'access' ? 'Access' : 'Notice';
+        setText(row.speaker, speaker);
+        updateBody(row, entry);
+      }
+      while (next) {
+        const removed = next; next = next.nextElementSibling;
+        rows.delete(removed.dataset.id); removed.remove();
+      }
+      byId('empty').hidden = rows.size !== 0;
+      if (follow) historyPane.scrollTop = historyPane.scrollHeight;
+      revision = state.revision; busy = state.busy;
+    }
+
+    function request(path, signal, body) {
+      const headers = { Authorization: 'Bearer ' + token };
+      if (body !== undefined) headers['Content-Type'] = 'application/json';
+      return fetch(path, { method: body === undefined ? 'GET' : 'POST', headers,
+        body: JSON.stringify(body), signal, mode: 'same-origin', credentials: 'omit',
+        cache: 'no-store', redirect: 'error', referrerPolicy: 'same-origin' });
+    }
+
+    function expired(status) { return status === 410 || status === 401 || status === 403; }
+
+    function schedule(delay) {
+      clearTimeout(timer);
+      if (!action && !activePoll && phase !== 'expired') timer = setTimeout(poll, delay);
+    }
+
+    function pollDelay() {
+      const interval = failures ? Math.min(30000, 1000 * 2 ** failures) : busy ? 250 : 1200;
+      return document.hidden ? Math.max(12000, interval) : interval;
+    }
+
+    async function poll() {
+      const controller = new AbortController(); activePoll = controller;
+      const timeout = setTimeout(() => controller.abort(), 10000);
+      try {
+        const response = await request('/state' + (revision === null ? '' : '?since=' + encodeURIComponent(revision)), controller.signal);
+        if (activePoll !== controller) return;
+        if (expired(response.status)) { phase = 'expired'; return; }
+        if (response.status === 200) {
+          const state = await response.json();
+          if (activePoll !== controller) return;
+          render(state);
+        } else if (response.status !== 204 || revision === null) throw new Error('State unavailable');
+        phase = 'ready'; failures = 0;
+      } catch {
+        if (activePoll === controller) { phase = 'offline'; failures = Math.min(5, failures + 1); }
+      } finally {
+        clearTimeout(timeout);
+        if (activePoll === controller) { activePoll = null; updateControls(); schedule(pollDelay()); }
+      }
+    }
+
+    async function submit(kind) {
+      const draft = message.value;
+      if (phase !== 'ready' || action || (kind === 'send' ? busy || !draft.trim() : !busy)) return;
+      clearTimeout(timer);
+      if (activePoll) { activePoll.abort(); activePoll = null; }
+      action = kind; setText(byId('feedback'), ''); updateControls();
+      const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), 10000);
+      try {
+        const response = await request('/' + kind, controller.signal, kind === 'send' ? { text: draft } : {});
+        if (expired(response.status)) { phase = 'expired'; return; }
+        if (response.status === 204) {
+          if (kind === 'send' && message.value === draft) message.value = '';
+        } else if (response.status === 409) {
+          setText(byId('feedback'), kind === 'send' ? 'The model is already responding. Your draft was kept.' : 'The response changed before it could be stopped.');
+        } else {
+          setText(byId('feedback'), (await response.text()).trim() || (kind === 'send' ? 'Message not sent. Your draft was kept.' : 'Could not stop the response.'));
+        }
+        phase = 'syncing';
+      } catch {
+        phase = 'offline';
+        setText(byId('feedback'), kind === 'send' ? 'Delivery was not confirmed. Your draft was kept. Check the conversation before sending again.' : 'Stop was not confirmed. Check the conversation after reconnecting.');
+      } finally {
+        clearTimeout(timeout); action = null; updateControls(); schedule(0);
+      }
+    }
+
+    byId('composer').addEventListener('submit', event => { event.preventDefault(); submit('send'); });
+    stop.addEventListener('click', () => submit('stop'));
+    message.addEventListener('input', updateControls);
+    message.addEventListener('keydown', event => {
+      if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+        event.preventDefault(); if (!event.repeat) submit('send');
+      }
+    });
+    document.addEventListener('visibilitychange', () => schedule(document.hidden ? pollDelay() : 0));
+    window.addEventListener('online', () => schedule(0));
+    window.addEventListener('hashchange', () => location.reload());
+    updateControls(); schedule(0);
+  </script>
+</body>
+</html>
