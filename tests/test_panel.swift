@@ -69,6 +69,7 @@ import WebKit
             host.rootView.guide.login(); verify(.login); host.rootView.back(); verify(.settings); host.rootView.back(); verify(.dashboard)
             dashboard.act(.memory); verify(.memory); host.rootView.back()
             dashboard.act(.log(index)); require(host.rootView.route.title.hasPrefix("Log"), "missing inline log"); host.rootView.back()
+            let firstOpen = ContinuousClock.now
             dashboard.act(.chat(index)); verify(.chat(id: expectedID, name: ready.name, port: expectedPort))
             var pageReady = false
             for _ in 0..<140 {
@@ -77,6 +78,18 @@ import WebKit
                 try await Task.sleep(for: .milliseconds(50))
             }
             require(pageReady, "browser chat did not render from the live endpoint")
+            let firstTime = firstOpen.duration(to: .now)
+            let original = webView(host.view)!
+            let origin = try await original.evaluateJavaScript("performance.timeOrigin") as! Double
+            host.rootView.back(); verify(.dashboard)
+            let reopen = ContinuousClock.now
+            dashboard.act(.chat(index)); host.view.layoutSubtreeIfNeeded()
+            for _ in 0..<100 where webView(host.view) == nil { try await Task.sleep(for: .milliseconds(5)) }
+            guard let reused = webView(host.view), reused === original else { require(false, "chat recreated the browser on Back"); return }
+            let samePage = try await reused.evaluateJavaScript("performance.timeOrigin") as? Double
+            let visible = try await reused.evaluateJavaScript("document.body.innerText") as? String
+            require(samePage == origin && !(visible ?? "").isEmpty && !reused.isLoading, "chat reloaded the document")
+            print("Open to readable chat: first \(firstTime); reopen \(reopen.duration(to: .now)) without reloading.")
             host.rootView.back(); verify(.dashboard)
             print("One popover verified: \(label); workspace, folder navigation, catalog, preferences, log, live web chat and Back.")
             exit(0)

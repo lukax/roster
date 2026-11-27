@@ -8,18 +8,177 @@ private struct ChatFailure: LocalizedError {
     var errorDescription: String? { message }
 }
 
-private struct ChatToolCall: Decodable {
-    struct Function: Decodable { let name, arguments: String }
-    let id, type: String
-    let function: Function
+private struct ChatToolCall {
+    struct Function { var name = "", arguments = "" }
+    struct Fragment: Decodable {
+        struct Function: Decodable { let name, arguments: String? }
+        let index: Int
+        let id, type: String?
+        let function: Function?
+    }
+    var id = "", type = ""
+    var function = Function()
+
+    mutating func append(_ fragment: Fragment) throws {
+        if let type = fragment.type {
+            guard self.type.isEmpty || self.type == type else { throw ChatFailure("The model changed a streaming tool call’s type.") }
+            self.type = type
+        }
+        if let id = fragment.id { self.id.append(id) }
+        if let name = fragment.function?.name { function.name.append(name) }
+        if let args = fragment.function?.arguments {
+            guard function.arguments.utf8.count + args.utf8.count <= 8192 else { throw ChatFailure("The model returned oversized tool arguments.") }
+            function.arguments.append(args)
+        }
+    }
+
     var payload: [String: Any] {
         ["id": id, "type": type, "function": ["name": function.name, "arguments": function.arguments]]
     }
 }
 
-private struct ChatReply: Decodable {
-    let content: String?
-    let tool_calls: [ChatToolCall]?
+// Parse framing at the byte level: UTF-8, line endings and event boundaries
+// need not coincide with network reads. The caller bounds the entire stream.
+private struct ChatEventReader {
+    private static let dataField = Data("data:".utf8)
+    private var line = Data(), event = Data()
+    private var afterCR = false
+
+    mutating func consume(_ byte: UInt8) -> Data? {
+        if afterCR && byte == 10 { afterCR = false; return nil }
+        afterCR = byte == 13
+        guard afterCR || byte == 10 else { line.append(byte); return nil }
+        if line.isEmpty {
+            guard !event.isEmpty else { return nil }
+            event.removeLast() // SSE joins consecutive data fields with a newline.
+            let result = event
+            event = Data()
+            return result
+        }
+        defer { line.removeAll(keepingCapacity: true) }
+        if line.starts(with: Self.dataField) || line.elementsEqual("data".utf8) {
+            var value = line.dropFirst(Self.dataField.count)
+            if value.first == 32 { value = value.dropFirst() }
+            event.append(contentsOf: value)
+            event.append(10)
+        }
+        return nil // Comments, id, event and retry are not completion payloads.
+    }
+}
+
+// Most servers separate reasoning from content; some embed <think> blocks.
+// Hold only a possible split delimiter, never the hidden reasoning itself.
+private struct VisibleChatContent {
+    private var hidden = false, carry = ""
+
+    mutating func extract(_ fragment: String) -> String {
+        if carry.isEmpty && !fragment.utf8.contains(60) { return hidden ? "" : fragment }
+        let joined = carry + fragment
+        carry = ""
+        var rest = joined[...], visible = ""
+        while !rest.isEmpty {
+            let marker = hidden ? "</think>" : "<think>"
+            if let match = rest.range(of: marker, options: .literal) {
+                if !hidden { visible.append(contentsOf: rest[..<match.lowerBound]) }
+                rest = rest[match.upperBound...]
+                hidden.toggle()
+            } else {
+                var prefix = marker.dropLast()
+                while !prefix.isEmpty && !rest.hasSuffix(prefix) { prefix = prefix.dropLast() }
+                if !hidden { visible.append(contentsOf: rest.dropLast(prefix.count)) }
+                carry = String(prefix)
+                break
+            }
+        }
+        return visible
+    }
+
+    var tail: String { hidden ? "" : carry }
+}
+
+private struct ChatStreamReply {
+    private struct Chunk: Decodable {
+        struct Choice: Decodable {
+            struct Delta: Decodable {
+                // Do not decode reasoning or reasoning_content into the transcript.
+                let content: String?
+                let tool_calls: [ChatToolCall.Fragment]?
+            }
+            let index: Int?
+            let delta: Delta?
+            let finish_reason: String?
+        }
+        let choices: [Choice]
+    }
+    private let decoder = JSONDecoder()
+    private var tools: [Int: ChatToolCall] = [:]
+    private var finishReason: String?
+    private var visible = VisibleChatContent()
+
+    mutating func consume(_ event: Data, into output: ChatTextBuffer) throws {
+        guard let chunk = try? decoder.decode(Chunk.self, from: event) else {
+            throw ChatFailure("The local model returned an invalid streaming completion.")
+        }
+        for choice in chunk.choices where choice.index == nil || choice.index == 0 {
+            guard finishReason == nil else { throw ChatFailure("The model sent content after its completion finished.") }
+            if let text = choice.delta?.content { output.append(visible.extract(text)) }
+            for part in choice.delta?.tool_calls ?? [] {
+                guard (0..<8).contains(part.index) else { throw ChatFailure("The model exceeded the limit of 8 tool calls.") }
+                try tools[part.index, default: ChatToolCall()].append(part)
+            }
+            finishReason = choice.finish_reason
+        }
+    }
+
+    func finish(into output: ChatTextBuffer) throws -> [ChatToolCall] {
+        guard finishReason == (tools.isEmpty ? "stop" : "tool_calls") else {
+            throw ChatFailure("The local model did not finish its answer or tool calls.")
+        }
+        var calls: [ChatToolCall] = [], ids = Set<String>()
+        for index in 0..<tools.count {
+            guard let call = tools[index], !call.id.isEmpty, ids.insert(call.id).inserted,
+                  !call.type.isEmpty, !call.function.name.isEmpty,
+                  (try? JSONSerialization.jsonObject(with: Data(call.function.arguments.utf8))) is [String: Any] else {
+                throw ChatFailure("The model returned incomplete or invalid tool calls.")
+            }
+            calls.append(call)
+        }
+        output.append(visible.tail)
+        return calls
+    }
+}
+
+// At most one main-queue delivery is pending. A timer (not just a timestamp
+// checked on the next token) also delivers the tail if the server pauses.
+private final class ChatTextBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending = "", scheduled = false
+    private var nextDelivery = DispatchTime.now()
+    private let receive: @MainActor (String) -> Void
+
+    init(receive: @escaping @MainActor (String) -> Void) { self.receive = receive }
+
+    func append(_ delta: String) {
+        guard !delta.isEmpty else { return }
+        let deadline = lock.withLock { () -> DispatchTime? in
+            pending.append(delta)
+            guard !scheduled else { return nil }
+            scheduled = true
+            return nextDelivery
+        }
+        if let deadline { DispatchQueue.main.asyncAfter(deadline: deadline) { self.flush() } }
+    }
+
+    @MainActor func flush() {
+        let text = lock.withLock {
+            let text = pending
+            pending = ""
+            scheduled = false
+            nextDelivery = .now() + .milliseconds(45)
+            return text
+        }
+        if !text.isEmpty { receive(text) }
+    }
 }
 
 // Neither a model ID nor a tool argument ever participates in constructing a URL.
@@ -46,42 +205,53 @@ private final class LocalChatAPI {
     }
     deinit { session.invalidateAndCancel() }
 
-    private func request(_ route: String, body: Data? = nil) async throws -> Data {
+    private static let responseLimit = 512 * 1024
+
+    private func open(_ route: String, body: Data? = nil) async throws -> URLSession.AsyncBytes {
         try Task.checkCancellation()
         guard (1...65535).contains(port), let url = URL(string: "http://127.0.0.1:\(port)/v1/\(route)") else {
             throw ChatFailure("Invalid local server port.")
         }
         var request = URLRequest(url: url)
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(body == nil ? "application/json" : "text/event-stream", forHTTPHeaderField: "Accept")
         if let body {
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = body
         }
         let (bytes, response) = try await session.bytes(for: request)
+        do {
+            guard let http = response as? HTTPURLResponse else { throw ChatFailure("Invalid local server response.") }
+            if (300..<400).contains(http.statusCode) { throw ChatFailure("The local server requested a redirect. No redirect was followed.") }
+            guard response.expectedContentLength <= Self.responseLimit else { throw ChatFailure("The local server response was too large.") }
+            guard (200..<300).contains(http.statusCode) else {
+                struct APIError: Decodable { struct Detail: Decodable { let message: String }; let error: Detail }
+                let data = try await collect(bytes)
+                let detail = (try? JSONDecoder().decode(APIError.self, from: data))?.error.message
+                throw ChatFailure("Local server error (HTTP \(http.statusCode))." + (detail.map { " " + $0.prefix(500) } ?? ""))
+            }
+            return bytes
+        } catch { bytes.task.cancel(); throw error }
+    }
+
+    private func collect(_ bytes: URLSession.AsyncBytes) async throws -> Data {
         defer { bytes.task.cancel() }
-        guard let http = response as? HTTPURLResponse else { throw ChatFailure("Invalid local server response.") }
-        if (300..<400).contains(http.statusCode) { throw ChatFailure("The local server requested a redirect. No redirect was followed.") }
-        let limit = 512 * 1024
-        guard response.expectedContentLength <= limit else { throw ChatFailure("The local server response was too large.") }
-        var data = Data()
-        if response.expectedContentLength > 0 { data.reserveCapacity(Int(response.expectedContentLength)) }
-        for try await byte in bytes {
-            guard data.count < limit else { throw ChatFailure("The local server response was too large.") }
-            data.append(byte)
-        }
+        let data = try await withTaskCancellationHandler {
+            var data = Data()
+            for try await byte in bytes {
+                guard data.count < Self.responseLimit else { throw ChatFailure("The local server response was too large.") }
+                data.append(byte)
+            }
+            return data
+        } onCancel: { bytes.task.cancel() }
         try Task.checkCancellation()
-        guard (200..<300).contains(http.statusCode) else {
-            struct APIError: Decodable { struct Detail: Decodable { let message: String }; let error: Detail }
-            let detail = (try? JSONDecoder().decode(APIError.self, from: data))?.error.message
-            throw ChatFailure("Local server error (HTTP \(http.statusCode))." + (detail.map { " " + $0.prefix(500) } ?? ""))
-        }
         return data
     }
 
     func servedModel() async throws -> String {
         struct Models: Decodable { struct Entry: Decodable { let id: String }; let data: [Entry] }
-        let body = try await request("models")
+        let bytes = try await open("models")
+        let body = try await collect(bytes)
         guard let models = try? JSONDecoder().decode(Models.self, from: body),
               let id = models.data.first(where: { !$0.id.isEmpty })?.id else {
             throw ChatFailure("No served model was found at /v1/models. Check that the model is running.")
@@ -99,22 +269,52 @@ private final class LocalChatAPI {
         tool("read_file", "Read a text file inside the approved workspace.", "Relative file path from the workspace root.")
     ]
 
-    func complete(model: String, messages: [[String: Any]]) async throws -> ChatReply {
-        let payload: [String: Any] = ["model": model, "messages": messages, "tools": Self.tools, "max_tokens": 1536, "stream": false]
-        let body = try await request("chat/completions", body: JSONSerialization.data(withJSONObject: payload))
-        struct Completion: Decodable { struct Choice: Decodable { let message: ChatReply }; let choices: [Choice] }
-        guard let reply = (try? JSONDecoder().decode(Completion.self, from: body))?.choices.first?.message else {
-            throw ChatFailure("The local model returned an invalid chat completion.")
-        }
-        return reply
+    func complete(model: String, messages: [[String: Any]], into output: ChatTextBuffer) async throws -> [ChatToolCall] {
+        let payload: [String: Any] = ["model": model, "messages": messages, "tools": Self.tools, "max_tokens": 1536, "stream": true]
+        let bytes = try await open("chat/completions", body: JSONSerialization.data(withJSONObject: payload))
+        defer { bytes.task.cancel() }
+        return try await withTaskCancellationHandler {
+            var reader = ChatEventReader(), reply = ChatStreamReply(), count = 0
+            for try await byte in bytes {
+                count += 1
+                guard count <= Self.responseLimit else { throw ChatFailure("The local server response was too large.") }
+                guard let event = reader.consume(byte) else { continue }
+                try Task.checkCancellation()
+                if event.elementsEqual("[DONE]".utf8) { return try reply.finish(into: output) }
+                try reply.consume(event, into: output)
+            }
+            throw ChatFailure("The local model’s response stream ended unexpectedly.")
+        } onCancel: { bytes.task.cancel() }
     }
 }
 
-struct ChatEntry: Identifiable {
+@MainActor
+final class ChatEntry: ObservableObject, Identifiable {
     enum Kind { case user, assistant, access, error, notice }
     let id = UUID()
     let kind: Kind
-    let text: String
+    private var completeText: String
+    fileprivate private(set) var liveText: NSTextStorage?
+    @Published fileprivate private(set) var revision = 0
+    private static let liveAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.preferredFont(forTextStyle: .body), .foregroundColor: NSColor.labelColor
+    ]
+    var text: String { liveText?.string ?? completeText }
+
+    init(kind: Kind, text: String) { self.kind = kind; completeText = text }
+
+    fileprivate func extend(_ delta: String) {
+        let storage: NSTextStorage
+        if let liveText { storage = liveText } else { storage = NSTextStorage(); liveText = storage }
+        storage.append(NSAttributedString(string: delta, attributes: Self.liveAttributes))
+        revision += 1
+    }
+
+    fileprivate func finish(_ answer: String) {
+        completeText = answer
+        liveText = nil
+        revision += 1
+    }
 }
 
 @MainActor
@@ -131,6 +331,7 @@ final class WorkspaceChat: ObservableObject {
     @Published private(set) var browseError: String?
     private var listing: Task<Void, Never>?
     private var task: Task<Void, Never>?
+    private var provisional: ChatEntry?
     private var servedModel: String?
     // Only complete turns enter subsequent requests; raw tool results last one turn.
     private var history: [(question: String, answer: String)] = []
@@ -146,6 +347,11 @@ final class WorkspaceChat: ObservableObject {
     }
 
     private func append(_ kind: ChatEntry.Kind, _ text: String) { entries.append(ChatEntry(kind: kind, text: text)) }
+
+    private func discardProvisional() {
+        if let provisional, entries.last === provisional { entries.removeLast() }
+        provisional = nil
+    }
 
     func chooseFolder() {
         browse(FileManager.default.homeDirectoryForCurrentUser)
@@ -200,6 +406,7 @@ final class WorkspaceChat: ObservableObject {
         guard let task else { return }
         task.cancel()
         self.task = nil
+        discardProvisional()
         status = nil
         if announce { append(.notice, "Request stopped.") }
     }
@@ -235,11 +442,13 @@ final class WorkspaceChat: ObservableObject {
                 }
                 let answer = try await self.answer(question, model: model, folder: folder)
                 try Task.checkCancellation()
-                append(.assistant, answer)
+                provisional?.finish(answer)
+                provisional = nil
                 history.append((question, answer))
                 if history.count > 10 { history.removeFirst() }
             } catch {
                 guard !Task.isCancelled else { return }
+                discardProvisional()
                 servedModel = nil
                 append(.error, error.localizedDescription)
             }
@@ -267,24 +476,32 @@ final class WorkspaceChat: ObservableObject {
         while true {
             try Task.checkCancellation()
             status = callsUsed == 0 ? "Thinking locally…" : "Reviewing tool results…"
-            let reply = try await api.complete(model: model, messages: messages)
+            let entry = ChatEntry(kind: .assistant, text: "")
+            provisional = entry
+            let output = ChatTextBuffer { [weak self, weak entry] delta in
+                guard let self, let entry, self.provisional === entry else { return }
+                entry.extend(delta)
+                if self.entries.last !== entry { self.entries.append(entry) }
+            }
+            let calls = try await api.complete(model: model, messages: messages, into: output)
             try Task.checkCancellation()
-            guard let calls = reply.tool_calls, !calls.isEmpty else {
-                guard let text = reply.content?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
+            output.flush()
+            if calls.isEmpty {
+                let text = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else {
                     throw ChatFailure("The model returned neither an answer nor a tool call.")
                 }
                 return text
             }
+            let text = entry.text
+            discardProvisional()
             guard rounds < 4, calls.count <= 8 - callsUsed else {
                 throw ChatFailure("The model reached the limit of 4 tool rounds or 8 calls per question. Try asking about a specific file.")
-            }
-            guard calls.allSatisfy({ !$0.id.isEmpty }), Set(calls.map(\.id)).count == calls.count else {
-                throw ChatFailure("The model returned tool calls with missing or duplicate IDs.")
             }
             rounds += 1
             callsUsed += calls.count
             var assistant: [String: Any] = ["role": "assistant", "tool_calls": calls.map(\.payload)]
-            if let text = reply.content { assistant["content"] = text }
+            if !text.isEmpty { assistant["content"] = text }
             messages.append(assistant)
             for call in calls {
                 try Task.checkCancellation()
@@ -395,7 +612,10 @@ struct WorkspaceChatView: View {
                                     .font(.callout).foregroundStyle(.secondary)
                             }.padding(.vertical, 22)
                         }
-                        ForEach(chat.entries) { entry in entryView(entry).id(entry.id) }
+                        ForEach(chat.entries) { entry in
+                            WorkspaceChatRow(entry: entry, modelName: chat.modelName) { proxy.scrollTo("bottom", anchor: .bottom) }
+                                .id(entry.id)
+                        }
                         if let status = chat.status {
                             HStack { ProgressView().controlSize(.small); Text(verbatim: status).lineLimit(2) }
                                 .font(.callout).foregroundStyle(.secondary)
@@ -421,19 +641,70 @@ struct WorkspaceChatView: View {
             }.padding(14)
         }
     }
+}
 
-    @ViewBuilder private func entryView(_ entry: ChatEntry) -> some View {
+private struct WorkspaceChatRow: View {
+    @ObservedObject var entry: ChatEntry
+    let modelName: String
+    let scroll: () -> Void
+
+    @ViewBuilder var body: some View {
         switch entry.kind {
         case .user, .assistant:
             VStack(alignment: .leading, spacing: 5) {
-                Text(verbatim: entry.kind == .user ? "You" : chat.modelName).font(.caption.bold()).foregroundStyle(.secondary)
-                Text(verbatim: entry.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: entry.kind == .user ? "You" : modelName).font(.caption.bold()).foregroundStyle(.secondary)
+                if let storage = entry.liveText {
+                    LiveAssistantText(storage: storage, revision: entry.revision)
+                } else {
+                    Text(verbatim: entry.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                }
             }.padding(11).background(entry.kind == .user ? Color.accentColor.opacity(0.10) : Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                .onChange(of: entry.revision) { _, _ in scroll() }
         case .access, .error, .notice:
             HStack(alignment: .top, spacing: 7) {
                 Image(systemName: entry.kind == .error ? "exclamationmark.circle" : entry.kind == .access ? "eye" : "info.circle")
                 Text(verbatim: entry.text).textSelection(.enabled)
             }.font(.callout).foregroundStyle(entry.kind == .error ? Color.orange : Color.secondary)
         }
+    }
+}
+
+// Share the append-only TextKit storage while producing. Replacing a SwiftUI
+// Text with the entire prefix every frame would copy and re-layout it repeatedly.
+private struct LiveAssistantText: NSViewRepresentable {
+    let storage: NSTextStorage
+    let revision: Int
+
+    func makeNSView(context: Context) -> NSTextView {
+        let layout = NSLayoutManager()
+        storage.addLayoutManager(layout)
+        let container = NSTextContainer(containerSize: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        layout.addTextContainer(container)
+        let view = NSTextView(frame: .zero, textContainer: container)
+        view.textContainerInset = .zero
+        view.drawsBackground = false
+        view.isEditable = false
+        view.isSelectable = true
+        container.widthTracksTextView = false
+        return view
+    }
+
+    func updateNSView(_ view: NSTextView, context: Context) {
+        view.invalidateIntrinsicContentSize()
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSTextView, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite, let layout = nsView.layoutManager,
+              let container = nsView.textContainer else { return nil }
+        if container.containerSize.width != width {
+            container.containerSize = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
+        }
+        layout.ensureLayout(for: container)
+        return CGSize(width: width, height: ceil(layout.usedRect(for: container).height))
+    }
+
+    static func dismantleNSView(_ nsView: NSTextView, coordinator: ()) {
+        if let layout = nsView.layoutManager { layout.textStorage?.removeLayoutManager(layout) }
     }
 }

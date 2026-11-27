@@ -49,9 +49,14 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var route: PanelRoute { path.last ?? .dashboard }
     private var notice: PanelNotice?
     private var preferredModel: String?
+    private var webChat: WebChatSession?
+    private var panelVisible = false
     private var workspace: (id: String, chat: WorkspaceChat)?
     private var models = [LocalModel](), states = [String]()
     private var busy = false, refreshing = false
+    private var activeIndex: Int? {
+        models.indices.first { models[$0].id == preferredModel && states[$0] == "ready" } ?? states.firstIndex(of: "ready")
+    }
     private static func readSettings() -> SettingsStatus {
         let login: String
         switch SMAppService.mainApp.status {
@@ -100,7 +105,11 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         render()
     }
+    func popoverDidShow(_ notification: Notification) {
+        panelVisible = true; scheduleChatWarmup()
+    }
     func popoverDidClose(_ notification: Notification) {
+        panelVisible = false
         if route == .workspace { workspace?.chat.stopInteraction() }
     }
     @objc private func showPanel() {
@@ -110,23 +119,40 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         NSApp.activate()
         panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
     }
+    private func prepareChat(_ model: LocalModel) {
+        if webChat == nil { webChat = WebChatSession(modelID: model.id, port: model.port) }
+    }
+    private var canWarmChat: Bool { panelVisible && route == .dashboard && notice == nil && webChat == nil }
+    private func scheduleChatWarmup() {
+        guard canWarmChat else { return }
+        // Don't launch WebKit during dashboard layout or the popover's opening animation.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.canWarmChat, let i = self.activeIndex else { return }
+            self.prepareChat(self.models[i])
+        }
+    }
     private func render() {
-        let active = models.indices.first { models[$0].id == preferredModel && states[$0] == "ready" } ?? states.firstIndex(of: "ready")
+        let active = activeIndex.map { models[$0] }
+        if let chat = webChat, chat.modelID != active?.id || chat.port != active?.port {
+            chat.webView.stopLoading(); webChat = nil
+            path.removeAll { if case .chat = $0 { return true }; return false }
+        }
         let failed = states.contains { $0.hasPrefix("not running") }
         let waiting = states.isEmpty || states.contains { $0 != "stopped" && !$0.hasPrefix("not running") }
-        let label = active.map { "Serving " + models[$0].name } ?? (waiting ? "Checking model readiness" : failed ? "Model launch failed" : "No model running")
+        let label = active.map { "Serving " + $0.name } ?? (waiting ? "Checking model readiness" : failed ? "Model launch failed" : "No model running")
         let color: NSColor = active != nil ? .systemGreen : waiting ? .systemOrange : .systemRed
         item.button?.attributedTitle = NSAttributedString(string: "●", attributes: [.foregroundColor: color, .font: NSFont.systemFont(ofSize: 11)])
         item.button?.toolTip = label; item.button?.setAccessibilityLabel("Local Models: " + label)
         let rows = zip(models, states).map { PanelModel(id: $0.0.id, name: $0.0.name, state: $0.1, port: $0.0.port, needsSetup: $0.0.needsSetup, plan: $0.0.plan) }
         let dashboard = Dashboard(models: rows, busy: busy, settings: settings, preferred: preferredModel) { [weak self] action in self?.perform(action) }
         let guide = StarterGuide(setup: setup, models: rows, settings: Self.readSettings, memory: { [weak self] in self?.navigate(.memory) }, login: { [weak self] in self?.navigate(.login) }, browse: { [weak self] in self?.browse() }, quit: { NSApp.terminate(nil) })
-        let content = ModelPanel(route: route, dashboard: dashboard, guide: guide, catalog: catalog, workspace: workspace?.chat, settings: Self.readSettings, changed: { [weak self] in self?.settings = Self.readSettings(); self?.render() }, notice: notice, back: { [weak self] in self?.back() }, confirm: { [weak self] in
+        let content = ModelPanel(route: route, dashboard: dashboard, guide: guide, catalog: catalog, workspace: workspace?.chat, webChat: webChat, settings: Self.readSettings, changed: { [weak self] in self?.settings = Self.readSettings(); self?.render() }, notice: notice, back: { [weak self] in self?.back() }, confirm: { [weak self] in
             let action = self?.notice?.action; self?.notice = nil; action?(); self?.render()
         })
         if let host { host.rootView = content }
         else { let controller = NSHostingController(rootView: content); host = controller; panel.contentViewController = controller }
         if let host { panel.contentSize = host.view.fittingSize }
+        scheduleChatWarmup()
         #if PANEL_TEST
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { checkPanel(self.panel, self.item.button?.toolTip, self.showPanel) }
         #endif
@@ -136,7 +162,12 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         case .focus(let i): preferredModel = models[i].id; render()
         case .explain(let i):
             notice = PanelNotice(title: "Cannot start \(models[i].name)", detail: String(models[i].plan.drop(while: { !$0.isWhitespace }).dropFirst())); render()
-        case .chat(let i): navigate(.chat(id: models[i].id, name: models[i].name, port: models[i].port))
+        case .chat(let i):
+            guard i == activeIndex else { return }
+            let model = models[i]
+            preferredModel = model.id // Another model coming online shouldn't evict the open conversation.
+            prepareChat(model)
+            navigate(.chat(id: model.id, name: model.name, port: model.port))
         case .workspace(let i):
             let model = models[i]
             if workspace?.id != model.id {
@@ -185,10 +216,6 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     if let session = self.workspace, !zip(list, values).contains(where: { $0.0.id == session.id && $0.1 == "ready" }) {
                         self.closeWorkspace()
                     }
-                    self.path.removeAll { page in
-                        guard case .chat(let id, _, let port) = page else { return false }
-                        return !zip(list, values).contains { $0.0.id == id && $0.0.port == port && $0.1 == "ready" }
-                    }
                     self.models = list; self.states = values; self.settings = latest; self.render()
                 }
             }
@@ -207,6 +234,12 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func mutate(_ model: LocalModel, verb: String) {
         guard !busy else { return }
         if verb == "switch" || (verb == "stop" && workspace?.id == model.id) { closeWorkspace() }
+        // These endpoints are no longer verified until the post-operation refresh.
+        if verb == "stop" || verb == "switch" {
+            for i in models.indices where states[i] == "ready" && (verb == "switch" || models[i].id == model.id) {
+                states[i] = "Unavailable"
+            }
+        }
         busy = true; render()
         queue.async {
             let (ok, text) = control(verb, model)

@@ -27,6 +27,7 @@ struct PanelNotice {
 struct ModelPanel: View {
     let route: PanelRoute, dashboard: Dashboard, guide: StarterGuide
     let catalog: CatalogModel, workspace: WorkspaceChat?
+    let webChat: WebChatSession?
     let settings: () -> SettingsStatus, changed: () -> Void
     let notice: PanelNotice?, back: () -> Void, confirm: () -> Void
     private var height: CGFloat { min(465, max(260, (NSScreen.main?.visibleFrame.height ?? 760) - 148)) }
@@ -46,7 +47,8 @@ struct ModelPanel: View {
                 case .settings: ScrollView { guide }.frame(width: 404, height: height)
                 case .workspace: if let workspace { WorkspaceChatView(chat: workspace).frame(width: 490, height: height) }
                 case .catalog: CatalogBrowser(model: catalog).frame(width: 490, height: height)
-                case .chat(_, _, let port): LocalWebChat(port: port).id(port).frame(width: 490, height: height)
+                case .chat:
+                    if let webChat { LocalWebChat(session: webChat).id(ObjectIdentifier(webChat)).frame(width: 490, height: height) }
                 case .log(_, let url): PanelLog(url: url).frame(width: 490, height: height)
                 case .memory, .login: PanelPreferences(kind: route == .memory ? .memory : .login, current: settings, changed: changed).id(route.title).frame(width: 404, height: min(360, height))
                 }
@@ -61,21 +63,29 @@ struct ModelPanel: View {
     }
 }
 
+// WebKit holds its navigation delegate weakly. Keep the policy alive with the page,
+// including while the page is detached from the popover.
+@MainActor
+final class WebChatSession: NSObject, WKNavigationDelegate {
+    let modelID: String, port: Int
+    let webView = WKWebView()
+
+    init(modelID: String, port: Int) {
+        self.modelID = modelID; self.port = port
+        super.init()
+        webView.navigationDelegate = self
+        webView.load(URLRequest(url: URL(string: "http://127.0.0.1:\(port)/")!))
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        let url = action.request.url
+        decisionHandler(action.targetFrame != nil && url?.scheme == "http" && url?.host == "127.0.0.1" && url?.port == port ? .allow : .cancel)
+    }
+}
+
 private struct LocalWebChat: NSViewRepresentable {
-    let port: Int
-    final class Policy: NSObject, WKNavigationDelegate {
-        let port: Int
-        init(port: Int) { self.port = port }
-        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-            let url = action.request.url
-            decisionHandler(action.targetFrame != nil && url?.scheme == "http" && url?.host == "127.0.0.1" && url?.port == port ? .allow : .cancel)
-        }
-    }
-    func makeCoordinator() -> Policy { Policy(port: port) }
-    func makeNSView(context: Context) -> WKWebView {
-        let web = WKWebView(); web.navigationDelegate = context.coordinator
-        web.load(URLRequest(url: URL(string: "http://127.0.0.1:\(port)/")!)); return web
-    }
+    let session: WebChatSession
+    func makeNSView(context: Context) -> WKWebView { session.webView }
     func updateNSView(_ nsView: WKWebView, context: Context) {}
 }
 
