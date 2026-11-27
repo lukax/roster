@@ -6,12 +6,21 @@ import ServiceManagement
 private let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Models")
 private struct LocalModel: Equatable {
     let id: String, name: String
+    var source: (label: String, url: URL)? = nil
     var port: Int
     var needsSetup = false
     var plan = ""
+    static func == (a: Self, b: Self) -> Bool {
+        a.id == b.id && a.name == b.name && a.port == b.port && a.needsSetup == b.needsSetup && a.plan == b.plan && a.source?.url == b.source?.url
+    }
+    // Hugging Face repository, revision and entry file for the source link under each alias.
+    static func reference(repo: String, revision: String, file: String) -> (label: String, url: URL)? {
+        URL(string: "https://huggingface.co/\(repo)/blob/\(revision)/\(file)").map { ("\(repo) · \((file as NSString).lastPathComponent)", $0) }
+    }
     static func library() -> [Self] {
         var result = StarterModel.defaults.map { model in
-            Self(id: model.id, name: model.name, port: model.id == "qwen" ? 8089 : 8088, needsSetup: !model.installed(in: root))
+            Self(id: model.id, name: model.name, source: model.artifacts.first.flatMap { reference(repo: model.repo, revision: model.revision, file: $0.file) },
+                 port: model.id == "qwen" ? 8089 : 8088, needsSetup: !model.installed(in: root))
         }
         let dir = root.appendingPathComponent("LocalModels/installed")
         struct Entry: Decodable { let name: String; let path: String? }
@@ -22,8 +31,14 @@ private struct LocalModel: Equatable {
             guard let hash = Int(key.prefix(4), radix: 16) else { continue }
             // Show the weights' file name; the repository and revision stay in the registry record.
             let stem = entry.path.map { URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent }
-            let name = stem.map { $0.replacingOccurrences(of: #"-[0-9]+-of-[0-9]+$"#, with: "", options: .regularExpression) } ?? entry.name
-            result.append(Self(id: "hub-" + key, name: name, port: 8091 + hash % 20000))
+            // Drop shard numbering and the quantization tag (for example -UD-Q6_K, -IQ2_M, -BF16).
+            let name = stem.map { $0.replacingOccurrences(of: #"-[0-9]+-of-[0-9]+$"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: #"(-UD)?-(I?Q[0-9][A-Z0-9_]*|B?F16|F32)$"#, with: "", options: [.regularExpression, .caseInsensitive]) } ?? entry.name
+            // Registry paths are ~/Models/Hub/<owner>/<repo>/<revision>/<file>.
+            let parts = entry.path.map { $0.components(separatedBy: "/") } ?? []
+            let hub = parts.lastIndex(of: "Hub").flatMap { i in parts.count > i + 4 ? i : nil }
+            let source = hub.flatMap { reference(repo: parts[$0 + 1] + "/" + parts[$0 + 2], revision: parts[$0 + 3], file: parts[($0 + 4)...].joined(separator: "/")) }
+            result.append(Self(id: "hub-" + key, name: name, source: source, port: 8091 + hash % 20000))
         }
         return result
     }
@@ -158,7 +173,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let color: NSColor = active != nil ? .systemGreen : waiting ? .systemOrange : .systemRed
         item.button?.attributedTitle = NSAttributedString(string: "●", attributes: [.foregroundColor: color, .font: NSFont.systemFont(ofSize: 11)])
         item.button?.toolTip = label; item.button?.setAccessibilityLabel("Local Models: " + label)
-        let rows = zip(models, states).map { PanelModel(id: $0.0.id, name: $0.0.name, state: $0.1, port: $0.0.port, needsSetup: $0.0.needsSetup, plan: $0.0.plan, sharedFolderPath: WorkspaceFolder.savedPath(modelID: $0.0.id)) }
+        let rows = zip(models, states).map { PanelModel(id: $0.0.id, name: $0.0.name, state: $0.1, port: $0.0.port, needsSetup: $0.0.needsSetup, plan: $0.0.plan, sharedFolderPath: WorkspaceFolder.savedPath(modelID: $0.0.id), source: $0.0.source) }
         let dashboard = Dashboard(models: rows, busy: busy, settings: settings) { [weak self] action in self?.perform(action) }
         let guide = StarterGuide(setup: setup, models: rows, settings: Self.readSettings, memory: { [weak self] in self?.navigate(.memory) }, login: { [weak self] in self?.navigate(.login) }, browse: { [weak self] in self?.browse() }, quit: { NSApp.terminate(nil) })
         let screen = item.button?.window?.screen ?? NSScreen.main

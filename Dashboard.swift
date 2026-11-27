@@ -7,6 +7,7 @@ struct PanelModel: Identifiable {
     var needsSetup = false
     var plan = ""
     var sharedFolderPath: String? = nil
+    var source: (label: String, url: URL)? = nil
     var decision: String { String(plan.prefix { !$0.isWhitespace }) }
     var running: Bool { state == "ready" }
     var stopped: Bool { state == "stopped" }
@@ -189,6 +190,10 @@ struct Dashboard: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: m.name).font(.headline).lineLimit(1).truncationMode(.middle).help(m.name)
+                if let source = m.source {
+                    Link(destination: source.url) { Text(verbatim: source.label).lineLimit(1).truncationMode(.middle) }.font(.caption2)
+                        .help("Open on Hugging Face: \(source.label)")
+                }
                 if m.failed {
                     Button("Launch failed · Show log") { act(.log(i)) }.buttonStyle(.link).font(.caption)
                         .accessibilityLabel("Launch failed. Show log for \(m.name)")
