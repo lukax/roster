@@ -38,6 +38,10 @@ struct ModelPanel: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
+                if notice != nil || route != .dashboard {
+                    Button(action: back) { Label("Back", systemImage: "chevron.backward") }
+                        .buttonStyle(.bordered).keyboardShortcut("[", modifiers: .command)
+                }
                 if route == .dashboard { Label(route.title, systemImage: "cpu").font(.title3.weight(.semibold)) }
                 else { Text(route.title).font(.headline).lineLimit(1).truncationMode(.middle) }
                 Spacer()
@@ -50,6 +54,11 @@ struct ModelPanel: View {
                         .frame(width: 26, height: 24).contentShape(Rectangle())
                 }.help(expanded ? "Restore compact size" : "Expand panel")
                     .accessibilityLabel(expanded ? "Restore compact size" : "Expand panel")
+                if notice == nil, case .chat(_, _, let port) = route,
+                   let url = URL(string: "http://127.0.0.1:\(port)/") {
+                    Link(destination: url) { Label("Web chat", systemImage: "arrow.up.right.square") }
+                        .help("Open this model’s website in your default browser")
+                }
             }.buttonStyle(.borderless).padding(.horizontal, 14).padding(.vertical, 8)
             Divider()
             if let notice {
@@ -67,12 +76,6 @@ struct ModelPanel: View {
                 case .log(_, let url): PanelLog(url: url).frame(height: height)
                 case .memory, .login: PanelPreferences(kind: route == .memory ? .memory : .login, current: settings, changed: changed).id(route.title).frame(height: min(360, height))
                 }
-            }
-            if notice != nil || route != .dashboard {
-                Divider()
-                Button(action: back) { Label("Back", systemImage: "chevron.backward").font(.headline).frame(maxWidth: .infinity, minHeight: 32) }
-                    .buttonStyle(.borderedProminent).controlSize(.large).keyboardShortcut("[", modifiers: .command)
-                    .accessibilityHint("Return to the previous screen").padding(12)
             }
         }.frame(width: width)
     }

@@ -70,6 +70,8 @@ import SwiftUI
             dashboard.act(.chat(index)); verify(.chat(id: expectedID, name: ready.name, port: expectedPort))
             guard let conversation = host.rootView.localChat else { require(false, "native chat missing"); return }
             require(conversation.mode == .general && conversation.folder == nil, "chat inherited workspace access")
+            for _ in 0..<50 where !(window.firstResponder is NSTextView) { try await Task.sleep(for: .milliseconds(10)) }
+            require((window.firstResponder as? NSTextView)?.isEditable == true, "chat composer did not receive keyboard focus")
             if host.rootView.expanded { host.rootView.toggleSize() }
             let compact = panel.contentSize
             conversation.draft = "Reply with one word: glacier."

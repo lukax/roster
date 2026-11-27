@@ -664,6 +664,11 @@ struct NativeChatView: View {
                 TextField(workspace ? (needsFolder ? "Choose a folder to enable chat" : "Ask about this folder…") : "Message the model…", text: $chat.draft, axis: .vertical)
                     .lineLimit(1...6).textFieldStyle(.roundedBorder).focused($composing).disabled(needsFolder)
                     .onSubmit { chat.send() }
+                    .task(id: needsFolder) {
+                        guard !needsFolder else { return }
+                        await Task.yield()
+                        if !Task.isCancelled { composing = true }
+                    }
                 if chat.status != nil {
                     Button { chat.cancel() } label: { Label("Stop", systemImage: "stop.fill") }
                 } else {
