@@ -49,10 +49,10 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var route: PanelRoute { path.last ?? .dashboard }
     private var notice: PanelNotice?
     private var preferredModel: String?
-    private var webChat: WebChatSession?
-    private var panelVisible = false
+    private typealias Session = (id: String, port: Int, chat: ChatSession)
+    private var localChat: Session?
     private var expanded = UserDefaults.standard.bool(forKey: "panelExpanded")
-    private var workspace: (id: String, chat: WorkspaceChat)?
+    private var workspace: Session?
     private var models = [LocalModel](), states = [String]()
     private var busy = false, refreshing = false
     private var activeIndex: Int? {
@@ -106,11 +106,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         render()
     }
-    func popoverDidShow(_ notification: Notification) {
-        panelVisible = true; scheduleChatWarmup()
-    }
     func popoverDidClose(_ notification: Notification) {
-        panelVisible = false
         if route == .workspace { workspace?.chat.stopInteraction() }
     }
     @objc private func showPanel() {
@@ -120,22 +116,10 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         NSApp.activate()
         panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
     }
-    private func prepareChat(_ model: LocalModel) {
-        if webChat == nil { webChat = WebChatSession(modelID: model.id, port: model.port) }
-    }
-    private var canWarmChat: Bool { panelVisible && route == .dashboard && notice == nil && webChat == nil }
-    private func scheduleChatWarmup() {
-        guard canWarmChat else { return }
-        // Don't launch WebKit during dashboard layout or the popover's opening animation.
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.canWarmChat, let i = self.activeIndex else { return }
-            self.prepareChat(self.models[i])
-        }
-    }
     private func render() {
         let active = activeIndex.map { models[$0] }
-        if let chat = webChat, chat.modelID != active?.id || chat.port != active?.port {
-            chat.webView.stopLoading(); webChat = nil
+        if let session = localChat, session.id != active?.id || session.port != active?.port {
+            session.chat.invalidate(); localChat = nil
             path.removeAll { if case .chat = $0 { return true }; return false }
         }
         let failed = states.contains { $0.hasPrefix("not running") }
@@ -148,7 +132,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let dashboard = Dashboard(models: rows, busy: busy, settings: settings, preferred: preferredModel) { [weak self] action in self?.perform(action) }
         let guide = StarterGuide(setup: setup, models: rows, settings: Self.readSettings, memory: { [weak self] in self?.navigate(.memory) }, login: { [weak self] in self?.navigate(.login) }, browse: { [weak self] in self?.browse() }, quit: { NSApp.terminate(nil) })
         let screen = item.button?.window?.screen ?? NSScreen.main
-        let content = ModelPanel(route: route, dashboard: dashboard, guide: guide, catalog: catalog, workspace: workspace?.chat, webChat: webChat, settings: Self.readSettings, changed: { [weak self] in self?.settings = Self.readSettings(); self?.render() }, notice: notice, back: { [weak self] in self?.back() }, confirm: { [weak self] in
+        let content = ModelPanel(route: route, dashboard: dashboard, guide: guide, catalog: catalog, workspace: workspace?.chat, localChat: localChat?.chat, settings: Self.readSettings, changed: { [weak self] in self?.settings = Self.readSettings(); self?.render() }, notice: notice, back: { [weak self] in self?.back() }, confirm: { [weak self] in
             let action = self?.notice?.action; self?.notice = nil; action?(); self?.render()
         }, expanded: expanded, available: screen?.visibleFrame.size ?? CGSize(width: 1024, height: 768), toggleSize: { [weak self] in
             guard let self else { return }
@@ -157,7 +141,6 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if let host { host.rootView = content }
         else { let controller = NSHostingController(rootView: content); host = controller; panel.contentViewController = controller }
         if let host { panel.contentSize = host.view.fittingSize }
-        scheduleChatWarmup()
         #if PANEL_TEST
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { checkPanel(self.panel, self.item.button?.toolTip, self.showPanel) }
         #endif
@@ -171,13 +154,15 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             guard i == activeIndex else { return }
             let model = models[i]
             preferredModel = model.id // Another model coming online shouldn't evict the open conversation.
-            prepareChat(model)
+            if localChat == nil {
+                localChat = (model.id, model.port, ChatSession(port: model.port, modelName: model.name, mode: .general))
+            }
             navigate(.chat(id: model.id, name: model.name, port: model.port))
         case .workspace(let i):
             let model = models[i]
-            if workspace?.id != model.id {
+            if workspace?.id != model.id || workspace?.port != model.port {
                 closeWorkspace()
-                workspace = (model.id, WorkspaceChat(port: model.port, modelName: model.name))
+                workspace = (model.id, model.port, ChatSession(port: model.port, modelName: model.name, mode: .workspace))
             }
             navigate(.workspace)
         case .copy(let i): copyURL(i)
@@ -218,7 +203,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.refreshing = false; guard !self.busy else { return }
                 let latest = Self.readSettings()
                 if self.models != list || self.states != values || self.settings != latest {
-                    if let session = self.workspace, !zip(list, values).contains(where: { $0.0.id == session.id && $0.1 == "ready" }) {
+                    if let session = self.workspace, !zip(list, values).contains(where: { $0.0.id == session.id && $0.0.port == session.port && $0.1 == "ready" }) {
                         self.closeWorkspace()
                     }
                     self.models = list; self.states = values; self.settings = latest; self.render()

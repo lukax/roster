@@ -1,5 +1,4 @@
 import SwiftUI
-import WebKit
 
 // App-owned destinations belong here, not in new windows or browser tabs.
 enum PanelRoute: Equatable {
@@ -26,8 +25,7 @@ struct PanelNotice {
 }
 struct ModelPanel: View {
     let route: PanelRoute, dashboard: Dashboard, guide: StarterGuide
-    let catalog: CatalogModel, workspace: WorkspaceChat?
-    let webChat: WebChatSession?
+    let catalog: CatalogModel, workspace: ChatSession?, localChat: ChatSession?
     let settings: () -> SettingsStatus, changed: () -> Void
     let notice: PanelNotice?, back: () -> Void, confirm: () -> Void
     let expanded: Bool, available: CGSize, toggleSize: () -> Void
@@ -63,10 +61,9 @@ struct ModelPanel: View {
                 switch route {
                 case .dashboard: dashboard
                 case .settings: ScrollView { guide }.frame(height: height)
-                case .workspace: if let workspace { WorkspaceChatView(chat: workspace).frame(height: height) }
+                case .workspace: if let workspace { NativeChatView(chat: workspace).frame(height: height) }
                 case .catalog: CatalogBrowser(model: catalog).frame(height: height)
-                case .chat:
-                    if let webChat { LocalWebChat(session: webChat).id(ObjectIdentifier(webChat)).frame(height: height).background(.regularMaterial) }
+                case .chat: if let localChat { NativeChatView(chat: localChat).frame(height: height) }
                 case .log(_, let url): PanelLog(url: url).frame(height: height)
                 case .memory, .login: PanelPreferences(kind: route == .memory ? .memory : .login, current: settings, changed: changed).id(route.title).frame(height: min(360, height))
                 }
@@ -79,72 +76,6 @@ struct ModelPanel: View {
             }
         }.frame(width: width)
     }
-}
-
-// WebKit holds its navigation delegate weakly. Keep the policy alive with the page,
-// including while the page is detached from the popover.
-@MainActor
-final class WebChatSession: NSObject, WKNavigationDelegate {
-    let modelID: String, port: Int
-    let webView: WKWebView
-    private var reducedTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-
-    init(modelID: String, port: Int) {
-        self.modelID = modelID; self.port = port
-        webView = WKWebView()
-        webView.underPageBackgroundColor = .clear
-        // On macOS WebKit paints an opaque base independently of the under-page (overscroll) color.
-        // If this optional WebKit property is absent, keep its opaque backing.
-        if webView.responds(to: NSSelectorFromString("_setDrawsBackground:")) {
-            webView.setValue(false, forKey: "drawsBackground")
-        }
-        super.init()
-        installAppearance()
-        webView.navigationDelegate = self
-        webView.load(URLRequest(url: URL(string: "http://127.0.0.1:\(port)/")!))
-    }
-
-    func setReducedTransparency(_ reduced: Bool) {
-        guard reduced != reducedTransparency else { return }
-        reducedTransparency = reduced
-        installAppearance()
-    }
-
-    private func installAppearance() {
-        // WKWebView does not consistently expose the macOS Reduce Transparency preference to CSS.
-        // Remove our stylesheet entirely for that preference so the original page theme wins.
-        let script = """
-        if (location.origin === "http://127.0.0.1:\(port)") {
-            document.getElementById('local-models-canvas')?.remove();
-            if (!\(reducedTransparency)) {
-                const sheet = document.createElement('style');
-                sheet.id = 'local-models-canvas';
-                sheet.textContent = `html { background-color: transparent !important }
-                    html body { background-color: rgba(250,250,252,.72) !important }
-                    html.dark body { background-color: rgba(25,25,28,.74) !important }`;
-                document.head.append(sheet);
-            }
-        }
-        """
-        let styles = webView.configuration.userContentController
-        styles.removeAllUserScripts()
-        styles.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: .defaultClient))
-        if webView.url != nil {
-            webView.evaluateJavaScript(script, in: nil, in: .defaultClient, completionHandler: nil)
-        }
-    }
-
-    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        let url = action.request.url
-        decisionHandler(action.targetFrame != nil && url?.scheme == "http" && url?.host == "127.0.0.1" && url?.port == port ? .allow : .cancel)
-    }
-}
-
-private struct LocalWebChat: NSViewRepresentable {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    let session: WebChatSession
-    func makeNSView(context: Context) -> WKWebView { session.webView }
-    func updateNSView(_ nsView: WKWebView, context: Context) { session.setReducedTransparency(reduceTransparency) }
 }
 
 private struct PanelLog: View {

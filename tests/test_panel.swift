@@ -1,6 +1,5 @@
 import AppKit
 import SwiftUI
-import WebKit
 
 @MainActor private var inspecting = false
 @MainActor private var openedForTest = false
@@ -34,7 +33,6 @@ import WebKit
             v.cacheDisplay(in: v.bounds, to: bitmap)
             try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: output + suffix))
         }
-        @MainActor func webView(_ v: NSView) -> WKWebView? { if let web = v as? WKWebView { return web }; return v.subviews.lazy.compactMap { webView($0) }.first }
         do {
             verify(.dashboard); try capture("")
             let index = dashboard.models.firstIndex { $0.id == expectedID }!
@@ -69,54 +67,35 @@ import WebKit
             host.rootView.guide.login(); verify(.login); host.rootView.back(); verify(.settings); host.rootView.back(); verify(.dashboard)
             dashboard.act(.memory); verify(.memory); host.rootView.back()
             dashboard.act(.log(index)); require(host.rootView.route.title.hasPrefix("Log"), "missing inline log"); host.rootView.back()
-            let firstOpen = ContinuousClock.now
             dashboard.act(.chat(index)); verify(.chat(id: expectedID, name: ready.name, port: expectedPort))
-            var pageReady = false
-            for _ in 0..<140 {
-                if let web = webView(host.view), web.url?.port == expectedPort, !web.isLoading,
-                   let text = try? await web.evaluateJavaScript("document.body.innerText") as? String, !text.isEmpty { pageReady = true; break }
-                try await Task.sleep(for: .milliseconds(50))
-            }
-            require(pageReady, "browser chat did not render from the live endpoint")
-            let firstTime = firstOpen.duration(to: .now)
-            let original = webView(host.view)!
+            guard let conversation = host.rootView.localChat else { require(false, "native chat missing"); return }
+            require(conversation.mode == .general && conversation.folder == nil, "chat inherited workspace access")
             if host.rootView.expanded { host.rootView.toggleSize() }
             let compact = panel.contentSize
-            let origin = try await original.evaluateJavaScript("performance.timeOrigin") as! Double
+            conversation.draft = "Reply with one word: glacier."
+            conversation.send()
+            require(conversation.status != nil, "chat did not send without a folder")
+            conversation.draft = "An unsent follow-up"
             host.rootView.back(); verify(.dashboard)
-            let reopen = ContinuousClock.now
             dashboard.act(.chat(index)); host.view.layoutSubtreeIfNeeded()
-            for _ in 0..<100 where webView(host.view) == nil { try await Task.sleep(for: .milliseconds(5)) }
-            guard let reused = webView(host.view), reused === original else { require(false, "chat recreated the browser on Back"); return }
-            let samePage = try await reused.evaluateJavaScript("performance.timeOrigin") as? Double
-            let visible = try await reused.evaluateJavaScript("document.body.innerText") as? String
-            require(samePage == origin && !(visible ?? "").isEmpty && !reused.isLoading, "chat reloaded the document")
-            print("Open to readable chat: first \(firstTime); reopen \(reopen.duration(to: .now)) without reloading.")
+            require(host.rootView.localChat === conversation && conversation.draft == "An unsent follow-up", "Back lost the chat or draft")
             host.rootView.toggleSize()
             try await Task.sleep(for: .milliseconds(300))
             host.view.layoutSubtreeIfNeeded()
             verify(.chat(id: expectedID, name: ready.name, port: expectedPort))
             let large = panel.contentSize
-            require(large.width > compact.width && large.height >= compact.height && reused.bounds.width > compact.width, "chat viewport did not expand")
-            let paint = "getComputedStyle(document.body).backgroundColor"
-            let canvas = try await reused.evaluateJavaScript(paint) as! String
-            let opacity = try await reused.evaluateJavaScript("getComputedStyle(document.body).opacity") as? String
-            let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-            require(canvas.hasPrefix("rgba(") == !reduced && opacity == "1", "unexpected canvas or chat opacity: \(canvas), \(opacity ?? "nil")")
-            try capture(".expanded-chat.png")
-            let session = host.rootView.webChat!
-            session.setReducedTransparency(!reduced)
-            let alternate = try await reused.evaluateJavaScript(paint) as! String
-            require(alternate.hasPrefix("rgba(") == reduced, "switching Reduce Transparency did not change the live canvas")
-            session.setReducedTransparency(reduced)
+            require(large.width > compact.width && large.height >= compact.height, "chat viewport did not expand")
+            let deadline = ContinuousClock.now.advanced(by: .seconds(18))
+            while conversation.status != nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            guard conversation.status == nil, let answer = conversation.entries.last,
+                  answer.kind == .assistant, !answer.text.isEmpty else { require(false, "native chat failed: \(conversation.entries.last?.text ?? "no response")"); return }
+            host.view.layoutSubtreeIfNeeded(); try capture(".expanded-chat.png")
             host.rootView.toggleSize()
             try await Task.sleep(for: .milliseconds(250))
-            require(panel.contentSize == compact && webView(host.view) === original, "Restore changed the chat or failed to restore its size")
-            let restored = try await original.evaluateJavaScript("performance.timeOrigin") as? Double
-            require(restored == origin, "resizing reloaded the conversation")
-            print("Expanded and restored chat in place: \(compact) → \(large); canvas \(canvas).")
+            require(panel.contentSize == compact && host.rootView.localChat === conversation && conversation.entries.last === answer, "Restore lost native conversation")
+            print("Native reply rendered in the original popover; draft and transcript survived Back and resize: \(compact) → \(large).")
             host.rootView.back(); verify(.dashboard)
-            print("One popover verified: \(label); workspace, folder navigation, catalog, preferences, log, live web chat and Back.")
+            print("One popover verified: \(label); workspace, folder navigation, catalog, preferences, log and native chat.")
             exit(0)
         } catch { print(error); exit(1) }
     }

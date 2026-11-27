@@ -3,47 +3,78 @@ import Foundation
 @main struct ChatStreamCheck {
     @MainActor static func main() async throws {
         let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"]!, isDirectory: true)
-        let chat = WorkspaceChat(port: Int(CommandLine.arguments[1])!, modelName: "Stream check")
+        let port = Int(CommandLine.arguments[1])!
+        let chat = ChatSession(port: port, modelName: "Stream check", mode: .workspace)
         try "fixture note".write(to: root.appendingPathComponent("note.txt"), atomically: true, encoding: .utf8)
         try chat.approveFolder(root)
         defer { chat.revoke() }
 
-        func send(_ question: String) { chat.draft = question; chat.send() }
-        func waitFor(_ label: String, _ done: () -> Bool) async throws {
+        func send(_ question: String, to session: ChatSession) { session.draft = question; session.send() }
+        func waitFor(_ label: String, in session: ChatSession, _ done: () -> Bool) async throws {
             let deadline = ContinuousClock.now.advanced(by: .seconds(15))
             while !done() {
-                if ContinuousClock.now > deadline { fatalError("Timed out: \(label); \(chat.entries.map(\.text))") }
+                if ContinuousClock.now > deadline { fatalError("Timed out: \(label); \(session.entries.map(\.text))") }
                 try await Task.sleep(for: .milliseconds(3))
             }
         }
         func release(_ label: String) throws { try Data().write(to: root.appendingPathComponent(label)) }
         if CommandLine.arguments.contains("--live") {
             let start = ContinuousClock.now
-            send("Without using tools, count from one to twenty in English words. Reply with only the list.")
-            try await waitFor("first live answer") { chat.entries.last?.kind == .assistant || chat.status == nil }
+            send("Without using tools, count from one to twenty in English words. Reply with only the list.", to: chat)
+            try await waitFor("first live answer", in: chat) { chat.entries.last?.kind == .assistant || chat.status == nil }
             guard let first = chat.entries.last, first.kind == .assistant else { fatalError("No answer: \(chat.entries.last?.text ?? "")") }
             let preview = start.duration(to: .now), chars = first.text.count
-            try await waitFor("complete live answer") { chat.status == nil }
+            try await waitFor("complete live answer", in: chat) { chat.status == nil }
             guard let final = chat.entries.last, final.id == first.id, final.text.count >= chars else { fatalError("Lost answer") }
             print("Live workspace: first visible \(chars) characters at \(preview); complete \(final.text.count) characters at \(start.duration(to: .now)).")
             return
         }
-        send("stream")
-        try await waitFor("first visible chunk before completion") { chat.entries.last?.text == "First " && chat.status != nil }
+        send("stream", to: chat)
+        try await waitFor("first visible chunk before completion", in: chat) { chat.entries.last?.text == "First " && chat.status != nil }
         let firstID = chat.entries.last!.id
         try release("stream")
-        try await waitFor("answer") { chat.status == nil }
+        try await waitFor("answer", in: chat) { chat.status == nil }
         precondition(chat.entries.last?.text == "First second." && chat.entries.last?.id == firstID && chat.entries.count == 2)
-        send("cancel")
-        try await waitFor("partial before cancellation") { chat.entries.last?.text == "First " }
+        send("cancel", to: chat)
+        try await waitFor("partial before cancellation", in: chat) { chat.entries.last?.text == "First " }
         chat.cancel(); try release("cancel")
-        send("tool")
-        try await waitFor("tool result") { chat.status == nil }
+        send("tool", to: chat)
+        try await waitFor("tool result", in: chat) { chat.status == nil }
         precondition(chat.entries.last?.text == "Read the note." && chat.entries.filter { $0.kind == .access }.count == 1)
         precondition(chat.entries.filter { $0.kind == .assistant }.map(\.text) == ["First second.", "Read the note."])
-        send("truncated")
-        try await waitFor("truncated tool turn") { chat.status == nil }
+
+        // The same persisted grant is available to a new workspace, never to a general session.
+        let restored = ChatSession(port: port, modelName: "Stream check", mode: .workspace)
+        precondition(restored.folder?.name == root.lastPathComponent)
+        restored.invalidate()
+        let general = ChatSession(port: port, modelName: "Stream check", mode: .general)
+        precondition(general.folder == nil && general.entries.isEmpty)
+        general.chooseFolder()
+        general.browse(root)
+        precondition(general.browsing == nil && general.directories.isEmpty)
+        try? general.approveFolder(root)
+        precondition(general.folder == nil)
+
+        send("general-stream", to: general)
+        try await waitFor("general first chunk", in: general) { general.entries.last?.text == "First " && general.status != nil }
+        let generalID = general.entries.last!.id
+        try release("general-stream")
+        try await waitFor("general completion", in: general) { general.status == nil }
+        precondition(general.entries.last?.id == generalID && general.entries.last?.text == "First second.")
+
+        send("general-cancel", to: general)
+        try await waitFor("general partial before cancellation", in: general) { general.entries.last?.text == "First " }
+        general.cancel(); try release("general-cancel")
+        send("general-tool", to: general)
+        try await waitFor("unsolicited tool rejection", in: general) { general.status == nil }
+        precondition(general.entries.last?.kind == .error && !general.entries.contains { $0.kind == .access })
+        send("general-followup", to: general)
+        try await waitFor("general follow-up", in: general) { general.status == nil }
+        precondition(general.entries.filter { $0.kind == .assistant }.map(\.text) == ["First second.", "Still here."])
+
+        send("truncated", to: chat)
+        try await waitFor("truncated tool turn", in: chat) { chat.status == nil }
         precondition(chat.entries.last?.kind == .error && chat.entries.filter { $0.kind == .access }.count == 1)
-        print("Verified early visible text, stable final bubble, cancellation, fragmented tool calls, and no file access on a truncated stream.")
+        print("Verified streaming, cancellation, and tool handling in workspace and folder-free general sessions.")
     }
 }

@@ -24,6 +24,7 @@ class Stream(BaseHTTPRequestHandler):
         if messages[-1].get('content') == 'tool':
             assert all(m.get('content') != 'cancel' for m in messages), 'canceled turn entered chat history'
         question = next(m['content'] for m in reversed(messages) if m['role'] == 'user')
+        self.server.requests.append((question, payload))
         self.send_response(200); self.send_header('Content-Type', 'text/event-stream'); self.end_headers()
 
         def event(delta, reason=None):
@@ -40,7 +41,7 @@ class Stream(BaseHTTPRequestHandler):
                 if monotonic() > limit: raise TimeoutError('UI never observed the provisional answer')
                 sleep(.005)
 
-        if question in ('stream', 'cancel'):
+        if question in ('stream', 'cancel', 'general-stream', 'general-cancel'):
             event({'reasoning_content': 'private reasoning'}); event({'content': 'First '}); release()
             try: event({'content': 'second.'}); finish()
             except (BrokenPipeError, ConnectionResetError): pass  # Cancel legitimately closes the socket.
@@ -50,15 +51,52 @@ class Stream(BaseHTTPRequestHandler):
         elif question == 'tool':
             assert messages[-1]['role'] == 'tool' and messages[-1]['tool_call_id'] == 'call1' and 'fixture note' in messages[-1]['content']
             event({'content': 'Read the note.'}); finish()
+        elif question == 'general-tool':
+            # Even complete, otherwise valid calls must not trigger access or a tool-result POST.
+            if messages[-1]['role'] == 'user':
+                calls = [{'index': i, 'id': f'call{i}', 'type': 'function',
+                          'function': {'name': name, 'arguments': json.dumps({'path': path})}}
+                         for i, (name, path) in enumerate([('list_directory', '.'), ('read_file', 'note.txt')])]
+                try: event({'tool_calls': calls}); finish('tool_calls')
+                except (BrokenPipeError, ConnectionResetError): pass  # Early protocol rejection is also valid.
+            else:
+                event({'content': 'Unexpected tool result.'}); finish()
+        elif question == 'general-followup':
+            event({'content': 'Still here.'}); finish()
         elif question == 'truncated':
             event({'tool_calls': [{'index': 0, 'id': 'unfinished', 'type': 'function', 'function': {'name': 'read_file', 'arguments': '{"path":"note.txt"}'}}]})
             # No finish_reason and no [DONE]. A syntactically complete argument is not authorization to run.
         else: raise AssertionError(question)
 
 
+def check_requests(requests):
+    # Assert on the main thread: an HTTP handler assertion must not masquerade as
+    # the expected client-side protocol error.
+    workspace = [p for q, p in requests if not q.startswith('general-')]
+    prompts = {m['content'] for p in workspace for m in p['messages'] if m['role'] == 'system'}
+    assert prompts
+    for payload in workspace:
+        assert {t['function']['name'] for t in payload['tools']} == {'list_directory', 'read_file'}
+        assert not any(m.get('content', '').startswith('general-') for m in payload['messages'])
+
+    general = [(q, p) for q, p in requests if q.startswith('general-')]
+    assert [q for q, _ in general] == ['general-stream', 'general-cancel', 'general-tool', 'general-followup']
+    for question, payload in general:
+        assert 'tools' not in payload and 'tool_choice' not in payload
+        messages = payload['messages']
+        assert not any(prompt in m['content'] for m in messages if m['role'] == 'system' for prompt in prompts)
+        turns = [m for m in messages if m['role'] != 'system']
+        previous = [] if question == 'general-stream' else [
+            {'role': 'user', 'content': 'general-stream'}, {'role': 'assistant', 'content': 'First second.'}]
+        assert turns == [*previous, {'role': 'user', 'content': question}], turns
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(dir=Path.home() / 'Library/Caches') as tmp, ThreadingHTTPServer(('127.0.0.1', 0), Stream) as server:
         server.home = Path(tmp)
+        server.requests = []
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        try: subprocess.run([sys.argv[1], str(server.server_port)], env=dict(os.environ, CFFIXED_USER_HOME=tmp), timeout=22, check=True)
+        try:
+            subprocess.run([sys.argv[1], str(server.server_port)], env=dict(os.environ, CFFIXED_USER_HOME=tmp), timeout=22, check=True)
+            check_requests(server.requests)
         finally: server.shutdown()
