@@ -557,6 +557,7 @@ final class WorkspaceChat: ObservableObject {
 }
 
 struct WorkspaceChatView: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @ObservedObject var chat: WorkspaceChat
     @FocusState private var composing: Bool
 
@@ -625,6 +626,9 @@ struct WorkspaceChatView: View {
                 }
                 .onChange(of: chat.entries.last?.id) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
                 .onChange(of: chat.status) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
+            }.background {
+                if reduceTransparency { Color(nsColor: .windowBackgroundColor) }
+                else { Rectangle().fill(.regularMaterial) }
             }
             Divider()
             HStack(alignment: .bottom, spacing: 12) {

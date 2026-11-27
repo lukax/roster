@@ -80,6 +80,8 @@ import WebKit
             require(pageReady, "browser chat did not render from the live endpoint")
             let firstTime = firstOpen.duration(to: .now)
             let original = webView(host.view)!
+            if host.rootView.expanded { host.rootView.toggleSize() }
+            let compact = panel.contentSize
             let origin = try await original.evaluateJavaScript("performance.timeOrigin") as! Double
             host.rootView.back(); verify(.dashboard)
             let reopen = ContinuousClock.now
@@ -90,6 +92,29 @@ import WebKit
             let visible = try await reused.evaluateJavaScript("document.body.innerText") as? String
             require(samePage == origin && !(visible ?? "").isEmpty && !reused.isLoading, "chat reloaded the document")
             print("Open to readable chat: first \(firstTime); reopen \(reopen.duration(to: .now)) without reloading.")
+            host.rootView.toggleSize()
+            try await Task.sleep(for: .milliseconds(300))
+            host.view.layoutSubtreeIfNeeded()
+            verify(.chat(id: expectedID, name: ready.name, port: expectedPort))
+            let large = panel.contentSize
+            require(large.width > compact.width && large.height >= compact.height && reused.bounds.width > compact.width, "chat viewport did not expand")
+            let paint = "getComputedStyle(document.body).backgroundColor"
+            let canvas = try await reused.evaluateJavaScript(paint) as! String
+            let opacity = try await reused.evaluateJavaScript("getComputedStyle(document.body).opacity") as? String
+            let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+            require(canvas.hasPrefix("rgba(") == !reduced && opacity == "1", "unexpected canvas or chat opacity: \(canvas), \(opacity ?? "nil")")
+            try capture(".expanded-chat.png")
+            let session = host.rootView.webChat!
+            session.setReducedTransparency(!reduced)
+            let alternate = try await reused.evaluateJavaScript(paint) as! String
+            require(alternate.hasPrefix("rgba(") == reduced, "switching Reduce Transparency did not change the live canvas")
+            session.setReducedTransparency(reduced)
+            host.rootView.toggleSize()
+            try await Task.sleep(for: .milliseconds(250))
+            require(panel.contentSize == compact && webView(host.view) === original, "Restore changed the chat or failed to restore its size")
+            let restored = try await original.evaluateJavaScript("performance.timeOrigin") as? Double
+            require(restored == origin, "resizing reloaded the conversation")
+            print("Expanded and restored chat in place: \(compact) → \(large); canvas \(canvas).")
             host.rootView.back(); verify(.dashboard)
             print("One popover verified: \(label); workspace, folder navigation, catalog, preferences, log, live web chat and Back.")
             exit(0)

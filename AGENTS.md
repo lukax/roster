@@ -2,6 +2,8 @@ All app-owned UI stays in the existing menu-bar popover. Add destinations to `Pa
 
 Show installation progress and Pause/Resume in the model’s existing row. Do not repeat the model in a separate downloads section.
 
+The shared header expands/restores the existing popover. Size the chat viewport, not the web document; resizing must preserve drafts and in-flight replies. Frost only the conversation background, never the entire view, and honor Reduce Transparency.
+
 Chat rendering checks on macOS:
 
 - After `./install.sh --no-open`, run `sh tests/check-panel.sh MODEL_ID PORT OUTPUT_DIRECTORY` with a ready model. The test reopens Chat and checks that the same readable document survives Back.

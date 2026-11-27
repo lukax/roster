@@ -95,7 +95,6 @@ struct StarterGuide: View {
         TimelineView(.periodic(from: .now, by: 3)) { _ in
             let prefs = settings()
             VStack(alignment: .leading, spacing: 12) {
-                Label("Settings", systemImage: "gearshape").font(.title.bold())
                 Text("Components").font(.headline)
                 VStack(alignment: .leading, spacing: 9) {
                     component("Menu bar UI", status: "Running", icon: "menubar.rectangle", color: .green)
@@ -145,7 +144,7 @@ struct StarterGuide: View {
                 Divider()
                 Button(action: quit) { Label("Quit Local Models", systemImage: "power") }
                     .help("Quit the menu bar app. Running model servers stay online.")
-            }.padding(16).frame(width: 404, alignment: .leading)
+            }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
     private func component(_ title: String, status: String, icon: String, color: Color) -> some View {

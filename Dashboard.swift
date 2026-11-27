@@ -64,13 +64,6 @@ struct Dashboard: View {
     var body: some View {
         let (matched, pending) = transferRows(), summary = status
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Label("Local Models", systemImage: "cpu").font(.title3.weight(.semibold))
-                Spacer()
-                Button { act(.settings) } label: {
-                    Image(systemName: "gearshape").font(.title3).frame(width: 30, height: 30).contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityLabel("Settings").help("Settings")
-            }
             VStack(alignment: .leading, spacing: 9) {
                 HStack(spacing: 6) {
                     Circle().fill(summary.tint).frame(width: 8, height: 8).accessibilityHidden(true)
@@ -126,7 +119,7 @@ struct Dashboard: View {
                     .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityLabel("GPU memory budget: \(settings.wiredLabel)")
                 .help("Review or change the wired GPU memory limit")
-        }.padding(16).frame(width: 404)
+        }.padding(16)
     }
     private func modelRow(_ i: Int, _ m: PanelModel) -> some View {
         HStack(spacing: 10) {

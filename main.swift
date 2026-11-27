@@ -51,6 +51,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var preferredModel: String?
     private var webChat: WebChatSession?
     private var panelVisible = false
+    private var expanded = UserDefaults.standard.bool(forKey: "panelExpanded")
     private var workspace: (id: String, chat: WorkspaceChat)?
     private var models = [LocalModel](), states = [String]()
     private var busy = false, refreshing = false
@@ -146,8 +147,12 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let rows = zip(models, states).map { PanelModel(id: $0.0.id, name: $0.0.name, state: $0.1, port: $0.0.port, needsSetup: $0.0.needsSetup, plan: $0.0.plan) }
         let dashboard = Dashboard(models: rows, busy: busy, settings: settings, preferred: preferredModel) { [weak self] action in self?.perform(action) }
         let guide = StarterGuide(setup: setup, models: rows, settings: Self.readSettings, memory: { [weak self] in self?.navigate(.memory) }, login: { [weak self] in self?.navigate(.login) }, browse: { [weak self] in self?.browse() }, quit: { NSApp.terminate(nil) })
+        let screen = item.button?.window?.screen ?? NSScreen.main
         let content = ModelPanel(route: route, dashboard: dashboard, guide: guide, catalog: catalog, workspace: workspace?.chat, webChat: webChat, settings: Self.readSettings, changed: { [weak self] in self?.settings = Self.readSettings(); self?.render() }, notice: notice, back: { [weak self] in self?.back() }, confirm: { [weak self] in
             let action = self?.notice?.action; self?.notice = nil; action?(); self?.render()
+        }, expanded: expanded, available: screen?.visibleFrame.size ?? CGSize(width: 1024, height: 768), toggleSize: { [weak self] in
+            guard let self else { return }
+            self.expanded.toggle(); UserDefaults.standard.set(self.expanded, forKey: "panelExpanded"); self.render()
         })
         if let host { host.rootView = content }
         else { let controller = NSHostingController(rootView: content); host = controller; panel.contentViewController = controller }
