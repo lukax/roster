@@ -58,11 +58,24 @@ import SwiftUI
             let fixture = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("PanelCheck-" + UUID().uuidString)
             try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: false)
             defer { try? FileManager.default.removeItem(at: fixture) }
-            try "folder grant verified".write(to: fixture.appendingPathComponent("note.txt"), atomically: true, encoding: .utf8)
+            let record = "shipment-" + UUID().uuidString.prefix(8) + ".txt"
+            let receipt = UUID().uuidString
+            try "Order: 3 cartons\nReceipt: \(receipt)\n".write(to: fixture.appendingPathComponent(record), atomically: true, encoding: .utf8)
             chat.browse(fixture); chat.finishBrowsing(grant: true)
-            let scoped = try chat.folder?.read("note.txt")
-            require(scoped?.contains("folder grant verified") == true, "inline approval did not grant access")
+            chat.draft = "List the shared folder, read the shipment record you find there, and tell me its carton count and exact receipt ID."
+            chat.send()
+            let until = ContinuousClock.now.advanced(by: .seconds(20))
+            while chat.status != nil && ContinuousClock.now < until { try await Task.sleep(for: .milliseconds(50)) }
+            let access = chat.entries.filter { $0.kind == .access }.map(\.text)
+            guard chat.status == nil, let reply = chat.entries.last, reply.kind == .assistant,
+                  reply.text.localizedCaseInsensitiveContains(receipt),
+                  reply.text.range(of: #"\b(?:3|three)\s+cartons?\b|cartons?[^a-z0-9]{1,12}(?:3|three)\b"#, options: [.caseInsensitive, .regularExpression]) != nil,
+                  access.contains(where: { $0.hasPrefix("Listed ") }), access.contains(where: { $0.hasPrefix("Read ") && $0.contains(record) })
+            else { require(false, "workspace tool round trip failed: \(chat.entries.map(\.text))"); return }
+            print("Live workspace access: \(access); verified model reply: \(reply.text)")
             chat.revoke(); require(chat.folder == nil, "revocation failed")
+            chat.draft = "Read the shipment record again."; chat.send()
+            require(chat.status == nil && chat.entries.isEmpty, "workspace accepted a request after revocation")
             try FileManager.default.removeItem(at: fixture)
             try capture(".workspace.png")
             host.rootView.back(); verify(.dashboard)
