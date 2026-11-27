@@ -8,6 +8,8 @@ Open on chat when a verified model is ready, otherwise show the model library. T
 
 The library shows Chat on each serving model and identifies its read-only Workspace folder separately. Key saved grants by stable model ID, never by display name or port. A legacy bookmark without a model owner must not restore access.
 
+Workspace may request a new `.txt` or `.md` file only after the user opts in for the open workspace. Preview the exact destination and complete text in the popover. A matching, explicit approval authorizes one create, never an overwrite, shell command, or standing write permission.
+
 Chat rendering checks on macOS:
 
 - After `./install.sh --no-open`, run `sh tests/check-panel.sh MODEL_ID PORT OUTPUT_DIRECTORY` with a ready model. The test sends a native chat message and checks the draft and reply survive Back and resizing.

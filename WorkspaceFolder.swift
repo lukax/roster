@@ -6,7 +6,7 @@ private struct WorkspaceAccessError: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
-// The descriptor is the capability. The selected path and name are for display only.
+// The descriptor is the capability. A path check can veto a write, never authorize it.
 // Each operation owns its own cursor, including concurrent listings of the root.
 final class WorkspaceFolder: @unchecked Sendable {
     let path: String
@@ -19,9 +19,13 @@ final class WorkspaceFolder: @unchecked Sendable {
     private static func bookmarkKey(_ modelID: String) -> String { "WorkspaceFolderGrant.\(modelID)" }
     private static let flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY | O_NOFOLLOW_ANY
     private static let maxFileBytes = 32 * 1024
+    private static let maxNewFileBytes = 8 * 1024
     private static let denied = WorkspaceAccessError("Only visible local folders and ordinary, singly linked files in the approved folder are accessible. Links, special files, cloud placeholders and sensitive names are excluded.")
     private static let changed = WorkspaceAccessError("The workspace item changed during access. Try again.")
     private static let textOnly = WorkspaceAccessError("Only UTF-8 text without binary control characters, up to 32 KiB per file, can be read.")
+    private static let creationNameError = WorkspaceAccessError("Use one visible, non-sensitive filename ending in .txt or .md, directly in the approved folder.")
+    private static let creationTextError = WorkspaceAccessError("Use at most 8 KiB of UTF-8 text, without binary or hidden formatting controls.")
+    private static let creationError = WorkspaceAccessError("Could not safely create a private file on this volume.")
     private static let bookmarkError = WorkspaceAccessError("The saved folder permission could not be verified. Choose the folder again.")
     private static let sensitiveNames: Set<String> = ["env", "shadow", "master.passwd", "passwd", "netrc", "auth.json", "authorized_keys", "known_hosts", "keychains", "kubeconfig", "application_default_credentials.json"]
     private static let sensitiveExtensions: Set<String> = ["env", "pem", "key", "p12", "pfx", "ppk", "jks", "keystore", "keychain", "keychain-db", "kdbx", "mobileprovision"]
@@ -217,6 +221,93 @@ final class WorkspaceFolder: @unchecked Sendable {
                 }) else { throw Self.textOnly }
                 return text
             }
+        }
+    }
+
+    static func validateNewTextFile(name: String, content: String) throws {
+        let scalars = name.unicodeScalars
+        guard name.utf8.prefix(256).count <= 255, let first = scalars.first, first != ".",
+              !CharacterSet.whitespacesAndNewlines.contains(first),
+              !scalars.contains(where: {
+                  $0 == "/" || $0 == "\\" || $0 == ":" || $0.properties.isDefaultIgnorableCodePoint
+              }), allowedName(name), let dot = name.lastIndex(of: ".") else { throw creationNameError }
+        let ext = name[name.index(after: dot)...].lowercased()
+        guard (ext == "txt" || ext == "md"), allowedName(String(name[..<dot])) else { throw creationNameError }
+
+        guard content.utf8.prefix(maxNewFileBytes + 1).count <= maxNewFileBytes else { throw creationTextError }
+        // Allow ordinary line endings and tabs, but not a bare CR that could
+        // redraw a line, bidi overrides, or other invisible formatting controls.
+        var previousCR = false
+        for scalar in content.unicodeScalars {
+            if previousCR && scalar != "\n" { throw creationTextError }
+            previousCR = scalar == "\r"
+            if previousCR || scalar == "\n" || scalar == "\t" { continue }
+            if CharacterSet.controlCharacters.contains(scalar) || scalar.properties.isNoncharacterCodePoint {
+                throw creationTextError
+            }
+        }
+        if previousCR { throw creationTextError }
+    }
+
+    private func verifyCreationRoot() throws {
+        let current = Darwin.open(path, Self.flags | O_DIRECTORY)
+        guard current >= 0 else { throw Self.changed }
+        defer { close(current) }
+        var info = stat()
+        guard fstat(current, &info) == 0, accessible(info, directory: true), info.st_ino == inode else {
+            throw Self.changed
+        }
+    }
+
+    func createNewTextFile(name: String, content: String) throws {
+        try Self.validateNewTextFile(name: name, content: content)
+        try Self.localAccess {
+            let start = DispatchTime.now().uptimeNanoseconds
+            try verifyCreationRoot()
+            // Stage privately on the destination volume. Never use a source name
+            // in the shared directory: another writer could substitute that name.
+            let stage = try FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                                    appropriateFor: URL(fileURLWithPath: path, isDirectory: true), create: true)
+            defer { _ = rmdir(stage.path) } // Never recursively remove a staging directory.
+            let staging = Darwin.open(stage.path, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK)
+            guard staging >= 0 else { throw Self.creationError }
+            defer { close(staging) }
+            var dir = stat()
+            guard fstat(staging, &dir) == 0, dir.st_dev == device, dir.st_uid == geteuid(),
+                  dir.st_mode & 0o022 == 0 else { throw Self.creationError }
+
+            try Self.checkTime(start)
+            let temporary = "contents"
+            let fd = openat(staging, temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
+            guard fd >= 0 else { throw Self.creationError }
+            var published = false
+            defer { if !published { _ = unlinkat(staging, temporary, 0) } }
+            var closed = false
+            defer { if !closed { close(fd) } }
+            var info = stat()
+            guard fstat(fd, &info) == 0, accessible(info, directory: false), info.st_mode & 0o7777 == 0o600 else {
+                throw Self.creationError
+            }
+
+            var text = content
+            try text.withUTF8 { bytes in
+                var offset = 0
+                while offset < bytes.count {
+                    try Self.checkTime(start)
+                    let count = Darwin.write(fd, bytes.baseAddress!.advanced(by: offset), bytes.count - offset)
+                    guard count > 0 else { throw Self.creationError }
+                    offset += count
+                }
+            }
+            closed = true
+            guard close(fd) == 0 else { throw Self.creationError }
+            try verifyCreationRoot()
+            try Self.checkTime(start)
+            guard renameatx_np(staging, temporary, root, name, UInt32(RENAME_EXCL | RENAME_NOFOLLOW_ANY)) == 0 else {
+                if errno == EEXIST { throw WorkspaceAccessError("A workspace item already uses that filename. Nothing was replaced.") }
+                throw Self.creationError
+            }
+            published = true
         }
     }
 }

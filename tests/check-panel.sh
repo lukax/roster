@@ -13,5 +13,5 @@ xcrun swiftc -D PANEL_TEST main.swift Dashboard.swift PanelRoutes.swift PanelPre
 /usr/bin/codesign -fs - "$app"
 PANEL_TEST_MODEL="$1" PANEL_TEST_PORT="$2" PANEL_TEST_OUTPUT="$3/dashboard.png" /usr/bin/python3 - "$app/Contents/MacOS/LocalModels" <<'PY'
 import subprocess, sys
-sys.exit(subprocess.run([sys.argv[1], '--panel'], timeout=40).returncode)
+sys.exit(subprocess.run([sys.argv[1], '--panel'], timeout=70).returncode)
 PY

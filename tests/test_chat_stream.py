@@ -51,6 +51,13 @@ class Stream(BaseHTTPRequestHandler):
         elif question == 'tool':
             assert messages[-1]['role'] == 'tool' and messages[-1]['tool_call_id'] == 'call1' and 'fixture note' in messages[-1]['content']
             event({'content': 'Read the note.'}); finish()
+        elif question.startswith('write-'):
+            if messages[-1]['role'] == 'user':
+                args = json.dumps({'path': question + '.txt', 'content': 'Exact café text.\nSecond line.\n'})
+                event({'tool_calls': [{'index': 0, 'id': 'draft', 'type': 'function', 'function': {'name': 'create_text_file', 'arguments': args}}]})
+                finish('tool_calls')
+            else:
+                event({'content': 'Reviewed.'}); finish()
         elif question == 'general-tool':
             # Even complete, otherwise valid calls must not trigger access or a tool-result POST.
             if messages[-1]['role'] == 'user':
@@ -76,7 +83,10 @@ def check_requests(requests):
     prompts = {m['content'] for p in workspace for m in p['messages'] if m['role'] == 'system'}
     assert prompts
     for payload in workspace:
-        assert {t['function']['name'] for t in payload['tools']} == {'list_directory', 'read_file'}
+        q = next(m['content'] for m in reversed(payload['messages']) if m['role'] == 'user')
+        tools = {'list_directory', 'read_file'}
+        if q in ('write-deny', 'write-approve', 'write-cancel', 'write-revoke'): tools.add('create_text_file')
+        assert {t['function']['name'] for t in payload['tools']} == tools
         assert not any(m.get('content', '').startswith('general-') for m in payload['messages'])
 
     general = [(q, p) for q, p in requests if q.startswith('general-')]

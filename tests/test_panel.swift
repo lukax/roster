@@ -114,6 +114,22 @@ import Vision
                   access.contains(where: { $0.hasPrefix("Listed ") }), access.contains(where: { $0.hasPrefix("Read ") && $0.contains(record) })
             else { require(false, "workspace tool round trip failed: \(chat.entries.map(\.text))"); return }
             print("Live workspace access: \(access); verified model reply: \(reply.text)")
+            chat.setFileCreation(true)
+            chat.draft = "Use the create_text_file tool to create receipt.txt containing the exact receipt ID you just found. Do not just show the text in chat."
+            chat.send()
+            let reviewDeadline = ContinuousClock.now.advanced(by: .seconds(18))
+            while chat.pendingFile == nil && chat.status != nil && ContinuousClock.now < reviewDeadline { try await Task.sleep(for: .milliseconds(50)) }
+            let outputFile = fixture.appendingPathComponent("receipt.txt")
+            guard let proposed = chat.pendingFile, proposed.name == "receipt.txt", proposed.content.localizedCaseInsensitiveContains(receipt)
+            else { require(false, "missing live file proposal: \(chat.entries.map(\.text))"); return }
+            require(!FileManager.default.fileExists(atPath: outputFile.path), "file created before approval")
+            try capture(".file-review.png")
+            chat.decideFile(id: proposed.id, allow: true)
+            let saveDeadline = ContinuousClock.now.advanced(by: .seconds(12))
+            while chat.status != nil && ContinuousClock.now < saveDeadline { try await Task.sleep(for: .milliseconds(50)) }
+            let bytes = try Data(contentsOf: outputFile)
+            require(chat.status == nil && bytes == Data(proposed.content.utf8), "created file differs from the reviewed text")
+            print("Live model proposed receipt.txt; no file before approval; approved bytes verified.")
             host.rootView.back(); verify(.dashboard)
             let library = host.rootView.dashboard
             require(library.models.first(where: { $0.id == expectedID })?.sharedFolderPath == fixture.path, "library did not identify the shared folder")

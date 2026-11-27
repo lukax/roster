@@ -64,11 +64,29 @@ import Foundation
             precondition((try? limited.list(path)) == nil, "unexpected outside listing: \(path)")
         }
         try FileManager.default.removeItem(at: otherRoot.appendingPathComponent("hard-link"))
+        try FileManager.default.createSymbolicLink(at: otherRoot.appendingPathComponent("link.txt"), withDestinationURL: outside)
+        for path in ["../escaped.txt", outside.path, "linked-dir/escape.txt", "link.txt", ".hidden.txt", "run.sh"] {
+            do { try limited.createNewTextFile(name: path, content: "not allowed"); fatalError("created unsafe file: \(path)") } catch {}
+        }
+        try limited.createNewTextFile(name: "notes.md", content: "Original")
+        do { try limited.createNewTextFile(name: "notes.md", content: "Overwrite"); fatalError("overwrote an existing file") } catch {}
+        let original = try limited.read("notes.md"), untouched = try String(contentsOf: outside, encoding: .utf8)
+        precondition(original == "Original" && untouched == "fixture note")
+        for content in [String(repeating: "é", count: 4097), "hidden\u{0000}byte", "unsafe\u{202e}preview"] {
+            do { try limited.createNewTextFile(name: "invalid.txt", content: content); fatalError("invalid text accepted") } catch {}
+        }
+        let moved = root.appendingPathComponent("moved-scope")
+        try FileManager.default.moveItem(at: otherRoot, to: moved)
+        try FileManager.default.createDirectory(at: otherRoot, withIntermediateDirectories: false)
+        do { try limited.createNewTextFile(name: "stale.txt", content: "wrong folder"); fatalError("wrote through moved grant") } catch {}
+        precondition(!FileManager.default.fileExists(atPath: moved.appendingPathComponent("stale.txt").path)
+                     && !FileManager.default.fileExists(atPath: otherRoot.appendingPathComponent("stale.txt").path))
         other.revoke()
         precondition(WorkspaceFolder.savedPath(modelID: "model-b") == nil && WorkspaceFolder.savedPath(modelID: "model-a") == root.path)
         print("Verified separate grants for models with the same name; parent paths, absolute paths, symlinks and hard links denied.")
         let general = ChatSession(port: port, modelID: "model-a", modelName: "Stream check", mode: .general)
         precondition(general.folder == nil && general.entries.isEmpty)
+        general.setFileCreation(true); precondition(!general.allowsFileCreation)
         general.chooseFolder()
         general.browse(root)
         precondition(general.browsing == nil && general.directories.isEmpty)
@@ -95,6 +113,30 @@ import Foundation
         send("truncated", to: chat)
         try await waitFor("truncated tool turn", in: chat) { chat.status == nil }
         precondition(chat.entries.last?.kind == .error && chat.entries.filter { $0.kind == .access }.count == 1)
+        let expected = "Exact café text.\nSecond line.\n"
+        for action in ["off", "deny", "approve", "cancel", "revoke"] {
+            let q = "write-" + action, target = root.appendingPathComponent(q + ".txt")
+            if action != "off" { chat.setFileCreation(true) }
+            send(q, to: chat)
+            try await waitFor(q, in: chat) { chat.pendingFile != nil || chat.status == nil }
+            precondition(!FileManager.default.fileExists(atPath: target.path))
+            if action == "off" { precondition(chat.pendingFile == nil); continue }
+            guard let file = chat.pendingFile, file.name == target.lastPathComponent, file.content == expected else { fatalError("wrong review") }
+            chat.decideFile(id: UUID(), allow: true)
+            precondition(chat.pendingFile?.id == file.id && !FileManager.default.fileExists(atPath: target.path))
+            switch action {
+            case "cancel": chat.stopInteraction()
+            case "revoke": chat.revoke()
+            default: chat.decideFile(id: file.id, allow: action == "approve")
+            }
+            chat.decideFile(id: file.id, allow: true) // Cannot replay a decision, including after revocation.
+            try await waitFor("settled " + q, in: chat) { chat.status == nil }
+            if action == "approve" {
+                let bytes = try Data(contentsOf: target)
+                precondition(bytes == Data(expected.utf8))
+            } else { precondition(!FileManager.default.fileExists(atPath: target.path)) }
+        }
+        print("Verified approved creation only, exact bytes, no overwrite, no link traversal, no replay after decline/cancel/revoke.")
         print("Verified streaming, cancellation, and tool handling in workspace and folder-free general sessions.")
     }
 }
