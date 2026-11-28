@@ -28,6 +28,12 @@
     .eyebrow { margin: 0; font-size: .75rem; letter-spacing: .08em; text-transform: uppercase; color: var(--accent); font-weight: 700; }
     h1 { margin: .2rem 0; font-size: clamp(1.2rem, 3.5vw, 1.6rem); line-height: 1.25; overflow-wrap: anywhere; }
     #status, #empty, #hint { margin: 0; color: var(--muted); }
+    #status { display: inline-flex; align-items: center; gap: .45rem;
+      padding: .22rem .7rem; border: 1px solid var(--line); border-radius: 999px; background: var(--canvas); }
+    #status::before { content: "●"; font-size: .8em; }
+    #status[data-phase="ready"]::before { color: var(--accent); }
+    #status[data-phase="expired"]::before, #status[data-phase="offline"]::before { color: var(--warning); }
+    #status[data-phase="connecting"]::before, #status[data-phase="syncing"]::before { color: var(--muted); }
     #status { font-size: .92rem; }
     #history { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; }
     #transcript { padding: 0; margin: 0; list-style: none; }
@@ -245,6 +251,7 @@
         : action === 'stop' ? 'Stopping the response…' : action === 'send' ? 'Sending…'
         : busy ? generationStatus || 'Generating a response…' : 'Connected to the Mac app';
       setText(byId('status'), status);
+      byId('status').dataset.phase = phase;
       byId('empty').hidden = !ready || rows.size !== 0;
       message.readOnly = !ready;
       send.hidden = busy;

@@ -21,7 +21,7 @@ private enum PreferenceChange {
 }
 
 private final class PreferenceForm: ObservableObject {
-    @Published var draft = ""
+    @Published var draft = 0.0
     @Published var review: PreferenceChange?
     @Published var message = ""
     @Published var loginError = false
@@ -44,6 +44,7 @@ struct PanelPreferences: View {
     private static let physical = ProcessInfo.processInfo.physicalMemory
     private static let maximum = (physical - 1) / gib
     private static let recommended = MTLCreateSystemDefaultDevice().map { memoryLabel($0.recommendedMaxWorkingSetSize) } ?? "Unavailable"
+    private static let recommendedGiB = MTLCreateSystemDefaultDevice().map { Double($0.recommendedMaxWorkingSetSize) / Double(gib) }
 
     private static func memoryLabel(_ bytes: UInt64) -> String {
         (Double(bytes) / Double(gib)).formatted(.number.precision(.fractionLength(0...1))) + " GiB"
@@ -78,8 +79,7 @@ struct PanelPreferences: View {
     }
 
     private func reset() {
-        let mb = current().wiredMB
-        form.draft = mb.flatMap { $0 % 1024 == 0 ? String($0 / 1024) : nil } ?? ""
+        form.draft = current().wiredMB.map { Double($0) / 1024 } ?? 0
         form.review = nil
         form.message = ""
         form.loginError = false
@@ -92,23 +92,34 @@ struct PanelPreferences: View {
             GridRow { Text("Unified memory"); Text(Self.memoryLabel(Self.physical)) }
             GridRow { Text("Metal recommendation"); Text(Self.recommended) }
         }.monospacedDigit()
+            .padding(12).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         Divider()
-        Text("Leave memory for other apps. A custom budget lasts until reboot.").foregroundStyle(.secondary)
         if form.review == nil {
-            TextField("Budget in whole GiB", text: $form.draft).textFieldStyle(.roundedBorder)
-                .onSubmit { reviewMemory() }
+            let gib = Int(form.draft.rounded())
+            HStack {
+                Text(gib == 0 ? "Automatic (macOS)" : "\(gib) GiB").font(.headline).monospacedDigit()
+                Spacer()
+                Text("Current: \(status.wiredLabel)").font(.caption).foregroundStyle(.secondary)
+            }
+            Slider(value: $form.draft, in: 0...Double(max(Self.maximum, 1)), step: 1)
+                .disabled(Self.maximum == 0)
+                .accessibilityLabel("GPU memory budget")
+                .accessibilityValue(gib == 0 ? "Automatic" : "\(gib) GiB")
                 .onChange(of: form.draft) { _, _ in form.message = "" }
-            Text("Enter 0 for macOS automatic, or 1–\(Self.maximum) GiB.").font(.caption).foregroundStyle(.secondary)
+            MemoryRangeMarks(maximum: Double(Self.maximum),
+                             current: status.wiredMB.map { Double($0) / 1024 },
+                             recommended: Self.recommendedGiB)
+            Text("0 = macOS automatic. A custom budget lasts until reboot; leave room for other apps.").font(.caption).foregroundStyle(.secondary)
             if status.wiredMB == nil { Text("Cannot read this Mac’s wired GPU limit.").font(.callout) }
-            Button("Review change…", action: reviewMemory).disabled(status.wiredMB == nil)
+            let unchanged = status.wiredMB.map { UInt64(gib) * 1024 == $0 } ?? false
+            Button("Review change…", action: reviewMemory).disabled(status.wiredMB == nil || unchanged)
         }
     }
 
     private func reviewMemory() {
         guard let mb = current().wiredMB else { form.message = "Cannot read the current limit."; return }
-        guard let gib = UInt64(form.draft.trimmingCharacters(in: .whitespacesAndNewlines)), gib <= Self.maximum else {
-            form.message = "Enter a whole number from 0 through \(Self.maximum)."; return
-        }
+        let gib = UInt64(form.draft.rounded())
+        guard gib <= Self.maximum else { form.message = "Enter a whole number from 0 through \(Self.maximum)."; return }
         guard gib * 1024 != mb else { form.message = "The budget is already set to that value."; return }
         form.message = ""
         form.review = .memory(fromMB: mb, toGiB: gib)
@@ -116,7 +127,12 @@ struct PanelPreferences: View {
 
     @ViewBuilder private func login(_ status: SettingsStatus) -> some View {
         Label("Open at login", systemImage: "person.crop.circle").font(.title2.bold())
-        LabeledContent("Current setting", value: status.login)
+        HStack(spacing: 8) {
+            Circle().fill(Self.loginTint(status.login)).frame(width: 9, height: 9)
+            Text(verbatim: status.login).fontWeight(.semibold)
+            Text("· current setting").font(.caption).foregroundStyle(.secondary)
+        }
+        .accessibilityElement(children: .combine)
         Text("Only the menu bar controls open at login. This does not start an inference server.").foregroundStyle(.secondary)
         if form.review == nil {
             switch status.login {
@@ -134,8 +150,15 @@ struct PanelPreferences: View {
         }
     }
 
+    private static func loginTint(_ state: String) -> Color {
+        switch state {
+        case "On": return .green
+        case "Needs approval": return .orange
+        default: return .secondary
+        }
+    }
+
     private func apply(_ change: PreferenceChange) {
-        form.review = nil
         switch change {
         case let .memory(previous, gib):
             guard current().wiredMB == previous else {
@@ -148,7 +171,9 @@ struct PanelPreferences: View {
                 if (error?[NSAppleScript.errorNumber] as? Int) == -128 { form.message = "Change canceled." }
                 else { form.message = error?[NSAppleScript.errorMessage] as? String ?? "macOS could not apply the GPU budget." }
             } else {
-                form.message = current().wiredMB == target ? "GPU budget updated." : "macOS did not report the requested budget."
+                let applied = current().wiredMB == target
+                if applied { form.draft = Double(target) / 1024 }
+                if !applied { form.message = "macOS did not report the requested budget." }
             }
         case let .login(enable):
             guard current().login == (enable ? "Off" : "On") else {
@@ -163,5 +188,48 @@ struct PanelPreferences: View {
             }
         }
         changed()
+    }
+}
+
+// Where the current limit and Metal's recommendation sit on the slider's own
+// scale, so a budget becomes a position rather than a magic number.
+private struct MemoryRangeMarks: View {
+    let maximum: Double
+    let current: Double?
+    let recommended: Double?
+
+    @ViewBuilder var body: some View {
+        if recommended != nil || current != nil {
+            VStack(alignment: .leading, spacing: 4) {
+                GeometryReader { geo in
+                    let width = geo.size.width
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color(nsColor: .separatorColor).opacity(0.5))
+                        if let recommended { marker(at: recommended, width: width, color: Color.accentColor) }
+                        if let current { marker(at: current, width: width, color: .secondary) }
+                    }
+                }.frame(height: 8)
+                HStack(spacing: 10) {
+                    if recommended != nil {
+                        HStack(spacing: 4) {
+                            Circle().fill(Color.accentColor).frame(width: 6, height: 6)
+                            Text("Metal recommendation").font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                    if current != nil {
+                        HStack(spacing: 4) {
+                            Circle().fill(.secondary).frame(width: 6, height: 6)
+                            Text("Current limit").font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func marker(at value: Double, width: Double, color: Color) -> some View {
+        let fraction = maximum > 0 ? min(max(value / maximum, 0), 1) : 0
+        return Capsule().fill(color).frame(width: 2, height: 8)
+            .position(x: 1 + fraction * max(0, width - 2), y: 4)
     }
 }

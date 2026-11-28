@@ -1,5 +1,7 @@
 import AppKit
+import CoreGraphics
 import SwiftUI
+import Vision
 
 
 private struct ChatFailure: LocalizedError {
@@ -330,6 +332,59 @@ private final class LocalChatAPI {
     }
 }
 
+// Per-model conversation history: bounded JSONL of completed question/answer
+// pairs in the app's Application Support folder. Best-effort storage.
+private enum TranscriptStore {
+    static let limit = 50
+    private static func file(_ modelID: String) -> URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Local Models/history/\(modelID).jsonl")
+    }
+    private struct Entry: Codable {
+        let question: String
+        let answer: String
+    }
+    static func append(_ question: String, _ answer: String, modelID: String) {
+        let url = file(modelID)
+        let line = String(decoding: (try? JSONEncoder().encode(Entry(question: question, answer: answer))) ?? Data(), as: UTF8.self) + "\n"
+        Task.detached {
+            do {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if FileManager.default.fileExists(atPath: url.path) {
+                    let handle = try FileHandle(forWritingTo: url)
+                    defer { try? handle.close() }
+                    try handle.seekToEnd()
+                    try handle.write(contentsOf: Data(line.utf8))
+                } else {
+                    try Data(line.utf8).write(to: url, options: .atomic)
+                }
+                // Keep the file bounded: rewrite with the newest entries once too many accumulate.
+                if let data = try? Data(contentsOf: url), let text = String(data: data, encoding: .utf8) {
+                    let lines = text.split(separator: "\n")
+                    if lines.count > limit {
+                        try Data((lines.suffix(limit).joined(separator: "\n") + "\n").utf8).write(to: url, options: .atomic)
+                    }
+                }
+            } catch { }
+        }
+    }
+    static func read(_ modelID: String) -> [(question: String, answer: String)] {
+        let url = file(modelID)
+        guard let data = try? Data(contentsOf: url), let text = String(data: data, encoding: .utf8) else { return [] }
+        var out: [(String, String)] = []
+        for line in text.split(separator: "\n") {
+            if let entry = try? JSONDecoder().decode(Entry.self, from: Data(line.utf8)), !entry.question.isEmpty {
+                out.append((entry.question, entry.answer))
+                if out.count >= limit { break }
+            }
+        }
+        return out
+    }
+    static func clear(_ modelID: String) {
+        try? FileManager.default.removeItem(at: file(modelID))
+    }
+}
+
 @MainActor
 final class ChatEntry: ObservableObject, Identifiable {
     enum Kind: String { case user, assistant, access, error, notice }
@@ -366,6 +421,83 @@ struct ProposedFile: Identifiable {
     let name: String
     let content: String
     fileprivate let folderID: ObjectIdentifier
+}
+
+private final class HoverState: ObservableObject {
+    @Published var over = false
+}
+
+private final class DropTarget: ObservableObject {
+    @Published var over = false
+}
+
+// Dropped files become text in the user's own draft: the model is given no new
+// file tool (Workspace owns those). Gated like workspace reads: text only, on
+// size, allowlisted extensions, no sensitive names.
+private enum DropReader {
+    static let extensions: Set<String> = ["txt", "md", "json", "jsonl", "csv", "log",
+        "swift", "py", "js", "ts", "jsx", "tsx", "sh", "zsh", "bash", "yaml", "yml",
+        "toml", "html", "css", "xml", "sql", "c", "h", "cpp", "hpp", "rs", "go",
+        "java", "rb", "kt", "conf", "ini", "env.example"]
+    static let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "gif", "heic", "webp", "tiff", "bmp"]
+    static func read(_ url: URL) -> (text: String?, reason: String?) {
+        let name = url.lastPathComponent, lower = name.lowercased()
+        guard !lower.hasPrefix("."),
+              !lower.contains("credential"), !lower.contains("secret"), !lower.contains("password"),
+              !lower.contains("netrc"), !lower.contains("authorized_keys"), !lower.contains("known_hosts"),
+              !lower.hasPrefix("id_rsa"), !lower.hasPrefix("id_ed25519"), !lower.hasPrefix("id_ecdsa") else {
+            return (nil, "\(name) looks sensitive; not attached.")
+        }
+        let ext = url.pathExtension.lowercased()
+        if imageExtensions.contains(ext) { return readImage(url, name: name) }
+        guard extensions.contains(ext) else {
+            return (nil, "Only text files can be attached (\(name)).")
+        }
+        guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > 0, size <= 32 * 1024 else {
+            return (nil, "\(name) must be up to 32 KB of text.")
+        }
+        guard let data = try? Data(contentsOf: url), let text = String(data: data, encoding: .utf8) else {
+            return (nil, "\(name) is not UTF-8 text.")
+        }
+        guard !text.unicodeScalars.contains(where: {
+            $0.value != 9 && $0.value != 10 && $0.value != 13 && ($0.value < 32 || (127...159).contains($0.value))
+        }) else { return (nil, "\(name) contains binary data; not attached.") }
+        return (text, nil)
+    }
+    private static func readImage(_ url: URL, name: String) -> (text: String?, reason: String?) {
+        guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > 0, size <= 4 * 1024 * 1024 else {
+            return (nil, "\(name) must be up to 4 MB.")
+        }
+        guard let data = try? Data(contentsOf: url), let image = NSImage(data: data),
+              let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            return (nil, "Couldn't decode \(name).")
+        }
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        let handler = VNImageRequestHandler(cgImage: cg)
+        do { try handler.perform([request]) } catch { return (nil, "Couldn't read text from \(name).") }
+        let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+        guard !lines.isEmpty else { return (nil, "No text found in \(name).") }
+        return (lines.joined(separator: "\n"), nil)
+    }
+}
+
+private struct FolderNavRow: View {
+    let url: URL
+    let browse: (URL) -> Void
+    @StateObject private var hover = HoverState()
+    var body: some View {
+        Button { browse(url) } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "folder.fill").foregroundStyle(Color.accentColor)
+                Text(verbatim: url.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+            }.padding(.vertical, 7).padding(.horizontal, 4).contentShape(Rectangle())
+                .background(hover.over ? Color.accentColor.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }.buttonStyle(.plain)
+            .onHover { over in withAnimation(.easeOut(duration: 0.12)) { hover.over = over } }
+    }
 }
 
 @MainActor
@@ -431,6 +563,7 @@ final class ChatSession: ObservableObject {
     }
 
     private func append(_ kind: ChatEntry.Kind, _ text: String) { entries.append(ChatEntry(kind: kind, text: text)) }
+    func appendNotice(_ text: String) { append(.notice, text) }
 
     private func discardProvisional() {
         if let provisional, entries.last === provisional { entries.removeLast() }
@@ -519,6 +652,23 @@ final class ChatSession: ObservableObject {
         }
     }
 
+    func resumeHistory() async -> Int {
+        let pairs = await Task.detached { TranscriptStore.read(self.modelID) }.value
+        guard !pairs.isEmpty, !invalidated else { return pairs.count }
+        clear()
+        for pair in pairs {
+            append(.user, pair.question)
+            let entry = ChatEntry(kind: .assistant, text: "")
+            entry.finish(pair.answer)
+            entries.append(entry)
+        }
+        history = pairs.map { ($0.question, $0.answer) }
+        return pairs.count
+    }
+    func clearHistory() {
+        let id = modelID
+        Task.detached { TranscriptStore.clear(id) }
+    }
     func clear() {
         conversationID = UUID() // Old browser capabilities must not follow New conversation.
         cancel(announce: false)
@@ -577,6 +727,9 @@ final class ChatSession: ObservableObject {
                 provisional = nil
                 history.append((question, answer))
                 if history.count > 10 { history.removeFirst() }
+                #if !PANEL_TEST
+                TranscriptStore.append(question, answer, modelID: modelID)
+                #endif
             } catch {
                 guard !Task.isCancelled else { return }
                 discardProvisional()
@@ -745,11 +898,10 @@ struct NativeChatView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @ObservedObject var chat: ChatSession
     @FocusState private var composing: Bool
+    @StateObject private var dropTarget = DropTarget()
     private var workspace: Bool { chat.mode == .workspace }
     private var needsFolder: Bool { workspace && chat.folder == nil }
-    private var modelIdentity: String {
-        chat.modelName == chat.modelID ? chat.modelName : "\(chat.modelName) (\(chat.modelID))"
-    }
+    private var modelIdentity: String { chat.modelName }
 
     var body: some View {
         Group {
@@ -758,7 +910,9 @@ struct NativeChatView: View {
             } else if let file = chat.pendingFile, let folder = chat.folder {
                 fileReview(file, in: folder)
             } else {
-                VStack(spacing: 0) {
+                // Center the column when the expanded panel is wider than the
+                // conversation: compact widths fill edge to edge either way.
+                VStack(alignment: .center, spacing: 0) {
                     if workspace && chat.hasSavedGrant {
                         folderContext
                         Divider()
@@ -808,6 +962,9 @@ struct NativeChatView: View {
                         ChatEyebrow(text: workspace ? "Workspace" : "On this Mac")
                         Text(verbatim: workspace ? chat.folder.map { "Explore \($0.name)" } ?? "Choose a workspace" : "What’s on your mind?")
                             .font(.title.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+                        if !workspace {
+                            Text(verbatim: "On this Mac · \(modelIdentity)").font(.caption).foregroundStyle(.secondary)
+                        }
                         Text(verbatim: workspace
                              ? (needsFolder ? "Give \(chat.modelName) read access to one folder. Nothing is shared until you choose it and send a message." : "Ask about the files in this folder. You decide whether to allow requests to create new files.")
                              : "Think through an idea, untangle a question, or draft something new. Your model runs here, without access to your files.")
@@ -862,6 +1019,24 @@ struct NativeChatView: View {
 
     private func send() { chat.send(); composing = true }
 
+    private func handleDrop(_ urls: [URL]) {
+        for url in urls {
+            let (text, reason) = DropReader.read(url)
+            if let text {
+                let name = url.lastPathComponent
+                let label = DropReader.imageExtensions.contains(url.pathExtension.lowercased())
+                    ? "📎 \(name) (OCR)" : "📎 \(name)"
+                let block = text.contains("```")
+                    ? "\(label)\n\n\(text)"
+                    : "\(label)\n```\n\(text)\n```"
+                if !chat.draft.isEmpty && !chat.draft.hasSuffix("\n") { chat.draft += "\n\n" }
+                chat.draft += block
+            } else if let reason {
+                chat.appendNotice(reason)
+            }
+        }
+    }
+
     private var composer: some View {
         VStack(alignment: .leading, spacing: 9) {
             TextField(needsFolder ? "Choose a folder to write a message" : workspace ? "Ask about this folder…" : "Write a message…", text: $chat.draft, axis: .vertical)
@@ -873,20 +1048,15 @@ struct NativeChatView: View {
                     if !Task.isCancelled { composing = true }
                 }
             HStack {
-                Button { chat.clear(); composing = true } label: {
-                    Label("New chat", systemImage: "square.and.pencil")
-                }
-                .buttonStyle(.borderless).controlSize(.small)
-                .disabled(chat.entries.isEmpty && chat.draft.isEmpty && chat.status == nil)
-                .help("Clear the conversation and start again")
                 Spacer()
                 if chat.status != nil {
                     Button { chat.cancel(); composing = true } label: { Label("Stop", systemImage: "stop.fill") }
                         .buttonStyle(.bordered)
                 } else {
-                    Button(action: send) { Label("Send", systemImage: "arrow.up") }
+                    Button(action: send) { Image(systemName: "arrow.up") }
                         .buttonStyle(.borderedProminent).keyboardShortcut(.return, modifiers: .command)
                         .disabled(needsFolder || chat.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .accessibilityLabel("Send message")
                         .help("Send message (⌘Return)")
                 }
             }
@@ -899,10 +1069,24 @@ struct NativeChatView: View {
         }
         .overlay {
             RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(composing ? Color.accentColor.opacity(0.65) : Color(nsColor: .separatorColor), lineWidth: 1)
+                .strokeBorder(composing || dropTarget.over ? Color.accentColor.opacity(0.65) : Color(nsColor: .separatorColor), lineWidth: 1)
                 .allowsHitTesting(false)
         }
         .frame(maxWidth: 664).padding(.horizontal, 14).padding(.top, 6).padding(.bottom, 14)
+        .help("Drop files, text, or images here to attach; ⌘Return sends")
+        .dropDestination(for: URL.self) { urls, _ in
+            handleDrop(urls)
+            composing = true
+            return true
+        } isTargeted: { dropTarget.over = $0 }
+        .dropDestination(for: String.self) { texts, _ in
+            for text in texts where !text.isEmpty {
+                if !chat.draft.isEmpty && !chat.draft.hasSuffix("\n") { chat.draft += "\n\n" }
+                chat.draft += text
+            }
+            composing = true
+            return true
+        } isTargeted: { dropTarget.over = $0 }
     }
 
     private func folderPicker(_ directory: URL) -> some View {
@@ -918,14 +1102,7 @@ struct NativeChatView: View {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(chat.directories, id: \.self) { url in
-                        Button { chat.browse(url) } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: "folder.fill").foregroundStyle(Color.accentColor)
-                                Text(verbatim: url.lastPathComponent).lineLimit(1).truncationMode(.middle)
-                                Spacer()
-                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
-                            }.padding(.vertical, 7).padding(.horizontal, 4).contentShape(Rectangle())
-                        }.buttonStyle(.plain)
+                        FolderNavRow(url: url) { chat.browse($0) }
                     }
                     if let error = chat.browseError {
                         Label(error, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.secondary)

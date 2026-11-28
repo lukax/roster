@@ -1,4 +1,5 @@
 import AppKit
+import Metal
 import SwiftUI
 
 struct StarterModel: Identifiable {
@@ -95,7 +96,7 @@ struct StarterGuide: View {
         TimelineView(.periodic(from: .now, by: 3)) { _ in
             let prefs = settings()
             VStack(alignment: .leading, spacing: 12) {
-                Text("Components").font(.headline)
+                Text(verbatim: "Components".uppercased()).font(.caption.weight(.semibold)).tracking(1).foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 9) {
                     component("Menu bar UI", status: "Running", icon: "menubar.rectangle", color: .green)
                     Text("Dashboard, chat and workspace controls. Quitting the UI leaves model servers running.").font(.caption).foregroundStyle(.secondary)
@@ -111,26 +112,44 @@ struct StarterGuide: View {
                         }.font(.caption)
                     }
                 }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-                Text("Preferences").font(.headline)
+                    .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                Text(verbatim: "Preferences".uppercased()).font(.caption.weight(.semibold)).tracking(1).foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 6) {
                     setting("Open at login", value: prefs.login, icon: "person.crop.circle", action: login)
-                    setting("GPU budget", value: prefs.wiredLabel, icon: "memorychip", action: memory)
-                }
+                    setting("GPU memory budget", value: prefs.wiredLabel, icon: "memorychip", action: memory)
+                    Toggle("Auto-start last model at launch", isOn: Binding(get: {
+                        UserDefaults.standard.string(forKey: "autoStartModel") != nil
+                    }, set: { on in
+                        if on { UserDefaults.standard.set("last", forKey: "autoStartModel") }
+                        else { UserDefaults.standard.removeObject(forKey: "autoStartModel") }
+                    })).font(.callout)
+                }.padding(12).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 Divider()
-                HStack { Text("Default models").font(.headline); Spacer(); Button("Browse alternatives", action: browse).buttonStyle(.link) }
+                HStack { Text(verbatim: "Default models".uppercased()).font(.caption.weight(.semibold)).tracking(1).foregroundStyle(.secondary); Spacer(); Button("Browse alternatives", action: browse).buttonStyle(.link) }
                 ForEach(StarterModel.defaults) { m in
                     let installed = m.installed(in: setup.root)
+                    // Mirrors the admission helper: the launch footprint (weights +
+                    // cache/overhead) must fit the GPU budget (wired limit or Metal's
+                    // recommendation), not just physical memory.
+                    let physical = Double(ProcessInfo.processInfo.physicalMemory)
+                    let metal = MTLCreateSystemDefaultDevice().map { Double($0.recommendedMaxWorkingSetSize) } ?? physical
+                    let budget = min(metal, physical * 0.92)
+                    let candidate = Double(m.bytes) + max(4, Double(m.bytes) * 0.20) + 1
+                    let roomy = candidate < budget
                     ModelInstallRow(m, restart: { setup.install(m) }) {
                     HStack(spacing: 12) {
                         Image(systemName: installed ? "checkmark.circle.fill" : "arrow.down.circle").font(.title2).foregroundStyle(installed ? Color.green : Color.accentColor)
-                        VStack(alignment: .leading, spacing: 4) { Text(m.name).font(.headline); Text("\(m.size) · \(installed ? "Installed" : "Optional download")").font(.caption).foregroundStyle(.secondary) }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(m.name).font(.headline)
+                            Text(verbatim: "\(m.size) · \(installed ? "Installed" : roomy ? "Optional download" : "Exceeds this Mac's memory")")
+                                .font(.caption).foregroundStyle(installed || roomy ? Color.secondary : Color.orange)
+                        }
                         Spacer()
                         if !installed {
                             Button("Download…") { setup.install(m) }
                         }
                     }
-                    }.padding(12).background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+                    }.padding(12).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 if let pending = setup.pending {
                     VStack(alignment: .leading, spacing: 6) {
@@ -150,7 +169,13 @@ struct StarterGuide: View {
     private func component(_ title: String, status: String, icon: String, color: Color) -> some View {
         HStack(spacing: 8) {
             Label(title, systemImage: icon).fontWeight(.medium)
-            Text(status).font(.caption.bold()).foregroundStyle(color)
+            Spacer(minLength: 8)
+            HStack(spacing: 5) {
+                Circle().fill(color).frame(width: 6, height: 6).accessibilityHidden(true)
+                Text(status).font(.caption.weight(.semibold))
+            }.padding(.horizontal, 8).padding(.vertical, 3)
+                .background(.quaternary.opacity(0.6), in: Capsule())
+                .foregroundStyle(color)
         }.accessibilityElement(children: .combine)
     }
     private func setting(_ name: String, value: String, icon: String, action: @escaping () -> Void) -> some View {

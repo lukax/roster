@@ -2,6 +2,7 @@
 import AppKit
 import SwiftUI
 import ServiceManagement
+import UserNotifications
 
 private let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Models")
 private struct LocalModel: Equatable {
@@ -56,6 +57,25 @@ private func control(_ verb: String, _ model: LocalModel) -> (Bool, String) {
     return (task.terminationStatus == 0, String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
 }
 
+private final class ModelNotifier {
+    private var authorized = false
+    func notify(_ title: String, _ body: String) {
+        let center = UNUserNotificationCenter.current()
+        if authorized { deliver(center, title, body); return }
+        center.requestAuthorization(options: [.alert, .sound]) { [weak self] _, _ in
+            self?.authorized = true
+            self?.deliver(center, title, body)
+        }
+    }
+    private func deliver(_ center: UNUserNotificationCenter, _ title: String, _ body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        center.add(request)
+    }
+}
+
 @MainActor
 final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -66,6 +86,12 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var path: [PanelRoute] = [.dashboard]
     private var route: PanelRoute { path.last ?? .dashboard }
     private var notice: PanelNotice?
+    // Transient status shown as a floating toast, never as a content replacement.
+    private var banner: String?
+    private static let autoStartKey = "autoStartModel"
+    private var didAutoStart = false
+    private let notifier = ModelNotifier()
+    private var knownModels = Set<String>()
     private var preferredModel: String?
     private typealias Session = (id: String, port: Int, chat: ChatSession)
     private var conversations = [String: Session]()
@@ -75,11 +101,36 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let pasteboard: NSPasteboard
     init(pasteboard: NSPasteboard) { self.pasteboard = pasteboard; super.init() }
     private var expanded = UserDefaults.standard.bool(forKey: "panelExpanded")
+    private static let customW = "panelCustomWidth", customH = "panelCustomHeight"
+    private var customSize: CGSize? {
+        get {
+            let w = UserDefaults.standard.double(forKey: Self.customW), h = UserDefaults.standard.double(forKey: Self.customH)
+            return w > 0 && h > 0 ? CGSize(width: w, height: h) : nil
+        }
+        set {
+            if let s = newValue {
+                UserDefaults.standard.set(Double(s.width), forKey: Self.customW); UserDefaults.standard.set(Double(s.height), forKey: Self.customH)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.customW); UserDefaults.standard.removeObject(forKey: Self.customH)
+            }
+        }
+    }
     private var workspace: Session?
     private var models = [LocalModel](), states = [String]()
     private var busy = false, refreshing = false
     private var activeIndex: Int? {
         models.indices.first { models[$0].id == preferredModel && states[$0] == "ready" } ?? states.firstIndex(of: "ready")
+    }
+    private static func menuBarImage() -> NSImage? {
+        // The menu-bar control wears a monochrome llama template: it renders as
+        // a silhouette that adapts to the menu bar's appearance, like any proper
+        // macOS template image. Falls back to the cpu symbol without the asset.
+        if let url = Bundle.main.url(forResource: "MenuBarLlama", withExtension: "png"), let icon = NSImage(contentsOf: url) {
+            icon.size = NSSize(width: 18, height: 18)
+            icon.isTemplate = true
+            return icon
+        }
+        return NSImage(systemSymbolName: "cpu", accessibilityDescription: "Local Models")
     }
     private static func readSettings() -> SettingsStatus {
         let login: String
@@ -96,9 +147,12 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var settings = Controls.readSettings()
     private let queue = DispatchQueue(label: "local.models.control")
     @MainActor func applicationDidFinishLaunching(_ note: Notification) {
-        item.button?.image = NSImage(systemSymbolName: "cpu", accessibilityDescription: "Local Models")
+        // Dock and Cmd-Tab presence; the panel is still the only window.
+        NSApp.setActivationPolicy(.regular)
+        item.button?.image = Self.menuBarImage()
         item.button?.imagePosition = .imageLeading
         item.button?.target = self; item.button?.action = #selector(showPanel)
+        item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         panel.delegate = self; panel.behavior = .transient; render(); refresh()
         let timer = Timer(timeInterval: 8, target: self, selector: #selector(refresh), userInfo: nil, repeats: true); RunLoop.main.add(timer, forMode: .common)
         let first = !UserDefaults.standard.bool(forKey: "didCheckStarterModels")
@@ -110,10 +164,14 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         UserDefaults.standard.set(true, forKey: "didCheckStarterModels")
     }
     func applicationWillTerminate(_ notification: Notification) { Downloads.shared.save() }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showPanel(); return true
+    }
     @objc private func browse() { navigate(.catalog) }
     private func navigate(_ page: PanelRoute) {
         landing = nil
         notice = nil
+        banner = nil
         if route != page { path.append(page) }
         if panel.isShown { render() } else { presentPanel() }
     }
@@ -135,6 +193,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if route == .workspace { workspace?.chat.stopInteraction() }
     }
     @objc private func showPanel() {
+        if NSApp.currentEvent?.type == .rightMouseUp { showContextMenu(); return }
         if panel.isShown { panel.performClose(nil); return }
         if landing == nil { landing = .firstReady }
         path = [.dashboard]
@@ -145,7 +204,100 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         settings = Self.readSettings(); render(); refresh()
         NSApp.activate()
         panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        clampPanel()
     }
+
+    // NSPopover's anchored frame can overshoot the visible frame (e.g. top edge
+    // under the menu bar) depending on size and anchor state. Keep every show and
+    // reflow on screen; this is what makes "expanded fixed it" automatic.
+    private func clampPanel() {
+        guard let window = panel.contentViewController?.view.window, let button = item.button,
+              let screen = button.window?.screen else { return }
+        let vis = screen.visibleFrame
+        var f = window.frame, changed = false
+        if f.maxY > vis.maxY { f.origin.y = vis.maxY - f.height; changed = true }
+        if f.minY < vis.minY { f.origin.y = vis.minY; changed = true }
+        if f.minX < vis.minX { f.origin.x = vis.minX; changed = true }
+        if f.maxX > vis.maxX { f.origin.x = vis.maxX - f.width; changed = true }
+        if changed { window.setFrame(f, display: true) }
+    }
+    // Right-clicking the status item offers model shortcuts without opening the panel.
+    private func showContextMenu() {
+        let menu = NSMenu()
+        menu.addItem(NSMenuItem(title: "Local Models", action: nil, keyEquivalent: ""))
+        for (i, m) in models.enumerated() where states[i] == "ready" {
+            let chat = NSMenuItem(title: "Chat with \(m.name)", action: #selector(menuChat(_:)), keyEquivalent: "")
+            chat.target = self; chat.representedObject = m.id
+            let copy = NSMenuItem(title: "Copy API URL", action: #selector(menuCopy(_:)), keyEquivalent: "")
+            copy.target = self; copy.representedObject = m.id
+            menu.addItem(chat); menu.addItem(copy)
+        }
+        let running = models.indices.filter { states[$0] != "stopped" && states[$0] != "Unavailable" }
+        if !running.isEmpty {
+            menu.addItem(.separator())
+            let stop = NSMenuItem(title: "Stop all models", action: #selector(menuStopAll), keyEquivalent: "")
+            stop.target = self
+            menu.addItem(stop)
+        }
+        menu.addItem(.separator())
+        let panel = NSMenuItem(title: "Open panel", action: #selector(menuOpenPanel), keyEquivalent: "")
+        panel.target = self
+        menu.addItem(panel)
+        let quit = NSMenuItem(title: "Quit Local Models", action: #selector(quitFromMenu), keyEquivalent: "")
+        quit.target = self
+        menu.addItem(quit)
+        guard let button = item.button else { return }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 6), in: button)
+    }
+    @objc private func menuChat(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String, let i = models.firstIndex(where: { $0.id == id }), states[i] == "ready" else { return }
+        perform(.chat(i)); presentPanel()
+    }
+    @objc private func menuCopy(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String, let i = models.firstIndex(where: { $0.id == id }) else { return }
+        copyURL(i)
+    }
+    @objc private func menuOpenPanel() {
+        if landing == nil { landing = .firstReady }
+        path = [.dashboard]
+        presentPanel()
+    }
+    @objc private func quitFromMenu() { NSApp.terminate(nil) }
+    @objc private func menuStopAll() {
+        let targets = models.indices.filter { states[$0] != "stopped" && states[$0] != "Unavailable" }
+        guard !targets.isEmpty else { return }
+        busy = true
+        for i in targets { states[i] = "Unavailable" }
+        render()
+        let snapshot = models, indexes = targets
+        queue.async {
+            var failed: [String] = []
+            for i in indexes {
+                let (ok, text) = control("stop", snapshot[i])
+                if !ok { failed.append("\(snapshot[i].name): \(text)") }
+            }
+            DispatchQueue.main.async {
+                if !failed.isEmpty { self.notice = PanelNotice(title: "Couldn't stop all models", detail: failed.joined(separator: "\n")) }
+                self.busy = false; self.render(); self.refresh()
+            }
+        }
+    }
+    private func panelSize() -> CGSize {
+        let screen = item.button?.window?.screen ?? NSScreen.main
+        let available = screen?.visibleFrame.size ?? CGSize(width: 1024, height: 768)
+        // One stable size per state: expanded is always the large default; collapse
+        // returns to the corner-grip size when set, else the compact default.
+        // Navigation never changes it.
+        return expanded
+            ? CGSize(width: min(900, max(1, available.width - 40)),
+                     height: min(720, max(1, available.height - 148)))
+            : (customSize.map { sz in
+                CGSize(width: min(max(320, sz.width), max(320, available.width - 40)),
+                       height: min(max(280, sz.height), max(280, available.height - 148)))
+              } ?? CGSize(width: min(560, max(1, available.width - 40)),
+                          height: min(465, max(1, available.height - 148))))
+    }
+
     private func render() {
         // Resolve navigation only from a verified ready endpoint.
         for (id, session) in conversations where !models.indices.contains(where: { models[$0].id == id && models[$0].port == session.port && states[$0] == "ready" }) {
@@ -177,12 +329,25 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let dashboard = Dashboard(models: rows, busy: busy, settings: settings) { [weak self] action in self?.perform(action) }
         let guide = StarterGuide(setup: setup, models: rows, settings: Self.readSettings, memory: { [weak self] in self?.navigate(.memory) }, login: { [weak self] in self?.navigate(.login) }, browse: { [weak self] in self?.browse() }, quit: { NSApp.terminate(nil) })
         let screen = item.button?.window?.screen ?? NSScreen.main
-        let content = ModelPanel(route: route, dashboard: dashboard, guide: guide, catalog: catalog, workspace: workspace?.chat, localChat: active.flatMap { conversations[$0.id]?.chat }, settings: Self.readSettings, changed: { [weak self] in self?.settings = Self.readSettings(); self?.render() }, notice: notice, back: { [weak self] in self?.back() }, confirm: { [weak self] in
+        let available = screen?.visibleFrame.size ?? CGSize(width: 1024, height: 768)
+        let size = panelSize()
+        let content = ModelPanel(route: route, dashboard: dashboard, guide: guide, catalog: catalog, workspace: workspace?.chat, localChat: active.flatMap { conversations[$0.id]?.chat }, settings: Self.readSettings, changed: { [weak self] in self?.settings = Self.readSettings(); self?.render() }, notice: notice, banner: banner, back: { [weak self] in self?.back() }, confirm: { [weak self] in
             let action = self?.notice?.action; self?.notice = nil; action?(); self?.render()
-        }, expanded: expanded, available: screen?.visibleFrame.size ?? CGSize(width: 1024, height: 768), toggleSize: { [weak self] in
+        }, expanded: expanded, size: size, toggleSize: { [weak self] in
             guard let self else { return }
-            self.expanded.toggle(); UserDefaults.standard.set(self.expanded, forKey: "panelExpanded"); self.render()
-        }, webLocation: { [weak self] session in
+            // The grip size survives Expand/Restore: collapse returns to it.
+            self.expanded.toggle(); UserDefaults.standard.set(self.expanded, forKey: "panelExpanded")
+            // Reflow an open popover immediately; a closed one picks it up on render.
+            if self.panel.isShown { let s = self.panelSize(); self.panel.contentSize = NSSize(width: s.width, height: s.height); self.clampPanel() }
+            self.render()
+        }, resize: { [weak self] newSize in
+            guard let self else { return }
+            // Live shell resize while dragging; content follows on the commit render.
+            let clamped = CGSize(width: max(320, newSize.width), height: max(280, newSize.height))
+            self.customSize = clamped
+            self.panel.contentSize = NSSize(width: clamped.width, height: clamped.height)
+        }, resizeCommit: { [weak self] in self?.render(); self?.clampPanel() },
+        webLocation: { [weak self] session in
             guard let self, self.conversations[session.modelID]?.chat === session else { throw URLError(.cancelled) }
             return try await self.sharedWebChat.url(for: session)
         }, webFailure: { [weak self] message in
@@ -190,7 +355,10 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         })
         if let host { host.rootView = content }
         else { let controller = NSHostingController(rootView: content); host = controller; panel.contentViewController = controller }
-        if let host { panel.contentSize = host.view.fittingSize }
+        // Popover size is applied when closed (next open) or by the explicit expand/resize
+        // gestures; a background refresh must never reflow an open popover, or its anchored
+        // frame goes stale and the next open lands off-position.
+        if !panel.isShown { panel.contentSize = NSSize(width: size.width, height: size.height) }
         #if PANEL_TEST
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { checkPanel(self.panel, self.item.button?.toolTip, self.showPanel) }
         #endif
@@ -205,7 +373,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             })
             render()
         case .explain(let i):
-            notice = PanelNotice(title: "Cannot start \(models[i].name)", detail: String(models[i].plan.drop(while: { !$0.isWhitespace }).dropFirst())); render()
+            notice = PanelNotice(title: "Cannot start \(models[i].name)", detail: Self.explainDetail(models[i].plan)); render()
         case .chat(let i):
             guard models.indices.contains(i), states[i] == "ready" else { return }
             landing = .model(models[i].id); render()
@@ -236,6 +404,11 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func closeWorkspace() {
         workspace?.chat.invalidate(); workspace = nil; path.removeAll { $0 == .workspace }
     }
+    private static func explainDetail(_ plan: String) -> String {
+        let reason = String(plan.drop(while: { !$0.isWhitespace }).dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+        // Admission joins its facts with "; ". One per line reads far better in a notice.
+        return reason.split(separator: "; ").map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: "\n")
+    }
     private func showLog(_ i: Int) {
         let id = models[i].id
         let file = id == "qwen" ? "Qwen3.6-35B-A3B/server.log" : id == "deepseek" ? "DeepSeek-V4-Flash-0731/server.log" : "LocalModels/installed/local.doorman-training.\(id).log"
@@ -243,8 +416,15 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
     private func copyURL(_ i: Int) {
         guard models.indices.contains(i), states[i] == "ready" else { return }
+        let base = "http://127.0.0.1:\(models[i].port)/v1"
         pasteboard.clearContents()
-        pasteboard.setString("http://127.0.0.1:\(models[i].port)/v1", forType: .string)
+        pasteboard.setString(base, forType: .string)
+        banner = "Copied \(base)"
+        render()
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.6))
+            if self.banner == "Copied \(base)" { self.banner = nil; self.render() }
+        }
     }
     @objc private func refresh() {
         guard !busy && !refreshing else { return }; refreshing = true
@@ -265,6 +445,9 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let list = snapshots.map(\.0), values = snapshots.map(\.1)
             DispatchQueue.main.async {
                 self.refreshing = false; guard !self.busy else { return }
+                #if !PANEL_TEST
+                let oldStates = self.states
+                #endif
                 let latest = Self.readSettings()
                 if case .model(let id) = self.landing,
                    !zip(list, values).contains(where: { $0.0.id == id && !$0.1.hasPrefix("not running") && $0.1 != "Unavailable" && $0.1 != "stopped" }) {
@@ -276,6 +459,25 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     }
                     self.models = list; self.states = values; self.settings = latest; self.render()
                 }
+                // Arrays are current here; toggle() indexes them and must never see a
+                // freshly-refreshed index against the initial empty state.
+                if !self.didAutoStart, let auto = UserDefaults.standard.string(forKey: Self.autoStartKey),
+                   let i = self.models.firstIndex(where: { $0.id == auto }),
+                   self.states[i] == "stopped", !self.models[i].needsSetup {
+                    self.didAutoStart = true
+                    self.toggle(i)
+                }
+                #if !PANEL_TEST
+                // Notify only on genuine transitions after the first (populating) refresh.
+                for (i, m) in list.enumerated() where self.knownModels.contains(m.id) {
+                    if values[i] == "ready" && oldStates.indices.contains(i) && oldStates[i] != "ready" {
+                        self.notifier.notify("\(m.name) ready", "http://127.0.0.1:\(m.port)/v1")
+                    } else if values[i].hasPrefix("not running") && oldStates.indices.contains(i) && oldStates[i] == "ready" {
+                        self.notifier.notify("\(m.name) stopped responding", "Check its log in Local Models.")
+                    }
+                }
+                self.knownModels.formUnion(list.map(\.id))
+                #endif
             }
         }
     }
@@ -304,6 +506,10 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let (ok, text) = control(verb, model)
             DispatchQueue.main.async {
                 if !ok { self.landing = nil; self.notice = PanelNotice(title: "Could not \(verb) \(model.name)", detail: text) }
+                else if verb == "start" || verb == "switch" {
+                    // The auto-start policy follows the last model that actually came up.
+                    UserDefaults.standard.set(model.id, forKey: Self.autoStartKey)
+                }
                 self.busy = false; self.render(); self.refresh()
             }
         }

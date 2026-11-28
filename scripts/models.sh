@@ -92,13 +92,13 @@ plan() {
   verdict='blocked Cannot inspect managed jobs.'
   snapshot || return
   drained || { verdict='blocked A previous server is still stopping, or its PID cannot be verified.'; return; }
-  existing=$(lookup_pid "$label")
-  if [ -n "$existing" ]; then verdict='start Already registered; no change needed.'; return; fi
   server="$helpers/llama-server"
   if [ "$bundled" = no ] && [ ! -x "$server" ]; then server=$(command -v llama-server) || server=; fi
   [ -x "$helpers/model-admission" ] && [ -x "$server" ] || {
     verdict='blocked The inference runtime or admission helper is missing. Install the complete Local Models app.'; return;
   }
+  # Validate the weights before any registration verdict, so a relaunch of a
+  # dead job cannot promise what a missing record or file would deny.
   case "$id" in
     qwen) [ -s "$weights" ] || { verdict='blocked Qwen weights are not installed.'; return; };;
     hub-*)
@@ -106,6 +106,11 @@ plan() {
       case "$weights" in "$root"/Hub/*.[gG][gG][uU][fF]) ;; *) verdict='blocked Invalid model location.'; return;; esac
       [ -s "$weights" ] || { verdict='blocked Installed weights are missing.'; return; };;
   esac
+  existing=$(lookup_pid "$label")
+  # A dash means launchd still holds the job while its process is gone (crash, or a
+  # respawn backoff gap). That must not read as "already running": Start has to relaunch it.
+  if [ -n "$existing" ] && [ "$existing" != - ]; then verdict='start Already registered; no change needed.'; return; fi
+  if [ "$existing" = - ]; then verdict='start Registered but not running; relaunch now.'; return; fi
 
   set -- "$id"
   first_active=
@@ -142,10 +147,12 @@ stop_job() {
     return 0
   fi
   if ! drained && [ "${stopping:-}" != "$old_pid" ]; then echo 'A previous server is still stopping.'; return 1; fi
+  launchctl remove "$1" || return 1
+  # Record the old PID only once launchd took the job: a failed remove must not
+  # leave a live-PID drain that blocks every later start or switch.
   if [ "$old_pid" != - ]; then
     printf '%s\n' "$old_pid" > "$drain.new" && mv -f "$drain.new" "$drain" || return 1
   fi
-  launchctl remove "$1" || return 1
   tries=0
   while [ "$tries" -lt 60 ]; do
     snapshot || { echo 'Cannot verify server shutdown.'; return 1; }
@@ -165,7 +172,7 @@ mutate() (
     plan
     case "$verdict" in
       'blocked '*) echo "$verdict"; exit 1;;
-      'start '*) if [ -n "$existing" ]; then echo "$verdict"; exit 0; fi;;
+      'start '*) if [ -n "$existing" ] && [ "$existing" != - ]; then echo "$verdict"; exit 0; fi;;
       'switch '*) if [ "$1" != switch ]; then echo "$verdict Use Switch to stop other models."; exit 1; fi;;
     esac
     mkdir -p "$dir" && : >> "$log" || { echo 'Cannot write the model log.'; exit 1; }
@@ -176,6 +183,9 @@ mutate() (
       *) stop_job "$first_active" || exit 1;;
     esac
   done
+  # A registered-but-dead job must be dropped before submit: launchctl submit
+  # refuses a label that already exists. No process survives to drain.
+  if [ "$existing" = - ]; then launchctl remove "$label" >/dev/null 2>&1 || exit 1; fi
   if [ "$id" = deepseek ]; then
     launchctl submit -l "$label" -o "$log" -e "$log" -- /bin/sh "$scripts/deepseek/run.sh" "$server" "$dir" || exit 1
   else

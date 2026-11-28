@@ -1,7 +1,9 @@
 import Foundation
 import CryptoKit
 
-// Run with a fresh CFFIXED_USER_HOME. Uses a 1.2 MB pinned public GGUF, never the user's models.
+// Run with a fresh CFFIXED_USER_HOME that is NOT under /var: /var is a symlink and
+// the app's O_NOFOLLOW_ANY paths reject it (ELOOP). E.g. CFFIXED_USER_HOME="$HOME/queue-test".
+// Uses a 1.2 MB pinned public GGUF, never the user's models.
 @main struct QueueCheck {
     struct Failure: LocalizedError { let message: String; var errorDescription: String? { message } }
     @MainActor static func waitFor(_ description: String, _ condition: () -> Bool) async throws {
