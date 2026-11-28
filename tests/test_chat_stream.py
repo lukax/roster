@@ -91,7 +91,7 @@ def check_requests(requests):
     assert prompts
     for payload in workspace:
         q = next(m['content'] for m in reversed(payload['messages']) if m['role'] == 'user')
-        tools = {'list_directory', 'read_file'}
+        tools = {'list_directory', 'read_file', 'fetch_url'}
         if q in ('write-deny', 'write-approve', 'write-cancel', 'write-revoke'): tools.add('create_text_file')
         assert {t['function']['name'] for t in payload['tools']} == tools
         assert not any(m.get('content', '').startswith('general-') for m in payload['messages'])

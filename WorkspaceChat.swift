@@ -291,16 +291,21 @@ private final class LocalChatAPI {
         return id
     }
 
+    private static func tool(_ name: String, _ description: String, properties: [String: [String: Any]], required: [String]) -> [String: Any] {
+        let parameters: [String: Any] = ["type": "object", "properties": properties,
+                                         "required": required, "additionalProperties": false]
+        return ["type": "function", "function": ["name": name, "description": description, "parameters": parameters]]
+    }
     private static func tool(_ name: String, _ description: String, _ path: String, content: [String: Any]? = nil) -> [String: Any] {
         var properties: [String: [String: Any]] = ["path": ["type": "string", "description": path]]
         properties["content"] = content
-        let parameters: [String: Any] = ["type": "object", "properties": properties,
-                                         "required": content == nil ? ["path"] : ["path", "content"], "additionalProperties": false]
-        return ["type": "function", "function": ["name": name, "description": description, "parameters": parameters]]
+        return tool(name, description, properties: properties, required: content == nil ? ["path"] : ["path", "content"])
     }
     private static let tools = [
         tool("list_directory", "List entries in an approved workspace directory.", "Relative directory path; use . for the root."),
-        tool("read_file", "Read a text file inside the approved workspace.", "Relative file path from the workspace root.")
+        tool("read_file", "Read a text file inside the approved workspace.", "Relative file path from the workspace root."),
+        tool("fetch_url", "Fetch the UTF-8 text of a public https URL. Private, local, and metadata addresses are denied and never fetched.",
+             properties: ["url": ["type": "string", "description": "Public https:// URL"]], required: ["url"])
     ]
     private static let proposalTools = tools + [
         tool("create_text_file", "Propose a new text file for the user's review. Never replaces a file. Only a separate user approval creates it.",
@@ -822,6 +827,36 @@ final class ChatSession: ObservableObject {
                 return "Error: file creation is disabled. No file was created."
             }
             return try await proposeFile(arguments: call.function.arguments, folder: folder)
+        }
+        if call.type == "function", name == "fetch_url" {
+            struct URLArgument: Decodable { let url: String }
+            guard call.function.arguments.utf8.count <= 8192,
+                  let argument = try? JSONDecoder().decode(URLArgument.self, from: Data(call.function.arguments.utf8)),
+                  !argument.url.isEmpty else {
+                append(.notice, "Blocked fetch_url: missing or invalid URL.")
+                return "Error: supply an https URL string."
+            }
+            guard budget > 0 else {
+                append(.notice, "Skipped fetch_url: the tool output budget was used up.")
+                return "Error: output limit reached. Answer using existing results."
+            }
+            status = "Fetching \(argument.url.prefix(120))…"
+            do {
+                let result = try await FetchGate.fetch(argument.url)
+                try Task.checkCancellation()
+                let bytes = result.utf8.count
+                let allowed = min(budget, 12 * 1024)
+                let truncated = bytes > allowed
+                budget -= min(bytes, allowed)
+                let host = URL(string: argument.url).flatMap(\.host) ?? argument.url
+                append(.access, "Fetched \(host)" + (truncated ? " · truncated for model" : ""))
+                return truncated ? String(decoding: result.utf8.prefix(allowed), as: UTF8.self) + "\n[Tool output truncated]" : result
+            } catch {
+                try Task.checkCancellation()
+                let detail = String(error.localizedDescription.prefix(400))
+                append(.error, "Couldn’t fetch: \(detail)")
+                return "Error: \(detail)"
+            }
         }
         guard call.type == "function", name == "list_directory" || name == "read_file" else {
             append(.notice, "Blocked an unsupported tool.")

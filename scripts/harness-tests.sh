@@ -10,7 +10,7 @@ app_srcs=$(. ./scripts/sources.sh; app_sources | grep -v '^main.swift$' | tr '\n
 out=$(mktemp -d "$HOME/harness-build.XXXXXXXX")
 qhome=$(mktemp -d "$HOME/queue-test.XXXXXXXX")
 trap 'rm -rf "$out" "$qhome"' EXIT
-for t in test_queue test_chat_stream test_ranges test_external test_markdown test_components; do
+for t in test_queue test_chat_stream test_ranges test_external test_markdown test_components test_fetch_gate; do
     echo "compiling $t…"
     xcrun swiftc -o "$out/$t" $app_srcs "tests/$t.swift"
 done
