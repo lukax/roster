@@ -710,6 +710,10 @@ final class ChatSession: ObservableObject {
     }
 
     func send() {
+        if draft.trimmingCharacters(in: .whitespacesAndNewlines) == "/new" {
+            draft = ""; clear()
+            return
+        }
         if sendMessage(draft) { draft = "" }
     }
 

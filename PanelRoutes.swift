@@ -24,7 +24,6 @@ struct PanelNotice {
     var button: String? = nil
     var action: (() -> Void)? = nil
 }
-private final class HeaderClearArm: ObservableObject { @Published var armed = false }
 struct ModelPanel: View {
     let route: PanelRoute, dashboard: Dashboard, guide: StarterGuide
     let catalog: CatalogModel, workspace: ChatSession?, localChat: ChatSession?
@@ -35,7 +34,6 @@ struct ModelPanel: View {
     let capsRestart: (String) -> Void
     let toggleSize: () -> Void, resize: (CGSize) -> Void, resizeCommit: () -> Void
     let webLocation: (ChatSession) async throws -> URL, webFailure: (String) -> Void
-    @StateObject private var clear = HeaderClearArm()
     private var width: CGFloat { size.width }
     private var height: CGFloat { size.height }
     var body: some View {
@@ -88,28 +86,6 @@ struct ModelPanel: View {
                 }.frame(width: 26, height: 24).contentShape(Rectangle())
                     .help(expanded ? "Restore compact size" : "Expand panel")
                     .accessibilityLabel(expanded ? "Restore compact size" : "Expand panel")
-                if notice == nil, case .chat = route, let localChat {
-                    Button {
-                        if clear.armed {
-                            clear.armed = false; localChat.clear()
-                        } else {
-                            clear.armed = true
-                            Task { @MainActor in
-                                try? await Task.sleep(for: .seconds(2.5))
-                                if clear.armed { withAnimation(.easeOut(duration: 0.2)) { clear.armed = false } }
-                            }
-                        }
-                    } label: {
-                        Image(systemName: clear.armed ? "trash" : "square.and.pencil")
-                            .foregroundStyle(clear.armed ? Color.red : Color.primary)
-                    }
-                    .frame(width: 26, height: 24).contentShape(Rectangle())
-                    .disabled(localChat.entries.isEmpty && localChat.draft.isEmpty && localChat.status == nil)
-                    .keyboardShortcut("n", modifiers: .command)
-                    .accessibilityLabel(clear.armed ? "Clear this conversation" : "New chat")
-                    .help(clear.armed ? "Click again to clear this conversation" : "Clear the conversation and start again (⌘N)")
-                    .animation(.easeOut(duration: 0.2), value: clear.armed)
-                }
                 if notice == nil, case .chat = route, let localChat {
                     Menu {
                         Button("Resume last conversation") {
