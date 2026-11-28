@@ -23,4 +23,5 @@ echo "--- running ---"
 CFFIXED_USER_HOME="$qhome" "$out/test_queue"
 # Streaming + tool calls run against an in-process mock OpenAI server (its own temp home).
 python3 tests/test_chat_stream.py "$out/test_chat_stream"
+sh scripts/check-architecture.sh
 echo "harness-tests: all green"
