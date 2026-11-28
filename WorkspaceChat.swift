@@ -280,6 +280,12 @@ private final class LocalChatAPI {
         return data
     }
 
+    func capabilities() async throws -> [String] {
+        struct Models: Decodable { struct Entry: Decodable { let capabilities: [String] }; let models: [Entry] }
+        let bytes = try await open("models")
+        let body = try await collect(bytes)
+        return (try? JSONDecoder().decode(Models.self, from: body))?.models.first?.capabilities ?? []
+    }
     func servedModel() async throws -> String {
         struct Models: Decodable { struct Entry: Decodable { let id: String }; let data: [Entry] }
         let bytes = try await open("models")
@@ -709,12 +715,40 @@ final class ChatSession: ObservableObject {
         servedModel = nil
     }
 
+    // Slash commands run client-side in the composer; type `/` for the completion
+    // chip. Keep this list small — each entry is also a suggestion.
+    fileprivate static let commands: [(name: String, hint: String)] = [
+        ("/new", "Clear this conversation"),
+        ("/capabilities", "Show this model's advertised capabilities"),
+    ]
+
+    fileprivate static func commandCompletion(for draft: String) -> (name: String, hint: String)? {
+        let token = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard token.hasPrefix("/"), !token.contains(" ") else { return nil }
+        return commands.first { $0.name.hasPrefix(token) && $0.name != token }
+    }
+
     func send() {
-        if draft.trimmingCharacters(in: .whitespacesAndNewlines) == "/new" {
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch trimmed {
+        case "/new":
             draft = ""; clear()
-            return
+        case "/capabilities":
+            draft = ""
+            let name = modelName
+            status = "Reading advertised capabilities…"
+            Task { @MainActor in
+                do {
+                    let caps = try await api.capabilities()
+                    append(.notice, "Advertised capabilities (\(name)): \(caps.isEmpty ? "none" : caps.joined(separator: ", "))")
+                } catch {
+                    append(.error, "Couldn't read capabilities: " + error.localizedDescription)
+                }
+                status = nil
+            }
+        default:
+            if sendMessage(draft) { draft = "" }
         }
-        if sendMessage(draft) { draft = "" }
     }
 
     @discardableResult func sendMessage(_ message: String) -> Bool {
@@ -1088,6 +1122,21 @@ struct NativeChatView: View {
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 9) {
+            if let command = ChatSession.commandCompletion(for: chat.draft) {
+                Button {
+                    chat.draft = command.name
+                    composing = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Text(command.name).font(.callout.weight(.semibold)).foregroundStyle(Color.accentColor)
+                        Text(command.hint).font(.callout).foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(Color.secondary.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Complete command \(command.name): \(command.hint)")
+            }
             TextField(needsFolder ? "Choose a folder to write a message" : workspace ? "Ask about this folder…" : "Write a message…", text: $chat.draft, axis: .vertical)
                 .font(.body).lineLimit(1...5).textFieldStyle(.plain).focused($composing).disabled(needsFolder)
                 .accessibilityLabel("Message").onSubmit(send)
