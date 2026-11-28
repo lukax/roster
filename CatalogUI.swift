@@ -178,7 +178,7 @@ struct CatalogBrowser: View {
                 Text(verbatim: ("Repositories · " + String(model.repos.count)).uppercased())
                     .font(.caption.weight(.semibold)).tracking(1).foregroundStyle(.secondary)
                     .padding(.horizontal).padding(.top, 10)
-                CatalogResults(repos: model.repos) { model.select($0) }
+                List(model.repos, id: \.self) { id in CatalogResultRow(id: id, open: { model.select($0) }) }.listStyle(.inset)
             } else if model.submitted.isEmpty {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
@@ -380,21 +380,6 @@ private final class RowHover: ObservableObject {
             .background(hover.over ? Color.accentColor.opacity(0.06) : .clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         }.toggleStyle(.checkbox)
             .onHover { over in withAnimation(.easeOut(duration: 0.12)) { hover.over = over } }
-    }
-}
-
-@MainActor private struct CatalogResults: View {
-    let repos: [String]
-    let open: (String) -> Void
-    @ObservedObject private var downloads = Downloads.shared
-
-    init(repos: [String], open: @escaping (String) -> Void) {
-        self.repos = repos
-        self.open = open
-    }
-
-    var body: some View {
-        List(repos, id: \.self) { id in CatalogResultRow(id: id, open: open) }.listStyle(.inset)
     }
 }
 

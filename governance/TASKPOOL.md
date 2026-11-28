@@ -3,7 +3,6 @@
 Priority order (value ÷ risk). Items requiring product decision or major change are parked at the bottom.
 
 ## Active
-- [ ] round 2: Fold shallow `CatalogResults` forwarder into `CatalogBrowser`.
 - [ ] round 3: `scripts/check-architecture.sh` lint gate: forbid `@State`, `TODO/FIXME`, orphan files not in all three compile lists; wire into PROGRESS verify chain.
 
 ## Parked — pending confirmation
@@ -14,6 +13,7 @@ Priority order (value ÷ risk). Items requiring product decision or major change
 - [ ] Overlay memory-budget and login panels as separate routes vs PresentationKit — no change unless a second entry point appears.
 
 ## Done
+- [x] Round 2: folded shallow `CatalogResults` forwarder into `CatalogBrowser`; deleted its unused `Downloads` state; suite green.
 - [x] Round 1: tokenized card-row + pill surfaces (`DesignSystem.swift`), migrated 10 sites, deleted inline tokens; full gate green.
 - [x] Wire 6 orphaned Swift unit tests into `scripts/harness-tests.sh`.
 - [x] Popover position regression fix (ADR-0001).
