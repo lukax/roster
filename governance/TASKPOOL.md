@@ -1,0 +1,19 @@
+# Optimization task pool
+
+Priority order (value ÷ risk). Items requiring product decision or major change are parked at the bottom.
+
+## Active
+- [ ] round 1: Tokenize card-row + pill surfaces (`DesignSystem.swift`), migrate 10 sites, delete inline tokens.
+- [ ] round 2: Fold shallow `CatalogResults` forwarder into `CatalogBrowser`.
+- [ ] round 3: `scripts/check-architecture.sh` lint gate: forbid `@State`, `TODO/FIXME`, orphan files not in all three compile lists; wire into PROGRESS verify chain.
+
+## Parked — pending confirmation
+- [ ] Friendlier single source for the model display-name contract between Swift and `models.sh` (cross-language; requires accepting a contract test instead of shared code).
+- [ ] Split workspaces/model-control/page into frameworks (major architecture; defer past ~10k LoC).
+- [ ] Model uninstall/Remove action (destructive; product decision).
+- [ ] Client-side tok/s estimator to stabilize the check-panel metrics step for short generations (product/behavioral decision).
+- [ ] Overlay memory-budget and login panels as separate routes vs PresentationKit — no change unless a second entry point appears.
+
+## Done
+- [x] Wire 6 orphaned Swift unit tests into `scripts/harness-tests.sh`.
+- [x] Popover position regression fix (ADR-0001).

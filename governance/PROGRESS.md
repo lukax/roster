@@ -1,0 +1,54 @@
+# Architecture progress — Local Models (menu-bar app)
+
+Status: converging. Every round is a closed loop: baseline → migrate → delete → verify → gate → record.
+
+## Architecture map (module → responsibility → depends on)
+
+| Module | Responsibility | Depends on |
+|---|---|---|
+| main.swift | App lifecycle, status item, popover, refresh/timer, launchd control (models.sh), navigation, notifications, auto-start, menu, clipboard, memory/login | all below |
+| Dashboard.swift | Model library view + `PanelModel`/`SettingsStatus` types | Downloads, StarterModels |
+| PanelRoutes.swift | Panel shell (header, route switch, log viewer, resize grip) | everything rendered |
+| PanelPreferences.swift | Memory budget + Open-at-login panels (admin commands) | — |
+| CatalogUI.swift | HF catalog (search/repo/files/install review) | Hub, Downloads |
+| Hub.swift | HF API client, downloads (partials/resume/atomic publish), GGUF header validator | — |
+| DownloadQueue.swift | Download state machine (pause/resume/dismiss/persist) | Hub, StarterModels |
+| Downloads.swift | Download activity rows + install row | DownloadQueue |
+| StarterModels.swift | Starter models, setup, API status guide, guide UI | Downloads, Hub, ExternalTransfer |
+| WorkspaceChat.swift | ChatSession (SSE stream, tools, transcript, history store, drop reader) + native chat UI | Hub, ChatMarkdown, WorkspaceFolder |
+| ChatMarkdown.swift | Markdown parse/render (shared data model) | — |
+| WorkspaceFolder.swift | Folder grants + sandboxed read/write/create | — |
+| SharedWebChat.swift / WebChatHTTP.swift | In-browser continuation of one general conversation | WorkspaceChat, ChatMarkdown |
+| ExternalTransfer.swift | External download detection | StarterModels |
+| DesignSystem.swift | Shared surface tokens (row, pill) | SwiftUI |
+
+Dependency direction is acyclic; all Swift is one flat module (deliberate: ~5k LoC, single binary; framework split is a pending-major item).
+
+## State ownership
+- `Controls` (main): panel path, models/states, busy/refresh, conversations, notices/banners, size state.
+- `ChatSession`: per-conversation transcript/tools/status — owned by `Controls`.
+- `Downloads.shared`: queue — singleton, persisted to `downloads.json`.
+- `CatalogModel`: catalog search/repo/download selection — instance per panel.
+- `WorkspaceFolder`: saved grants keyed by stable model id — persisted.
+
+## Duplicate/standardization ledger
+- [x] Card-row token `.quaternary.opacity(0.5)` + radius-10 duplicated 7× (Dashboard, PanelPreferences, StarterModels) → `Surface.row` (round 1).
+- [x] Pill token `.quaternary.opacity(0.6)` + capsule duplicated 3× → `Surface.pill` (round 1).
+- [ ] Alias/quant-strip derivation duplicated (Swift `LocalModel.library` vs shell `models.sh`) — cross-language contract, not mergeable; keep as one contract per side (documented, pending decision).
+- [x] 6 orphaned Swift unit tests → `scripts/harness-tests.sh` (done pre-governance).
+- [ ] Markdown renderer exists twice: Swift `ChatMarkdown` + JS in WebChat.html — accepted dual-surface constraint (browser cannot run Swift); documented.
+
+## Deviations / observations
+- Search-field radius 9 (CatalogUI) differs from card radius 10 on purpose (field vs card semantics) — kept untokenized, documented.
+- `CatalogResults`/`CatalogFileRow`/`CatalogResultRow` are real row views; `CatalogResults` is a shallow List forwarder (fold candidate → round 2).
+- Popover rule: never reflow `contentSize` while open (ADR-0001).
+
+## Rounds
+- Round 0: map + docs + pools (this).
+- Round 1: design-token canonicalization (`Surface.row`/`Surface.pill`), migrate 10 sites, delete inline tokens, gate full suite. 
+- Round 2: shallow-layer deletion (`CatalogResults` fold).
+- Round 3: enforceable lint gate (no `@State`, no TODO).
+- Later: pending items.
+
+## Verify chain
+`./install.sh --no-open` → `sh tests/check-panel.sh qwen 8089 OUT` → `python3 -m unittest test_lifecycle test_status` (in tests/) → `sh scripts/harness-tests.sh`.
