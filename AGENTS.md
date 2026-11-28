@@ -16,7 +16,7 @@ The library shows Chat on each serving model and identifies its read-only Worksp
 
 Workspace may request a new `.txt` or `.md` file only after the user opts in for the open workspace. Preview the exact destination and complete text in the popover. A matching, explicit approval authorizes one create, never an overwrite, shell command, or standing write permission.
 
-Workspace may fetch a public https URL with the sandboxed `fetch_url` tool: https-only, no credentials/cookies, every resolved address (and every redirect target) must be public — private, loopback, link-local (`169.254.x.x` metadata included), CGNAT, ULA and multicast are denied; 64 KiB and 12 s hard caps. `FetchGate.swift` is the single source of that policy and has a hermetic contract test.
+Any chat may fetch a public https URL with the sandboxed `fetch_url` tool: https-only, no credentials/cookies, every resolved address (and every redirect target) must be public — private, loopback, link-local (`169.254.x.x` metadata included), CGNAT, ULA and multicast are denied; 64 KiB and 12 s hard caps. `FetchGate.swift` is the single source of that policy and has a hermetic contract test. The folder tools (`list_directory`, `read_file`, `create_text_file`) remain Workspace-only and are denied in general chat.
 
 Launch llama.cpp models with up to a 64K context so coding agents fit. Size the attention cache from GGUF metadata in memory admission; when it cannot be sized, keep the 8K context the base estimate covers.
 

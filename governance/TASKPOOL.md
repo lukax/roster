@@ -12,7 +12,7 @@ Priority order (value ÷ risk). Items requiring product decision or major change
 - [ ] Overlay memory-budget and login panels as separate routes vs PresentationKit — no change unless a second entry point appears.
 
 ## Done
-- [x] Round 12: sandboxed `fetch_url` tool implemented per design (FetchGate gate, tool schema + run branch, hermetic contract test, live path verified).
+- [x] Round 12: sandboxed `fetch_url` tool implemented per design (FetchGate gate, tool schema, per-call gating, hermetic contract test, live path verified). User decision: fetch available in all chats; folder tools stay Workspace-only.
 - [x] Round 11: GGUFReader recursion fix + deepseek launch-contract test; full gate green (rc 0).
 - [x] Round 10: shared GGUF low-level reader (`GGUFReader.swift`) compiled into app + admission; admission @main-ified; regression fixed in round 11.
 - [x] Round 9: governance discoverability in AGENTS.md (standards + verify chain surface for agents).

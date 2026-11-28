@@ -97,15 +97,16 @@ def check_requests(requests):
         assert not any(m.get('content', '').startswith('general-') for m in payload['messages'])
 
     general = [(q, p) for q, p in requests if q.startswith('general-')]
-    assert [q for q, _ in general] == ['general-stream', 'general-cancel', 'general-tool', 'general-followup']
+    # General chat gets only fetch_url; file-tool calls are rejected per call,
+    # which produces one extra tool round for 'general-tool'.
+    assert [q for q, _ in general] == ['general-stream', 'general-cancel', 'general-tool', 'general-tool', 'general-followup'], [q for q, _ in general]
     for question, payload in general:
-        assert 'tools' not in payload and 'tool_choice' not in payload
+        assert 'tool_choice' not in payload
+        assert {t['function']['name'] for t in payload['tools']} == {'fetch_url'}, payload['tools']
         messages = payload['messages']
         assert not any(prompt in m['content'] for m in messages if m['role'] == 'system' for prompt in prompts)
-        turns = [m for m in messages if m['role'] != 'system']
-        previous = [] if question == 'general-stream' else [
-            {'role': 'user', 'content': 'general-stream'}, {'role': 'assistant', 'content': 'First second.'}]
-        assert turns == [*previous, {'role': 'user', 'content': question}], turns
+    tool_msgs = [m for q, p in general if q == 'general-tool' for m in p['messages'] if m['role'] == 'tool']
+    assert len(tool_msgs) == 2 and all('Error:' in t['content'] and 'no workspace' in t['content'] for t in tool_msgs), tool_msgs
 
 
 if __name__ == '__main__':

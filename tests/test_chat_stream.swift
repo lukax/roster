@@ -110,10 +110,12 @@ import Foundation
         general.cancel(); try release("general-cancel")
         send("general-tool", to: general)
         try await waitFor("unsolicited tool rejection", in: general) { general.status == nil }
-        precondition(general.entries.last?.kind == .error && !general.entries.contains { $0.kind == .access })
+        precondition(general.entries.last?.kind == .assistant && general.entries.last?.text == "Unexpected tool result.",
+                     "expected rejected file tools in general chat: \(general.entries.last?.text ?? "none")")
+        precondition(!general.entries.contains { $0.kind == .access })
         send("general-followup", to: general)
         try await waitFor("general follow-up", in: general) { general.status == nil }
-        precondition(general.entries.filter { $0.kind == .assistant }.map(\.text) == ["First second.", "Still here."])
+        precondition(general.entries.filter { $0.kind == .assistant }.map(\.text) == ["First second.", "Unexpected tool result.", "Still here."])
 
         send("truncated", to: chat)
         try await waitFor("truncated tool turn", in: chat) { chat.status == nil }
