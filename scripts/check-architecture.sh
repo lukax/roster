@@ -16,18 +16,11 @@ sources=$(ls *.swift *.sh scripts/*.sh 2>/dev/null | grep -v '^scripts/check-arc
 if grep -nE 'TODO|FIXME|HACK' $sources 2>/dev/null; then violation "temporary markers (TODO/FIXME/HACK) found"; fi
 if grep -n 'XXX' $sources 2>/dev/null | grep -vE 'X{4,}'; then violation "temporary marker 'XXX' found"; fi
 
-# 3. Every root Swift source must be in all explicit compile lists; main.swift is
-#    the single entry and is omitted from the standalone-test list deliberately.
+# 3. Every root Swift source must be declared in the single source list
+#    (scripts/sources.sh); main.swift is the entry, present there by mandate.
+app_srcs=$(. scripts/sources.sh; app_sources)
 for src in *.swift; do
-    if [ "$src" = "main.swift" ]; then
-        for list in install.sh tests/check-panel.sh; do
-            grep -q "$src" "$list" || violation "$src missing from $list"
-        done
-    else
-        for list in install.sh tests/check-panel.sh scripts/harness-tests.sh; do
-            grep -q "$src" "$list" || violation "$src missing from $list"
-        done
-    fi
+    printf '%s\n' "$app_srcs" | grep -qx "$src" || violation "$src missing from scripts/sources.sh"
 done
 
 # 4. Governance artifacts must exist.

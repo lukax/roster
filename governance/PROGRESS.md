@@ -52,7 +52,8 @@ Dependency direction is acyclic; all Swift is one flat module (deliberate: ~5k L
 - Round 2: shallow-layer deletion (`CatalogResults` fold). VERIFIED (suite 0, catalog route exercised).
 - Round 3: enforceable lint gate (no `@State`, no TODO, compile-list membership). VERIFIED (script clean; negative tests fail; wired into harness).
 - Round 4: convergence sweep — canonical `SizeText.bytes` (deleted duplicate `Hub.size` + `catalogSize`) and `IconTile` (4 duplicated tinted-tile formulas merged). VERIFIED (install 0, suite 0, lint clean).
-- Round 5: CONVERGED. Remaining work is gated on product decisions (task pool "Parked") or accepted constraints (Markdown dual-surface, GiB vs byte labels). No further safe mechanical refactors identified by the sweep.
+- Round 5: single-source the Swift compile list (`scripts/sources.sh`) consumed by install.sh, check-panel.sh, harness-tests.sh; lint gate validates membership against it. Adds a source file in exactly one place. VERIFIED (install 0, suite 0, python OK, harness + lint green).
+- Round 6: naming/deviation pass (rename `Dashboard.Self`; re-audit naming).
 - Later: pending items.
 
 ## Verify chain

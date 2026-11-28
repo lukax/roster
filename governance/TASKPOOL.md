@@ -3,7 +3,8 @@
 Priority order (value ÷ risk). Items requiring product decision or major change are parked at the bottom.
 
 ## Active
-- (none — converged; pending items live in Parked.)
+- [ ] round 6: naming/deviation pass (`Dashboard.Self` rename, naming audit).
+- [ ] round 7: parked decisions may reopen on product confirmation.
 
 ## Parked — pending confirmation
 - [ ] Friendlier single source for the model display-name contract between Swift and `models.sh` (cross-language; requires accepting a contract test instead of shared code).
