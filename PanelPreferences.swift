@@ -26,6 +26,8 @@ private final class PreferenceForm: ObservableObject {
     @Published var message = ""
     @Published var loginError = false
     @Published var capsDrafts: [String: String] = [:]
+    @Published var capsSaved: [String: String] = [:]
+    @Published var capsSavedAt: [String: Date] = [:]
 }
 
 // One capability string per model id, stored beside the managed jobs so the
@@ -50,16 +52,19 @@ struct PanelPreferences: View {
     let current: () -> SettingsStatus
     let changed: () -> Void
     let capsDirectory: URL?
-    let library: () -> [(id: String, name: String)]
+    let library: () -> [(id: String, name: String, running: Bool)]
+    let restartModel: (String) -> Void
     @StateObject private var form = PreferenceForm()
 
     init(kind: PreferenceKind, current: @escaping () -> SettingsStatus, changed: @escaping () -> Void,
-         capsDirectory: URL? = nil, library: @escaping () -> [(id: String, name: String)] = { [] }) {
+         capsDirectory: URL? = nil, library: @escaping () -> [(id: String, name: String, running: Bool)] = { [] },
+         restartModel: @escaping (String) -> Void = { _ in }) {
         self.kind = kind
         self.current = current
         self.changed = changed
         self.capsDirectory = capsDirectory
         self.library = library
+        self.restartModel = restartModel
     }
 
     private static let gib: UInt64 = 1 << 30
@@ -213,30 +218,17 @@ struct PanelPreferences: View {
         changed()
     }
 
+    private static let capabilityChips = ["completion", "chat", "tools", "embedding"]
+
     private func caps() -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Advertised API capabilities per model, as a comma-separated list (for example completion,chat,tools). Leaving a model empty uses the runtime's truthful default: completion + chat + tools for chat models. The change applies when that model restarts.")
-                .font(.caption).foregroundStyle(.secondary)
             if let directory = capsDirectory {
                 let models = library()
                 if models.isEmpty {
                     Text("No models installed yet.").font(.caption).foregroundStyle(.secondary)
                 } else {
                     ForEach(models, id: \.id) { model in
-                        HStack(spacing: 8) {
-                            Text(model.name).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle)
-                            Spacer()
-                            TextField("completion,chat,tools", text: Binding(
-                                get: { form.capsDrafts[model.id] ?? CapabilityStore.read(model.id, directory: directory) },
-                                set: { form.capsDrafts[model.id] = $0 }
-                            ))
-                            .textFieldStyle(.roundedBorder).font(.callout).frame(width: 190)
-                            Button("Save") {
-                                CapabilityStore.save(model.id, value: form.capsDrafts[model.id] ?? "", directory: directory)
-                                form.capsDrafts[model.id] = nil
-                                form.message = "Saved \(model.name). It applies when the model restarts."
-                            }.buttonStyle(.bordered)
-                        }
+                        capsRow(model, directory: directory)
                     }
                 }
             } else {
@@ -246,6 +238,100 @@ struct PanelPreferences: View {
                 Text(form.message).font(.caption).foregroundStyle(.secondary)
             }
         }
+    }
+
+    private var standardChips: Set<String> { Set(Self.capabilityChips) }
+
+    private func draftTokens(_ id: String, directory: URL) -> Set<String> {
+        Set((form.capsDrafts[id] ?? CapabilityStore.read(id, directory: directory))
+            .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
+    }
+
+    private func spareTokens(_ id: String, directory: URL) -> String {
+        draftTokens(id, directory: directory).subtracting(standardChips).sorted().joined(separator: ",")
+    }
+
+    private func setDraft(_ value: Set<String>, for id: String, directory: URL, save: Bool) {
+        let joined = value.sorted().joined(separator: ",")
+        form.capsDrafts[id] = joined
+        if save { commit(id, draft: joined, directory: directory) }
+    }
+
+    private func toggleChip(_ token: String, for id: String, directory: URL) {
+        var tokens = draftTokens(id, directory: directory)
+        if tokens.contains(token) { tokens.remove(token) } else { tokens.insert(token) }
+        setDraft(tokens, for: id, directory: directory, save: true)
+    }
+
+    private func commit(_ id: String, draft: String, directory: URL) {
+        CapabilityStore.save(id, value: draft, directory: directory)
+        form.capsSaved[id] = CapabilityStore.read(id, directory: directory)
+        form.capsSavedAt[id] = .now
+        form.message = "Saved. \(library().first { $0.id == id }?.name ?? "The model") restarts to apply."
+    }
+
+    private func capsRow(_ model: (id: String, name: String, running: Bool), directory: URL) -> some View {
+        let id = model.id
+        let active = draftTokens(id, directory: directory)
+        let saved = form.capsSaved[id] ?? CapabilityStore.read(id, directory: directory)
+        let savedTokens = Set(saved.split(separator: ",").map { String($0) })
+        let dirty = (form.capsDrafts[id] ?? saved) != saved
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text(model.name).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                Circle().fill(model.running ? Color.green : Color.secondary).frame(width: 7, height: 7)
+                Text(model.running ? "Running" : "Stopped").font(.caption2).foregroundStyle(.secondary)
+                Spacer()
+                if dirty {
+                    Button("Undo") {
+                        form.capsDrafts[id] = saved
+                    }.buttonStyle(.borderless).font(.callout)
+                }
+                Button("Reset") {
+                    setDraft([], for: id, directory: directory, save: true)
+                }.buttonStyle(.borderless).font(.callout)
+                    .disabled(active.isEmpty && !dirty)
+            }
+            HStack(spacing: 6) {
+                ForEach(Self.capabilityChips, id: \.self) { token in
+                    chip(token, isOn: active.contains(token)) { toggleChip(token, for: id, directory: directory) }
+                }
+                TextField("extra, tokens", text: Binding(
+                    get: { spareTokens(id, directory: directory) },
+                    set: {
+                        let extras = Set($0.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
+                        let merged = active.intersection(standardChips).union(extras)
+                        form.capsDrafts[id] = merged.sorted().joined(separator: ",")
+                    }
+                ))
+                .textFieldStyle(.roundedBorder).font(.caption).frame(width: 96)
+                .help("Any extra capability tokens beyond the standard set")
+            }
+            HStack(spacing: 6) {
+                Text(saved.isEmpty ? "Defaults: completion, chat, tools" : "Serving: \(saved)").font(.caption2).foregroundStyle(.secondary)
+                if dirty {
+                    Text("changed — restart to apply").font(.caption2).foregroundStyle(.orange)
+                } else if active == savedTokens {
+                    Text("up to date").font(.caption2).foregroundStyle(.green)
+                    Spacer()
+                    if model.running {
+                        Button("Restart") { restartModel(id) }
+                            .buttonStyle(.bordered).font(.caption)
+                            .help("Restart now to serve the current capabilities")
+                    }
+                }
+            }
+        }
+        .padding(10).rowSurface()
+    }
+
+    private func chip(_ token: String, isOn: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(token).font(.caption.weight(isOn ? .semibold : .regular))
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(isOn ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.12), in: Capsule())
+                .foregroundStyle(isOn ? Color.accentColor : Color.secondary)
+        }.buttonStyle(.plain)
     }
 }
 

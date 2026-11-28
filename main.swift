@@ -343,7 +343,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let size = panelSize()
         let content = ModelPanel(route: route, dashboard: dashboard, guide: guide, catalog: catalog, workspace: workspace?.chat, localChat: active.flatMap { conversations[$0.id]?.chat }, settings: Self.readSettings, changed: { [weak self] in self?.settings = Self.readSettings(); self?.render() }, notice: notice, banner: banner, back: { [weak self] in self?.back() }, confirm: { [weak self] in
             let action = self?.notice?.action; self?.notice = nil; action?(); self?.render()
-        }, expanded: expanded, size: size, capsDirectory: root.appendingPathComponent("LocalModels/caps"), toggleSize: { [weak self] in
+        }, expanded: expanded, size: size, capsDirectory: root.appendingPathComponent("LocalModels/caps"), capsRestart: { [weak self] id in self?.restartModel(id) }, toggleSize: { [weak self] in
             guard let self else { return }
             // The grip size survives Expand/Restore: collapse returns to it.
             self.expanded.toggle(); UserDefaults.standard.set(self.expanded, forKey: "panelExpanded")
@@ -373,6 +373,25 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { checkPanel(self.panel, self.item.button?.toolTip, self.showPanel) }
         #endif
     }
+    // One-click restart from the capabilities preference: reregisters the
+    // launchd job so the saved --capabilities argv takes effect.
+    private func restartModel(_ id: String) {
+        guard !busy, let model = models.first(where: { $0.id == id }) else { return }
+        busy = true; render()
+        queue.async {
+            let stopped = control("stop", model), started = control("start", model)
+            DispatchQueue.main.async {
+                self.busy = false
+                if stopped.0 && started.0 {
+                    self.banner = "\(model.name) restarted."
+                } else {
+                    self.notice = PanelNotice(title: "Could not restart \(model.name)", detail: stopped.0 ? started.1 : stopped.1)
+                }
+                self.render(); self.refresh()
+            }
+        }
+    }
+
     private func perform(_ action: PanelAction) {
         switch action {
         case .revokeFolder(let id):

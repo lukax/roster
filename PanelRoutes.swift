@@ -32,6 +32,7 @@ struct ModelPanel: View {
     let notice: PanelNotice?, banner: String?, back: () -> Void, confirm: () -> Void
     let expanded: Bool, size: CGSize
     let capsDirectory: URL
+    let capsRestart: (String) -> Void
     let toggleSize: () -> Void, resize: (CGSize) -> Void, resizeCommit: () -> Void
     let webLocation: (ChatSession) async throws -> URL, webFailure: (String) -> Void
     @StateObject private var clear = HeaderClearArm()
@@ -159,7 +160,7 @@ struct ModelPanel: View {
                 case .chat: if let localChat { NativeChatView(chat: localChat).frame(height: height) }
                 case .log(_, let url): PanelLog(url: url).frame(height: height)
                 case .memory, .login: PanelPreferences(kind: route == .memory ? .memory : .login, current: settings, changed: changed).id(route.title).frame(height: min(360, height))
-                case .capabilities: PanelPreferences(kind: .caps, current: settings, changed: changed, capsDirectory: capsDirectory, library: { dashboard.models.map { ($0.id, $0.name) } }).id(route.title).frame(height: min(420, height))
+                case .capabilities: PanelPreferences(kind: .caps, current: settings, changed: changed, capsDirectory: capsDirectory, library: { dashboard.models.map { ($0.id, $0.name, $0.running) } }, restartModel: capsRestart).id(route.title).frame(height: min(420, height))
                 }
             }
         }.frame(width: width)
