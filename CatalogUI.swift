@@ -1,10 +1,6 @@
 import AppKit
 import SwiftUI
 
-private func catalogSize(_ bytes: Int64) -> String {
-    bytes < 0 ? "Unknown size" : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-}
-
 @MainActor
 final class CatalogModel: ObservableObject {
     @Published var query = ""
@@ -124,7 +120,7 @@ final class CatalogModel: ObservableObject {
 
     var summary: String {
         let count = chosen.count
-        let size = unknownSizes == 0 ? catalogSize(totalBytes) : totalBytes == 0 ? "Size unknown" : "At least \(catalogSize(totalBytes))"
+        let size = unknownSizes == 0 ? SizeText.bytes(totalBytes) : totalBytes == 0 ? "Size unknown" : "At least \(SizeText.bytes(totalBytes))"
         return "\(count) \(count == 1 ? "file" : "files") · \(size)"
     }
 
@@ -183,10 +179,7 @@ struct CatalogBrowser: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         HStack(spacing: 12) {
-                            Image(systemName: "shippingbox").font(.system(size: 22, weight: .medium))
-                                .foregroundStyle(Color.accentColor)
-                                .frame(width: 48, height: 48)
-                                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                            IconTile(symbol: "shippingbox", color: .accentColor, size: 48, corner: 13)
                                 .accessibilityHidden(true)
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(verbatim: "Browse Hugging Face".uppercased())
@@ -212,10 +205,7 @@ struct CatalogBrowser: View {
                 }
             } else {
                 VStack(alignment: .leading, spacing: 10) {
-                    Image(systemName: "shippingbox").font(.system(size: 18, weight: .medium))
-                        .foregroundStyle(Color.secondary)
-                        .frame(width: 36, height: 36)
-                        .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    IconTile(symbol: "shippingbox", color: .secondary, size: 36, corner: 9)
                         .accessibilityHidden(true)
                     Text("No matching repositories").font(.headline)
                     Text("Try a shorter name or enter the exact repository ID.")
@@ -346,9 +336,7 @@ private final class RowHover: ObservableObject {
     var body: some View {
         Button { open(id) } label: {
             HStack(spacing: 10) {
-                Image(systemName: "shippingbox").font(.body.weight(.medium)).foregroundStyle(Color.secondary)
-                    .frame(width: 30, height: 30)
-                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                IconTile(symbol: "shippingbox", color: .secondary, size: 30, corner: 7)
                     .accessibilityHidden(true)
                 Text(id).lineLimit(2).truncationMode(.middle)
                 Spacer()
@@ -374,7 +362,7 @@ private final class RowHover: ObservableObject {
             HStack {
                 Text(file.path).lineLimit(1).truncationMode(.middle).help(file.path)
                 Spacer()
-                Text(catalogSize(file.bytes)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Text(SizeText.bytes(file.bytes)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
             .padding(.vertical, 2)
             .background(hover.over ? Color.accentColor.opacity(0.06) : .clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))

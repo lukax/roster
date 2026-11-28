@@ -13,3 +13,29 @@ extension View {
         self.background(.quaternary.opacity(0.6), in: Capsule())
     }
 }
+
+/// Single canonical byte-size formatter for file sizes in the UI and downloads.
+enum SizeText {
+    static func bytes(_ bytes: Int64) -> String {
+        bytes < 0 ? "Unknown size" : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+}
+
+/// Canonical tinted icon tile: symbol over the tint at 0.12 in a rounded rect.
+/// The size-to-font rule keeps every tile readable at its scale.
+struct IconTile: View {
+    let symbol: String
+    var color: Color = .secondary
+    var size: CGFloat = 30
+    var corner: CGFloat = 7
+
+    var body: some View {
+        let font: Font = size >= 48 ? .system(size: 22, weight: .medium)
+            : size >= 36 ? .system(size: 18, weight: .medium)
+            : .body
+        Image(systemName: symbol).font(font.weight(.medium))
+            .foregroundStyle(color)
+            .frame(width: size, height: size)
+            .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: corner, style: .continuous))
+    }
+}

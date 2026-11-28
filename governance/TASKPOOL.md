@@ -3,7 +3,7 @@
 Priority order (value ÷ risk). Items requiring product decision or major change are parked at the bottom.
 
 ## Active
-- [ ] Convergence audit: final duplicate/forwarder sweep.
+- (none — converged; pending items live in Parked.)
 
 ## Parked — pending confirmation
 - [ ] Friendlier single source for the model display-name contract between Swift and `models.sh` (cross-language; requires accepting a contract test instead of shared code).
@@ -13,6 +13,8 @@ Priority order (value ÷ risk). Items requiring product decision or major change
 - [ ] Overlay memory-budget and login panels as separate routes vs PresentationKit — no change unless a second entry point appears.
 
 ## Done
+- [x] Round 4: canonical `SizeText.bytes` + `IconTile`; deleted duplicate formatter and 4 tile formulas; suite + lint green.
+- [x] Convergence audit: no further high-value safe mechanical refactors; remainder gated on parked decisions.
 - [x] Round 3: `scripts/check-architecture.sh` lint gate wired into the harness verify chain; negative-tested.
 - [x] Round 2: folded shallow `CatalogResults` forwarder into `CatalogBrowser`; deleted its unused `Downloads` state; suite green.
 - [x] Round 1: tokenized card-row + pill surfaces (`DesignSystem.swift`), migrated 10 sites, deleted inline tokens; full gate green.

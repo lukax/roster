@@ -140,10 +140,7 @@ struct Dashboard: View {
     private func modelRow(_ i: Int, _ m: PanelModel) -> some View {
         HStack(spacing: 9) {
             let tint = m.running ? Color.accentColor : m.tint
-            Image(systemName: m.running ? "waveform" : "shippingbox")
-                .font(.body.weight(.medium)).foregroundStyle(tint)
-                .frame(width: 30, height: 30)
-                .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            IconTile(symbol: m.running ? "waveform" : "shippingbox", color: tint, size: 30, corner: 7)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: m.name).font(.headline).lineLimit(1).truncationMode(.middle).help(m.name)

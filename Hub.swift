@@ -323,7 +323,7 @@ enum Hub {
         let file: String
         let received: Int64, total: Int64
         var fraction: Double { total > 0 ? min(1, Double(received) / Double(total)) : 0 }
-        var amount: String { "\(Hub.size(received)) / \(Hub.size(total))" }
+        var amount: String { "\(SizeText.bytes(received)) / \(SizeText.bytes(total))" }
     }
     static func installStarter(_ model: StarterModel, progress: @escaping @Sendable (Transfer) -> Void) async throws -> URL {
         let repo = try repoParts(model.repo)
@@ -442,7 +442,7 @@ enum Hub {
         }
         let capacity = try root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
         let free = capacity.volumeAvailableCapacityForImportantUsage ?? capacity.volumeAvailableCapacity.map { Int64($0) }
-        if let free, required > free { throw HubError("Not enough disk space: need \(size(required)), but only \(size(free)) is available.") }
+        if let free, required > free { throw HubError("Not enough disk space: need \(SizeText.bytes(required)), but only \(SizeText.bytes(free)) is available.") }
         let auth = token(), selectionBytes = total
         var complete = total - required
         if pending.isEmpty { progress(Transfer(file: "Complete", received: complete, total: total)) }
@@ -459,8 +459,6 @@ enum Hub {
         }
         try Task.checkCancellation()
     }
-
-    private static func size(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
 
     private static func register(_ url: URL, name: String) throws {
         let app = models.appendingPathComponent("LocalModels"), entries = app.appendingPathComponent("installed")

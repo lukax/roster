@@ -34,9 +34,12 @@ Dependency direction is acyclic; all Swift is one flat module (deliberate: ~5k L
 ## Duplicate/standardization ledger
 - [x] Card-row token `.quaternary.opacity(0.5)` + radius-10 duplicated 7× (Dashboard, PanelPreferences, StarterModels) → `Surface.row` (round 1).
 - [x] Pill token `.quaternary.opacity(0.6)` + capsule duplicated 3× → `Surface.pill` (round 1).
+- [x] Byte-size formatter duplicated (`Hub.size` + `catalogSize`) → single `SizeText.bytes` (round 4).
+- [x] Tinted icon-tile formula duplicated 4× → `IconTile` (round 4).
 - [ ] Alias/quant-strip derivation duplicated (Swift `LocalModel.library` vs shell `models.sh`) — cross-language contract, not mergeable; keep as one contract per side (documented, pending decision).
 - [x] 6 orphaned Swift unit tests → `scripts/harness-tests.sh` (done pre-governance).
 - [ ] Markdown renderer exists twice: Swift `ChatMarkdown` + JS in WebChat.html — accepted dual-surface constraint (browser cannot run Swift); documented.
+- [*] Size labels: `SizeText.bytes` (.file) vs `StarterModel.size`/`memoryLabel` (.GiB) — distinct semantics (file-size vs capacity), intentionally separate.
 
 ## Deviations / observations
 - Search-field radius 9 (CatalogUI) differs from card radius 10 on purpose (field vs card semantics) — kept untokenized, documented.
@@ -48,7 +51,8 @@ Dependency direction is acyclic; all Swift is one flat module (deliberate: ~5k L
 - Round 1: design-token canonicalization (`Surface.row`/`Surface.pill`), migrate 10 sites, delete inline tokens, gate full suite. VERIFIED (install 0, suite 0, python OK, harness green).
 - Round 2: shallow-layer deletion (`CatalogResults` fold). VERIFIED (suite 0, catalog route exercised).
 - Round 3: enforceable lint gate (no `@State`, no TODO, compile-list membership). VERIFIED (script clean; negative tests fail; wired into harness).
-- Round 4: convergence audit (duplicate/forwarder sweep).
+- Round 4: convergence sweep — canonical `SizeText.bytes` (deleted duplicate `Hub.size` + `catalogSize`) and `IconTile` (4 duplicated tinted-tile formulas merged). VERIFIED (install 0, suite 0, lint clean).
+- Round 5: CONVERGED. Remaining work is gated on product decisions (task pool "Parked") or accepted constraints (Markdown dual-surface, GiB vs byte labels). No further safe mechanical refactors identified by the sweep.
 - Later: pending items.
 
 ## Verify chain
