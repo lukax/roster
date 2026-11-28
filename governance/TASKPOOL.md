@@ -6,6 +6,7 @@ Priority order (value ÷ risk). Items requiring product decision or major change
 - (none — all structural rounds complete; parked decisions in Parked await product confirmation.)
 
 ## Parked — pending confirmation
+- [ ] Sandboxed `fetch_url` tool (product decision; design ready): Workspace-only ChatTool; https-only + private/loopback/metadata-range deny (SSRF), no cookies/credentials, mid-stream 64 KiB cap, time budget; result surfaced as `[access]`; contract test for the URL validator. Application-level confinement again (app not OS-sandboxed).
 - [ ] Model uninstall / Remove action (destructive; product decision).
 - [ ] Split workspaces/model-control/page into frameworks (major architecture; defer past ~10k LoC).
 - [ ] Client-side tok/s estimator to stabilize the check-panel metrics step for short generations (product/behavioral decision).
