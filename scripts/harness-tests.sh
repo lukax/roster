@@ -24,5 +24,6 @@ CFFIXED_USER_HOME="$qhome" "$out/test_queue"
 # Streaming + tool calls run against an in-process mock OpenAI server (its own temp home).
 python3 tests/test_chat_stream.py "$out/test_chat_stream"
 python3 tests/test_name_contract.py
+python3 tests/test_deepseek_contract.py
 sh scripts/check-architecture.sh
 echo "harness-tests: all green"

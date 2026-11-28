@@ -12,7 +12,8 @@ protocol GGUFBytesSource {
 extension Data: GGUFBytesSource {}
 
 extension UnsafeRawBufferPointer: GGUFBytesSource {
-    var count: Int { self.count }
+    // The buffer's element count without recursing into the protocol's own `count`.
+    var count: Int { distance(from: startIndex, to: endIndex) }
     func withUnsafeBytes<R>(_ body: (UnsafeRawBufferPointer) throws -> R) rethrows -> R { try body(self) }
 }
 
