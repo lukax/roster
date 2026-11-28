@@ -198,7 +198,12 @@ mutate() (
       case "$alias" in *-[0-9]*-of-[0-9]*) alias=${alias%-*-of-*};; esac
       alias=$(printf '%s\n' "$alias" | sed -E 's/(-[Uu][Dd])?-([Ii]?[Qq][0-9][A-Za-z0-9_]*|[Bb]?[Ff]16|[Ff]32)$//');;
     esac
-    launchctl submit -l "$label" -o "$log" -e "$log" -- "$server" --model "$weights" --alias "$alias" --host 127.0.0.1 --port "$port" --ctx-size "$ctx" --parallel 1 --gpu-layers all || exit 1
+    # Optional per-model capability advertisement (comma list) chosen in the
+    # app's Preferences; the patched llama-server default reports chat + tools.
+    capfile="$control/caps/$id"
+    caps=
+    [ -s "$capfile" ] && caps=$(/usr/bin/tr '\n' ',' < "$capfile" | /usr/bin/sed 's/,$//')
+    launchctl submit -l "$label" -o "$log" -e "$log" -- "$server" --model "$weights" --alias "$alias" --host 127.0.0.1 --port "$port" --ctx-size "$ctx" --parallel 1 --gpu-layers all${caps:+ --capabilities "$caps"} || exit 1
   fi
   printf '%s submitted: http://127.0.0.1:%s/v1\n' "$id" "$port"
 )

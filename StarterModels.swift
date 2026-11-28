@@ -91,7 +91,7 @@ struct StarterGuide: View {
     @ObservedObject private var downloads = Downloads.shared
     let models: [PanelModel]
     let settings: () -> SettingsStatus
-    let memory: () -> Void, login: () -> Void, browse: () -> Void, quit: () -> Void
+    let memory: () -> Void, login: () -> Void, capabilities: () -> Void, browse: () -> Void, quit: () -> Void
     var body: some View {
         TimelineView(.periodic(from: .now, by: 3)) { _ in
             let prefs = settings()
@@ -117,6 +117,7 @@ struct StarterGuide: View {
                 VStack(alignment: .leading, spacing: 6) {
                     setting("Open at login", value: prefs.login, icon: "person.crop.circle", action: login)
                     setting("GPU memory budget", value: prefs.wiredLabel, icon: "memorychip", action: memory)
+                    setting("Model capabilities", value: "server-reported", icon: "checklist", action: capabilities)
                     Toggle("Auto-start last model at launch", isOn: Binding(get: {
                         UserDefaults.standard.string(forKey: "autoStartModel") != nil
                     }, set: { on in

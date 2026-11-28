@@ -3,7 +3,7 @@ import Metal
 import ServiceManagement
 import SwiftUI
 
-enum PreferenceKind { case memory, login }
+enum PreferenceKind { case memory, login, caps }
 
 private enum PreferenceChange {
     case memory(fromMB: UInt64, toGiB: UInt64)
@@ -25,6 +25,23 @@ private final class PreferenceForm: ObservableObject {
     @Published var review: PreferenceChange?
     @Published var message = ""
     @Published var loginError = false
+    @Published var capsDrafts: [String: String] = [:]
+}
+
+// One capability string per model id, stored beside the managed jobs so the
+// launch script can pass it to llama-server as --capabilities. Empty = the
+// patched runtime's truthful default (completion + chat + tools for chat models).
+private enum CapabilityStore {
+    static func file(_ id: String, directory: URL) -> URL { directory.appendingPathComponent(id) }
+    static func read(_ id: String, directory: URL) -> String {
+        (try? String(contentsOf: file(id, directory: directory), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)) ?? ""
+    }
+    static func save(_ id: String, value: String, directory: URL) {
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let trimmed = value.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: ",")
+        if trimmed.isEmpty { try? FileManager.default.removeItem(at: file(id, directory: directory)) }
+        else { try? Data((trimmed + "\n").utf8).write(to: file(id, directory: directory)) }
+    }
 }
 
 @MainActor
@@ -32,12 +49,17 @@ struct PanelPreferences: View {
     let kind: PreferenceKind
     let current: () -> SettingsStatus
     let changed: () -> Void
+    let capsDirectory: URL?
+    let library: () -> [(id: String, name: String)]
     @StateObject private var form = PreferenceForm()
 
-    init(kind: PreferenceKind, current: @escaping () -> SettingsStatus, changed: @escaping () -> Void) {
+    init(kind: PreferenceKind, current: @escaping () -> SettingsStatus, changed: @escaping () -> Void,
+         capsDirectory: URL? = nil, library: @escaping () -> [(id: String, name: String)] = { [] }) {
         self.kind = kind
         self.current = current
         self.changed = changed
+        self.capsDirectory = capsDirectory
+        self.library = library
     }
 
     private static let gib: UInt64 = 1 << 30
@@ -58,6 +80,7 @@ struct PanelPreferences: View {
                     switch kind {
                     case .memory: memory(status)
                     case .login: login(status)
+                    case .caps: caps()
                     }
                     if let change = form.review {
                         Divider()
@@ -188,6 +211,41 @@ struct PanelPreferences: View {
             }
         }
         changed()
+    }
+
+    private func caps() -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Advertised API capabilities per model, as a comma-separated list (for example completion,chat,tools). Leaving a model empty uses the runtime's truthful default: completion + chat + tools for chat models. The change applies when that model restarts.")
+                .font(.caption).foregroundStyle(.secondary)
+            if let directory = capsDirectory {
+                let models = library()
+                if models.isEmpty {
+                    Text("No models installed yet.").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    ForEach(models, id: \.id) { model in
+                        HStack(spacing: 8) {
+                            Text(model.name).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                            Spacer()
+                            TextField("completion,chat,tools", text: Binding(
+                                get: { form.capsDrafts[model.id] ?? CapabilityStore.read(model.id, directory: directory) },
+                                set: { form.capsDrafts[model.id] = $0 }
+                            ))
+                            .textFieldStyle(.roundedBorder).font(.callout).frame(width: 190)
+                            Button("Save") {
+                                CapabilityStore.save(model.id, value: form.capsDrafts[model.id] ?? "", directory: directory)
+                                form.capsDrafts[model.id] = nil
+                                form.message = "Saved \(model.name). It applies when the model restarts."
+                            }.buttonStyle(.bordered)
+                        }
+                    }
+                }
+            } else {
+                Text("Capabilities are unavailable in this build.").font(.caption).foregroundStyle(.secondary)
+            }
+            if !form.message.isEmpty {
+                Text(form.message).font(.caption).foregroundStyle(.secondary)
+            }
+        }
     }
 }
 

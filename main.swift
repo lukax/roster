@@ -337,13 +337,13 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         item.button?.toolTip = label; item.button?.setAccessibilityLabel("Local Models: " + label)
         let rows = zip(models, states).map { PanelModel(id: $0.0.id, name: $0.0.name, state: $0.1, port: $0.0.port, needsSetup: $0.0.needsSetup, plan: $0.0.plan, sharedFolderPath: WorkspaceFolder.savedPath(modelID: $0.0.id), source: $0.0.source) }
         let dashboard = Dashboard(models: rows, busy: busy, settings: settings) { [weak self] action in self?.perform(action) }
-        let guide = StarterGuide(setup: setup, models: rows, settings: Self.readSettings, memory: { [weak self] in self?.navigate(.memory) }, login: { [weak self] in self?.navigate(.login) }, browse: { [weak self] in self?.browse() }, quit: { NSApp.terminate(nil) })
+        let guide = StarterGuide(setup: setup, models: rows, settings: Self.readSettings, memory: { [weak self] in self?.navigate(.memory) }, login: { [weak self] in self?.navigate(.login) }, capabilities: { [weak self] in self?.navigate(.capabilities) }, browse: { [weak self] in self?.browse() }, quit: { NSApp.terminate(nil) })
         let screen = item.button?.window?.screen ?? NSScreen.main
         let available = screen?.visibleFrame.size ?? CGSize(width: 1024, height: 768)
         let size = panelSize()
         let content = ModelPanel(route: route, dashboard: dashboard, guide: guide, catalog: catalog, workspace: workspace?.chat, localChat: active.flatMap { conversations[$0.id]?.chat }, settings: Self.readSettings, changed: { [weak self] in self?.settings = Self.readSettings(); self?.render() }, notice: notice, banner: banner, back: { [weak self] in self?.back() }, confirm: { [weak self] in
             let action = self?.notice?.action; self?.notice = nil; action?(); self?.render()
-        }, expanded: expanded, size: size, toggleSize: { [weak self] in
+        }, expanded: expanded, size: size, capsDirectory: root.appendingPathComponent("LocalModels/caps"), toggleSize: { [weak self] in
             guard let self else { return }
             // The grip size survives Expand/Restore: collapse returns to it.
             self.expanded.toggle(); UserDefaults.standard.set(self.expanded, forKey: "panelExpanded")

@@ -2,7 +2,7 @@ import SwiftUI
 
 // App-owned destinations belong here, not in new windows or browser tabs.
 enum PanelRoute: Equatable {
-    case dashboard, settings, workspace, catalog, memory, login
+    case dashboard, settings, workspace, catalog, memory, login, capabilities
     case chat(id: String, name: String, port: Int)
     case log(name: String, url: URL)
     var title: String {
@@ -13,6 +13,7 @@ enum PanelRoute: Equatable {
         case .catalog: return "Model catalog"
         case .memory: return "GPU memory budget"
         case .login: return "Open at login"
+        case .capabilities: return "Model capabilities"
         case .chat(_, let name, _): return name
         case .log(let name, _): return "Log · " + name
         }
@@ -30,6 +31,7 @@ struct ModelPanel: View {
     let settings: () -> SettingsStatus, changed: () -> Void
     let notice: PanelNotice?, banner: String?, back: () -> Void, confirm: () -> Void
     let expanded: Bool, size: CGSize
+    let capsDirectory: URL
     let toggleSize: () -> Void, resize: (CGSize) -> Void, resizeCommit: () -> Void
     let webLocation: (ChatSession) async throws -> URL, webFailure: (String) -> Void
     @StateObject private var clear = HeaderClearArm()
@@ -157,6 +159,7 @@ struct ModelPanel: View {
                 case .chat: if let localChat { NativeChatView(chat: localChat).frame(height: height) }
                 case .log(_, let url): PanelLog(url: url).frame(height: height)
                 case .memory, .login: PanelPreferences(kind: route == .memory ? .memory : .login, current: settings, changed: changed).id(route.title).frame(height: min(360, height))
+                case .capabilities: PanelPreferences(kind: .caps, current: settings, changed: changed, capsDirectory: capsDirectory, library: { dashboard.models.map { ($0.id, $0.name) } }).id(route.title).frame(height: min(420, height))
                 }
             }
         }.frame(width: width)
