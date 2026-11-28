@@ -124,15 +124,27 @@ enum FetchGate {
         guard let http = response as? HTTPURLResponse else { throw FetchGateError.transport("The server did not answer over HTTP.") }
         guard (200..<300).contains(http.statusCode) else { throw FetchGateError.response(http.statusCode) }
         var collected = Data()
+        var truncated = false
         for try await chunk in bytes {
             collected.append(chunk)
-            guard collected.count <= maxBytes else { throw FetchGateError.size }
+            if collected.count > maxBytes {
+                collected = collected.prefix(maxBytes)
+                truncated = true
+                break
+            }
+        }
+        if truncated {
+            // Cut back to the last valid UTF-8 boundary (a truncated page may
+            // split a multi-byte character), then return the bounded head.
+            while !collected.isEmpty && String(data: collected, encoding: .utf8) == nil {
+                _ = collected.popLast()
+            }
         }
         guard collected.count > 0, let text = String(data: collected, encoding: .utf8),
               !text.unicodeScalars.contains(where: {
                   $0.value != 9 && $0.value != 10 && $0.value != 13 && ($0.value < 32 || (127...159).contains($0.value))
               }) else { throw FetchGateError.encoding }
-        return text
+        return truncated ? text + "\n[Fetch truncated at \(maxBytes / 1024) KiB]" : text
     }
 }
 

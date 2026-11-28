@@ -852,7 +852,7 @@ final class ChatSession: ObservableObject {
                 try Task.checkCancellation()
                 let bytes = result.utf8.count
                 let allowed = min(budget, 12 * 1024)
-                let truncated = bytes > allowed
+                let truncated = bytes > allowed || result.contains("[Fetch truncated")
                 budget -= min(bytes, allowed)
                 let host = URL(string: argument.url).flatMap(\.host) ?? argument.url
                 append(.access, "Fetched \(host)" + (truncated ? " · truncated for model" : ""))
