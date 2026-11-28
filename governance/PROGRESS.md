@@ -57,6 +57,7 @@ Dependency direction is acyclic; all Swift is one flat module (deliberate: ~5k L
 - Round 7: canonical `PlanContract` parse (the "<decision> <detail>" verdict shared with model-admission/models.sh now parsed once; 4 sites migrated). VERIFIED (install 0, suite 0, python OK, harness + lint green).
 - Round 8: cross-language name-contract test (`tests/test_name_contract.py`) pins the display-name/alias derivation with fixtures and anchors both implementations (Swift pattern + shell patterns); negative-tested. VERIFIED (harness + lint green). The parked "name contract" item's drift risk is now enforced; only a friendlier single-source remains a possible future nicety.
 - Round 9: governance discoverability — AGENTS.md now surfaces `governance/`, the enforced lint gate, the name contract, DesignSystem as the single design source, and the full verify chain, so any agent can operate within the established boundaries. DOC-ONLY.
+- Round 10: canonical GGUF low-level reader — `GGUFReader.swift` (bound-safe `take`/`raw` primitives + `GGUFMagic` constant) compiled into BOTH the app and the admission helper; hub's validator and admission's estimator now share one implementation of the format's read rules (each keeps its own endianness/validation semantics). admission's entry converted to `@main` for multi-file builds. VERIFIED (install 0, suite 0, python OK, harness green; shared reader exercised live via model-admission --context at qwen start).
 
 ## Category audit (mandate checklist)
 | Category | Status | Evidence |

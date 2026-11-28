@@ -16,7 +16,7 @@ cp AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 cp packaging/MenuBarLlama.png "$app/Contents/Resources/MenuBarLlama.png"
 /bin/sh packaging/bundle-runtime.sh "$app" "$work"
 minimum=14.0
-xcrun swiftc -target "arm64-apple-macosx$minimum" -swift-version 5 -O packaging/admission.swift -o "$app/Contents/Helpers/model-admission"
+xcrun swiftc -target "arm64-apple-macosx$minimum" -swift-version 5 -O packaging/admission.swift GGUFReader.swift -o "$app/Contents/Helpers/model-admission"
 /usr/bin/codesign --force --options runtime --sign "${CODESIGN_IDENTITY:--}" "$app/Contents/Helpers/model-admission"
 app_srcs=$(. ./scripts/sources.sh; app_sources | tr '\n' ' ')
 xcrun swiftc -target "arm64-apple-macosx$minimum" -swift-version 5 -O $app_srcs -o "$app/Contents/MacOS/LocalModels"

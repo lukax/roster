@@ -476,20 +476,15 @@ private enum GGUF {
     static func isEntrypoint(_ url: URL, parts: Int) -> Bool {
         guard let mapped = try? Data(contentsOf: url, options: .alwaysMapped) else { return false }
         return mapped.withUnsafeBytes { (data: UnsafeRawBufferPointer) -> Bool in
-            var offset = 0, big = false
-            func take(_ length: Int) -> Int? {
-                guard length >= 0, length <= data.count - offset else { return nil }
-                defer { offset += length }; return offset
-            }
+            var reader = GGUFReader(data), big = false
+            func take(_ length: Int) -> Int? { reader.take(length) }
             func read<T: FixedWidthInteger>(_ type: T.Type) -> T? {
-                guard let at = take(MemoryLayout<T>.size) else { return nil }
-                let n = data.loadUnaligned(fromByteOffset: at, as: T.self)
-                return big ? T(bigEndian: n) : T(littleEndian: n)
+                reader.raw(type).map { big ? T(bigEndian: $0) : T(littleEndian: $0) }
             }
             func count() -> Int? { read(UInt64.self).flatMap(Int.init(exactly:)) }
             func string() -> String? {
                 guard let n = count(), n <= 4096, let at = take(n) else { return nil }
-                return String(bytes: data[at..<at+n], encoding: .utf8)
+                return String(bytes: reader.data[at..<at+n], encoding: .utf8)
             }
             func skip(_ type: UInt32, _ n: Int) -> Bool {
                 let width: Int
@@ -499,14 +494,14 @@ private enum GGUF {
                 case 4, 5, 6: width = 4
                 case 10, 11, 12: width = 8
                 case 8:
-                    guard n <= (data.count - offset) / 8 else { return false }
+                    guard n <= (reader.data.count - reader.offset) / 8 else { return false }
                     for _ in 0..<n { guard let length = count(), take(length) != nil else { return false } }
                     return true
                 default: return false
                 }
-                return n <= (data.count - offset) / width && take(n * width) != nil
+                return n <= (reader.data.count - reader.offset) / width && take(n * width) != nil
             }
-            guard read(UInt32.self) == 0x46554747, var version = read(UInt32.self) else { return false }
+            guard read(UInt32.self) == GGUFMagic.magicLE, var version = read(UInt32.self) else { return false }
             if version > 3 { big = true; version = version.byteSwapped }
             guard version == 2 || version == 3, let tensors = count(), tensors > 0 || parts > 1, let keys = count() else { return false }
             var architecture: String?
@@ -522,7 +517,7 @@ private enum GGUF {
                 }
             }
             guard let architecture, !architecture.isEmpty, architecture != "clip", architecture != "llava" else { return false }
-            return offset < data.count
+            return reader.offset < reader.data.count
         }
     }
 }

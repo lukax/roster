@@ -137,15 +137,10 @@ private struct GGUFMetadata {
     init?(_ url: URL) {
         guard let file = try? FileHandle(forReadingFrom: url), let data = try? file.read(upToCount: 64 << 20) else { return nil }
         try? file.close()
-        var offset = 0
-        func take(_ n: Int) -> Int? {
-            guard n >= 0, n <= data.count - offset else { return nil }
-            defer { offset += n }
-            return offset
-        }
+        var reader = GGUFReader(data)
+        func take(_ n: Int) -> Int? { reader.take(n) }
         func le<T: FixedWidthInteger>(_ type: T.Type) -> Int? {
-            guard let at = take(MemoryLayout<T>.size) else { return nil }
-            return Int(exactly: data.withUnsafeBytes { T(littleEndian: $0.loadUnaligned(fromByteOffset: at, as: T.self)) })
+            reader.raw(type).flatMap { Int(exactly: T(littleEndian: $0)) }
         }
         func bytes() -> Range<Int>? {
             guard let n = le(UInt64.self), let at = take(n) else { return nil }
@@ -176,7 +171,7 @@ private struct GGUFMetadata {
             out?.append(value)
             return true
         }
-        guard le(UInt32.self) == 0x4655_4747, let version = le(UInt32.self), (2...3).contains(version),
+        guard le(UInt32.self) == Int(GGUFMagic.magicLE), let version = le(UInt32.self), (2...3).contains(version),
               le(UInt64.self) != nil, let count = le(UInt64.self), count <= 65_536 else { return nil }
         for _ in 0..<count {
             guard let name = bytes(), let type = le(UInt32.self) else { return nil }
@@ -215,19 +210,24 @@ private struct GGUFMetadata {
     }
 }
 
-private let args = Array(CommandLine.arguments.dropFirst())
-#if ADMISSION_TEST
-// Pure policy harness: physical, Metal, live, candidate footprint, registered footprint (GiB).
-private let fixture = args.compactMap(Double.init)
-guard args.count == 5, fixture.count == 5, fixture.allSatisfy({ $0.isFinite && $0 >= 0 }) else { exit(2) }
-print(plan(physical: fixture[0], metal: fixture[1], live: fixture[2], candidate: fixture[3], active: fixture[4]))
-#else
-if args.count == 2, args[0] == "--context" { print(context(args[1]).tokens); exit(0) }
-guard let candidate = args.first else { exit(2) }
-do {
-    let machine = try snapshot(), need = try estimate(candidate)
-    let active = try Set(args.dropFirst()).reduce(0.0) { total, id in total + (try estimate(id)) }
-    print(plan(physical: machine.physical, metal: machine.metal, live: machine.live, candidate: need, active: active))
-} catch let problem as Unavailable { print("blocked " + problem.reason) }
-catch { print("blocked Cannot estimate all registered weights and GGUF shards. Check installed model files.") }
-#endif
+@main
+struct AdmissionMain {
+    static func main() {
+        let args = Array(CommandLine.arguments.dropFirst())
+        #if ADMISSION_TEST
+        // Pure policy harness: physical, Metal, live, candidate footprint, registered footprint (GiB).
+        let fixture = args.compactMap(Double.init)
+        guard args.count == 5, fixture.count == 5, fixture.allSatisfy({ $0.isFinite && $0 >= 0 }) else { exit(2) }
+        print(plan(physical: fixture[0], metal: fixture[1], live: fixture[2], candidate: fixture[3], active: fixture[4]))
+        #else
+        if args.count == 2, args[0] == "--context" { print(context(args[1]).tokens); exit(0) }
+        guard let candidate = args.first else { exit(2) }
+        do {
+            let machine = try snapshot(), need = try estimate(candidate)
+            let active = try Set(args.dropFirst()).reduce(0.0) { total, id in total + (try estimate(id)) }
+            print(plan(physical: machine.physical, metal: machine.metal, live: machine.live, candidate: need, active: active))
+        } catch let problem as Unavailable { print("blocked " + problem.reason) }
+        catch { print("blocked Cannot estimate all registered weights and GGUF shards. Check installed model files.") }
+        #endif
+    }
+}
