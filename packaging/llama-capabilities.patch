@@ -1,0 +1,18 @@
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index a904026..85cc0d4 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -5625,7 +5625,12 @@ static json get_res_models(const server_context_meta & meta) {
+                 {"type", "model"},
+                 {"description", ""},
+                 {"tags", json::array({""})},
+-                {"capabilities", meta.has_mtmd ? json::array({"completion","multimodal"}) : json::array({"completion"})},
++                {"capabilities", [&meta]() {
++                    json caps = json::array({"completion"});
++                    if (meta.has_mtmd) { caps.push_back("multimodal"); }
++                    if (meta.has_cap_chat) { caps.push_back("chat"); caps.push_back("tools"); }
++                    return caps;
++                }()},
+                 {"parameters", ""},
+                 {"details", {
+                     {"parent_model", ""},
