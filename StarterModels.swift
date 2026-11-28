@@ -112,7 +112,7 @@ struct StarterGuide: View {
                         }.font(.caption)
                     }
                 }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .rowSurface()
                 Text(verbatim: "Preferences".uppercased()).font(.caption.weight(.semibold)).tracking(1).foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 6) {
                     setting("Open at login", value: prefs.login, icon: "person.crop.circle", action: login)
@@ -123,7 +123,7 @@ struct StarterGuide: View {
                         if on { UserDefaults.standard.set("last", forKey: "autoStartModel") }
                         else { UserDefaults.standard.removeObject(forKey: "autoStartModel") }
                     })).font(.callout)
-                }.padding(12).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }.padding(12).rowSurface()
                 Divider()
                 HStack { Text(verbatim: "Default models".uppercased()).font(.caption.weight(.semibold)).tracking(1).foregroundStyle(.secondary); Spacer(); Button("Browse alternatives", action: browse).buttonStyle(.link) }
                 ForEach(StarterModel.defaults) { m in
@@ -149,7 +149,7 @@ struct StarterGuide: View {
                             Button("Download…") { setup.install(m) }
                         }
                     }
-                    }.padding(12).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }.padding(12).rowSurface()
                 }
                 if let pending = setup.pending {
                     VStack(alignment: .leading, spacing: 6) {
@@ -174,7 +174,7 @@ struct StarterGuide: View {
                 Circle().fill(color).frame(width: 6, height: 6).accessibilityHidden(true)
                 Text(status).font(.caption.weight(.semibold))
             }.padding(.horizontal, 8).padding(.vertical, 3)
-                .background(.quaternary.opacity(0.6), in: Capsule())
+                .pillSurface()
                 .foregroundStyle(color)
         }.accessibilityElement(children: .combine)
     }

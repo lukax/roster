@@ -92,7 +92,7 @@ struct PanelPreferences: View {
             GridRow { Text("Unified memory"); Text(Self.memoryLabel(Self.physical)) }
             GridRow { Text("Metal recommendation"); Text(Self.recommended) }
         }.monospacedDigit()
-            .padding(12).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(12).rowSurface()
         Divider()
         if form.review == nil {
             let gib = Int(form.draft.rounded())

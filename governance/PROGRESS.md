@@ -45,7 +45,7 @@ Dependency direction is acyclic; all Swift is one flat module (deliberate: ~5k L
 
 ## Rounds
 - Round 0: map + docs + pools (this).
-- Round 1: design-token canonicalization (`Surface.row`/`Surface.pill`), migrate 10 sites, delete inline tokens, gate full suite. 
+- Round 1: design-token canonicalization (`Surface.row`/`Surface.pill`), migrate 10 sites, delete inline tokens, gate full suite. VERIFIED (install 0, suite 0, python OK, harness green).
 - Round 2: shallow-layer deletion (`CatalogResults` fold).
 - Round 3: enforceable lint gate (no `@State`, no TODO).
 - Later: pending items.

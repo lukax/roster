@@ -6,7 +6,7 @@
 # Run from the repo root after ./install.sh --no-open. Needs only swiftc + python3.
 set -eu
 cd "$(dirname "$0")/.."
-SRC="Dashboard.swift PanelRoutes.swift PanelPreferences.swift DownloadQueue.swift Downloads.swift ExternalTransfer.swift StarterModels.swift CatalogUI.swift Hub.swift ChatMarkdown.swift WorkspaceChat.swift WorkspaceFolder.swift SharedWebChat.swift WebChatHTTP.swift"
+SRC="Dashboard.swift DesignSystem.swift PanelRoutes.swift PanelPreferences.swift DownloadQueue.swift Downloads.swift ExternalTransfer.swift StarterModels.swift CatalogUI.swift Hub.swift ChatMarkdown.swift WorkspaceChat.swift WorkspaceFolder.swift SharedWebChat.swift WebChatHTTP.swift"
 out=$(mktemp -d "$HOME/harness-build.XXXXXXXX")
 qhome=$(mktemp -d "$HOME/queue-test.XXXXXXXX")
 trap 'rm -rf "$out" "$qhome"' EXIT

@@ -439,7 +439,7 @@ private final class RowHover: ObservableObject {
                         Circle().fill(Color.green).frame(width: 6, height: 6).accessibilityHidden(true)
                         Text("Installed").font(.caption.weight(.semibold))
                     }.padding(.horizontal, 8).padding(.vertical, 3)
-                        .background(.quaternary.opacity(0.6), in: Capsule())
+                        .pillSurface()
                         .foregroundStyle(Color.green)
                     Text(destination.path).lineLimit(1).truncationMode(.middle).help(destination.path)
                     Spacer(minLength: 0)

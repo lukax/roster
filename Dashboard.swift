@@ -156,7 +156,7 @@ struct Dashboard: View {
             Spacer(minLength: 6)
             actions(m, i)
         }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .rowSurface()
             .accessibilityElement(children: .contain)
     }
 
@@ -181,7 +181,7 @@ struct Dashboard: View {
                 Text(m.caption)
             }.font(.caption).foregroundStyle(.secondary)
                 .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(.quaternary.opacity(0.6), in: Capsule())
+                .pillSurface()
             if m.running {
                 // The serving pill is the copy target for a live server.
                 Button { act(.copy(i)) } label: { pill }.buttonStyle(.plain)
@@ -221,7 +221,7 @@ struct Dashboard: View {
     private func secondaryCard<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 7, content: content)
             .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .rowSurface()
             .accessibilityElement(children: .contain)
     }
 }
