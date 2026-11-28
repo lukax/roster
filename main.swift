@@ -5,6 +5,16 @@ import ServiceManagement
 import UserNotifications
 
 private let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Models")
+
+// The plan line is a contract with model-admission/models.sh: "<decision> <detail>".
+// Both halves are parsed here once; every caller shares this single parsing.
+enum PlanContract {
+    static func decision(_ plan: String) -> String? { plan.split(separator: " ").first.map(String.init) }
+    static func detail(_ plan: String) -> String {
+        String(plan.drop(while: \.isWhitespace).drop(while: { !$0.isWhitespace }).dropFirst())
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
 private struct LocalModel: Equatable {
     let id: String, name: String
     var source: (label: String, url: URL)? = nil
@@ -382,7 +392,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             if states[i] == "ready" { perform(.chat(i)) }
             else if states[i] == "stopped" {
                 if models[i].needsSetup { navigate(.settings) }
-                else if ["start", "switch"].contains(models[i].plan.split(separator: " ").first.map(String.init) ?? "") { toggle(i, openChat: true) }
+                else if ["start", "switch"].contains(PlanContract.decision(models[i].plan) ?? "") { toggle(i, openChat: true) }
                 else { perform(.explain(i)) }
             }
         case .workspace(let i):
@@ -405,7 +415,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         workspace?.chat.invalidate(); workspace = nil; path.removeAll { $0 == .workspace }
     }
     private static func explainDetail(_ plan: String) -> String {
-        let reason = String(plan.drop(while: { !$0.isWhitespace }).dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+        let reason = PlanContract.detail(plan)
         // Admission joins its facts with "; ". One per line reads far better in a notice.
         return reason.split(separator: "; ").map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: "\n")
     }
@@ -484,9 +494,9 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func toggle(_ i: Int, openChat: Bool = false) {
         let model = models[i]; let off = states[i] == "stopped"
         let running = models.indices.filter { $0 != i && states[$0] != "stopped" && states[$0] != "Unavailable" }
-        let switching = off && model.plan.split(separator: " ").first == "switch"
+        let switching = off && PlanContract.decision(model.plan) == "switch"
         if switching {
-            notice = PanelNotice(title: "Switch to \(model.name)?", detail: "\(model.plan.drop(while: { !$0.isWhitespace }).dropFirst())\n\nStop other models as needed? Their active requests will end.\n\nCurrently registered: \(running.map { models[$0].name }.joined(separator: ", ")).", button: "Switch", action: { [weak self] in self?.mutate(model, verb: "switch", openChat: openChat) })
+            notice = PanelNotice(title: "Switch to \(model.name)?", detail: "\(PlanContract.detail(model.plan))\n\nStop other models as needed? Their active requests will end.\n\nCurrently registered: \(running.map { models[$0].name }.joined(separator: ", ")).", button: "Switch", action: { [weak self] in self?.mutate(model, verb: "switch", openChat: openChat) })
             render(); return
         }
         mutate(model, verb: off ? "start" : "stop", openChat: openChat)

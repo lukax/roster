@@ -13,6 +13,8 @@ Priority order (value ÷ risk). Items requiring product decision or major change
 - [ ] Overlay memory-budget and login panels as separate routes vs PresentationKit — no change unless a second entry point appears.
 
 ## Done
+- [x] Round 7: canonical `PlanContract` verdict parse (single source; 4 call sites); full gate green.
+- [x] Round 8: full 12-category audit table recorded; all clean/remediated or product-gated. CONVERGED.
 - [x] Round 6: naming/deviation audit — no actionable items (documented).
 - [x] Round 5: single-source Swift compile list (`scripts/sources.sh`); all build/lint paths consume it.
 - [x] Round 4: canonical `SizeText.bytes` + `IconTile`; deleted duplicate formatter and 4 tile formulas; suite + lint green.
