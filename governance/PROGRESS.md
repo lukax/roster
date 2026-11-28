@@ -56,6 +56,7 @@ Dependency direction is acyclic; all Swift is one flat module (deliberate: ~5k L
 - Round 6: naming/deviation audit. Findings: `Dashboard.mark` is a standard static (no `Self`-type deviation); duplicate short type names (`Kind`, `State`, `Entry`, `Function`) are all scope-isolated nested/file-private types with distinct fields — renaming would be cosmetic and is deliberately skipped per the no-formal-uniformity rule; zero production `print()`. No actionable items.
 - Round 7: canonical `PlanContract` parse (the "<decision> <detail>" verdict shared with model-admission/models.sh now parsed once; 4 sites migrated). VERIFIED (install 0, suite 0, python OK, harness + lint green).
 - Round 8: cross-language name-contract test (`tests/test_name_contract.py`) pins the display-name/alias derivation with fixtures and anchors both implementations (Swift pattern + shell patterns); negative-tested. VERIFIED (harness + lint green). The parked "name contract" item's drift risk is now enforced; only a friendlier single-source remains a possible future nicety.
+- Round 9: governance discoverability — AGENTS.md now surfaces `governance/`, the enforced lint gate, the name contract, DesignSystem as the single design source, and the full verify chain, so any agent can operate within the established boundaries. DOC-ONLY.
 
 ## Category audit (mandate checklist)
 | Category | Status | Evidence |

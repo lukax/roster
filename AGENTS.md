@@ -28,3 +28,11 @@ Header icons (gear, expand, New chat, History, Web chat) are aligned by putting 
 The check-panel "live generation metrics" step is sensitive to llama.cpp sending its `timings` object only at a coarse cadence (first event around 800 output tokens): short or cached generations can finish before any timing event, so "tok/s" never appears and the step fails. That is model/server timing behavior, not an app defect — verify with a longer generation before treating it as a regression.
 
 Never change `panel.contentSize` while the popover is shown from a background pass (the status refresh): reflowing an open popover makes NSPopover's anchored frame stale, so the next open lands off-position. Apply size when closed (next open) or only from the user's explicit Expand/Restore or corner-grip gestures.
+
+## Engineering standards (enforced)
+
+- `governance/` holds PROGRESS.md (architecture map + rounds ledger), ADR-0001.md (decisions), and TASKPOOL.md (open/parked work). Read them before large changes; record new rounds there.
+- `scripts/check-architecture.sh` enforces: no raw `@State` (use `@StateObject`), no TODO/FIXME/HACK markers, every root Swift source declared in `scripts/sources.sh`, governance artifacts present. It runs as the final stage of `scripts/harness-tests.sh`.
+- `tests/test_name_contract.py` pins the cross-language model display-name rule (Swift `main.swift` ↔ shell `models.sh`); keep fixtures mirrored when the rule changes.
+- Design-system tokens live in `DesignSystem.swift` (rowSurface/pillSurface, SizeText, IconTile) — the single source for surfaces.
+- Full verify chain: `./install.sh --no-open` → `sh tests/check-panel.sh MODEL_ID PORT OUT` → `python3 -m unittest test_lifecycle test_status` (in tests/) → `sh scripts/harness-tests.sh`.

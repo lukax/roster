@@ -12,6 +12,7 @@ Priority order (value ÷ risk). Items requiring product decision or major change
 - [ ] Overlay memory-budget and login panels as separate routes vs PresentationKit — no change unless a second entry point appears.
 
 ## Done
+- [x] Round 9: governance discoverability in AGENTS.md (standards + verify chain surface for agents).
 - [x] Round 8: contract test `tests/test_name_contract.py` enforces the cross-language display-name rule; negative-tested in verify chain.
 - [x] Round 7: canonical `PlanContract` verdict parse (single source; 4 call sites); full gate green.
 - [x] Full 12-category audit table recorded in PROGRESS; all clean/remediated or product-gated.
