@@ -163,6 +163,7 @@ import Vision
             require(conversation.mode == .general && conversation.folder == nil, "chat inherited workspace access")
             for _ in 0..<50 where !(window.firstResponder is NSTextView) { try await Task.sleep(for: .milliseconds(10)) }
             require((window.firstResponder as? NSTextView)?.isEditable == true, "chat composer did not receive keyboard focus")
+            require(NSApp.mainMenu?.items.contains { $0.submenu?.title == "Edit" && $0.submenu!.items.contains { $0.keyEquivalent == "v" && $0.action == #selector(NSText.paste(_:)) } } == true, "missing Edit menu: paste (⌘V) would not work")
             if host.rootView.expanded { host.rootView.toggleSize() }
             let compact = panel.contentSize
             conversation.draft = "Reply in Markdown: a level-two heading called Example, then a fenced text code block containing only the word glacier."
