@@ -6,15 +6,15 @@ Priority order (value ÷ risk). Items requiring product decision or major change
 - (none — all structural rounds complete; parked decisions in Parked await product confirmation.)
 
 ## Parked — pending confirmation
-- [ ] Friendlier single source for the model display-name contract between Swift and `models.sh` (cross-language; requires accepting a contract test instead of shared code).
+- [ ] Model uninstall / Remove action (destructive; product decision).
 - [ ] Split workspaces/model-control/page into frameworks (major architecture; defer past ~10k LoC).
-- [ ] Model uninstall/Remove action (destructive; product decision).
 - [ ] Client-side tok/s estimator to stabilize the check-panel metrics step for short generations (product/behavioral decision).
 - [ ] Overlay memory-budget and login panels as separate routes vs PresentationKit — no change unless a second entry point appears.
 
 ## Done
+- [x] Round 8: contract test `tests/test_name_contract.py` enforces the cross-language display-name rule; negative-tested in verify chain.
 - [x] Round 7: canonical `PlanContract` verdict parse (single source; 4 call sites); full gate green.
-- [x] Round 8: full 12-category audit table recorded; all clean/remediated or product-gated. CONVERGED.
+- [x] Full 12-category audit table recorded in PROGRESS; all clean/remediated or product-gated.
 - [x] Round 6: naming/deviation audit — no actionable items (documented).
 - [x] Round 5: single-source Swift compile list (`scripts/sources.sh`); all build/lint paths consume it.
 - [x] Round 4: canonical `SizeText.bytes` + `IconTile`; deleted duplicate formatter and 4 tile formulas; suite + lint green.

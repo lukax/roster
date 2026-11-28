@@ -55,7 +55,7 @@ Dependency direction is acyclic; all Swift is one flat module (deliberate: ~5k L
 - Round 5: single-source the Swift compile list (`scripts/sources.sh`) consumed by install.sh, check-panel.sh, harness-tests.sh; lint gate validates membership against it. Adds a source file in exactly one place. VERIFIED (install 0, suite 0, python OK, harness + lint green).
 - Round 6: naming/deviation audit. Findings: `Dashboard.mark` is a standard static (no `Self`-type deviation); duplicate short type names (`Kind`, `State`, `Entry`, `Function`) are all scope-isolated nested/file-private types with distinct fields — renaming would be cosmetic and is deliberately skipped per the no-formal-uniformity rule; zero production `print()`. No actionable items.
 - Round 7: canonical `PlanContract` parse (the "<decision> <detail>" verdict shared with model-admission/models.sh now parsed once; 4 sites migrated). VERIFIED (install 0, suite 0, python OK, harness + lint green).
-- Round 8: full category audit — see table below. All categories either remediated in prior rounds, audited clean, or gated on parked decisions. CONVERGED.
+- Round 8: cross-language name-contract test (`tests/test_name_contract.py`) pins the display-name/alias derivation with fixtures and anchors both implementations (Swift pattern + shell patterns); negative-tested. VERIFIED (harness + lint green). The parked "name contract" item's drift risk is now enforced; only a friendlier single-source remains a possible future nicety.
 
 ## Category audit (mandate checklist)
 | Category | Status | Evidence |
