@@ -771,7 +771,7 @@ final class ChatSession: ObservableObject {
             messages.append(["role": "assistant", "content": pair.answer])
         }
         messages.append(["role": "user", "content": question])
-        var callsUsed = 0, rounds = 0, outputBudget = 24 * 1024
+        var callsUsed = 0, rounds = 0, outputBudget = 48 * 1024
         while true {
             try Task.checkCancellation()
             let waiting = callsUsed == 0 ? "Thinking locally" : "Reviewing tool results"
@@ -851,7 +851,7 @@ final class ChatSession: ObservableObject {
                 let result = try await FetchGate.fetch(argument.url)
                 try Task.checkCancellation()
                 let bytes = result.utf8.count
-                let allowed = min(budget, 12 * 1024)
+                let allowed = min(budget, 16 * 1024)
                 let truncated = bytes > allowed || result.contains("[Fetch truncated")
                 budget -= min(bytes, allowed)
                 let host = URL(string: argument.url).flatMap(\.host) ?? argument.url
@@ -889,7 +889,7 @@ final class ChatSession: ObservableObject {
             let result = try await Self.access(folder, path: argument.path, listing: listing)
             try Task.checkCancellation()
             let bytes = result.utf8.count
-            let allowed = min(budget, 12 * 1024)
+            let allowed = min(budget, 16 * 1024)
             let truncated = bytes > allowed
             budget -= min(bytes, allowed)
             append(.access, "\(listing ? "Listed" : "Read") \(display)" + (truncated ? " · truncated for model" : ""))
