@@ -53,8 +53,8 @@ Dependency direction is acyclic; all Swift is one flat module (deliberate: ~5k L
 - Round 3: enforceable lint gate (no `@State`, no TODO, compile-list membership). VERIFIED (script clean; negative tests fail; wired into harness).
 - Round 4: convergence sweep — canonical `SizeText.bytes` (deleted duplicate `Hub.size` + `catalogSize`) and `IconTile` (4 duplicated tinted-tile formulas merged). VERIFIED (install 0, suite 0, lint clean).
 - Round 5: single-source the Swift compile list (`scripts/sources.sh`) consumed by install.sh, check-panel.sh, harness-tests.sh; lint gate validates membership against it. Adds a source file in exactly one place. VERIFIED (install 0, suite 0, python OK, harness + lint green).
-- Round 6: naming/deviation pass (rename `Dashboard.Self`; re-audit naming).
-- Later: pending items.
+- Round 6: naming/deviation audit. Findings: `Dashboard.mark` is a standard static (no `Self`-type deviation); duplicate short type names (`Kind`, `State`, `Entry`, `Function`) are all scope-isolated nested/file-private types with distinct fields — renaming would be cosmetic and is deliberately skipped per the no-formal-uniformity rule; zero production `print()`. No actionable items.
+- Round 7: CONVERGED. Rounds 0-5 shipped structural improvements; audits confirm no unexplained duplicates, no shallow layers, no naming deviations worth churn. All remaining items are product-gated (task pool "Parked") or accepted constraints.
 
 ## Verify chain
 `./install.sh --no-open` → `sh tests/check-panel.sh qwen 8089 OUT` → `python3 -m unittest test_lifecycle test_status` (in tests/) → `sh scripts/harness-tests.sh`.
