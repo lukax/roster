@@ -2,6 +2,12 @@
 
 Local Models is a macOS menu bar app for running GGUF language models on your Mac. It bundles the llama.cpp server for local chat and a loopback API. **Model weights are not included.**
 
+## Install from a release
+
+Download the Apple Silicon DMG from [Releases](https://github.com/lukax/local-llm/releases), open it, and copy **Local Models.app** to `~/Applications` (create the folder if needed). Eject the image and launch the installed copy. Quit the app and stop running models before replacing an existing installation.
+
+Maintainers: push a `vX.Y.Z` tag to build and publish its DMG, or run **macOS release** manually with an existing tag to rebuild it. The workflow uses the portable app build, not this Mac’s installed runtime. By default the app is ad-hoc signed, not notarized. For Developer ID signing set `APPLE_CERTIFICATE_P12` (base64) and `APPLE_CERTIFICATE_PASSWORD`; for notarization also set `APPLE_API_KEY_P8` (PEM text), `APPLE_API_KEY_ID`, and `APPLE_API_ISSUER` as Actions secrets.
+
 ## Install from source
 
 Use an **Apple Silicon Mac (M1 or later) running macOS 14 Sonoma or newer**. Intel Macs are not supported. The source build needs current Xcode Command Line Tools (or Xcode), including `xcrun`, Swift, Clang, the macOS SDK and `/usr/bin/python3`. If the tools are missing, run `xcode-select --install` and finish the installation before continuing.

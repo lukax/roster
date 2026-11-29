@@ -1,0 +1,94 @@
+name: macOS release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (vX.Y.Z)
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Validate tag
+        run: '[[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - name: Check launch contracts
+        working-directory: tests
+        run: python3 -m unittest test_status && python3 test_deepseek_contract.py
+      - name: Configure optional signing and notarization
+        env:
+          CERT: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          CERT_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEY: ${{ secrets.APPLE_API_KEY_P8 }}
+          KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [[ -n $CERT ]]; then
+            chain="$RUNNER_TEMP/release.keychain-db"
+            password=$(openssl rand -hex 24)
+            security create-keychain -p "$password" "$chain"
+            security unlock-keychain -p "$password" "$chain"
+            security set-keychain-settings -lut 7200 "$chain"
+            printf '%s' "$CERT" | base64 -D > "$RUNNER_TEMP/cert.p12"
+            security import "$RUNNER_TEMP/cert.p12" -k "$chain" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+            rm "$RUNNER_TEMP/cert.p12"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$chain"
+            security list-keychains -d user -s "$chain" "$HOME/Library/Keychains/login.keychain-db"
+            identity=$(security find-identity -v -p codesigning "$chain" | awk '/"Developer ID Application:/ {print $2}')
+            [[ $identity =~ ^[A-Fa-f0-9]{40}$ ]]
+            echo "CODESIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+          fi
+          if [[ -n $KEY ]]; then
+            : "${CERT:?notarization needs a Developer ID}" "${KEY_ID:?}" "${ISSUER:?}"
+            printf '%s\n' "$KEY" > "$RUNNER_TEMP/notary.p8"
+            printf 'NOTARY_KEY=%s\nAPPLE_API_KEY_ID=%s\nAPPLE_API_ISSUER=%s\n' "$RUNNER_TEMP/notary.p8" "$KEY_ID" "$ISSUER" >> "$GITHUB_ENV"
+          else
+            echo 'Not notarized; Gatekeeper may warn on first launch.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Build portable app and verified DMG
+        run: |
+          test "$(uname -m)" = arm64
+          APP_VERSION="${TAG#v}" ./install.sh --package-only
+          bash packaging/release-dmg.sh "${TAG#v}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: local-models-mac
+          path: dist/*.dmg
+          if-no-files-found: error
+          retention-days: 14
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: local-models-mac
+          path: artifacts
+      - name: Publish DMG to tagged release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --draft --title "Local Models ${TAG#v}" --generate-notes
+          fi
+          gh release upload "$TAG" --clobber "artifacts/Local-Models-${TAG#v}-macOS-arm64.dmg"
+          gh release edit "$TAG" --draft=false
