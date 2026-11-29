@@ -155,6 +155,15 @@ esac''')
         self.assertEqual(self.assert_command('endpoint', model), f'{port} not running (check log)')
         return port
 
+    def test_empty_listener_fallback_allows_start_but_errors_block(self):
+        lsof = self.home / 'bin/lsof'
+        executable(lsof, 'echo "inspection failed" >&2; exit 1')
+        self.assertIn('Cannot inspect listening ports', self.assert_command('start', A, code=1, EMPTY_NETSTAT='1'))
+        self.assertFalse(self.job(A).exists())
+        executable(lsof, 'exit 1')
+        self.assert_command('start', A, EMPTY_NETSTAT='1')
+        self.assertTrue(self.job(A).exists())
+
     def test_overlapping_start_and_confirmed_switch(self):
         with ThreadPoolExecutor(2) as pool:
             results = list(pool.map(lambda model: self.run_ctl('start', model), (A, B)))
@@ -228,15 +237,15 @@ esac''')
         self.assertEqual(self.events.read_text().splitlines(), [
             'admit ' + A, 'remove ' + PREFIX + A, 'admit ' + A, 'submit ' + PREFIX + A])
         default = self.submitted_port(A)
-        self.assertEqual(default, str(8091 + 0xabcd % 20000))
+        self.assertEqual(default, '8091')
         self.assert_command('restart', A, OCCUPIED=default)
         fallback = self.submitted_port(A)
-        self.assertNotEqual(fallback, default)
+        self.assertEqual(fallback, '8092')
         self.assert_command('stop', A)
         self.assert_command('start', A)
-        self.assertEqual(self.submitted_port(A), fallback)
+        self.assertEqual(self.submitted_port(A), default)
         self.assert_command('restart', A, OCCUPIED=f'{default} {fallback}')
-        self.assertNotIn(self.submitted_port(A), (default, fallback))
+        self.assertEqual(self.submitted_port(A), '8093')
         self.assertFalse((self.control / 'ports' / A).exists())
 
     def test_confirmed_restart_port_and_automatic_recovery(self):
@@ -314,16 +323,16 @@ esac''')
         self.assertEqual(list(self.jobs.iterdir()), [self.job(B)])
 
     def test_automatic_skips_reserved_port_before_worker_binds(self):
-        default = str(8091 + 0xabcd % 20000)
+        default = '8091'
         self.assert_command('set-port', B, default)
         self.assert_command('start', B)
         self.assert_command('start', A, DECISION='start both fit')
-        self.assertNotEqual(self.submitted_port(A), default)
+        self.assertEqual(self.submitted_port(A), '8092')
         self.assertEqual(self.submitted_port(B), default)
         self.assertNotIn('remove ', self.events.read_text())
 
     def test_late_port_theft_retries_only_in_automatic_mode(self):
-        default = str(8091 + 0xabcd % 20000)
+        default = '8091'
         self.assert_command('start', A, STEAL_ON_SUBMIT=default)
         self.assertNotEqual(self.submitted_port(A), default)
         events = self.events.read_text().splitlines()
@@ -538,7 +547,7 @@ esac''')
         self.assert_command('start', solo)
         argv = (self.home / 'argv').read_text().splitlines()
         self.assertEqual(argv[argv.index('--model') + 1], str(single))
-        self.assertEqual(argv[argv.index('--port') + 1], str(8091 + int(solo[4:8], 16) % 20000))
+        self.assertEqual(argv[argv.index('--port') + 1], '8091')
         self.assertEqual(argv[argv.index('--alias') + 1], "Small model's")
 
         # A receipt neither grants a folder nor selects an arbitrary path in it.

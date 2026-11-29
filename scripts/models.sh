@@ -13,17 +13,16 @@ esac
 select_model() {
   id=$1
   case "$id" in
-    qwen) label=${prefix}qwen; base_port=8089; dir="$root/Qwen3.6-35B-A3B"
+    qwen) label=${prefix}qwen; dir="$root/Qwen3.6-35B-A3B"
       weights="$dir/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"; log="$dir/server.log";;
-    deepseek) label=${prefix}deepseek-flash; base_port=8088; dir="$root/DeepSeek-V4-Flash-0731"; log="$dir/server.log";;
-    deepseek41-coder) label=$prefix$id; base_port=8087; alias=DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder
+    deepseek) label=${prefix}deepseek-flash; dir="$root/DeepSeek-V4-Flash-0731"; log="$dir/server.log";;
+    deepseek41-coder) label=$prefix$id; alias=DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder
       dir="$root/$alias/54229d38d588a66d1c6cff08af7b281b9326c656"
       weights="$dir/IQ2_XXS/$alias-IQ2_XXS-00001-of-00006.gguf"; log="$dir/server.log";;
     hub-*)
       key=${id#hub-}
       case "$key" in *[!a-zA-Z0-9_-]*) return 1;; esac
       case "$key" in [[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]]*) ;; *) return 1;; esac
-      first=${key%"${key#????}"}; base_port=$((8091 + 0x$first % 20000))
       label=$prefix$id; dir="$control/installed"; log="$dir/$label.log";;
     *) return 1;;
   esac
@@ -91,8 +90,7 @@ read_port() {
   } < "$1/$id" || return 1
   printf '%s\n' "$number"
 }
-# Stage before stopping a working job. Both preferences and the separate Auto
-# history use atomic replacement; the lifecycle lock covers every writer.
+# Stage a custom preference before stopping a working job. The lifecycle lock covers every writer.
 stage_port() {
   setting="$1/$id"
   port_path_ok "$1" && mkdir -p "$1" && [ -w "$1" ] || return 1
@@ -109,7 +107,11 @@ listener_snapshot() {
   # Some macOS GUI launches get success with no netstat table (not even
   # column headers). Do not interpret that as proof every port is unused.
   if [ -z "$table" ]; then
-    sockets=$(/usr/sbin/lsof -nP -iTCP -sTCP:LISTEN -Fn) || return 1
+    # lsof exits 1 without output when no sockets match. Diagnostics or
+    # partial output on failure are not evidence that the ports are free.
+    sockets=$(lsof -nP -iTCP -sTCP:LISTEN -Fn 2>&1) || {
+      [ "$?" -eq 1 ] && [ -z "$sockets" ] || return 1
+    }
     listening=$(printf '%s\n' "$sockets" | LC_ALL=C awk '/^n/ {
       sub(/^.*:/,""); if ($0 !~ /^[0-9]+$/ || $0+0<1 || $0+0>65535) exit 1
       print $0+0
@@ -135,7 +137,7 @@ listener_count() {
 # Choose against both reservations and actual listeners. Ignore a listener on a
 # restart only when its exact loopback socket belongs to the registered PID.
 choose_port() {
-  mode=$1; own_pid=$2; reserved=${raced_ports:-}; ignore=0; remembered=0
+  mode=$1; own_pid=$2; reserved=${raced_ports:-}; ignore=0
   while read -r peer_pid service last_status; do
     [ -n "$service" ] && [ "$service" != "$label" ] || continue
     other=$(submitted_port "$service") || { verdict="blocked Cannot verify the endpoint for $service."; return 1; }
@@ -148,21 +150,12 @@ EOF
     own_port=$(submitted_port "$label") || { verdict='blocked Cannot verify the registered endpoint.'; return 1; }
     if [ "$(listener_count "$own_port")" = 1 ] && owns_listener "$own_pid" "$own_port"; then ignore=$own_port; fi
   fi
-  if [ "$mode" = auto ]; then
-    remembered=$(read_port "$control/last-ports" 0) || { verdict='blocked Cannot read the last automatic port.'; return 1; }
-  fi
-  port=$(printf '%s\n' "$listening" | awk -v reserved="$reserved" -v ignore="$ignore" -v mode="$mode" \
-    -v remembered="$remembered" -v base="$base_port" '
+  port=$(printf '%s\n' "$listening" | awk -v reserved="$reserved" -v ignore="$ignore" -v mode="$mode" '
     BEGIN {n=split(reserved,r," "); for(i=1;i<=n;i++) used[r[i]]=1}
     NF && $1!=ignore {used[$1]=1}
     END {
       if (mode!="auto") {if (!(mode in used)) print mode; exit}
-      if (remembered && !(remembered in used)) {print remembered; exit}
-      p=base
-      do {
-        if (!(p in used)) {print p; exit}
-        p=(p==65535 ? 1024 : p+1)
-      } while (p!=base)
+      for (p=8091; p<=65535; p++) if (!(p in used)) {print p; exit}
     }') || { verdict='blocked Cannot select a listening port.'; return 1; }
   if [ -z "$port" ]; then
     if [ "$mode" = auto ]; then verdict='blocked No available loopback port.'; else verdict="blocked Port $mode is already in use."; fi
@@ -412,9 +405,6 @@ mutate() (
     case "$verdict" in
       'start '*|'trial '*)
         if [ "$existing" = - ]; then stop_job "$label" || exit 1; continue; fi
-        if [ "$mode" = auto ]; then
-          stage_port "$control/last-ports" "$port" || { echo 'Cannot save the automatic port. No server was submitted.'; exit 1; }
-        fi
         submit_job || exit $?
         # The kernel, not our advisory lifecycle lock, arbitrates with external
         # binders. Recheck after submission; never inspect health by port alone.
@@ -430,14 +420,9 @@ mutate() (
             attempts=$((attempts + 1))
             if [ "$mode" != auto ] || [ "$attempts" -ge 3 ]; then echo "blocked Port $port is already in use."; exit 1; fi
             raced_ports="$raced_ports $port"
-            rm -f "$staged" || exit 1
-            staged=
             [ "$action" != switch ] || action=start
             continue
           fi
-        fi
-        if [ "$mode" = auto ]; then
-          commit_port || { echo 'Model submitted, but its automatic port could not be saved. Inspect its status.'; exit 1; }
         fi
         printf '%s submitted. Check status for the verified endpoint.\n' "$id"
         exit 0;;
