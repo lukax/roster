@@ -7,7 +7,7 @@ import Foundation
         }
         let stopped = model("stopped"), ready = model("ready"), failed = model("not running (check log)")
         let cases: [([PanelModel], Bool, APISetup)] = [
-            ([], true, .checking), ([stopped], false, .missingRuntime), ([stopped], true, .stopped),
+            ([], true, .needsModel), ([stopped], false, .missingRuntime), ([stopped], true, .stopped),
             ([model("stopped", needsSetup: true)], true, .needsModel),
             ([model("stopped", needsSetup: true), stopped], true, .stopped),
             ([model("queued/loading (see server.log)")], true, .starting), ([failed], true, .failed),

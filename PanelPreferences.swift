@@ -18,31 +18,129 @@ private enum PreferenceChange {
             return enable ? "Open Local Models when you log in?" : "Stop opening Local Models at login?"
         }
     }
+
+    var actionTitle: String {
+        switch self {
+        case .memory: return "Apply budget…"
+        case .login(let enable): return enable ? "Enable at login" : "Disable at login"
+        }
+    }
 }
 
 private final class PreferenceForm: ObservableObject {
     @Published var draft = 0.0
+    @Published var expanded = false
     @Published var review: PreferenceChange?
     @Published var message = ""
     @Published var loginError = false
-    @Published var capsDrafts: [String: String] = [:]
-    @Published var capsSaved: [String: String] = [:]
-    @Published var capsSavedAt: [String: Date] = [:]
+    // Keep the field's unparsed text while typing (including a trailing comma).
+    @Published var extraDrafts: [String: String] = [:]
+    @Published var capabilityFeedback: [String: String] = [:]
 }
 
 // One capability string per model id, stored beside the managed jobs so the
 // launch script can pass it to llama-server as --capabilities. Empty = the
 // patched runtime's truthful default (completion + chat + tools for chat models).
 private enum CapabilityStore {
+    static let standard = ["completion", "chat", "tools", "embedding"]
+    static let supportsOverrides = Bundle.main.url(forResource: "llama-capabilities", withExtension: nil) != nil
     static func file(_ id: String, directory: URL) -> URL { directory.appendingPathComponent(id) }
-    static func read(_ id: String, directory: URL) -> String {
-        (try? String(contentsOf: file(id, directory: directory), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)) ?? ""
+    static func read(_ id: String, directory: URL) throws -> String {
+        do {
+            return try String(contentsOf: file(id, directory: directory), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return ""
+        }
     }
-    static func save(_ id: String, value: String, directory: URL) {
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let trimmed = value.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: ",")
-        if trimmed.isEmpty { try? FileManager.default.removeItem(at: file(id, directory: directory)) }
-        else { try? Data((trimmed + "\n").utf8).write(to: file(id, directory: directory)) }
+    static func tokens(_ list: String) -> Set<String> {
+        Set(list.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+    }
+
+    @MainActor static func save(_ id: String, tokens: Set<String>, directory: URL) throws {
+        do {
+            try write(id, tokens: tokens, directory: directory)
+            ModelActivity.shared.record("Saved capability settings for next start.", model: id)
+        } catch {
+            ModelActivity.shared.record("Could not save capability settings.", model: id, error: true)
+            throw error
+        }
+    }
+
+    private static func write(_ id: String, tokens: Set<String>, directory: URL) throws {
+        let url = file(id, directory: directory)
+        if tokens.isEmpty {
+            do { try FileManager.default.removeItem(at: url) }
+            catch let error as CocoaError where error.code == .fileNoSuchFile { }
+        } else {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data((tokens.sorted().joined(separator: ",") + "\n").utf8).write(to: url, options: .atomic)
+        }
+    }
+}
+
+@MainActor
+struct ChatActionsMenu<Actions: View>: View {
+    let chat: ChatSession
+    let directory: URL
+    let manage: () -> Void
+    @ViewBuilder let actions: () -> Actions
+    private final class Selection: ObservableObject {
+        @Published var reported = "Reading…"
+        @Published var overrides: Set<String>?
+        @Published var error: String?
+    }
+    @StateObject private var selection = Selection()
+
+    var body: some View {
+        Menu {
+            actions()
+            Menu("Model capabilities") { capabilities }
+        } label: { Image(systemName: "ellipsis") }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden)
+        .frame(width: 26, height: 24).contentShape(Rectangle())
+        .help("More chat actions").accessibilityLabel("More chat actions")
+        .task {
+            if CapabilityStore.supportsOverrides {
+                do { selection.overrides = CapabilityStore.tokens(try CapabilityStore.read(chat.modelID, directory: directory)) }
+                catch { selection.error = error.localizedDescription }
+            }
+            do {
+                let live = try await chat.advertisedCapabilities()
+                selection.reported = live.isEmpty ? "None advertised" : live.joined(separator: ", ")
+            } catch { selection.reported = "Unavailable" }
+        }
+    }
+
+    @ViewBuilder private var capabilities: some View {
+            Text("Reported now: \(selection.reported)")
+            if !CapabilityStore.supportsOverrides {
+                Text("This runtime uses its own defaults.")
+            } else if let overrides = selection.overrides {
+                Section("Advertise on next start") {
+                    Button { save([]) } label: {
+                        if overrides.isEmpty { Label("Runtime defaults", systemImage: "checkmark") }
+                        else { Text("Runtime defaults") }
+                    }
+                    ForEach(CapabilityStore.standard + overrides.subtracting(CapabilityStore.standard).sorted(), id: \.self) { token in
+                        Toggle(token, isOn: Binding(get: { overrides.contains(token) }, set: { on in
+                            var next = overrides
+                            if on { next.insert(token) } else { next.remove(token) }
+                            save(next)
+                        }))
+                    }
+                }
+            }
+            if let error = selection.error { Text(error) }
+            Divider()
+            Button("Manage model capabilities…", action: manage)
+    }
+
+    private func save(_ tokens: Set<String>) {
+        do {
+            try CapabilityStore.save(chat.modelID, tokens: tokens, directory: directory)
+            selection.overrides = tokens
+            selection.error = nil
+        } catch { selection.error = error.localizedDescription }
     }
 }
 
@@ -70,77 +168,101 @@ struct PanelPreferences: View {
     private static let gib: UInt64 = 1 << 30
     private static let physical = ProcessInfo.processInfo.physicalMemory
     private static let maximum = (physical - 1) / gib
-    private static let recommended = MTLCreateSystemDefaultDevice().map { memoryLabel($0.recommendedMaxWorkingSetSize) } ?? "Unavailable"
-    private static let recommendedGiB = MTLCreateSystemDefaultDevice().map { Double($0.recommendedMaxWorkingSetSize) / Double(gib) }
+    private static let metalRecommendation = MTLCreateSystemDefaultDevice()?.recommendedMaxWorkingSetSize
 
-    private static func memoryLabel(_ bytes: UInt64) -> String {
-        (Double(bytes) / Double(gib)).formatted(.number.precision(.fractionLength(0...1))) + " GiB"
-    }
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 3)) { _ in
-            let status = current()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    switch kind {
-                    case .memory: memory(status)
-                    case .login: login(status)
-                    case .caps: caps()
-                    }
-                    if let change = form.review {
-                        Divider()
-                        Text(change.question).font(.headline)
-                        if case .memory = change {
-                            Text("macOS will ask for administrator approval.").foregroundStyle(.secondary)
-                        }
-                        HStack {
-                            Button("Cancel") { form.review = nil }
-                            Button("Confirm change") { apply(change) }.buttonStyle(.borderedProminent)
-                        }
-                    }
-                    if !form.message.isEmpty { Text(form.message).font(.callout).textSelection(.enabled) }
-                }.frame(maxWidth: .infinity, alignment: .leading).padding(16)
+        Group {
+            if kind == .memory {
+                let status = current()
+                VStack(alignment: .leading, spacing: 8) {
+                    Button {
+                        form.expanded.toggle()
+                        if form.expanded { reset() }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "memorychip").foregroundStyle(.secondary)
+                            Text("GPU memory budget")
+                            Spacer()
+                            Text(status.wiredLabel).foregroundStyle(.secondary).monospacedDigit()
+                            Image(systemName: form.expanded ? "chevron.up" : "chevron.down").font(.caption)
+                        }.contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityValue(form.expanded ? "Expanded" : "Collapsed")
+                    if form.expanded { Divider(); controls(status) }
+                }.font(.callout).padding(10).rowSurface()
+            } else {
+                TimelineView(.periodic(from: .now, by: 3)) { _ in
+                    ScrollView { controls(current()).padding(16) }
+                }
             }
-        }
-        .onAppear(perform: reset)
-        .onChange(of: kind) { _, _ in reset() }
+        }.onAppear(perform: reset).onChange(of: kind) { _, _ in reset() }
+    }
+
+    private func controls(_ status: SettingsStatus) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            switch kind {
+            case .memory: memory(status)
+            case .login: login(status)
+            case .caps: caps()
+            }
+            if let change = form.review {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Review change").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    Text(change.question).font(.headline).accessibilityAddTraits(.isHeader)
+                    if case .memory = change {
+                        Label("macOS will ask an administrator to approve this change.", systemImage: "lock")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Button("Cancel") { form.review = nil }
+                        Button(change.actionTitle) { apply(change) }.buttonStyle(.borderedProminent)
+                    }
+                }.padding(12).frame(maxWidth: .infinity, alignment: .leading).rowSurface()
+            }
+            if !form.message.isEmpty { Text(form.message).font(.callout).textSelection(.enabled) }
+        }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func reset() {
-        form.draft = current().wiredMB.map { Double($0) / 1024 } ?? 0
+        if kind == .memory { form.draft = current().wiredMB.map { Double($0) / 1024 } ?? 0 }
         form.review = nil
         form.message = ""
         form.loginError = false
     }
 
     @ViewBuilder private func memory(_ status: SettingsStatus) -> some View {
-        Label("GPU memory budget", systemImage: "memorychip").font(.title2.bold())
-        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
-            GridRow { Text("Wired limit"); Text(status.wiredLabel).fontWeight(.semibold) }
-            GridRow { Text("Unified memory"); Text(Self.memoryLabel(Self.physical)) }
-            GridRow { Text("Metal recommendation"); Text(Self.recommended) }
-        }.monospacedDigit()
-            .padding(12).rowSurface()
-        Divider()
         if form.review == nil {
             let gib = Int(form.draft.rounded())
-            HStack {
-                Text(gib == 0 ? "Automatic (macOS)" : "\(gib) GiB").font(.headline).monospacedDigit()
-                Spacer()
-                Text("Current: \(status.wiredLabel)").font(.caption).foregroundStyle(.secondary)
+            let label = gib == 0 ? "Automatic (macOS)" : "\(gib) GiB"
+            VStack(alignment: .leading, spacing: 6) {
+                LabeledContent("Proposed budget", value: label).font(.headline).monospacedDigit()
+                Slider(value: $form.draft, in: 0...Double(max(Self.maximum, 1)), step: 1)
+                    .simultaneousGesture(TapGesture(count: 2).onEnded { form.draft = 0 })
+                    .help("Double-click to select Automatic (macOS).")
+                    .disabled(Self.maximum == 0 || status.wiredMB == nil)
+                    .accessibilityLabel("Proposed GPU memory budget")
+                    .accessibilityValue(label)
+                    .onChange(of: form.draft) { _, _ in form.message = "" }
+                MemoryRangeMarks(maximum: Double(Self.maximum),
+                                 current: status.wiredMB.map { Double($0) / 1024 },
+                                 recommended: Self.metalRecommendation.map { Double($0) / Double(Self.gib) })
+                    .accessibilityHidden(true)
+                Text("Double-click for Auto. Custom limits reset on reboot.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
-            Slider(value: $form.draft, in: 0...Double(max(Self.maximum, 1)), step: 1)
-                .disabled(Self.maximum == 0)
-                .accessibilityLabel("GPU memory budget")
-                .accessibilityValue(gib == 0 ? "Automatic" : "\(gib) GiB")
-                .onChange(of: form.draft) { _, _ in form.message = "" }
-            MemoryRangeMarks(maximum: Double(Self.maximum),
-                             current: status.wiredMB.map { Double($0) / 1024 },
-                             recommended: Self.recommendedGiB)
-            Text("0 = macOS automatic. A custom budget lasts until reboot; leave room for other apps.").font(.caption).foregroundStyle(.secondary)
-            if status.wiredMB == nil { Text("Cannot read this Mac’s wired GPU limit.").font(.callout) }
-            let unchanged = status.wiredMB.map { UInt64(gib) * 1024 == $0 } ?? false
-            Button("Review change…", action: reviewMemory).disabled(status.wiredMB == nil || unchanged)
+            if status.wiredMB == nil {
+                Label("The current wired limit could not be read. No change can be applied.", systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+            } else {
+                let unchanged = status.wiredMB == UInt64(gib) * 1024
+                HStack {
+                    Button("Review budget…", action: reviewMemory)
+                        .buttonStyle(.borderedProminent).disabled(unchanged)
+                        .help("Review the proposed limit before macOS asks for administrator approval.")
+                    Button("Use Automatic") { form.draft = 0 }
+                        .disabled(gib == 0)
+                }
+            }
         }
     }
 
@@ -154,23 +276,25 @@ struct PanelPreferences: View {
     }
 
     @ViewBuilder private func login(_ status: SettingsStatus) -> some View {
-        Label("Open at login", systemImage: "person.crop.circle").font(.title2.bold())
-        HStack(spacing: 8) {
-            Circle().fill(Self.loginTint(status.login)).frame(width: 9, height: 9)
-            Text(verbatim: status.login).fontWeight(.semibold)
-            Text("· current setting").font(.caption).foregroundStyle(.secondary)
-        }
-        .accessibilityElement(children: .combine)
-        Text("Only the menu bar controls open at login. This does not start an inference server.").foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 6) {
+            LabeledContent("Current setting") {
+                Text(verbatim: status.login).font(.callout.weight(.semibold))
+                    .padding(.horizontal, 8).padding(.vertical, 3).pillSurface()
+            }.font(.headline)
+            Text("Open the menu bar app when you sign in to this Mac. The separate auto-start preference controls whether a model starts.")
+                .font(.callout).foregroundStyle(.secondary)
+        }.padding(12).rowSurface()
         if form.review == nil {
             switch status.login {
             case "On", "Off":
-                Button(status.login == "On" ? "Turn off…" : "Turn on…") {
+                Button(status.login == "On" ? "Turn off at login…" : "Turn on at login…") {
                     form.message = ""; form.loginError = false
                     form.review = .login(enable: status.login == "Off")
-                }
-            case "Needs approval": Text("Allow Local Models in Login Items to finish enabling it.")
-            default: Text("macOS could not find this app’s login item.")
+                }.buttonStyle(.borderedProminent)
+            case "Needs approval":
+                Label("Approval required", systemImage: "lock").font(.headline)
+                Text("Allow Local Models in Login Items to finish enabling it.").font(.callout).foregroundStyle(.secondary)
+            default: Text("macOS could not find this app’s login item.").font(.callout)
             }
         }
         if status.login == "Needs approval" || form.loginError {
@@ -178,30 +302,30 @@ struct PanelPreferences: View {
         }
     }
 
-    private static func loginTint(_ state: String) -> Color {
-        switch state {
-        case "On": return .green
-        case "Needs approval": return .orange
-        default: return .secondary
-        }
-    }
-
     private func apply(_ change: PreferenceChange) {
+        form.review = nil
         switch change {
         case let .memory(previous, gib):
             guard current().wiredMB == previous else {
-                form.message = "The current GPU limit changed. Review the new value before applying."; return
+                form.message = "The current GPU limit changed. Review the new value before applying."
+                ModelActivity.shared.record(form.message, error: true); return
             }
             let target = gib * 1024
+            ModelActivity.shared.record("Requesting GPU memory budget change.")
             var error: NSDictionary?
             let command = "do shell script \"/usr/sbin/sysctl -w iogpu.wired_limit_mb=\(target)\" with administrator privileges"
             if NSAppleScript(source: command)?.executeAndReturnError(&error) == nil {
                 if (error?[NSAppleScript.errorNumber] as? Int) == -128 { form.message = "Change canceled." }
                 else { form.message = error?[NSAppleScript.errorMessage] as? String ?? "macOS could not apply the GPU budget." }
+                let cancelled = (error?[NSAppleScript.errorNumber] as? Int) == -128
+                ModelActivity.shared.record(cancelled ? "GPU budget change cancelled." : "macOS could not apply the GPU budget.", error: !cancelled)
             } else {
                 let applied = current().wiredMB == target
-                if applied { form.draft = Double(target) / 1024 }
-                if !applied { form.message = "macOS did not report the requested budget." }
+                if applied {
+                    form.draft = Double(target) / 1024
+                    form.message = "GPU memory budget updated."
+                } else { form.message = "macOS did not report the requested budget." }
+                ModelActivity.shared.record(form.message, error: !applied)
             }
         case let .login(enable):
             guard current().login == (enable ? "Off" : "On") else {
@@ -218,120 +342,117 @@ struct PanelPreferences: View {
         changed()
     }
 
-    private static let capabilityChips = ["completion", "chat", "tools", "embedding"]
+    private static let standardTokens = Set(CapabilityStore.standard)
 
     private func caps() -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            if let directory = capsDirectory {
+            if !CapabilityStore.supportsOverrides {
+                Text("This bundled runtime reports its own defaults. Saved overrides are preserved but aren’t applied.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if let directory = capsDirectory {
+                Text("Choose what each model reports to API clients. Overrides replace the runtime defaults; they don’t add features. Changes apply the next time the model starts.")
+                    .font(.callout).foregroundStyle(.secondary)
                 let models = library()
                 if models.isEmpty {
-                    Text("No models installed yet.").font(.caption).foregroundStyle(.secondary)
+                    Label("No models to configure", systemImage: "shippingbox").font(.headline)
+                    Text("Models appear here when they’re available in the library.").font(.callout).foregroundStyle(.secondary)
                 } else {
                     ForEach(models, id: \.id) { model in
                         capsRow(model, directory: directory)
                     }
                 }
             } else {
-                Text("Capabilities are unavailable in this build.").font(.caption).foregroundStyle(.secondary)
-            }
-            if !form.message.isEmpty {
-                Text(form.message).font(.caption).foregroundStyle(.secondary)
+                Text("Capabilities are unavailable in this build.").font(.callout).foregroundStyle(.secondary)
             }
         }
     }
 
-    private var standardChips: Set<String> { Set(Self.capabilityChips) }
-
-    private func draftTokens(_ id: String, directory: URL) -> Set<String> {
-        Set((form.capsDrafts[id] ?? CapabilityStore.read(id, directory: directory))
-            .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
+    private func commit(_ id: String, tokens: Set<String>, directory: URL, keepExtraDraft: Bool = false) {
+        do {
+            try CapabilityStore.save(id, tokens: tokens, directory: directory)
+            if !keepExtraDraft { form.extraDrafts[id] = nil }
+            form.capabilityFeedback[id] = tokens.isEmpty ? "Runtime defaults restored for next start." : "Saved for next start."
+        } catch {
+            form.capabilityFeedback[id] = "Couldn’t save capabilities: \(error.localizedDescription)"
+        }
     }
 
-    private func spareTokens(_ id: String, directory: URL) -> String {
-        draftTokens(id, directory: directory).subtracting(standardChips).sorted().joined(separator: ",")
+    @ViewBuilder private func capsRow(_ model: (id: String, name: String, running: Bool), directory: URL) -> some View {
+        switch Result(catching: { try CapabilityStore.read(model.id, directory: directory) }) {
+        case .success(let saved):
+            capabilityEditor(model, saved: saved, directory: directory)
+        case .failure(let error):
+            VStack(alignment: .leading, spacing: 6) {
+                Text(model.name).font(.headline)
+                Label("Couldn’t read saved capabilities.", systemImage: "exclamationmark.triangle")
+                Text(error.localizedDescription).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            }.padding(12).frame(maxWidth: .infinity, alignment: .leading).rowSurface()
+        }
     }
 
-    private func setDraft(_ value: Set<String>, for id: String, directory: URL, save: Bool) {
-        let joined = value.sorted().joined(separator: ",")
-        form.capsDrafts[id] = joined
-        if save { commit(id, draft: joined, directory: directory) }
-    }
-
-    private func toggleChip(_ token: String, for id: String, directory: URL) {
-        var tokens = draftTokens(id, directory: directory)
-        if tokens.contains(token) { tokens.remove(token) } else { tokens.insert(token) }
-        setDraft(tokens, for: id, directory: directory, save: true)
-    }
-
-    private func commit(_ id: String, draft: String, directory: URL) {
-        CapabilityStore.save(id, value: draft, directory: directory)
-        form.capsSaved[id] = CapabilityStore.read(id, directory: directory)
-        form.capsSavedAt[id] = .now
-        form.message = "Saved. \(library().first { $0.id == id }?.name ?? "The model") restarts to apply."
-    }
-
-    private func capsRow(_ model: (id: String, name: String, running: Bool), directory: URL) -> some View {
+    private func capabilityEditor(_ model: (id: String, name: String, running: Bool), saved: String, directory: URL) -> some View {
         let id = model.id
-        let active = draftTokens(id, directory: directory)
-        let saved = form.capsSaved[id] ?? CapabilityStore.read(id, directory: directory)
-        let savedTokens = Set(saved.split(separator: ",").map { String($0) })
-        let dirty = (form.capsDrafts[id] ?? saved) != saved
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Text(model.name).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle)
-                Circle().fill(model.running ? Color.green : Color.secondary).frame(width: 7, height: 7)
-                Text(model.running ? "Running" : "Stopped").font(.caption2).foregroundStyle(.secondary)
-                Spacer()
-                if dirty {
-                    Button("Undo") {
-                        form.capsDrafts[id] = saved
-                    }.buttonStyle(.borderless).font(.callout)
-                }
-                Button("Reset") {
-                    setDraft([], for: id, directory: directory, save: true)
-                }.buttonStyle(.borderless).font(.callout)
-                    .disabled(active.isEmpty && !dirty)
+        let savedTokens = CapabilityStore.tokens(saved)
+        let extras = savedTokens.subtracting(Self.standardTokens).sorted().joined(separator: ", ")
+        let draft = form.extraDrafts[id] ?? extras
+        let proposed = savedTokens.intersection(Self.standardTokens).union(CapabilityStore.tokens(draft))
+        let dirty = proposed != savedTokens
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(model.name).font(.headline).accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 6)
+                Text(model.running ? "Running" : "Not running").font(.caption.weight(.medium))
+                    .padding(.horizontal, 8).padding(.vertical, 3).pillSurface().fixedSize()
             }
-            HStack(spacing: 6) {
-                ForEach(Self.capabilityChips, id: \.self) { token in
-                    chip(token, isOn: active.contains(token)) { toggleChip(token, for: id, directory: directory) }
+            Text(saved.isEmpty ? "Next start: runtime defaults" : "Next start: \(saved)")
+                .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+            Text("Standard overrides · saves on selection").font(.caption.weight(.semibold))
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 105), alignment: .leading)], alignment: .leading, spacing: 6) {
+                ForEach(CapabilityStore.standard, id: \.self) { token in
+                    Toggle(token, isOn: Binding(get: { savedTokens.contains(token) }, set: { selected in
+                        var next = savedTokens
+                        if selected { next.insert(token) } else { next.remove(token) }
+                        commit(id, tokens: next, directory: directory, keepExtraDraft: true)
+                    })).toggleStyle(.checkbox).font(.callout)
+                        .accessibilityLabel("\(token) override for \(model.name)")
                 }
-                TextField("extra, tokens", text: Binding(
-                    get: { spareTokens(id, directory: directory) },
-                    set: {
-                        let extras = Set($0.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
-                        let merged = active.intersection(standardChips).union(extras)
-                        form.capsDrafts[id] = merged.sorted().joined(separator: ",")
-                    }
-                ))
-                .textFieldStyle(.roundedBorder).font(.caption).frame(width: 96)
-                .help("Any extra capability tokens beyond the standard set")
             }
-            HStack(spacing: 6) {
-                Text(saved.isEmpty ? "Defaults: completion, chat, tools" : "Serving: \(saved)").font(.caption2).foregroundStyle(.secondary)
-                if dirty {
-                    Text("changed — restart to apply").font(.caption2).foregroundStyle(.orange)
-                } else if active == savedTokens {
-                    Text("up to date").font(.caption2).foregroundStyle(.green)
+            Text("Additional capabilities").font(.caption.weight(.semibold))
+            TextField("Comma-separated tokens", text: Binding(get: { form.extraDrafts[id] ?? extras }, set: {
+                form.extraDrafts[id] = $0
+                form.capabilityFeedback[id] = nil
+            })).textFieldStyle(.roundedBorder)
+                .accessibilityLabel("Additional capabilities for \(model.name)")
+                .onSubmit { if dirty { commit(id, tokens: proposed, directory: directory) } }
+            if dirty {
+                HStack {
+                    Text("Unsaved").font(.caption).foregroundStyle(.secondary)
                     Spacer()
-                    if model.running {
-                        Button("Restart") { restartModel(id) }
-                            .buttonStyle(.bordered).font(.caption)
-                            .help("Restart now to serve the current capabilities")
-                    }
-                }
+                    Button("Undo") { form.extraDrafts[id] = nil }
+                    Button("Save tokens") { commit(id, tokens: proposed, directory: directory) }
+                        .buttonStyle(.borderedProminent)
+                }.controlSize(.small)
             }
-        }
-        .padding(10).rowSurface()
-    }
-
-    private func chip(_ token: String, isOn: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(token).font(.caption.weight(isOn ? .semibold : .regular))
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(isOn ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.12), in: Capsule())
-                .foregroundStyle(isOn ? Color.accentColor : Color.secondary)
-        }.buttonStyle(.plain)
+            if let feedback = form.capabilityFeedback[id] {
+                Text(feedback).font(.caption).textSelection(.enabled)
+            }
+            Divider()
+            if model.running {
+                Text("Restarting interrupts this model’s current requests. Saving alone leaves it running.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            HStack {
+                Button("Restore defaults") { commit(id, tokens: [], directory: directory) }
+                    .disabled(savedTokens.isEmpty && !dirty)
+                    .help("Remove this model’s overrides and use the runtime defaults on its next start.")
+                Spacer(minLength: 4)
+                if model.running {
+                    Button("Restart model") { restartModel(id) }.disabled(dirty)
+                        .accessibilityLabel("Restart \(model.name)")
+                        .help("Stop and restart this model with the saved capabilities.")
+                }
+            }.controlSize(.small)
+        }.padding(12).frame(maxWidth: .infinity, alignment: .leading).rowSurface()
     }
 }
 

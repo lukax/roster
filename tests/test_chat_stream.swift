@@ -1,10 +1,23 @@
-import Foundation
+import AppKit
+import PDFKit
 
 @main struct ChatStreamCheck {
     @MainActor static func main() async throws {
         let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"]!, isDirectory: true)
         let port = Int(CommandLine.arguments[1])!
+        let shared = root.appendingPathComponent("repos/shared", isDirectory: true)
+        let generalFirst = ChatSession(port: port, modelID: "model-a", modelName: "Stream check", mode: .general)
+        precondition(generalFirst.folder == nil && WorkspaceFolder.configuredPath(modelID: "model-a") == shared.path)
+        precondition(!FileManager.default.fileExists(atPath: shared.path))
+        // A symlink in the default path must not create directories outside it.
+        let repos = shared.deletingLastPathComponent()
+        try FileManager.default.createSymbolicLink(at: repos, withDestinationURL: root)
+        precondition((try? WorkspaceFolder.restore(modelID: "linked")) == nil)
+        precondition(!FileManager.default.fileExists(atPath: root.appendingPathComponent("shared").path))
+        try FileManager.default.removeItem(at: repos)
         let chat = ChatSession(port: port, modelID: "model-a", modelName: "Stream check", mode: .workspace)
+        precondition(chat.folder?.path == shared.path && !chat.allowsFileCreation)
+        try "for both models".write(to: shared.appendingPathComponent("shared.txt"), atomically: true, encoding: .utf8)
         try "fixture note".write(to: root.appendingPathComponent("note.txt"), atomically: true, encoding: .utf8)
         try chat.approveFolder(root)
         defer { chat.revoke() }
@@ -50,7 +63,8 @@ import Foundation
         let otherRoot = root.appendingPathComponent("other-scope")
         try FileManager.default.createDirectory(at: otherRoot, withIntermediateDirectories: false)
         let other = ChatSession(port: port, modelID: "model-b", modelName: "Stream check", mode: .workspace)
-        precondition(other.folder == nil, "a different model inherited the persisted grant")
+        let common = try other.folder?.read("shared.txt")
+        precondition(other.folder?.path == shared.path && common == "for both models" && !other.allowsFileCreation)
         try other.approveFolder(otherRoot)
         guard let limited = other.folder else { fatalError("missing isolated grant") }
         let outside = root.appendingPathComponent("note.txt")
@@ -82,7 +96,11 @@ import Foundation
         precondition(!FileManager.default.fileExists(atPath: moved.appendingPathComponent("stale.txt").path)
                      && !FileManager.default.fileExists(atPath: otherRoot.appendingPathComponent("stale.txt").path))
         other.revoke()
-        precondition(WorkspaceFolder.savedPath(modelID: "model-b") == nil && WorkspaceFolder.savedPath(modelID: "model-a") == root.path)
+        precondition(WorkspaceFolder.configuredPath(modelID: "model-b") == nil && WorkspaceFolder.configuredPath(modelID: "model-a") == root.path)
+        let reopened = ChatSession(port: port, modelID: "model-b", modelName: "Stream check", mode: .workspace)
+        precondition(reopened.folder == nil, "revocation must survive reopening Workspace")
+        try reopened.approveFolder(shared)
+        precondition(reopened.folder?.path == shared.path)
         print("Verified separate grants for models with the same name; parent paths, absolute paths, symlinks and hard links denied.")
         let general = ChatSession(port: port, modelID: "model-a", modelName: "Stream check", mode: .general)
         precondition(general.folder == nil && general.entries.isEmpty)
@@ -116,6 +134,50 @@ import Foundation
         send("general-followup", to: general)
         try await waitFor("general follow-up", in: general) { general.status == nil }
         precondition(general.entries.filter { $0.kind == .assistant }.map(\.text) == ["First second.", "Unexpected tool result.", "Still here."])
+        // /research plans URLs, fetches them through FetchGate and answers from
+        // the excerpts. Both proposed addresses are denied locally, so the model
+        // sees "unavailable" instead of page text and the transcript says why.
+        let deniedBefore = general.entries.filter { $0.kind == .error }.count
+        send("/research research widgets", to: general)
+        try await waitFor("research answer", in: general) { general.status == nil }
+        precondition(general.entries.last?.kind == .assistant && general.entries.last?.text == "No source was reachable. [1]",
+                     "research did not synthesize: \(general.entries.map(\.text))")
+        precondition(general.entries.filter { $0.kind == .error }.count == deniedBefore + 2,
+                     "expected exactly two denied candidate fetches")
+        precondition(general.entries.filter { $0.kind == .access }.isEmpty)
+
+        // Import real files, then check what actually crosses the session's loopback API.
+        let media = ChatSession(port: port, modelID: "media", modelName: "Media fixture", mode: .general)
+        let imageURL = root.appendingPathComponent("diagram.png")
+        let picture = NSImage(size: NSSize(width: 500, height: 100), flipped: false) { bounds in
+            NSColor.white.setFill(); NSBezierPath(rect: bounds).fill()
+            ("Invoice total 47" as NSString).draw(at: NSPoint(x: 20, y: 25), withAttributes: [
+                .font: NSFont.systemFont(ofSize: 38), .foregroundColor: NSColor.black])
+            return true
+        }
+        let png = NSBitmapImageRep(data: picture.tiffRepresentation!)!.representation(using: .png, properties: [:])!
+        try png.write(to: imageURL)
+        let pdfURL = root.appendingPathComponent("invoice.pdf")
+        let pdf = PDFDocument()
+        pdf.insert(PDFPage(image: picture)!, at: 0) // Scanned PDF: no embedded text.
+        precondition(pdf.write(to: pdfURL))
+        await media.importAttachments([pdfURL, imageURL])
+        precondition(media.attachments.count == 2, media.attachmentError ?? "missing imported attachments")
+        precondition(media.sendMessage("attachments-browser-before-send"))
+        try await waitFor("browser reply without pending files", in: media) { media.status == nil }
+        precondition(media.attachments.count == 2 && media.entries.last?.text == "Media fixture reply.")
+        send("attachments-vision", to: media)
+        try await waitFor("image and PDF reply", in: media) { media.status == nil }
+        precondition(media.attachments.isEmpty && media.entries.last?.text == "Media fixture reply.", "\(media.entries.map(\.text))")
+        send("attachments-followup", to: media)
+        try await waitFor("visual follow-up", in: media) { media.status == nil }
+        media.clear()
+        try release("text-only")
+        await media.importAttachments([imageURL])
+        media.send() // Attachment-only message on a text-only server.
+        try await waitFor("image OCR reply", in: media) { media.status == nil }
+        precondition(media.attachments.isEmpty && media.entries.contains { $0.kind == .notice && $0.text.contains("extracted text") })
+        print("Verified scanned PDF import, image attachment, text-only OCR, follow-up and native draft isolation.")
 
         send("truncated", to: chat)
         try await waitFor("truncated tool turn", in: chat) { chat.status == nil }
@@ -144,6 +206,6 @@ import Foundation
             } else { precondition(!FileManager.default.fileExists(atPath: target.path)) }
         }
         print("Verified approved creation only, exact bytes, no overwrite, no link traversal, no replay after decline/cancel/revoke.")
-        print("Verified streaming, cancellation, and tool handling in workspace and folder-free general sessions.")
+        print("Verified streaming, cancellation, and tool handling in workspace and folder-free general sessions, plus research over denied sources.")
     }
 }

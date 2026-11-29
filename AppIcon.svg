@@ -1,9 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#6A70FF"/>
-      <stop offset="0.55" stop-color="#8F5BFA"/>
-      <stop offset="1" stop-color="#BD4DE6"/>
+      <stop offset="0" stop-color="#575757"/>
+      <stop offset="0.55" stop-color="#343434"/>
+      <stop offset="1" stop-color="#202020"/>
     </linearGradient>
     <linearGradient id="baseShadow" x1="0" y1="0.6" x2="0" y2="1">
       <stop offset="0" stop-color="#000" stop-opacity="0"/>
@@ -25,7 +25,7 @@
     <path d="M 568 292 L 610 180 L 628 300"/>
   </g>
   <!-- ear inners -->
-  <g fill="#E9E2FF">
+  <g fill="#DADADA">
     <polygon points="404,292 419,208 443,288"/>
     <polygon points="581,288 605,208 620,292"/>
   </g>
@@ -37,7 +37,7 @@
   </g>
 
   <!-- eyes -->
-  <g fill="#2F2A5E">
+  <g fill="#242424">
     <rect x="374" y="392" width="110" height="96" rx="48"/>
     <rect x="540" y="392" width="110" height="96" rx="48"/>
   </g>
@@ -45,21 +45,21 @@
   <circle cx="624" cy="418" r="20" fill="#FFF"/>
 
   <!-- blush -->
-  <g fill="#C9B8FF" opacity="0.65">
+  <g fill="#BBBBBB" opacity="0.65">
     <rect x="348" y="520" width="74" height="34" rx="17"/>
     <rect x="602" y="520" width="74" height="34" rx="17"/>
   </g>
 
   <!-- nostrils + mouth -->
-  <g fill="#2F2A5E">
+  <g fill="#242424">
     <rect x="448" y="678" width="36" height="24" rx="12"/>
     <rect x="540" y="678" width="36" height="24" rx="12"/>
   </g>
-  <path d="M 440 752 Q 512 782 584 752" fill="none" stroke="#2F2A5E" stroke-width="14" stroke-linecap="round"/>
+  <path d="M 440 752 Q 512 782 584 752" fill="none" stroke="#242424" stroke-width="14" stroke-linecap="round"/>
 
   <!-- spark -->
   <path d="M 788 112 Q 790 196 884 208 Q 790 220 788 304 Q 786 220 692 208 Q 786 196 788 112 Z"
-        fill="#FFE9B0"/>
+        fill="#FFFFFF"/>
 
   <!-- top gloss -->
   <rect x="0" y="0" width="1024" height="1024" rx="185" fill="url(#gloss)"/>

@@ -18,12 +18,14 @@ Workspace may request a new `.txt` or `.md` file only after the user opts in for
 
 Any chat may fetch a public https URL with the sandboxed `fetch_url` tool: https-only, no credentials/cookies, every resolved address (and every redirect target) must be public — private, loopback, link-local (`169.254.x.x` metadata included), CGNAT, ULA and multicast are denied; pages larger than 64 KiB return their first 64 KiB marked as truncated, fetches time out at 12 s. `FetchGate.swift` is the single source of that policy and has a hermetic contract test. The folder tools (`list_directory`, `read_file`, `create_text_file`) remain Workspace-only and are denied in general chat.
 
+`/research <question>` is client-side and available in any chat: a tool-free local completion plans up to three public https URLs, the app fetches each through `FetchGate.fetch` (4 KB per source, 12 KB total), and a second tool-free completion answers only from the numbered excerpts, citing them and marking every failed source unavailable. The plan text never enters the transcript and no tool call is offered in either pass.
+
 Launch llama.cpp models with up to a 64K context so coding agents fit. Size the attention cache from GGUF metadata in memory admission; when it cannot be sized, keep the 8K context the base estimate covers.
 
 Chat rendering checks on macOS:
 
 - After `./install.sh --no-open`, run `sh tests/check-panel.sh MODEL_ID PORT OUTPUT_DIRECTORY` with a ready model. The test sends a native chat message and checks the draft and reply survive Back and resizing.
-- For Workspace, run `xcrun swiftc ChatMarkdown.swift WorkspaceChat.swift WorkspaceFolder.swift tests/test_chat_stream.swift -o "$TMPDIR/test-chat-stream" && python3 tests/test_chat_stream.py "$TMPDIR/test-chat-stream"`. The loopback fixture withholds the end of a reply until its first text is visible.
+- For Workspace, run `xcrun swiftc $(. ./scripts/sources.sh; app_sources | grep -v '^main.swift$') tests/test_chat_stream.swift -o "$TMPDIR/test-chat-stream" && python3 tests/test_chat_stream.py "$TMPDIR/test-chat-stream"`. The loopback fixture withholds the end of a reply until its first text is visible.
 
 Header icons (gear, expand, New chat, History, Web chat) are aligned by putting a uniform 26x24 `frame` + `contentShape` on each control, not on its label. Panel size is user-owned: the corner grip persists width/height (`panelCustomWidth`/`panelCustomHeight`), Expand always goes to the large default, collapse returns to the grip size (never factory), and navigation never resizes the popover.
 

@@ -27,4 +27,8 @@ assert alias and alias.group(1) == "DeepSeek-V4-Flash", "deepseek alias drift"
 endpoint = re.search(r'"\$\{prefix\}deepseek-flash"\) echo (\d+);;', shell)
 assert endpoint and endpoint.group(1) == port, "deepseek endpoint mapping drift"
 
-print("deepseek launch contract: port + alias + endpoint aligned")
+# The compact memory estimate applies only to this fixed server profile.
+for flag, value in [("--ctx-size", "4096"), ("--parallel", "1"), ("--batch-size", "512"), ("--ubatch-size", "128")]:
+    assert re.findall(rf"{flag} (\d+)\b", runsh) == [value], f"DeepSeek memory profile drift: {flag}"
+
+print("deepseek launch contract: port + alias + endpoint + compact profile aligned")

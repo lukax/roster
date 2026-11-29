@@ -2,7 +2,7 @@ import SwiftUI
 
 // App-owned destinations belong here, not in new windows or browser tabs.
 enum PanelRoute: Equatable {
-    case dashboard, settings, workspace, catalog, memory, login, capabilities
+    case dashboard, settings, workspace, catalog, login, capabilities, tools, activity
     case chat(id: String, name: String, port: Int)
     case log(name: String, url: URL)
     var title: String {
@@ -10,10 +10,11 @@ enum PanelRoute: Equatable {
         case .dashboard: return "Local Models"
         case .settings: return "Settings"
         case .workspace: return "Workspace"
-        case .catalog: return "Model catalog"
-        case .memory: return "GPU memory budget"
+        case .catalog: return "Add model"
         case .login: return "Open at login"
         case .capabilities: return "Model capabilities"
+        case .tools: return "Dependencies"
+        case .activity: return "Model activity"
         case .chat(_, let name, _): return name
         case .log(let name, _): return "Log · " + name
         }
@@ -34,8 +35,17 @@ struct ModelPanel: View {
     let capsRestart: (String) -> Void
     let toggleSize: () -> Void, resize: (CGSize) -> Void, resizeCommit: () -> Void
     let webLocation: (ChatSession) async throws -> URL, webFailure: (String) -> Void
+    let openActivity: () -> Void
+    let review: (PanelNotice) -> Void
     private var width: CGFloat { size.width }
     private var height: CGFloat { size.height }
+    private var headerChat: ChatSession? {
+        switch route {
+        case .chat: return localChat
+        case .workspace: return workspace
+        default: return nil
+        }
+    }
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
@@ -59,6 +69,7 @@ struct ModelPanel: View {
                         }
                         if let i = dashboard.models.firstIndex(where: { $0.id == id && $0.running }) {
                             Divider()
+                            Button { dashboard.act(.copy(i)) } label: { Label("Copy API base URL", systemImage: "doc.on.doc") }
                             Button { dashboard.act(.workspace(i)) } label: {
                                 if let path = dashboard.models[i].sharedFolderPath {
                                     Label("Workspace: \(URL(fileURLWithPath: path).lastPathComponent) (read-only)", systemImage: "folder")
@@ -66,80 +77,61 @@ struct ModelPanel: View {
                             }
                         }
                     } label: {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("ACTIVE MODEL").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-                            Text(verbatim: name).lineLimit(1).truncationMode(.middle).font(.headline)
-                        }
+                        Text(verbatim: name).font(.headline).lineLimit(1).truncationMode(.middle)
                     }
-                    .menuStyle(.borderlessButton).help("Switch chat model")
+                    .menuStyle(.borderlessButton).help("Switch model · \(name)")
+                    .accessibilityLabel("Active model: \(name)")
                 }
                 else { Text(route.title).font(.headline).lineLimit(1).truncationMode(.middle) }
                 Spacer()
-                if route == .dashboard && notice == nil {
-                    Button { dashboard.act(.settings) } label: { Image(systemName: "gearshape") }
-                        .frame(width: 26, height: 24).contentShape(Rectangle())
-                        .help("Settings (⌘,)").accessibilityLabel("Settings")
-                        .keyboardShortcut(",", modifiers: .command)
+                if notice == nil, let chat = headerChat {
+                    ChatActionsMenu(chat: chat, directory: capsDirectory, manage: guide.capabilities) {
+                        if case .chat(_, _, let port) = route { conversationActions(chat, port: port) }
+                    }.id(ObjectIdentifier(chat))
                 }
                 Button(action: toggleSize) {
                     Image(systemName: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                 }.frame(width: 26, height: 24).contentShape(Rectangle())
                     .help(expanded ? "Restore compact size" : "Expand panel")
                     .accessibilityLabel(expanded ? "Restore compact size" : "Expand panel")
-                if notice == nil, case .chat = route, let localChat {
-                    Menu {
-                        Button("Resume last conversation") {
-                            Task { @MainActor in _ = await localChat.resumeHistory() }
-                        }
-                        Divider()
-                        Button("Clear saved conversation", role: .destructive) { localChat.clearHistory() }
-                    } label: { Image(systemName: "clock.arrow.circlepath") }
-                        .menuStyle(.borderlessButton).menuIndicator(.hidden)
-                        .frame(width: 26, height: 24).contentShape(Rectangle())
-                        .accessibilityLabel("Conversation history: resume or clear")
-                        .help("Resume or clear this model's saved conversation (resume replaces the current one)")
-                }
-                if notice == nil, case .chat(_, _, let port) = route, let localChat {
-                    // Default opens the model's own llama.cpp chat — the full frontend
-                    // the popover doesn't carry. Continuing this conversation in the
-                    // browser stays available from the menu.
-                    Menu {
-                        Button {
-                            Task { @MainActor in
-                                do {
-                                    let url = try await webLocation(localChat)
-                                    if !NSWorkspace.shared.open(url) { webFailure("Your default browser could not open this conversation.") }
-                                } catch { webFailure(error.localizedDescription) }
-                            }
-                        } label: { Label("Continue this conversation in the browser", systemImage: "arrow.up.right.square") }
-                    } label: { Image(systemName: "arrow.up.right.square") } primaryAction: {
-                        if let url = URL(string: "http://127.0.0.1:\(port)/") { NSWorkspace.shared.open(url) }
-                    }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden)
-                    .frame(width: 26, height: 24).contentShape(Rectangle())
-                    .accessibilityLabel("Open browser chat")
-                    .help("Open llama.cpp's own chat for this model")
-                }
             }.buttonStyle(.borderless).padding(.horizontal, 14).padding(.vertical, 8)
             Divider()
             if let notice {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text(notice.title).font(.headline); Text(notice.detail).textSelection(.enabled)
-                    if let button = notice.button { Button(button, action: confirm).buttonStyle(.borderedProminent) }
-                }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 0) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(notice.title).font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                            Text(notice.detail).textSelection(.enabled)
+                        }.frame(maxWidth: .infinity, alignment: .leading).padding(16)
+                    }
+                    Divider()
+                    HStack {
+                        Spacer()
+                        Button(notice.button == nil ? "Done" : "Cancel", action: back).keyboardShortcut(.cancelAction)
+                        if let button = notice.button { Button(button, action: confirm).buttonStyle(.borderedProminent) }
+                    }.padding(12)
+                }
             } else {
                 switch route {
-                case .dashboard: dashboard.frame(height: height)
-                case .settings: ScrollView { guide }.frame(height: height)
-                case .workspace: if let workspace { NativeChatView(chat: workspace).frame(height: height) }
-                case .catalog: CatalogBrowser(model: catalog).frame(height: height)
-                case .chat: if let localChat { NativeChatView(chat: localChat).frame(height: height) }
-                case .log(_, let url): PanelLog(url: url).frame(height: height)
-                case .memory, .login: PanelPreferences(kind: route == .memory ? .memory : .login, current: settings, changed: changed).id(route.title).frame(height: min(360, height))
-                case .capabilities: PanelPreferences(kind: .caps, current: settings, changed: changed, capsDirectory: capsDirectory, library: { dashboard.models.map { ($0.id, $0.name, $0.running) } }, restartModel: capsRestart).id(route.title).frame(height: min(420, height))
+                case .dashboard: dashboard
+                case .settings: ScrollView { guide }
+                case .tools: Dependencies(models: dashboard.models, settings: settings(), busy: dashboard.busy, restart: guide.restart, review: review)
+                case .activity: ActivityLogView()
+                case .workspace: if let workspace { NativeChatView(chat: workspace) }
+                case .catalog: CatalogBrowser(model: catalog, recommendations: RecommendedModels(setup: guide.setup, settings: guide.settings) { repo, file in
+                    catalog.select(repo); catalog.filter = file
+                })
+                case .chat: if let localChat { NativeChatView(chat: localChat) }
+                case .log(_, let url): PanelLog(url: url)
+                case .login: PanelPreferences(kind: .login, current: settings, changed: changed)
+                case .capabilities: PanelPreferences(kind: .caps, current: settings, changed: changed, capsDirectory: capsDirectory, library: { dashboard.models.map { ($0.id, $0.name, $0.running) } }, restartModel: capsRestart).id(route.title)
                 }
             }
-        }.frame(width: width)
+            if route != .activity && headerChat == nil {
+                Divider()
+                ActivityStatusView(open: openActivity)
+            }
+        }.frame(width: width, height: height, alignment: .top)
         // Transient status (a copied URL) floats over the content; it never
         // replaces the transcript or a confirmation panel.
         .overlay(alignment: .bottom) {
@@ -157,6 +149,46 @@ struct ModelPanel: View {
         .animation(.spring(duration: 0.25), value: banner)
         .overlay(alignment: .bottomTrailing) { ResizeGrip(size: size, onChange: resize, onEnded: resizeCommit) }
     }
+
+    @ViewBuilder private func conversationActions(_ chat: ChatSession, port: Int) -> some View {
+        Button("New chat…") {
+            review(PanelNotice(title: "Start a new conversation?", detail: "This clears the open chat and its draft, stops any reply, and disconnects browser access. Saved history is kept.", button: "New chat", action: { chat.clear() }))
+        }
+        Menu("History") {
+            Button("Resume saved conversation…") {
+                review(PanelNotice(title: "Resume saved conversation?", detail: "If saved turns are available, they will replace this chat and its draft.", button: "Resume", action: {
+                    Task { @MainActor in
+                        if await chat.resumeHistory() == 0 { chat.appendNotice("No saved conversation for this model.") }
+                    }
+                }))
+            }
+            Button("Clear saved conversation…", role: .destructive) {
+                review(PanelNotice(title: "Clear saved conversation?", detail: "This deletes saved turns for \(chat.modelName). The open chat is not cleared.", button: "Clear history", action: { chat.clearHistory() }))
+            }
+        }
+        Divider()
+        Button("Open model’s Web chat") {
+            if let url = URL(string: "http://127.0.0.1:\(port)/"), NSWorkspace.shared.open(url) {
+                ModelActivity.shared.record("Opened the local Web UI.", model: chat.modelName)
+            } else {
+                ModelActivity.shared.record("Could not open the local Web UI.", model: chat.modelName, error: true)
+                webFailure("Your default browser could not open the model’s Web UI.")
+            }
+        }
+        Button("Continue this conversation in the browser") {
+            Task { @MainActor in
+                do {
+                    let url = try await webLocation(chat)
+                    guard NSWorkspace.shared.open(url) else { throw URLError(.cannotOpenFile) }
+                    ModelActivity.shared.record("Opened browser continuation.", model: chat.modelName)
+                } catch {
+                    ModelActivity.shared.record("Could not open browser continuation.", model: chat.modelName, error: true)
+                    webFailure(error.localizedDescription)
+                }
+            }
+        }
+        Divider()
+    }
 }
 
 // Tucked corner resize grip: drag to grow or shrink the panel. The size persists
@@ -169,9 +201,7 @@ private struct ResizeGrip: View {
     @StateObject private var start = GripStart()
 
     var body: some View {
-        Image(systemName: "arrow.up.left.and.arrow.down.right")
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(.tertiary)
+        Color.clear
             .frame(width: 18, height: 18)
             .contentShape(Rectangle())
             .help("Drag to resize the panel")
@@ -201,13 +231,14 @@ private struct PanelLog: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                Text("Live tail · last 32 KB").font(.caption).foregroundStyle(.secondary)
-                    .accessibilityLabel("Live log tail, last 32 kilobytes")
-                TextField("Filter", text: $tail.filter)
+                Image(systemName: "line.3.horizontal.decrease.circle").foregroundStyle(.secondary).accessibilityHidden(true)
+                TextField("Filter log lines", text: $tail.filter)
                     .textFieldStyle(.roundedBorder).controlSize(.small)
-                    .frame(maxWidth: 150)
                     .accessibilityLabel("Filter log lines")
-                Spacer()
+                if !tail.filter.isEmpty {
+                    Button { tail.filter = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.borderless).accessibilityLabel("Clear log filter")
+                }
                 Button(tail.copied ? "Copied" : "Copy") {
                     guard !tail.copied, !tail.text.isEmpty else { return }
                     NSPasteboard.general.clearContents()
@@ -217,14 +248,16 @@ private struct PanelLog: View {
                         try? await Task.sleep(for: .seconds(1.5))
                         tail.copied = false
                     }
-                }.controlSize(.small).disabled(tail.text.isEmpty || tail.text == "Loading…")
+                }.controlSize(.small).disabled(displayLog().isEmpty || tail.text == "Loading…")
                     .accessibilityLabel("Copy the shown log to the clipboard")
             }.padding(.horizontal, 12).padding(.vertical, 8)
             Divider()
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     let lines = tail.text.split(separator: "\n", omittingEmptySubsequences: false)
-                    if tail.filter.isEmpty {
+                    if tail.text.isEmpty {
+                        Text("Waiting for the first log entry…").foregroundStyle(.secondary)
+                    } else if tail.filter.isEmpty {
                         ForEach(lines.indices, id: \.self) { i in
                             Text(verbatim: String(lines[i])).font(.caption.monospaced())
                                 .foregroundStyle(Self.isErrorLine(lines[i]) ? Color.orange : Color.primary)
@@ -257,6 +290,9 @@ private struct PanelLog: View {
                     do { try await Task.sleep(for: .seconds(3)) } catch { return }
                 }
             }
+            Divider()
+            Label("Live log · last 32 KiB · updates every 3 seconds", systemImage: "waveform")
+                .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 12).padding(.vertical, 8)
         }
     }
 

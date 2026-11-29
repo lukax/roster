@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repo after ./install.sh --no-open, with a ready model's id and port.
+# Default: inspect a ready model. PANEL_TEST_LIFECYCLE=1 tests start/chat/stop on a stopped one.
 set -eu
 : "${1:?Usage: tests/check-panel.sh MODEL_ID PORT OUTPUT_DIRECTORY}"
 : "${2:?Missing live endpoint port}"; : "${3:?Missing screenshot output directory}"
@@ -13,6 +13,6 @@ app_srcs=$(. ./scripts/sources.sh; app_sources | tr '\n' ' ')
 xcrun swiftc -D PANEL_TEST $app_srcs tests/test_web_chat.swift tests/test_panel.swift -o "$app/Contents/MacOS/LocalModels"
 /usr/bin/codesign -fs - "$app"
 PANEL_TEST_MODEL="$1" PANEL_TEST_PORT="$2" PANEL_TEST_OUTPUT="$3/dashboard.png" /usr/bin/python3 - "$app/Contents/MacOS/LocalModels" <<'PY'
-import subprocess, sys
-sys.exit(subprocess.run([sys.argv[1], '--panel'], timeout=70).returncode)
+import os, subprocess, sys
+sys.exit(subprocess.run([sys.argv[1], '--panel'], timeout=320 if os.getenv('PANEL_TEST_LIFECYCLE') == '1' else 70).returncode)
 PY

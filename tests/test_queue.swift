@@ -1,13 +1,54 @@
 import Foundation
-import CryptoKit
+import Darwin
 
-// Run with a fresh CFFIXED_USER_HOME that is NOT under /var: /var is a symlink and
-// the app's O_NOFOLLOW_ANY paths reject it (ELOOP). E.g. CFFIXED_USER_HOME="$HOME/queue-test".
-// Uses a 1.2 MB pinned public GGUF, never the user's models.
+// Run with a fresh CFFIXED_USER_HOME under $HOME, not under the /var symlink.
+// All requests use the in-process transport; no network or real model files.
+private let fixture: Data = {
+    var data = Data("GGUF".utf8)
+    func number<T: FixedWidthInteger>(_ n: T) { withUnsafeBytes(of: n.littleEndian) { data.append(contentsOf: $0) } }
+    func string(_ s: String) { number(UInt64(s.utf8.count)); data.append(contentsOf: s.utf8) }
+    number(UInt32(3)); number(UInt64(1)); number(UInt64(1))
+    string("general.architecture"); number(UInt32(8)); string("llama")
+    string("weight"); number(UInt32(1)); number(UInt64(16_384)); number(UInt32(0)); number(UInt64(0))
+    data.append(Data(repeating: 0, count: (32 - data.count % 32) % 32 + 65_536))
+    return data
+}()
+
+private let partialCount = 32_768
+
+private final class QueueTransport: URLProtocol {
+    final class Log: @unchecked Sendable {
+        private let lock = NSLock()
+        private var values: [String] = []
+        func append(_ value: String) { lock.withLock { values.append(value) } }
+        var requests: [String] { lock.withLock { values } }
+    }
+    static let log = Log()
+    static func configuration() -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [QueueTransport.self]
+        return config
+    }
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let range = request.value(forHTTPHeaderField: "Range")
+        Self.log.append(range ?? "full")
+        var headers = ["Content-Type": "application/octet-stream"]
+        if range == nil { headers["Content-Length"] = "\(fixture.count)" }
+        else { headers["Content-Range"] = "bytes \(partialCount)-\(fixture.count - 1)/\(fixture.count)" }
+        let reply = HTTPURLResponse(url: request.url!, statusCode: range == nil ? 200 : 206, httpVersion: "HTTP/1.1", headerFields: headers)!
+        client!.urlProtocol(self, didReceive: reply, cacheStoragePolicy: .notAllowed)
+        client!.urlProtocol(self, didLoad: range == nil ? Data(fixture.prefix(partialCount)) : Data(fixture.dropFirst(partialCount)))
+        if range != nil { client!.urlProtocolDidFinishLoading(self) }
+    }
+    override func stopLoading() {}
+}
+
 @main struct QueueCheck {
     struct Failure: LocalizedError { let message: String; var errorDescription: String? { message } }
     @MainActor static func waitFor(_ description: String, _ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(35)
+        let deadline = ContinuousClock.now + .seconds(5)
         while !condition() {
             guard ContinuousClock.now < deadline else { throw Failure(message: "Timed out waiting for " + description) }
             try await Task.sleep(for: .milliseconds(10))
@@ -15,10 +56,12 @@ import CryptoKit
     }
     @MainActor static func main() async throws {
         guard let home = ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"], FileManager.default.homeDirectoryForCurrentUser.path == home, !FileManager.default.fileExists(atPath: home + "/Models") else { throw Failure(message: "Requires a fresh isolated home") }
-        let repo = "ggml-org/models-moved", path = "tinyllamas/stories260K.gguf"
-        let rev = HubRevision(repo: repo, sha: "499bc8821c6b12b4e53c5bffcb21ec206f212d81", files: [HubFile(path: path, bytes: 1185376)])
+        let repo = "fixture/offline", path = "models/tiny.gguf"
+        let bytes = Int64(fixture.count)
+        let rev = HubRevision(repo: repo, sha: String(repeating: "a", count: 40), files: [HubFile(path: path, bytes: bytes)])
         let store = URL(fileURLWithPath: home).appendingPathComponent("queue.json")
-        let first = Downloads(file: store)
+        @MainActor func load() -> Downloads { Downloads(file: store, configuration: QueueTransport.configuration) }
+        let first = load()
         let id = first.start(.catalog(rev, [path])) { _ in }
         try await waitFor("partial bytes") {
             guard let job = first.items.first, job.state != .failed else { return true }
@@ -31,14 +74,69 @@ import CryptoKit
         try await waitFor("paused worker") { first.items.first?.state == .paused }
         let saved = first.items[0].progress!.received
         guard saved > 0, !FileManager.default.fileExists(atPath: home + "/Models/Hub/" + repo + "/" + rev.sha + "/" + path) else { throw Failure(message: "Partial exposed as finished") }
-        let restored = Downloads(file: store)
-        guard restored.items.count == 1, restored.items[0].id == id, restored.items[0].state == .paused else { throw Failure(message: "Queue did not restore paused") }
+        var checkpoint = first.items[0]
+        checkpoint.state = .running // Simulate death before the last state checkpoint.
+        func crashCheckpoint() throws { try JSONEncoder().encode([checkpoint]).write(to: store, options: .atomic) }
+        try crashCheckpoint()
+        let restored = load()
+        guard restored.items.count == 1, restored.items[0].id == id, restored.items[0].state == .paused, restored.items[0].progress == nil,
+              QueueTransport.log.requests == ["full"] else { throw Failure(message: "Restore must not start a worker or display stale progress") }
         restored.resume(id)
         try await waitFor("resumed transfer") { restored.items.isEmpty || restored.items.first?.state == .failed }
         guard restored.items.isEmpty else { throw Failure(message: restored.items[0].error ?? "Transfer failed") }
         let file = URL(fileURLWithPath: home).appendingPathComponent("Models/Hub/" + repo + "/" + rev.sha + "/" + path)
-        let digest = SHA256.hash(data: try Data(contentsOf: file)).map { String(format: "%02x", $0) }.joined()
-        guard digest == "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d", Downloads(file: store).items.isEmpty else { throw Failure(message: "Wrong final file or stale queue entry") }
-        print("Paused after \(saved) bytes; restored, resumed and verified 1,185,376 bytes by SHA-256.")
+        guard try Data(contentsOf: file) == fixture, load().items.isEmpty, QueueTransport.log.requests == ["full", "bytes=\(partialCount)-"],
+              Hub.installedEntry(file.path, sizes: [bytes]) else { throw Failure(message: "Wrong final file, manifest or resumed request") }
+
+        let registry = Hub.models.appendingPathComponent("LocalModels/installed")
+        let records = try FileManager.default.contentsOfDirectory(at: registry, includingPropertiesForKeys: nil)
+        struct Record: Decodable { let path: String, sizes: [Int64] }
+        guard records.count == 1, let registryFile = records.first else { throw Failure(message: "Expected one registry entry") }
+        let record = try JSONDecoder().decode(Record.self, from: Data(contentsOf: registryFile))
+        guard record.path == file.path, record.sizes == [bytes] else { throw Failure(message: "Expected pinned file size in registry") }
+        try crashCheckpoint()
+        guard load().items.isEmpty, try JSONDecoder().decode([Downloads.Item].self, from: Data(contentsOf: store)).isEmpty else { throw Failure(message: "Committed transfer reappeared after relaunch") }
+        try FileManager.default.removeItem(at: registryFile)
+        try crashCheckpoint()
+        let repair = load()
+        guard repair.items.first?.state == .paused else { throw Failure(message: "Lost an unregistered model's installation intent") }
+        repair.resume(id)
+        try await waitFor("offline registry repair") { repair.items.isEmpty || repair.items.first?.state == .failed }
+        guard repair.items.isEmpty, FileManager.default.fileExists(atPath: registryFile.path),
+              QueueTransport.log.requests.count == 2 else { throw Failure(message: "Did not recover missing registration offline") }
+
+        let folder = file.deletingLastPathComponent()
+        let shard1 = folder.appendingPathComponent("split-00001-of-00002.gguf"), shard2 = folder.appendingPathComponent("split-00002-of-00002.gguf")
+        var metadataShard = fixture
+        metadataShard.replaceSubrange(8..<16, with: repeatElement(UInt8(0), count: 8))
+        try metadataShard.write(to: shard1) // Pinned DeepSeek models use a tensor-free first shard.
+        guard !Hub.installedEntry(shard1.path, sizes: [bytes, bytes]) else { throw Failure(message: "Missing shard treated as installed") }
+        try fixture.write(to: shard2)
+        guard Hub.installedEntry(shard1.path, sizes: [bytes, bytes]), Hub.installedEntry(shard1.path),
+              !Hub.installedEntry(shard2.path, sizes: [bytes, bytes]) else { throw Failure(message: "Invalid split family entry handling") }
+        try fixture.dropLast().write(to: shard2)
+        guard !Hub.installedEntry(shard1.path, sizes: [bytes, bytes]) else { throw Failure(message: "Truncated sibling treated as installed") }
+        try Data(repeating: 0, count: fixture.count).write(to: shard2)
+        guard !Hub.installedEntry(shard1.path), !Hub.installedEntry(shard1.path, sizes: [bytes, bytes]) else { throw Failure(message: "Invalid GGUF header accepted") }
+        let fifo = registry.appendingPathComponent("bad.json")
+        guard mkfifo(fifo.path, 0o600) == 0, Hub.registryEntry(at: fifo) == nil else { throw Failure(message: "Nonregular registry entry must not block discovery") }
+
+        let valid = Downloads.Item(id: UUID(), source: .starter("qwen"))
+        var mixed = Data("[null,".utf8)
+        mixed.append(try JSONEncoder().encode(valid)); mixed.append(contentsOf: "]".utf8)
+        try mixed.write(to: store)
+        let salvage = load()
+        salvage.save()
+        guard salvage.items.map(\.id) == [valid.id], salvage.storageError != nil, try Data(contentsOf: store) == mixed else { throw Failure(message: "Damaged row lost a valid paused job or overwrote its checkpoint") }
+        salvage.dismiss(valid.id)
+        let backups = try FileManager.default.contentsOfDirectory(at: store.deletingLastPathComponent(), includingPropertiesForKeys: nil).filter { $0.lastPathComponent.hasPrefix("downloads-unreadable-") }
+        guard let backup = backups.first, try Data(contentsOf: backup) == mixed, load().items.isEmpty else { throw Failure(message: "Damaged checkpoint was not preserved before dismissing a job") }
+
+        let damaged = Data("unreadable checkpoint".utf8)
+        try damaged.write(to: store)
+        let damagedQueue = load()
+        damagedQueue.save() // Also called on applicationWillTerminate.
+        guard damagedQueue.storageError != nil, try Data(contentsOf: store) == damaged else { throw Failure(message: "Overwrote an unreadable queue") }
+        print("Verified offline restore, pause/resume, stale jobs, registry repair and partial model handling.")
     }
 }

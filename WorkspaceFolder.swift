@@ -17,6 +17,9 @@ final class WorkspaceFolder: @unchecked Sendable {
 
     // The old unsuffixed key had no owner. Never restore it for any model.
     private static func bookmarkKey(_ modelID: String) -> String { "WorkspaceFolderGrant.\(modelID)" }
+    private static let disabled = "disabled"
+    private static let sharedURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("repos", isDirectory: true).appendingPathComponent("shared", isDirectory: true)
     private static let flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY | O_NOFOLLOW_ANY
     private static let maxFileBytes = 32 * 1024
     private static let maxNewFileBytes = 8 * 1024
@@ -64,9 +67,24 @@ final class WorkspaceFolder: @unchecked Sendable {
         return folder
     }
 
+    // Only a first Workspace session provisions the default. Create through
+    // verified parent descriptors: a linked ~/repos must never redirect mkdir.
+    private static func grantDefault(modelID: String) throws -> WorkspaceFolder {
+        for url in [sharedURL.deletingLastPathComponent(), sharedURL] {
+            let parent = try WorkspaceFolder(url: url.deletingLastPathComponent())
+            guard mkdirat(parent.root, url.lastPathComponent, 0o700) == 0 || errno == EEXIST else {
+                throw WorkspaceAccessError("Couldn’t create \(url.path). Choose another Workspace folder.")
+            }
+        }
+        return try grant(sharedURL, modelID: modelID)
+    }
+
     static func restore(modelID: String) throws -> WorkspaceFolder? {
         guard !modelID.isEmpty else { throw bookmarkError }
-        guard let record = UserDefaults.standard.object(forKey: bookmarkKey(modelID)) else { return nil }
+        guard let record = UserDefaults.standard.object(forKey: bookmarkKey(modelID)) else {
+            return try grantDefault(modelID: modelID)
+        }
+        if record as? String == disabled { return nil }
         guard let grant = record as? [String: Any], let data = grant["bookmark"] as? Data,
               let path = grant["path"] as? String, let identity = grant["identity"] as? String else { throw bookmarkError }
         var stale = false
@@ -80,13 +98,16 @@ final class WorkspaceFolder: @unchecked Sendable {
         return folder
     }
 
-    static func forget(modelID: String) { UserDefaults.standard.removeObject(forKey: bookmarkKey(modelID)) }
+    static func forget(modelID: String) {
+        guard !modelID.isEmpty else { return }
+        UserDefaults.standard.set(disabled, forKey: bookmarkKey(modelID))
+    }
 
-    // Library rows can show the last approval without resolving or opening anything.
-    static func savedPath(modelID: String) -> String? {
-        guard !modelID.isEmpty,
-              let path = UserDefaults.standard.dictionary(forKey: bookmarkKey(modelID))?["path"] as? String,
-              allowedPath(path) else { return nil }
+    // Reporting the configured path never creates a directory or opens a grant.
+    static func configuredPath(modelID: String) -> String? {
+        guard !modelID.isEmpty else { return nil }
+        guard let record = UserDefaults.standard.object(forKey: bookmarkKey(modelID)) else { return sharedURL.path }
+        guard let path = (record as? [String: Any])?["path"] as? String, allowedPath(path) else { return nil }
         return path
     }
 

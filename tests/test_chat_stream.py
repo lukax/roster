@@ -13,6 +13,10 @@ class Stream(BaseHTTPRequestHandler):
     def log_message(self, *_): pass
 
     def do_GET(self):
+        if self.path == '/props':
+            self.send_response(200); self.end_headers()
+            self.wfile.write(json.dumps({'modalities': {'vision': not (self.server.home / 'text-only').exists()}}).encode())
+            return
         if self.path != '/v1/models': return self.send_error(404)
         self.send_response(200); self.end_headers()
         self.wfile.write(b'{"data":[{"id":"fixture"}]}')
@@ -24,6 +28,10 @@ class Stream(BaseHTTPRequestHandler):
         if messages[-1].get('content') == 'tool':
             assert all(m.get('content') != 'cancel' for m in messages), 'canceled turn entered chat history'
         question = next(m['content'] for m in reversed(messages) if m['role'] == 'user')
+        if isinstance(question, list):
+            question = question[0]['text']
+        elif question.startswith('Image text (OCR):') and question.endswith('Describe the attached files.'):
+            question = 'attachments-ocr'
         self.server.requests.append((question, payload))
         self.send_response(200); self.send_header('Content-Type', 'text/event-stream'); self.end_headers()
 
@@ -42,6 +50,9 @@ class Stream(BaseHTTPRequestHandler):
                 if monotonic() > limit: raise TimeoutError('UI never observed the provisional answer')
                 sleep(.005)
 
+        if question.startswith('attachments-'):
+            event({'content': 'Media fixture reply.'}); finish()
+            return
         if question in ('stream', 'cancel', 'general-stream', 'general-cancel'):
             if question == 'general-stream':
                 assert payload['timings_per_token']
@@ -75,6 +86,13 @@ class Stream(BaseHTTPRequestHandler):
                 except (BrokenPipeError, ConnectionResetError): pass  # Early protocol rejection is also valid.
             else:
                 event({'content': 'Unexpected tool result.'}); finish()
+        elif question == 'research widgets':
+            # Candidate URLs are untrusted model output: only well-formed public
+            # https strings may reach the gate, and these two are denied locally.
+            event({'content': 'Widget docs: https://127.0.0.1/a, https://user:pw@127.0.0.1/b https://127.0.0.1/a#frag and https://169.254.169.254/latest'})
+            finish()
+        elif question.startswith('Question:\nresearch widgets'):
+            event({'content': 'No source was reachable. [1]'}); finish()
         elif question == 'general-followup':
             event({'content': 'Still here.'}); finish()
         elif question == 'truncated':
@@ -83,10 +101,30 @@ class Stream(BaseHTTPRequestHandler):
         else: raise AssertionError(question)
 
 
+def is_research(payload):
+    first = payload['messages'][0]
+    return first.get('role') == 'system' and first['content'].startswith(
+        ('Plan source lookups', 'Answer the question using only'))
+
+
 def check_requests(requests):
     # Assert on the main thread: an HTTP handler assertion must not masquerade as
     # the expected client-side protocol error.
-    workspace = [p for q, p in requests if not q.startswith('general-')]
+    media = {q: p for q, p in requests if q.startswith('attachments-')}
+    assert set(media) == {'attachments-browser-before-send', 'attachments-vision', 'attachments-followup', 'attachments-ocr'}
+    before = media['attachments-browser-before-send']['messages']
+    assert all(isinstance(m['content'], str) and 'diagram.png' not in m['content'] for m in before)
+    parts = media['attachments-vision']['messages'][-1]['content']
+    assert any('invoice.pdf' in p.get('text', '') and '47' in p['text'] for p in parts)
+    from base64 import b64decode
+    url, = [p['image_url']['url'] for p in parts if p['type'] == 'image_url']
+    assert url.startswith('data:image/jpeg;base64,') and b64decode(url.split(',', 1)[1]).startswith(b'\xff\xd8')
+    assert any(m['content'] == parts for m in media['attachments-followup']['messages'])
+    ocr = media['attachments-ocr']['messages'][-1]['content']
+    assert isinstance(ocr, str) and 'Image text (OCR): diagram.png' in ocr and '47' in ocr
+    requests = [(q, p) for q, p in requests if not q.startswith('attachments-')]
+    research = [p for _, p in requests if is_research(p)]
+    workspace = [p for q, p in requests if not q.startswith('general-') and not is_research(p)]
     prompts = {m['content'] for p in workspace for m in p['messages'] if m['role'] == 'system'}
     assert prompts
     for payload in workspace:
@@ -96,7 +134,7 @@ def check_requests(requests):
         assert {t['function']['name'] for t in payload['tools']} == tools
         assert not any(m.get('content', '').startswith('general-') for m in payload['messages'])
 
-    general = [(q, p) for q, p in requests if q.startswith('general-')]
+    general = [(q, p) for q, p in requests if q.startswith('general-') and not is_research(p)]
     # General chat gets only fetch_url; file-tool calls are rejected per call,
     # which produces one extra tool round for 'general-tool'.
     assert [q for q, _ in general] == ['general-stream', 'general-cancel', 'general-tool', 'general-tool', 'general-followup'], [q for q, _ in general]
@@ -108,6 +146,19 @@ def check_requests(requests):
     tool_msgs = [m for q, p in general if q == 'general-tool' for m in p['messages'] if m['role'] == 'tool']
     assert len(tool_msgs) == 2 and all('Error:' in t['content'] and 'no workspace' in t['content'] for t in tool_msgs), tool_msgs
 
+    # /research is app-driven: a plan completion and an answer completion, both
+    # tool-free. Only the two well-formed public-https candidates survive parsing;
+    # credentials, fragments and duplicates never reach the gate, and the answer
+    # prompt reports each denied address as unavailable.
+    assert len(research) == 2, [p['messages'][-1]['content'] for p in research]
+    for payload in research:
+        assert 'tools' not in payload and 'tool_choice' not in payload
+    answer = research[1]['messages'][-1]['content']
+    assert answer.startswith('Question:\nresearch widgets'), answer
+    assert answer.count('Unavailable: this fetch failed.') == 2, answer
+    assert 'https://127.0.0.1/a' in answer and 'https://169.254.169.254/latest' in answer
+    assert 'user:pw@' not in answer and '#frag' not in answer
+
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(dir=Path.home() / 'Library/Caches') as tmp, ThreadingHTTPServer(('127.0.0.1', 0), Stream) as server:
@@ -115,6 +166,6 @@ if __name__ == '__main__':
         server.requests = []
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            subprocess.run([sys.argv[1], str(server.server_port)], env=dict(os.environ, CFFIXED_USER_HOME=tmp), timeout=22, check=True)
+            subprocess.run([sys.argv[1], str(server.server_port)], env=dict(os.environ, CFFIXED_USER_HOME=tmp), timeout=45, check=True)
             check_requests(server.requests)
         finally: server.shutdown()

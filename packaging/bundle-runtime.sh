@@ -1,49 +1,66 @@
 #!/bin/sh
-# Build-time only. $1 is the empty staging .app; $2 is a private temporary directory.
+# Build-time only. $1 is the staging app; $2 is its private work directory.
 set -eu
 app=$1
 work=$2
-release=b12785
+mode=${3:-online}
+packaging=$(dirname "$0")
+. "$packaging/runtime.sh"
 cache="$HOME/Library/Caches/LocalModels-build"
-patched="$cache/llama-patched-$release"
-if [ ! -d "$patched" ]; then
-  # The app ships the patched llama-server (truthful /v1/models capabilities),
-  # built on demand; fall back to the pinned upstream prebuilt only if this
-  # machine cannot build it (no network, no toolchain).
-  if ! "$(dirname "$0")/build-llama-patched.sh" >"$work/llama-build.log" 2>&1; then
-    asset="llama-$release-bin-macos-arm64.tar.gz"
-    sha=4ff7518d0482f73d1568e3a527c26be0197c282836f9e2363b621febe7af34e2
-    mkdir -p "$cache"
-    archive="$cache/$asset"
-    verified() { printf '%s  %s\n' "$sha" "$1" | /usr/bin/shasum -a 256 -c - >/dev/null; }
-    if [ ! -f "$archive" ] || ! verified "$archive"; then
-      /usr/bin/curl --proto '=https' --proto-redir '=https' -fLSs \
-        "https://github.com/ggml-org/llama.cpp/releases/download/$release/$asset" -o "$work/$asset"
-      verified "$work/$asset" || { echo 'Upstream llama.cpp archive failed SHA-256 verification.' >&2; exit 1; }
-      mv -f "$work/$asset" "$archive"
-    fi
-    /usr/bin/tar -xzf "$archive" -C "$work"
-    src="$work/llama-$release"
-  fi
-fi
-if [ -d "$patched" ]; then src="$patched"; fi
+patched="$cache/llama-patched-$release-portable-v1"
+resources="$app/Contents/Resources"
 helpers="$app/Contents/Helpers"
-licenses="$app/Contents/Resources/Licenses"
+licenses="$resources/Licenses"
 mkdir -p "$helpers" "$licenses"
-# Every image in the flat layout uses @rpath names with an @loader_path runpath
-# (the patched local build gets the runpath from build-llama-patched.sh; the
-# upstream release ships with it). Copy only the server dependency closure
-# (including the Metal backend with its embedded Metal library).
-for image in llama-server libllama-server-impl.dylib libllama-common.1.dylib libmtmd.1.dylib libllama.1.dylib \
-    libggml.1.dylib libggml-base.1.dylib libggml-cpu.1.dylib libggml-blas.1.dylib libggml-metal.1.dylib libggml-rpc.1.dylib; do
-  [ -f "$src/$image" ] || { echo "skipping missing $image" >&2; continue; }
-  /usr/bin/install -m 755 "$src/$image" "$helpers/$image"
-  if [ "${CODESIGN_IDENTITY:--}" = - ]; then
-    # Ad-hoc signatures have no shared Team ID for hardened library validation.
-    /usr/bin/codesign --force --sign - "$helpers/$image"
-  else
-    /usr/bin/codesign --force --options runtime --sign "$CODESIGN_IDENTITY" "$helpers/$image"
-  fi
-done
-cp "$src/LICENSE" "$licenses/llama.cpp-LICENSE.txt"
-cp "$(dirname "$0")/Runtime-Notices.txt" "$licenses/"
+kind=portable
+case "$mode" in
+  host-only)
+    installed="$HOME/Applications/Local Models.app"
+    verify_app "$installed" "$work/existing-help"
+    src="$installed/Contents/Helpers"
+    cp -R "$installed/Contents/Resources/Licenses/." "$licenses/"
+    kind=host-only
+    ;;
+  offline|online)
+    if [ "$mode" = online ] && [ ! -d "$patched" ]; then
+      if ! "$packaging/build-llama-patched.sh" online >"$work/llama-build.log" 2>&1; then
+        echo 'Patched build unavailable; using pinned upstream (no capability overrides):' >&2
+        tail -n 8 "$work/llama-build.log" >&2
+      fi
+    fi
+    if [ -d "$patched" ]; then
+      src="$patched"
+    else
+      asset="llama-$release-bin-macos-arm64.tar.gz"
+      sha=4ff7518d0482f73d1568e3a527c26be0197c282836f9e2363b621febe7af34e2
+      archive="$cache/$asset"
+      verified() { printf '%s  %s\n' "$sha" "$1" | /usr/bin/shasum -a 256 -c - >/dev/null; }
+      if [ ! -f "$archive" ] || ! verified "$archive"; then
+        [ "$mode" = online ] || fail "Offline: missing or corrupt $archive. Restore a trusted Local Models ZIP with --restore, or supply the pinned archive (SHA-256 $sha)."
+        mkdir -p "$cache"
+        /usr/bin/curl --disable --proto '=https' --proto-redir '=https' -fLSs \
+          "https://github.com/ggml-org/llama.cpp/releases/download/$release/$asset" -o "$work/$asset"
+        verified "$work/$asset" || fail 'Upstream llama.cpp archive failed SHA-256 verification.'
+        mv -f "$work/$asset" "$archive"
+      fi
+      /usr/bin/tar -xzf "$archive" -C "$work"
+      src="$work/llama-$release"
+    fi
+    cp "$src/LICENSE" "$licenses/llama.cpp-LICENSE.txt"
+    ;;
+  *) fail "Unknown runtime packaging mode: $mode";;
+esac
+require_images "$src"
+cp "$packaging/Runtime-Notices.txt" "$licenses/"
+/usr/bin/python3 "$packaging/stage-images.py" "$src" "$helpers" "$licenses" "$kind" $runtime_images
+server_help "$helpers" "$work/server-help"
+# Inventory the served assets before the enclosing app's signature seals the plist.
+/usr/bin/python3 "$packaging/probe-runtime.py" "$helpers/llama-server" "$resources/tool-versions.plist" "$work"
+if has_capabilities "$work/server-help"; then
+  printf '%s\n' "$release" >"$resources/llama-capabilities"
+elif [ "$src" = "$patched" ]; then
+  fail "Patched cache $patched does not support --capabilities; move it aside and rebuild."
+else
+  echo 'Bundled upstream server: saved capability overrides will not be applied.' >&2
+fi
+printf '%s\n' "$kind $release" >"$resources/runtime-kind"

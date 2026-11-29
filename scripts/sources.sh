@@ -4,8 +4,8 @@
 # Swift source is a one-line change here and nowhere else.
 app_sources() {
     printf '%s\n' \
-        main.swift Dashboard.swift DesignSystem.swift PanelRoutes.swift GGUFReader.swift FetchGate.swift \
-        PanelPreferences.swift DownloadQueue.swift Downloads.swift ExternalTransfer.swift \
-        StarterModels.swift CatalogUI.swift Hub.swift ChatMarkdown.swift \
+        main.swift Dashboard.swift DesignSystem.swift PanelRoutes.swift GGUFReader.swift ModelFootprint.swift CoderModel.swift FetchGate.swift \
+        PanelPreferences.swift Dependencies.swift HostedRepair.swift RepairAssistant.swift ModelActivity.swift DownloadQueue.swift Downloads.swift ExternalTransfer.swift \
+        StarterModels.swift CatalogUI.swift Hub.swift ChatMarkdown.swift ChatAttachment.swift \
         WorkspaceChat.swift WorkspaceFolder.swift SharedWebChat.swift WebChatHTTP.swift
 }

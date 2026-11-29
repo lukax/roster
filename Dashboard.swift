@@ -1,6 +1,6 @@
 import SwiftUI
 
-enum PanelAction { case chat(Int), selectChat(String), workspace(Int), revokeFolder(String), copy(Int), toggle(Int), log(Int), explain(Int), browse, settings, memory }
+enum PanelAction { case chat(Int), selectChat(String), workspace(Int), revokeFolder(String), copy(Int), start(String), stop(String), restart(String), log(Int), explain(Int), addModel, settings }
 
 struct PanelModel: Identifiable {
     let id: String, name: String, state: String, port: Int
@@ -13,10 +13,16 @@ struct PanelModel: Identifiable {
     var stopped: Bool { state == "stopped" }
     var failed: Bool { state.hasPrefix("not running") }
     var unavailable: Bool { state == "Unavailable" || state.hasPrefix("unknown") }
+    static func registered(_ state: String) -> Bool {
+        state == "ready" || state.hasPrefix("queued/loading") || state.hasPrefix("not running") || state == "unknown (cannot verify endpoint)"
+    }
     var caption: String {
         if running { return "Serving on localhost:\(port)" }
         if stopped && needsSetup { return "Not installed" }
         if stopped && decision == "blocked" { return "Cannot start · see memory estimate" }
+        if stopped && decision == "trial" {
+            return String(plan.dropFirst("trial ".count).prefix { $0 != ";" })
+        }
         if stopped { return "Stopped" }
         if failed { return "Launch failed" }
         if unavailable { return "Status unavailable · cannot verify server" }
@@ -34,28 +40,38 @@ struct SettingsStatus: Equatable {
     }
 }
 
+private final class LibraryHover: ObservableObject {
+    @Published var modelID: String?
+    @Published var adding = false
+}
+
 struct Dashboard: View {
     @ObservedObject private var downloads = Downloads.shared
+    @ObservedObject private var inventory = ToolInventory.shared
+    @StateObject private var hover = LibraryHover()
     let models: [PanelModel], busy: Bool
-    let settings: SettingsStatus
     let act: (PanelAction) -> Void
     private static let mark = Bundle.main.url(forResource: "AppIcon", withExtension: "icns").flatMap { NSImage(contentsOf: $0) }
+    private var setupHint: String? {
+        guard !inventory.checking, !inventory.report.isEmpty else { return nil }
+        if !inventory.healthy { return "Open Settings → Dependencies to repair the installation." }
+        if !inventory.hasKit { return "Open Settings → Dependencies to check offline recovery." }
+        if models.isEmpty || models.allSatisfy(\.needsSetup) { return "Use Add model to install or import your first model." }
+        return nil
+    }
     private func transferRows() -> (matched: [String: Downloads.Item], pending: [Downloads.Item]) {
         var matched = [String: Downloads.Item](), pending = [Downloads.Item]()
         for item in downloads.items {
-            guard case .catalog(let rev, let paths) = item.source else { continue }
-            let prefix = rev.repo + " · ", suffix = " (\(rev.sha.prefix(8)))"
-            if let m = models.first(where: { model in
-                guard model.stopped, matched[model.id] == nil, model.name.hasPrefix(prefix), model.name.hasSuffix(suffix) else { return false }
-                let file = model.name.dropFirst(prefix.count).dropLast(suffix.count)
-                return paths.contains { $0 == file }
-            }) { matched[m.id] = item } else { pending.append(item) }
+            guard case .catalog = item.source else { continue }
+            let entries = downloads.entryIDs(for: item)
+            if let model = models.first(where: { entries.contains($0.id) && matched[$0.id] == nil }) {
+                matched[model.id] = item
+            } else { pending.append(item) }
         }
         return (matched, pending)
     }
     var body: some View {
         let (matched, pending) = transferRows()
-        let count = models.count + pending.count
         let ordered = models.indices.sorted { a, b in
             let ra = models[a].running ? 0 : 1, rb = models[b].running ? 0 : 1
             return ra == rb ? a < b : ra < rb
@@ -72,13 +88,18 @@ struct Dashboard: View {
                     }
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Model library").font(.title2.weight(.semibold))
-                        Text("\(count) in library").font(.callout).foregroundStyle(.secondary)
+                        Text("\(models.count) in library · \(models.filter(\.running).count) serving").font(.callout).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button { act(.browse) } label: { Image(systemName: "plus.magnifyingglass") }
-                        .buttonStyle(.bordered).keyboardShortcut("b", modifiers: .command)
-                        .accessibilityLabel("Browse models")
-                        .help("Browse models (⌘B)")
+                    Button { act(.settings) } label: {
+                        HStack(spacing: 5) {
+                            Label("Settings", systemImage: "gearshape")
+                            if setupHint != nil { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange) }
+                        }
+                    }
+                        .buttonStyle(.bordered).keyboardShortcut(",", modifiers: .command)
+                        .help(setupHint ?? "Settings")
+                        .accessibilityLabel(setupHint.map { "Settings. Setup needed: \($0)" } ?? "Settings")
                 }.padding(.horizontal, inset).padding(.vertical, 14)
 
                 ScrollView {
@@ -86,75 +107,112 @@ struct Dashboard: View {
                         if let error = downloads.storageError {
                             Label(error, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.red)
                         }
-                        if count == 0 {
-                            HStack {
-                                ProgressView().controlSize(.small)
-                                Text("Checking local servers…").font(.callout).foregroundStyle(.secondary)
-                            }.padding(.vertical, 12)
-                        }
                         if !models.isEmpty {
-                            sectionTitle("Models", count: models.count)
                             ForEach(ordered, id: \.self) { i in
                                 let m = models[i]
-                                if let job = matched[m.id] {
-                                    secondaryCard { DownloadActivity.nativeRow(job, title: m.name) }
-                                } else if m.stopped, m.needsSetup, let starter = StarterModel.defaults.first(where: { $0.id == m.id }) {
-                                    ModelInstallRow(starter, restart: { act(.settings) }) { modelRow(i, m) }
-                                        .id(m.id)
-                                } else {
+                                VStack(spacing: 0) {
                                     modelRow(i, m)
-                                }
+                                    if let job = matched[m.id] {
+                                        Divider()
+                                        DownloadActivity.nativeRow(job, title: "Installation").padding(10)
+                                    }
+                                }.rowSurface()
                             }
                         }
                         ForEach(pending) { job in
                             secondaryCard { DownloadActivity.nativeRow(job) }
                         }
+                        Button { act(.addModel) } label: {
+                            HStack(spacing: 9) {
+                                IconTile(symbol: "plus", color: .secondary, size: 32)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("Add model").font(.headline)
+                                    Text("Scan a folder, import a GGUF, or search the catalog.")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 6)
+                                rowChevron
+                            }.padding(10).rowSurface().contentShape(Rectangle())
+                        }.buttonStyle(.plain).keyboardShortcut("b", modifiers: .command)
+                        .overlay {
+                            let outline = RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            outline.fill(Color.accentColor.opacity(hover.adding ? 0.12 : 0))
+                                .overlay { outline.strokeBorder(Color.accentColor.opacity(hover.adding ? 0.65 : 0)) }
+                                .allowsHitTesting(false)
+                        }
+                        .onHover { hover.adding = $0 }
+                        .onDisappear { hover.adding = false }
                     }.frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, inset).padding(.bottom, 16)
                 }
 
-                Divider()
-                Button { act(.memory) } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "memorychip").foregroundStyle(.secondary)
-                        Text("GPU memory budget")
-                        Spacer()
-                        Text(settings.wiredLabel).fontWeight(.medium).monospacedDigit()
-                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
-                    }.font(.callout).padding(.horizontal, inset).padding(.vertical, 10).contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityLabel("GPU memory budget: \(settings.wiredLabel)")
-                    .help("Review or change the wired GPU memory limit")
             }.background(.thinMaterial)
         }
     }
-    private func sectionTitle(_ title: String, count: Int) -> some View {
-        HStack(spacing: 6) {
-            Text(verbatim: title.uppercased()).tracking(1)
-            Text(verbatim: "\(count)").monospacedDigit()
-        }.font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            .accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)
-    }
-
-    // One uniform row per model: status mark, name, one status line, and at most
-    // two controls. Workspace and Copy API live in the chat header, not the card.
-    private func modelRow(_ i: Int, _ m: PanelModel) -> some View {
-        HStack(spacing: 9) {
-            let tint = m.running ? Color.accentColor : m.tint
-            IconTile(symbol: m.running ? "waveform" : "shippingbox", color: tint, size: 30, corner: 7)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: m.name).font(.headline).lineLimit(1).truncationMode(.middle).help(m.name)
-                if let source = m.source {
-                    Link(destination: source.url) { Text(verbatim: source.label).lineLimit(1).truncationMode(.middle) }.font(.caption2)
-                        .help("Open on Hugging Face: \(source.label)")
-                }
+    @ViewBuilder private func modelRow(_ i: Int, _ m: PanelModel) -> some View {
+        let canStart = m.stopped && !busy && ["start", "trial", "switch"].contains(m.decision)
+        let row = HStack(spacing: 9) {
+            statusTile(m, i)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: m.name).font(.headline).lineLimit(2).truncationMode(.middle).help(m.name)
                 statusLine(m, i)
+                if let source = m.source {
+                    Text(verbatim: source.label).font(.caption2).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle).help(source.label)
+                        .contextMenu { Button("Copy model source URL") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(source.url.absoluteString, forType: .string)
+                        } }
+                }
             }
             Spacer(minLength: 6)
             actions(m, i)
         }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
-            .rowSurface()
             .accessibilityElement(children: .contain)
+        if canStart {
+            let outline = RoundedRectangle(cornerRadius: 10, style: .continuous)
+            let highlighted = hover.modelID == m.id
+            Button { act(.start(m.id)) } label: {
+                row.contentShape(Rectangle())
+            }.buttonStyle(.plain)
+                .accessibilityLabel("\(m.decision == "switch" ? "Switch to" : "Start") \(m.name)")
+                .background(Color.accentColor.opacity(highlighted ? 0.12 : 0), in: outline)
+                .overlay { outline.strokeBorder(Color.accentColor.opacity(highlighted ? 0.65 : 0)).allowsHitTesting(false) }
+                .onHover { inside in
+                    if inside { hover.modelID = m.id }
+                    else if hover.modelID == m.id { hover.modelID = nil }
+                }
+                .onDisappear { if hover.modelID == m.id { hover.modelID = nil } }
+        } else {
+            row
+        }
+    }
+
+    @ViewBuilder private func statusTile(_ m: PanelModel, _ i: Int) -> some View {
+        let lowMemory = m.stopped && m.decision == "trial"
+        let symbol = lowMemory ? "exclamationmark" : m.running ? "play.fill" : m.stopped ? "stop.fill" : m.failed ? "exclamationmark" : m.unavailable ? "questionmark" : "clock"
+        let badgeColor: Color = lowMemory ? .orange : m.tint
+        let tile = IconTile(symbol: "shippingbox", color: m.tint, size: 32)
+            .overlay(alignment: .bottomTrailing) {
+                Image(systemName: symbol).font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(badgeColor).frame(width: 14, height: 14)
+                    .background(.background, in: Circle())
+                    .overlay { Circle().strokeBorder(badgeColor, lineWidth: 1) }
+            }
+            .contentShape(Rectangle())
+        if m.running {
+            Button { act(.copy(i)) } label: { tile }.buttonStyle(.plain)
+                .accessibilityLabel("\(m.caption). Copy API URL for \(m.name)")
+                .help("Serving · Click to copy http://127.0.0.1:\(m.port)/v1")
+        } else if !m.stopped && !m.unavailable {
+            Button { act(.log(i)) } label: { tile }.buttonStyle(.plain)
+                .accessibilityLabel("\(m.caption). Show log for \(m.name)").help("\(m.caption) · Show log")
+        } else {
+            let detail = lowMemory ? "Stopped · \(m.caption). Starting may cause swapping." : m.caption
+            tile.accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(m.name): \(detail)")
+                .help(detail)
+        }
     }
 
     @ViewBuilder private func statusLine(_ m: PanelModel, _ i: Int) -> some View {
@@ -169,24 +227,10 @@ struct Dashboard: View {
                     .buttonStyle(.link).fixedSize()
                     .accessibilityLabel("Revoke folder access for \(m.name)")
             }.font(.caption).foregroundStyle(.secondary).help("Read-only Workspace folder: \(path)")
-        } else if m.failed {
+        }
+        if m.failed {
             Button("Launch failed · Show log") { act(.log(i)) }.buttonStyle(.link).font(.caption)
                 .accessibilityLabel("Launch failed. Show log for \(m.name)")
-        } else {
-            let pill = HStack(spacing: 6) {
-                Circle().fill(m.tint).frame(width: 6, height: 6).accessibilityHidden(true)
-                Text(m.caption)
-            }.font(.caption).foregroundStyle(.secondary)
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .pillSurface()
-            if m.running {
-                // The serving pill is the copy target for a live server.
-                Button { act(.copy(i)) } label: { pill }.buttonStyle(.plain)
-                    .accessibilityLabel("Copy API URL for \(m.name)")
-                    .help("Copy http://127.0.0.1:\(m.port)/v1")
-            } else {
-                pill.accessibilityLabel(m.caption)
-            }
         }
     }
 
@@ -196,23 +240,33 @@ struct Dashboard: View {
                 .buttonStyle(.borderedProminent).controlSize(.small)
                 .accessibilityLabel("Chat with \(m.name)")
                 .help("Open a conversation without folder access")
-            Button { act(.toggle(i)) } label: { Image(systemName: "power") }
-                .buttonStyle(.bordered).controlSize(.small).tint(.secondary)
-                .disabled(busy)
-                .accessibilityLabel("Stop \(m.name)").help("Stop \(m.name)")
-        } else if m.needsSetup && m.stopped {
-            Button("Install…") { act(.settings) }.controlSize(.small)
-                .accessibilityLabel("Install \(m.name)")
-        } else if m.stopped && m.decision == "blocked" {
-            Button("Why?") { act(.explain(i)) }.controlSize(.small)
-                .accessibilityLabel("Why can't \(m.name) start?")
-        } else if m.stopped {
-            let title = m.decision == "switch" ? "Switch…" : "Start"
-            Button(title) { act(.toggle(i)) }.controlSize(.small)
-                .disabled(busy || m.unavailable || (m.decision != "start" && m.decision != "switch"))
-                .help(m.stopped ? String(m.plan.drop(while: { !$0.isWhitespace }).dropFirst()) : "Stop \(m.name)")
-                .accessibilityLabel("\(title) \(m.name)")
         }
+        if PanelModel.registered(m.state) {
+            Menu {
+                if !m.needsSetup {
+                    Button { act(.restart(m.id)) } label: { Label("Restart", systemImage: "arrow.clockwise") }
+                }
+                Button { act(.stop(m.id)) } label: { Label("Stop", systemImage: "stop.fill") }
+            } label: { Image(systemName: "ellipsis") }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden)
+                .frame(width: 26, height: 24).contentShape(Rectangle()).disabled(busy)
+                .accessibilityLabel("More actions for \(m.name)").help("Model actions")
+        } else if m.stopped && m.decision == "blocked" {
+            Button { act(.explain(i)) } label: {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    .frame(width: 26, height: 24).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel("Why \(m.name) cannot start")
+                .help(PlanContract.detail(m.plan))
+        } else if m.stopped && m.decision == "switch" {
+            Text("Switch…").font(.callout).foregroundStyle(.secondary)
+        } else if m.stopped && (m.decision == "start" || m.decision == "trial") {
+            rowChevron
+        }
+    }
+
+    private var rowChevron: some View {
+        Image(systemName: "chevron.right").font(.body.weight(.semibold))
+            .foregroundStyle(.secondary).frame(width: 32, height: 32).accessibilityHidden(true)
     }
 
     private func secondaryCard<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {

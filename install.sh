@@ -1,23 +1,64 @@
 #!/bin/sh
 set -eu
+usage() { echo "Usage: $0 [--offline] [--reuse-installed-runtime] [--package-only|--no-open] [--allow-upstream]
+       $0 --restore /path/to/trusted.zip [--no-open] [--allow-upstream]" >&2; exit 2; }
+mode=install
+network=online
+reuse=no
+downgrade=no
+restore=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    install) ;;
+    --package-only|--no-open) [ "$mode" = install ] || usage; mode=$1;;
+    --offline) network=offline;;
+    --reuse-installed-runtime) reuse=yes;;
+    --allow-upstream) downgrade=yes;;
+    --restore) [ "$#" -ge 2 ] && [ -z "$restore" ] && [ -n "$2" ] || usage
+      shift; case "$1" in /*) restore=$1;; *) restore="$PWD/$1";; esac;;
+    *) usage;;
+  esac
+  shift
+done
+[ -z "$restore" ] || { [ "$reuse" = no ] && [ "$mode" != --package-only ]; } || usage
 cd "$(dirname "$0")"
-mode=${1:-install}
-if [ "$#" -gt 1 ]; then echo "Usage: $0 [--package-only|--no-open]" >&2; exit 2; fi
-case "$mode" in install|--package-only|--no-open) ;; *) echo "Usage: $0 [--package-only|--no-open]" >&2; exit 2;; esac
+. ./packaging/runtime.sh
 dist="$(pwd -P)/dist"
-mkdir -p "$dist"
-work=$(mktemp -d "$dist/.package.XXXXXXXX")
+destination="$HOME/Applications/Local Models.app"
+if [ -n "$restore" ]; then
+  [ -f "$restore" ] || fail "No such recovery ZIP: $restore"
+  work=$(mktemp -d "${TMPDIR:-/tmp}/local-models-restore.XXXXXXXX")
+else
+  mkdir -p "$dist"
+  work=$(mktemp -d "$dist/.package.XXXXXXXX")
+fi
 trap 'rm -rf "$work"' EXIT
 app="$work/Local Models.app"
+
+build_app() {
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+assets="$app/Contents/Resources/RecoveryKit"
+mkdir -p "$assets/packaging"
+cp install.sh packaging/restore.command "$assets/"
+cp packaging/runtime.sh "$assets/packaging/"
 cp -R scripts "$app/Contents/Resources/"
 cp WebChat.html "$app/Contents/Resources/"
 cp AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 cp packaging/MenuBarLlama.png "$app/Contents/Resources/MenuBarLlama.png"
-/bin/sh packaging/bundle-runtime.sh "$app" "$work"
-minimum=14.0
-xcrun swiftc -target "arm64-apple-macosx$minimum" -swift-version 5 -O packaging/admission.swift GGUFReader.swift -o "$app/Contents/Helpers/model-admission"
-/usr/bin/codesign --force --options runtime --sign "${CODESIGN_IDENTITY:--}" "$app/Contents/Helpers/model-admission"
+if [ "$reuse" = yes ]; then
+  runtime=host-only
+  minimum=$(/usr/bin/sw_vers -productVersion)
+  archive="$dist/Local Models-this-Mac.zip"
+else
+  runtime=$network
+  minimum=14.0
+  archive="$dist/Local Models-macOS-arm64.zip"
+fi
+/bin/sh packaging/bundle-runtime.sh "$app" "$work" "$runtime"
+xcrun clang -target "arm64-apple-macosx$minimum" -std=c11 -O2 -Wall -Wextra packaging/recovery-kit.c -o "$app/Contents/Helpers/recovery-kit"
+/usr/bin/codesign --force --options runtime $timestamp --sign "${CODESIGN_IDENTITY:--}" "$app/Contents/Helpers/recovery-kit"
+xcrun swiftc -target "arm64-apple-macosx$minimum" -swift-version 5 -O packaging/admission.swift GGUFReader.swift ModelFootprint.swift CoderModel.swift -o "$app/Contents/Helpers/model-admission"
+/usr/bin/codesign --force --options runtime $timestamp --sign "${CODESIGN_IDENTITY:--}" "$app/Contents/Helpers/model-admission"
 app_srcs=$(. ./scripts/sources.sh; app_sources | tr '\n' ' ')
 xcrun swiftc -target "arm64-apple-macosx$minimum" -swift-version 5 -O $app_srcs -o "$app/Contents/MacOS/LocalModels"
 /usr/bin/plutil -create xml1 "$app/Contents/Info.plist"
@@ -31,22 +72,128 @@ p="$app/Contents/Info.plist"
 /usr/bin/plutil -insert CFBundleShortVersionString -string '1.0' "$p"
 /usr/bin/plutil -insert CFBundleVersion -string '1' "$p"
 /usr/bin/plutil -insert CFBundleIconFile -string AppIcon "$p"
-/usr/bin/codesign --force --options runtime --sign "${CODESIGN_IDENTITY:--}" "$app"
-archive="$dist/Local Models-macOS-arm64.zip"
+/usr/bin/codesign --force --options runtime $timestamp --sign "${CODESIGN_IDENTITY:--}" "$app"
+# Verify the ZIP after extraction, not just the bundle before compression.
 /usr/bin/ditto -c -k --norsrc --keepParent "$app" "$work/archive.zip"
-mv -f "$work/archive.zip" "$archive"
-printf 'Portable app: %s (Apple Silicon, macOS %s+)\n' "$archive" "$minimum"
-[ "$mode" != --package-only ] || exit 0
-mkdir -p "$HOME/Applications"
-destination="$HOME/Applications/Local Models.app"
-# Replace the complete bundle; never merge old scripts or dylibs into signed code.
-stage=$(mktemp -d "$HOME/Applications/.local-models.XXXXXXXX")
-trap 'rm -rf "$work"; rmdir "$stage" 2>/dev/null || :' EXIT
-/usr/bin/ditto "$app" "$stage/Local Models.app"
-if [ -e "$destination" ]; then mv "$destination" "$stage/previous.app"; fi
-if ! mv "$stage/Local Models.app" "$destination"; then
-  if [ -e "$stage/previous.app" ]; then mv "$stage/previous.app" "$destination"; fi
-  exit 1
+rm -rf "$app"
+}
+
+# During installation both replacements are staged beside their destinations.
+# Keep both previous versions until both new directories have been published.
+rename_item() { /usr/bin/perl -e 'rename($ARGV[0], $ARGV[1]) or die "rename $ARGV[0] to $ARGV[1]: $!";' "$@"; }
+publish() {
+  if [ -e "$2" ] || [ -L "$2" ]; then rename_item "$2" "$1/previous"; fi
+  rename_item "$1/new/${2##*/}" "$2"
+}
+finish_stage() {
+  [ -n "$1" ] || return 0
+  if [ "$publishing" = yes ] && [ "$committed" = no ]; then
+    # Use the staged item's presence so interruption immediately after a rename
+    # (before the shell could record the change) also rolls back correctly.
+    if [ ! -e "$1/new/${2##*/}" ]; then
+      rename_item "$2" "$1/new/${2##*/}" || { echo "Preserved installation stage: $1" >&2; return 1; }
+    fi
+    if [ -e "$1/previous" ] || [ -L "$1/previous" ]; then
+      rename_item "$1/previous" "$2" || { echo "Preserved previous installation: $1/previous" >&2; return 1; }
+    fi
+  fi
+  rm -rf "$1"
+}
+app_stage= kit_stage= publishing=no committed=no
+recovery="$HOME/Library/Application Support/Local Models/Recovery"
+cleanup() {
+  finish_stage "$kit_stage" "$recovery" || :
+  finish_stage "$app_stage" "$destination" || :
+  rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+if [ -z "$restore" ]; then
+  timestamp=
+  if [ "$network" = offline ] || [ "$reuse" = yes ]; then timestamp=--timestamp=none; fi
+  export timestamp
+  build_app
+  input="$work/archive.zip"
+else
+  input=$restore
 fi
-rm -rf "$stage/previous.app"
+if [ "$mode" = --package-only ]; then
+  zip=$input
+  unpack="$work/unpacked"
+else
+  mkdir -p "${destination%/*}" "${recovery%/*}"
+  app_stage=$(mktemp -d "${destination%/*}/.local-models.XXXXXXXX")
+  kit_stage=$(mktemp -d "${recovery%/*}/.recovery.XXXXXXXX")
+  kit="$kit_stage/new/Recovery"
+  mkdir -p "$kit/packaging"
+  zip="$kit/recovery.zip"
+  cp "$input" "$zip"
+  unpack="$app_stage/new"
+fi
+# Only restore archives from a trusted source: ad-hoc signatures verify
+# integrity and completeness, not the publisher's identity. Check the exact
+# private ZIP that will become the kit, including when replacing the same kit.
+mkdir -p "$unpack"
+/usr/bin/ditto -x -k "$zip" "$unpack"
+app="$unpack/Local Models.app"
+[ -d "$app" ] && [ ! -L "$app" ] || fail 'Archive does not contain a Local Models app bundle.'
+case "$(cat "$app/Contents/Resources/runtime-kind")" in "portable $release"|"host-only $release") ;;
+  *) fail 'Not a supported self-contained Local Models recovery archive.';; esac
+minimum=$(/usr/bin/plutil -extract LSMinimumSystemVersion raw -o - "$app/Contents/Info.plist")
+/usr/bin/perl -Mversion -e 'exit !(version->parse("v".$ARGV[0]) >= version->parse("v".$ARGV[1]))' \
+  "$(/usr/bin/sw_vers -productVersion)" "$minimum" || fail "Archive requires macOS $minimum or newer."
+verify_app "$app" "$work/verified-help"
+if has_capabilities "$work/verified-help"; then
+  [ -f "$app/Contents/Resources/llama-capabilities" ] || fail 'Archive lacks its capability marker.'
+else
+  [ ! -e "$app/Contents/Resources/llama-capabilities" ] || fail 'Archive has an incorrect capability marker.'
+fi
+if [ -z "$restore" ]; then
+  mv -f "$input" "$archive"
+  printf '%s recovery archive: %s (Apple Silicon, macOS %s+)\n' "$runtime" "$archive" "$minimum"
+fi
+[ "$mode" != --package-only ] || exit 0
+# Bind the archive we just extracted and verified to this installation. Older
+# trusted packages can still be restored; they did not have a startup check.
+if [ -x "$app/Contents/Helpers/recovery-kit" ]; then
+  assets="$app/Contents/Resources/RecoveryKit"
+  cp "$assets/install.sh" "$assets/restore.command" "$kit/"
+  cp "$assets/packaging/runtime.sh" "$kit/packaging/"
+  "$app/Contents/Helpers/recovery-kit" --record-verified "$(cd "$app" && pwd -P)" "$(cd "$kit" && pwd -P)"
+else
+  # A previous release has no sealed repair assets. Keep the trusted local
+  # installer's restore kit, whether running from a checkout or the kit itself.
+  cp install.sh "$kit/"
+  cp packaging/runtime.sh "$kit/packaging/"
+  launcher=packaging/restore.command
+  [ -f "$launcher" ] || launcher=restore.command
+  cp "$launcher" "$kit/restore.command"
+fi
+chmod 755 "$kit/restore.command"
+if [ -e "$destination" ] || [ -L "$destination" ]; then
+  [ "$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$destination/Contents/Info.plist")" = local.doorman-training.model-controls ] ||
+    fail "Refusing to replace an unrecognized item: $destination. Move it aside before restoring."
+fi
+if [ "$downgrade" = no ] && ! has_capabilities "$work/verified-help" && [ -d "$destination" ]; then
+  previous="$destination/Contents"
+  if [ -f "$previous/Resources/llama-capabilities" ] ||
+     { /usr/bin/codesign --verify --deep --strict "$destination" 2>/dev/null &&
+       /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin "$previous/Helpers/llama-server" --help >"$work/previous-help" 2>/dev/null &&
+       has_capabilities "$work/previous-help"; }; then
+    fail 'Existing app supports capability overrides; not replacing it with upstream. Use --reuse-installed-runtime to keep support, or --allow-upstream to accept losing overrides.'
+  fi
+fi
+if [ -e "$recovery" ] || [ -L "$recovery" ]; then
+  [ -d "$recovery" ] && [ ! -L "$recovery" ] || fail "Move the unrecognized item aside: $recovery"
+  unknown=$(cd "$recovery" && /usr/bin/find . ! -path . ! -path ./recovery.zip ! -path ./restore.command \
+    ! -path ./install.sh ! -path ./packaging ! -path ./packaging/runtime.sh ! -name .DS_Store -print)
+  [ -z "$unknown" ] || fail "Move unrelated files out of $recovery before replacing it: $unknown"
+fi
+publishing=yes
+publish "$app_stage" "$destination"
+publish "$kit_stage" "$recovery"
+committed=yes
+printf 'Installed: %s\nVerified offline archive: %s/recovery.zip\nOffline reinstall (stop models and quit Local Models first): "%s/restore.command"\n' \
+  "$destination" "$recovery" "$recovery"
 if [ "$mode" = install ]; then /usr/bin/open "$destination"; fi

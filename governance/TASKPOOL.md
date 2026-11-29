@@ -12,6 +12,7 @@ Priority order (value ÷ risk). Items requiring product decision or major change
 - [ ] Overlay memory-budget and login panels as separate routes vs PresentationKit — no change unless a second entry point appears.
 
 ## Done
+- [x] Round 15: `/research` — model-planned public https sources fetched through `FetchGate` (never a tool call), cited synthesis, failed sources surfaced. Out of scope by design: libgen.li or any shadow-library download; the app reaches only public https pages through the audited gate.
 - [x] Round 13: truthful `/v1/models` capabilities (patched llama-server build, chat+tools advertised; user decision for a capability-gating client UI). Per-model selector in Preferences → Model capabilities (`--capabilities` flag + caps file); restart applies.
 - [x] Round 12: sandboxed `fetch_url` tool implemented per design (FetchGate gate, tool schema, per-call gating, hermetic contract test, live path verified). User decision: fetch available in all chats; folder tools stay Workspace-only.
 - [x] Round 11: GGUFReader recursion fix + deepseek launch-contract test; full gate green (rc 0).

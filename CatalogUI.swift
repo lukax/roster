@@ -4,6 +4,112 @@ import SwiftUI
 @MainActor
 final class CatalogModel: ObservableObject {
     @Published var query = ""
+    @Published var showingLocalImport = false
+    @Published var localPath = "" {
+        didSet { if oldValue != localPath { localEntries = []; localMessage = nil; detectedFolder = nil } }
+    }
+    @Published private(set) var localEntries: [URL] = []
+    @Published private(set) var localMessage: String?
+    @Published private(set) var localBusy = false
+    @Published private(set) var directory: URL?
+    @Published private(set) var children: [URL] = []
+    @Published private(set) var modelFolders: [URL] = []
+    @Published private(set) var scanningFolders = false
+    @Published private(set) var folderIssue: String?
+    @Published private(set) var detectedFolder: URL?
+    private var lastScan: ContinuousClock.Instant?
+    private enum FolderAction: Sendable {
+        case add(URL), remove(URL), rescan(manual: Bool)
+    }
+
+    func refreshModelFolders(force: Bool = false) {
+        if !force, let lastScan,
+           (modelFolders.isEmpty && folderIssue == nil) || lastScan.duration(to: .now) < .seconds(60) { return }
+        updateModelFolders(.rescan(manual: force))
+    }
+
+    func addModelFolder(_ folder: URL) {
+        guard !scanningFolders else { return }
+        closeChooser()
+        detectedFolder = nil
+        localEntries = []
+        localMessage = nil
+        updateModelFolders(.add(folder))
+    }
+
+    func removeModelFolder(_ folder: URL) {
+        updateModelFolders(.remove(folder))
+    }
+
+    private func updateModelFolders(_ action: FolderAction) {
+        guard !scanningFolders else { return }
+        scanningFolders = true
+        Task {
+            let hadFolders = !modelFolders.isEmpty
+            defer {
+                lastScan = .now
+                scanningFolders = false
+                if hadFolders || !modelFolders.isEmpty { onInstall() }
+            }
+            var failure = "Model folder scan failed."
+            var manual = true
+            do {
+                switch action {
+                case .add(let folder):
+                    failure = "Could not add model folder."
+                    try await Task.detached(priority: .utility) { try ModelFolderIndex.add(folder) }.value
+                    ModelActivity.shared.record("Added model folder.")
+                case .remove(let folder):
+                    failure = "Could not remove model folder."
+                    try await Task.detached(priority: .utility) { try ModelFolderIndex.remove(folder) }.value
+                    ModelActivity.shared.record("Removed model folder.")
+                case .rescan(let requested):
+                    manual = requested
+                }
+                failure = "Model folder scan failed."
+                let folders = try await Task.detached(priority: .utility) { try ModelFolderIndex.folders() }.value
+                modelFolders = folders
+                let result: (models: Int, changed: Bool)
+                if folders.isEmpty { result = (0, false) }
+                else { result = try await Task.detached(priority: .utility) { try ModelFolderIndex.scan() }.value }
+                if manual || result.changed || folderIssue != nil || (lastScan == nil && !folders.isEmpty) {
+                    ModelActivity.shared.record("Model folder scan: \(folders.count) folder(s), \(result.models) model(s) indexed.")
+                }
+                folderIssue = nil
+            } catch {
+                let detail = error.localizedDescription
+                if manual || folderIssue != detail { ModelActivity.shared.record(failure, error: true) }
+                folderIssue = detail
+            }
+        }
+    }
+
+    func choose(in url: URL) {
+        guard !localBusy else { return }
+        directory = url
+        children = []
+        localMessage = nil
+        localBusy = true
+        Task {
+            defer { localBusy = false }
+            do {
+                children = try await Task.detached(priority: .userInitiated) {
+                    let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey]
+                    return try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
+                        .compactMap { child -> URL? in
+                            guard let info = try? child.resourceValues(forKeys: keys), info.isSymbolicLink != true else { return nil }
+                            if info.isDirectory == true { return URL(fileURLWithPath: child.path, isDirectory: true) }
+                            return info.isRegularFile == true && child.pathExtension.lowercased() == "gguf" ? child : nil
+                        }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+                }.value
+            } catch {
+                localMessage = error.localizedDescription
+                ModelActivity.shared.record("Could not browse the selected folder.", error: true)
+            }
+        }
+    }
+
+    func closeChooser() { directory = nil; children = [] }
     @Published var filter = "" {
         didSet { updateVisibleFiles() }
     }
@@ -30,6 +136,55 @@ final class CatalogModel: ObservableObject {
 
     init(onInstall: @escaping () -> Void) { self.onInstall = onInstall }
 
+    func scanLocal() {
+        guard !localBusy else { return }
+        closeChooser()
+        let path = (localPath as NSString).expandingTildeInPath
+        guard path.hasPrefix("/") else {
+            ModelActivity.shared.record("Local model detection requires an absolute path.", error: true)
+            localMessage = "Enter a path starting with / or ~/."; return
+        }
+        localEntries = []
+        localBusy = true
+        localMessage = "Checking for GGUF models…"
+        Task {
+            defer { localBusy = false }
+            do {
+                let (entries, folder) = try await Task.detached(priority: .userInitiated) {
+                    let url = URL(fileURLWithPath: path)
+                    return (try Hub.localModels(at: url), try url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true ? url : nil)
+                }.value
+                localEntries = entries
+                detectedFolder = folder
+                localMessage = entries.isEmpty ? "No complete GGUF models found here." : "Detected \(entries.count) model(s)."
+                ModelActivity.shared.record("Local model detection found \(entries.count) model(s).")
+            } catch {
+                localMessage = error.localizedDescription
+                ModelActivity.shared.record("Local model detection failed.", error: true)
+            }
+        }
+    }
+
+    func addLocal(_ entry: URL) {
+        guard !localBusy, localEntries.contains(entry) else { return }
+        localBusy = true
+        localMessage = "Copying \(entry.lastPathComponent) to the library…"
+        ModelActivity.shared.record("Local model import started.")
+        Task {
+            defer { localBusy = false }
+            do {
+                try await Task.detached(priority: .userInitiated) { try Hub.importLocal(entry) }.value
+                localEntries.removeAll { $0 == entry }
+                localMessage = "\(entry.lastPathComponent) is in your model library."
+                ModelActivity.shared.record("Imported local model into the library.")
+                onInstall()
+            } catch {
+                localMessage = error.localizedDescription
+                ModelActivity.shared.record("Local model import failed.", error: true)
+            }
+        }
+    }
+
     func search() {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty else { return }
@@ -54,6 +209,7 @@ final class CatalogModel: ObservableObject {
             } catch {
                 guard !Task.isCancelled else { return }
                 searchError = error.localizedDescription
+                ModelActivity.shared.record("Catalog search failed.", error: true)
             }
             searching = false
         }
@@ -79,6 +235,7 @@ final class CatalogModel: ObservableObject {
             } catch {
                 guard !Task.isCancelled else { return }
                 fileError = error.localizedDescription
+                ModelActivity.shared.record("Could not load catalog repository files.", error: true)
             }
             loading = false
         }
@@ -129,7 +286,7 @@ final class CatalogModel: ObservableObject {
         confirming = false
         let paths = revision.files.compactMap { chosen.contains($0.path) ? $0.path : nil }
         destination = nil
-        Downloads.shared.start(.catalog(revision, paths)) { [weak self] url in
+        inspectedDownload = Downloads.shared.start(.catalog(revision, paths)) { [weak self] url in
             if self?.revision?.sha == revision.sha && self?.revision?.repo == revision.repo { self?.destination = url }
             self?.onInstall()
         }
@@ -140,165 +297,277 @@ final class CatalogModel: ObservableObject {
 @MainActor
 struct CatalogBrowser: View {
     @ObservedObject var model: CatalogModel
+    @FocusState private var searchingField: Bool
+
+    let recommendations: RecommendedModels
+    init(model: CatalogModel, recommendations: RecommendedModels) {
+        self.model = model
+        self.recommendations = recommendations
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if model.confirming, let revision = model.revision { confirmation(revision) }
+            if model.showingLocalImport { localImport }
+            else if model.confirming, let revision = model.revision { confirmation(revision) }
             else if let repo = model.repo { repository(repo) }
             else { search }
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
+    private var localImport: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Local models", systemImage: "folder").font(.headline)
+            Text("Add a model folder to use its GGUFs in place. It is scanned at launch and about once a minute. To copy an individual model instead, drop its file or paste a path.")
+                .font(.callout).foregroundStyle(.secondary)
+            if let directory = model.directory {
+                Text(verbatim: directory.path).font(.caption.monospaced()).lineLimit(1).truncationMode(.head)
+                HStack {
+                    Button("Up") { model.choose(in: directory.deletingLastPathComponent()) }.disabled(directory.path == "/")
+                    Button("Add model folder") { model.addModelFolder(directory) }
+                        .buttonStyle(.borderedProminent).disabled(model.scanningFolders)
+                    Button("Detect files") { model.localPath = directory.path; model.scanLocal() }
+                }.disabled(model.localBusy)
+                List(model.children, id: \.self) { url in
+                    Button {
+                        if url.hasDirectoryPath { model.choose(in: url) }
+                        else { model.localPath = url.path; model.scanLocal() }
+                    } label: {
+                        Label(url.lastPathComponent, systemImage: url.hasDirectoryPath ? "folder" : "doc")
+                    }.buttonStyle(.plain)
+                }
+                if let message = model.localMessage { Text(verbatim: message).font(.caption) }
+            } else {
+            HStack {
+                TextField("~/path/to/model or folder", text: $model.localPath)
+                    .disabled(model.localBusy).onSubmit { model.scanLocal() }
+                Button("Choose…") { model.choose(in: FileManager.default.homeDirectoryForCurrentUser) }.disabled(model.localBusy)
+                Button("Detect", action: model.scanLocal).disabled(model.localBusy || model.localPath.isEmpty)
+            }
+            if let message = model.localMessage {
+                HStack {
+                    if model.localBusy { ProgressView().controlSize(.small) }
+                    Text(verbatim: message).font(.callout).textSelection(.enabled)
+                }
+            }
+            if let folder = model.detectedFolder, !model.modelFolders.contains(where: { $0.path == folder.path }) {
+                Button("Add this model folder") { model.addModelFolder(folder) }
+                    .buttonStyle(.borderedProminent).disabled(model.scanningFolders)
+            }
+            if !model.modelFolders.isEmpty || model.scanningFolders || model.folderIssue != nil {
+                HStack {
+                    Text("Model folders").font(.headline)
+                    Spacer()
+                    Button(model.scanningFolders ? "Scanning…" : "Rescan") { model.refreshModelFolders(force: true) }
+                        .disabled(model.scanningFolders)
+                }
+                if let issue = model.folderIssue { Text(verbatim: issue).font(.caption).foregroundStyle(.secondary) }
+            }
+            List {
+                ForEach(model.modelFolders, id: \.self) { folder in
+                    HStack {
+                        Text(verbatim: folder.path).lineLimit(1).truncationMode(.middle).help(folder.path)
+                        Spacer()
+                        Button("Remove") { model.removeModelFolder(folder) }.disabled(model.scanningFolders)
+                            .help("Stop scanning this folder. Files are not deleted.")
+                    }
+                }
+                ForEach(model.localEntries, id: \.self) { entry in
+                HStack {
+                    VStack(alignment: .leading) {
+                        Text(verbatim: entry.lastPathComponent)
+                        Text(verbatim: entry.deletingLastPathComponent().path).font(.caption).foregroundStyle(.secondary)
+                    }.lineLimit(1).truncationMode(.middle).help(entry.path)
+                    Spacer()
+                    Button("Copy to library", action: { model.addLocal(entry) }).disabled(model.localBusy)
+                }
+                }
+            }.listStyle(.plain)
+            }
+        }.padding(14).dropDestination(for: URL.self) { urls, _ in
+            guard !model.localBusy, urls.count == 1, let url = urls.first, url.isFileURL else { return false }
+            model.localPath = url.path
+            model.scanLocal()
+            return true
+        }
+    }
+
     private var search: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-                TextField("Model name or owner/repository", text: $model.query)
-                    .textFieldStyle(.plain).onSubmit { model.search() }
-                    .accessibilityLabel("Search Hugging Face models or enter a repository ID")
-                if !model.query.isEmpty {
-                    Button { model.query = "" } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Clear search")
-                }
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+                    TextField("Name or owner/repository", text: $model.query)
+                        .textFieldStyle(.plain).focused($searchingField).onSubmit { model.search() }
+                        .accessibilityLabel("Model name or Hugging Face repository ID")
+                    if !model.query.isEmpty {
+                        Button { model.query = ""; searchingField = true } label: { Image(systemName: "xmark.circle.fill") }
+                            .buttonStyle(.plain).foregroundStyle(.secondary)
+                            .help("Clear search text").accessibilityLabel("Clear search text")
+                    }
+                }.padding(.horizontal, 9).padding(.vertical, 6).rowSurface()
                 Button("Search") { model.search() }
+                    .buttonStyle(.borderedProminent)
                     .disabled(model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-            .padding(.horizontal, 10).padding(.vertical, 7)
-            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .padding()
+            }.padding(.horizontal, 14).padding(.vertical, 10)
+            Button { model.showingLocalImport = true } label: {
+                Label("Add from Mac…", systemImage: "folder.badge.plus")
+            }.padding(.horizontal, 14).padding(.bottom, 8)
             Divider()
-            if model.searching { loading("Searching Hugging Face…") }
-            else if let error = model.searchError {
-                notice("Search unavailable", error) { model.search() }
+            if model.searching {
+                loading("Searching for “\(model.submitted)”…").padding()
+            } else if let error = model.searchError {
+                ScrollView {
+                    message("exclamationmark.triangle", "Search unavailable", error) {
+                        Button("Retry Search") { model.query = model.submitted; model.search() }
+                    }.padding()
+                }
             } else if !model.repos.isEmpty {
-                Text(verbatim: ("Repositories · " + String(model.repos.count)).uppercased())
-                    .font(.caption.weight(.semibold)).tracking(1).foregroundStyle(.secondary)
-                    .padding(.horizontal).padding(.top, 10)
-                List(model.repos, id: \.self) { id in CatalogResultRow(id: id, open: { model.select($0) }) }.listStyle(.inset)
+                HStack {
+                    Text("Repositories").font(.headline)
+                    Text("· \(model.submitted)").foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Text("\(model.repos.count)").monospacedDigit().foregroundStyle(.secondary)
+                        .accessibilityLabel("\(model.repos.count) results")
+                }.padding(.horizontal, 14).padding(.top, 10)
+                List(model.repos, id: \.self) { id in
+                    CatalogResultRow(id: id, open: { model.select($0) })
+                }.listStyle(.inset)
             } else if model.submitted.isEmpty {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack(spacing: 12) {
-                            IconTile(symbol: "shippingbox", color: .accentColor, size: 48, corner: 13)
-                                .accessibilityHidden(true)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(verbatim: "Browse Hugging Face".uppercased())
-                                    .font(.caption.weight(.semibold)).tracking(1).foregroundStyle(.secondary)
-                                Text("Find a model").font(.title2.weight(.semibold))
-                                Text("Search by name, or open an exact repository ID to choose files to install.")
-                                    .font(.callout).foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                        HStack(spacing: 8) {
-                            ForEach(["GGUF", "MLX", "Qwen", "Gemma"], id: \.self) { term in
-                                Button { model.query = term; model.search() } label: {
-                                    Label(term, systemImage: term == "GGUF" ? "doc.zipper"
-                                          : term == "MLX" ? "cpu"
-                                          : term == "Qwen" ? "sparkles" : "drop").font(.callout)
-                                }
-                                .accessibilityLabel("Search for \(term)")
-                                .buttonStyle(.bordered)
-                            }
-                        }
-                    }.frame(maxWidth: .infinity, alignment: .leading).padding()
+                    recommendations.padding()
                 }
             } else {
-                VStack(alignment: .leading, spacing: 10) {
-                    IconTile(symbol: "shippingbox", color: .secondary, size: 36, corner: 9)
-                        .accessibilityHidden(true)
-                    Text("No matching repositories").font(.headline)
-                    Text("Try a shorter name or enter the exact repository ID.")
-                        .font(.callout).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }.frame(maxWidth: .infinity, alignment: .leading).padding()
+                ScrollView {
+                    message("magnifyingglass", "No matching repositories",
+                            "No results for “\(model.submitted)”. Try a shorter name or an exact owner/repository ID.") {
+                        Button("Edit Search") { searchingField = true }
+                    }.padding()
+                }
             }
         }
     }
 
     private func repository(_ repo: String) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 6) {
+            // The header can contain a queue error or several download controls.
+            // Let it scroll with the files, leaving Review reachable at any panel height.
+            List {
                 CatalogRepoHeader(repo: model.revision?.repo ?? repo, sha: model.revision?.sha,
                                   destination: model.destination, inspected: $model.inspectedDownload)
-            }.padding(.horizontal).padding(.vertical, 10)
-            Divider()
-            if model.loading { loading("Loading repository files…") }
-            else if let error = model.fileError {
-                notice("Couldn’t open repository", error) { model.select(repo) }
-            } else if let revision = model.revision {
-                if revision.files.isEmpty {
-                    notice("No files", "This revision doesn’t contain downloadable files.")
-                } else { filePicker(revision) }
+                    .padding(.vertical, 4)
+                if model.loading {
+                    loading("Loading repository files…")
+                } else if let error = model.fileError {
+                    message("exclamationmark.triangle", "Couldn’t open repository", error) {
+                        Button("Retry Loading Files") { model.select(repo) }
+                    }
+                } else if let revision = model.revision {
+                    if revision.files.isEmpty {
+                        message("doc", "No downloadable files",
+                                "This revision is empty. Go back to browse another repository.") { EmptyView() }
+                    } else {
+                        fileControls(revision.files.count)
+                        if model.visibleFiles.isEmpty {
+                            message("line.3.horizontal.decrease.circle", "No matching files",
+                                    "No paths match this filter. Filtering doesn’t change your selection.") {
+                                Button("Clear Filter") { model.filter = "" }
+                            }
+                        } else {
+                            ForEach(model.visibleFiles, id: \.path) { file in
+                                CatalogFileRow(file: file, selected: model.chosen.contains(file.path)) {
+                                    model.set(file, selected: $0)
+                                }
+                            }
+                        }
+                    }
+                }
+            }.listStyle(.inset).buttonStyle(.bordered)
+            if let revision = model.revision, !revision.files.isEmpty {
+                Divider()
+                HStack {
+                    Text(model.chosen.isEmpty ? "Choose files to install" : model.summary)
+                        .font(.callout).foregroundStyle(.secondary)
+                    Spacer(minLength: 6)
+                    Button("Review Install…") { model.confirming = true }
+                        .buttonStyle(.borderedProminent).disabled(model.chosen.isEmpty)
+                }.padding(.horizontal, 14).padding(.vertical, 9)
             }
         }
     }
 
-    private func filePicker(_ revision: HubRevision) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                TextField("Filter \(revision.files.count) files", text: $model.filter)
-                    .textFieldStyle(.roundedBorder).accessibilityLabel("Filter files")
-                Button("Select All") { model.selectAll() }
+    private func fileControls(_ count: Int) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text("Files").font(.headline)
+                Spacer(minLength: 2)
+                Button("Select All \(count)") { model.selectAll() }
                     .help("Select the entire repository, including files hidden by the filter")
                     .accessibilityHint("Includes files hidden by the filter")
-                    .disabled(model.chosen.count == revision.files.count)
-                Button("Clear") { model.clearSelection() }.disabled(model.chosen.isEmpty)
-            }.padding(.horizontal).padding(.vertical, 8)
-            Divider()
-            if model.visibleFiles.isEmpty {
-                notice("No matching files", "Change the filter. Your selections are kept.")
-            } else {
-                List(model.visibleFiles, id: \.path) { file in
-                    CatalogFileRow(file: file, model: model)
-                }.listStyle(.inset)
+                    .disabled(model.chosen.count == count)
+                Button("Deselect All") { model.clearSelection() }.disabled(model.chosen.isEmpty)
+            }.controlSize(.small)
+            TextField("Filter \(count) files by path", text: $model.filter)
+                .textFieldStyle(.roundedBorder).accessibilityLabel("Filter repository files by path")
+            if !model.filter.isEmpty {
+                Text("Showing \(model.visibleFiles.count) of \(count) files · Select All includes hidden files.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
-            Divider()
-            HStack {
-                Text(model.chosen.isEmpty ? "Select files to install" : model.summary).font(.callout)
-                Spacer()
-                Button("Review Install…") { model.confirming = true }
-                    .buttonStyle(.borderedProminent).disabled(model.chosen.isEmpty)
-            }.padding(.horizontal).padding(.vertical, 10)
-        }
+        }.padding(.vertical, 3)
     }
 
     private func confirmation(_ revision: HubRevision) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Install selected files?").font(.headline)
-                    Text(revision.repo).fontWeight(.medium)
-                    Text(model.summary)
-                    Text("Related shards may add to the download size. Files are downloaded, not run.")
-                        .foregroundStyle(.secondary)
-                    Text("Save to").font(.caption.bold())
-                    Text("~/Models/Hub/\(revision.repo)/\(revision.sha)/")
-                        .font(.caption.monospaced()).textSelection(.enabled)
-                }.frame(maxWidth: .infinity, alignment: .leading).padding()
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    Text("Review installation").font(.title3.weight(.semibold))
+                    Text(revision.repo).font(.headline).textSelection(.enabled)
+                    Text("Files download to your Mac. Nothing is run. Related shards may increase the download size.")
+                        .font(.callout).foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Label("Save to", systemImage: "folder").font(.caption.weight(.semibold))
+                        Text(verbatim: "~/Models/Hub/\(revision.repo)/\(revision.sha)/")
+                            .font(.caption.monospaced()).textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(9).rowSurface()
+                    Text("Selected files").font(.headline).padding(.top, 2)
+                    ForEach(revision.files.filter { model.chosen.contains($0.path) }, id: \.path) { file in
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text(verbatim: file.path).font(.callout).textSelection(.enabled)
+                            Spacer(minLength: 0)
+                            Text(SizeText.bytes(file.bytes)).font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary).fixedSize()
+                        }.accessibilityElement(children: .combine)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(14)
             }
             Divider()
-            HStack {
-                Button("Cancel") { model.confirming = false }
-                Spacer()
+            HStack(spacing: 8) {
+                Button("Edit Selection") { model.confirming = false }
+                Spacer(minLength: 0)
+                Text(model.summary).font(.caption).foregroundStyle(.secondary)
                 Button("Install") { model.install() }.buttonStyle(.borderedProminent)
-            }.padding()
+            }.padding(.horizontal, 14).padding(.vertical, 9)
         }
     }
 
     private func loading(_ text: String) -> some View {
-        HStack { ProgressView().controlSize(.small); Text(text).foregroundStyle(.secondary) }
-            .padding().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small).accessibilityHidden(true)
+            Text(text).font(.callout).foregroundStyle(.secondary)
+        }
     }
 
-    private func notice(_ title: String, _ message: String, retry: (() -> Void)? = nil) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 8) {
+    private func message<Actions: View>(_ symbol: String, _ title: String, _ detail: String,
+                                        @ViewBuilder actions: () -> Actions) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            IconTile(symbol: symbol).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 6) {
                 Text(title).font(.headline)
-                Text(message).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-                if let retry { Button("Try Again", action: retry) }
-            }.frame(maxWidth: .infinity, alignment: .leading).padding()
-        }
+                Text(detail).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                actions()
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -309,14 +578,8 @@ private extension Downloads.Item {
     }
 
     var catalogStatus: String {
-        switch state {
-        case .running:
-            if let progress { return "\(Int(progress.fraction * 100))%" }
-            return "Downloading"
-        case .pausing: return "Pausing…"
-        case .paused: return "Paused"
-        case .failed: return "Interrupted"
-        }
+        if state == .running, let progress, progress.total > 0 { return "\(Int(progress.fraction * 100))%" }
+        return state.displayName
     }
 }
 
@@ -335,39 +598,43 @@ private final class RowHover: ObservableObject {
     }
     var body: some View {
         Button { open(id) } label: {
-            HStack(spacing: 10) {
-                IconTile(symbol: "shippingbox", color: .secondary, size: 30, corner: 7)
-                    .accessibilityHidden(true)
-                Text(id).lineLimit(2).truncationMode(.middle)
-                Spacer()
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    if let slash = id.firstIndex(of: "/") {
+                        Text(id[id.index(after: slash)...]).fontWeight(.medium).lineLimit(2)
+                        Text(id[..<slash]).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    } else {
+                        Text(id).fontWeight(.medium).lineLimit(2)
+                    }
+                }.truncationMode(.middle)
+                Spacer(minLength: 4)
                 if let job = downloads.items.first(where: { $0.belongs(to: id) }) {
-                    Label(job.catalogStatus, systemImage: "arrow.down.circle").font(.caption)
+                    Label(job.catalogStatus, systemImage: job.state.symbol).font(.caption)
+                        .padding(.horizontal, 7).padding(.vertical, 2).pillSurface()
                 }
-                Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
                     .accessibilityHidden(true)
-            }.padding(.vertical, 4).contentShape(Rectangle())
-                .background(hover.over ? Color.accentColor.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }.padding(.horizontal, 4).padding(.vertical, 3).contentShape(Rectangle())
+                .background(hover.over ? Color.accentColor.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 6))
         }.buttonStyle(.plain).help(id).accessibilityHint("Browse repository files")
-            .onHover { over in withAnimation(.easeOut(duration: 0.12)) { hover.over = over } }
+            .onHover { hover.over = $0 }
     }
 }
 
 @MainActor private struct CatalogFileRow: View {
     let file: HubFile
-    let model: CatalogModel
-    @StateObject private var hover = RowHover()
+    let selected: Bool
+    let setSelected: (Bool) -> Void
     var body: some View {
-        Toggle(isOn: Binding(get: { model.chosen.contains(file.path) },
-                             set: { model.set(file, selected: $0) })) {
-            HStack {
-                Text(file.path).lineLimit(1).truncationMode(.middle).help(file.path)
-                Spacer()
-                Text(SizeText.bytes(file.bytes)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            }
-            .padding(.vertical, 2)
-            .background(hover.over ? Color.accentColor.opacity(0.06) : .clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-        }.toggleStyle(.checkbox)
-            .onHover { over in withAnimation(.easeOut(duration: 0.12)) { hover.over = over } }
+        Toggle(isOn: Binding(get: { selected }, set: { setSelected($0) })) {
+            HStack(spacing: 6) {
+                Text(verbatim: file.path).lineLimit(2).truncationMode(.middle)
+                Spacer(minLength: 0)
+                Text(SizeText.bytes(file.bytes)).font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary).fixedSize()
+            }.padding(.vertical, 2).contentShape(Rectangle())
+        }.toggleStyle(.checkbox).help(file.path)
+            .accessibilityLabel("\(file.path), \(SizeText.bytes(file.bytes))")
     }
 }
 
@@ -396,9 +663,9 @@ private final class RowHover: ObservableObject {
                 let index = jobs.firstIndex { $0.id == inspected } ?? 0
                 DownloadActivity.nativeRow(jobs[index], title: repo)
                 if jobs.count > 1 {
-                    Button("Download \(index + 1) of \(jobs.count) · Next") {
+                    Button("Next Download (\(index + 1) of \(jobs.count))") {
                         inspected = jobs[(index + 1) % jobs.count].id
-                    }.controlSize(.small)
+                    }.controlSize(.small).accessibilityHint("Shows the next download for this revision")
                 }
             } else {
                 Text(repo).font(.headline).lineLimit(2).truncationMode(.middle).help(repo)
@@ -408,12 +675,9 @@ private final class RowHover: ObservableObject {
             }
             if let destination {
                 HStack(spacing: 8) {
-                    HStack(spacing: 5) {
-                        Circle().fill(Color.green).frame(width: 6, height: 6).accessibilityHidden(true)
-                        Text("Installed").font(.caption.weight(.semibold))
-                    }.padding(.horizontal, 8).padding(.vertical, 3)
-                        .pillSurface()
-                        .foregroundStyle(Color.green)
+                    Label("Files saved", systemImage: "checkmark.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 7).padding(.vertical, 2).pillSurface()
                     Text(destination.path).lineLimit(1).truncationMode(.middle).help(destination.path)
                     Spacer(minLength: 0)
                     Button(copyLabel.copied ? "Copied" : "Copy Path") {
@@ -429,7 +693,7 @@ private final class RowHover: ObservableObject {
                 }.font(.caption)
             }
             if let error = downloads.storageError {
-                Text(error).font(.caption).foregroundStyle(.red).lineLimit(2).help(error)
+                DownloadActivity.issue(error)
             }
         }
     }

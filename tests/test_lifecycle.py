@@ -1,54 +1,492 @@
-"""Race actual controller scripts against a private registry that fits one model."""
+"""Drive the real controller against private launchd, admission and port fixtures."""
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
+import select
+import signal
+import struct
 import subprocess
 import tempfile
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+
+
+PREFIX = 'local.doorman-training.'
+A, B = 'hub-abcd1', 'hub-bcde2'
+SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/models.sh'
+
+
+def executable(path, program):
+    path.write_text('#!/bin/sh\n' + program + '\n')
+    path.chmod(0o700)
+
+
+def compile_admission(output):
+    subprocess.run(['/usr/bin/xcrun', 'swiftc', 'packaging/admission.swift', 'GGUFReader.swift',
+                    'ModelFootprint.swift', 'CoderModel.swift', '-o', output], cwd=SCRIPT.parent.parent, check=True)
 
 
 class Lifecycle(unittest.TestCase):
-    def test_overlapping_start_and_confirmed_switch(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            helpers = home / 'Applications/Local Models.app/Contents/Helpers'
-            helpers.mkdir(parents=True)
-            bindir = home / 'bin'
-            bindir.mkdir()
-            for location, program in [
-                (helpers / 'llama-server', 'exit 90'),
-                (helpers / 'model-admission', 'if [ "$1" = --context ]; then echo 65536; elif [ "$#" = 1 ]; then sleep .15; echo "start fits"; else echo "switch one model fits"; fi'),
-                (bindir / 'launchctl', '''if [ "$1" = list ] && [ "$#" = 2 ]; then
-  k=${2##*hub-}; port=$((8091 + 0x${k%?} % 20000)); printf '"ProgramArguments" = (\\n"--port";\\n"%s";\\n);\\n' "$port"; exit 0
-fi
+    def setUp(self):
+        # Real folder grants do not follow symlinks (including the /var alias).
+        tmp = tempfile.TemporaryDirectory(dir=Path.home())
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.control = self.home / 'Models/LocalModels'
+        self.registry = self.control / 'installed'
+        self.registry.mkdir(parents=True)
+        self.jobs = self.home / 'jobs'
+        self.jobs.mkdir()
+        self.events = self.home / 'events'
+        self.events.touch()
+        self.drain = self.control / 'stopping.pid'
+        self.helpers = self.home / 'Applications/Local Models.app/Contents/Helpers'
+        self.helpers.mkdir(parents=True)
+        bindir = self.home / 'bin'
+        bindir.mkdir()
+        self.env = dict(HOME=str(self.home), PATH=f'{bindir}:/usr/bin:/bin:/usr/sbin:/sbin')
+        executable(self.helpers / 'llama-server', '[ "$1" = --help ]')
+        executable(self.helpers / 'model-admission', '''
 case "$1" in
- list) printf 'PID\\tStatus\\tLabel\\n'; for job in "$HOME"/local.doorman-training.*; do [ -f "$job" ] && printf -- '-\\t0\\t%s\\n' "${job##*/}"; done; exit 0;;
- submit) touch "$HOME/$3";; remove) rm "$HOME/$2";; *) exit 90;; esac''')]:
-                location.write_text('#!/bin/sh\n' + program + '\n'); location.chmod(0o700)
-            script = Path(__file__).resolve().parents[1] / 'scripts/models.sh'
-            env = dict(os.environ, HOME=str(home), PATH=f'{bindir}:/usr/bin:/bin:/usr/sbin:/sbin')
-            # Reserve two distinct non-default ports so this test can coexist with the user's servers.
-            keys = ['abcd1', 'bcde2']
-            ids = ['hub-' + key for key in keys]
-            registry = home / 'Models/LocalModels/installed'; registry.mkdir(parents=True)
-            for key in keys:
-                gguf = home / 'Models/Hub' / (key + '.gguf'); gguf.parent.mkdir(exist_ok=True); gguf.write_bytes(b'x')
-                (registry / (key + '.json')).write_text(json.dumps({'path': str(gguf)}))
-            def run(verb, model):
-                return subprocess.run([script, verb, model], env=env, text=True, capture_output=True, timeout=8)
-            with ThreadPoolExecutor(2) as pool:
-                results = list(pool.map(lambda model: run('start', model), ids))
-            self.assertEqual(sorted(r.returncode for r in results), [0, 1], [(r.stdout, r.stderr) for r in results])
-            winner = 0 if results[0].returncode == 0 else 1
-            loser = 1 - winner
-            self.assertIn('switch ', results[loser].stdout)
-            registered = lambda: sorted(p.name for p in home.glob('local.doorman-training.*'))
-            self.assertEqual(registered(), ['local.doorman-training.' + ids[winner]])
-            switched = run('switch', ids[loser]); self.assertEqual(switched.returncode, 0, switched.stdout + switched.stderr)
-            self.assertEqual(registered(), ['local.doorman-training.' + ids[loser]])
-            self.assertEqual(run('stop', ids[loser]).returncode, 0)
-            self.assertEqual(registered(), [])
+ --entry|--context|--check-files) [ -z "$FILE_ADMISSION" ] || exec "$FILE_ADMISSION" "$@";;
+esac
+case "$1" in
+ --context) echo 65536;;
+ --entry)
+   record="$HOME/Models/LocalModels/installed/${2#hub-}.json"
+   [ -f "$record" ] && [ ! -L "$record" ] || exit 1
+   /usr/bin/plutil -extract path raw "$record";;
+ --check-files)
+   echo "check $2" >> "$HOME/events"
+   if [ -n "$REQUIRED_MEMBER" ] && [ ! -s "$REQUIRED_MEMBER" ]; then echo 'blocked missing shard'; exit 1; fi
+   echo ok;;
+ *) echo "admit $*" >> "$HOME/events"
+    if [ -n "$DECISION" ]; then echo "$DECISION"
+    elif [ "$#" = 1 ]; then sleep .1; echo 'start fits'
+    else echo 'switch one model fits'; fi;;
+esac''')
+        executable(bindir / 'netstat', '[ -z "$OCCUPIED" ] || echo "tcp4 0 0 127.0.0.1.$OCCUPIED *.* LISTEN"')
+        executable(bindir / 'launchctl', '''
+case "$1" in
+ list)
+   if [ "$#" = 2 ]; then
+     [ -z "$BAD_PORT" ] || exit 1
+     key=${2##*hub-}; hex=${key%"${key#????}"}
+     printf '"ProgramArguments" = (\\n"--port";\\n"%s";\\n);\\n' "$((8091 + 0x$hex % 20000))"
+   else
+     [ -z "$BAD_LIST" ] || exit 0
+     printf 'PID\\tStatus\\tLabel\\n'
+     for job in "$HOME"/jobs/*; do
+       [ -f "$job" ] || continue
+       printf '%s\\t0\\t%s\\n' "$(cat "$job")" "${job##*/}"
+     done
+   fi;;
+ submit)
+   echo "submit $3" >> "$HOME/events"
+   printf '%s\\n' "$@" > "$HOME/argv"
+   echo '-' > "$HOME/jobs/$3";;
+ remove)
+   echo "remove $2" >> "$HOME/events"
+   [ -z "$FAIL_REMOVE" ] || exit 1
+   rm "$HOME/jobs/$2" || exit 1
+   [ -z "$NOTIFY_REMOVE" ] || echo unregistered
+   if [ -n "$INTERRUPT" ]; then echo unregistered; exec /bin/sleep 30; fi;;
+ *) exit 90;;
+esac''')
+        hub = self.home / 'Models/Hub'
+        hub.mkdir()
+        for model in (A, B):
+            weights = hub / (model + '.gguf')
+            weights.write_bytes(b'controller fixture')
+            self.record(model).write_text(json.dumps({'path': str(weights)}))
+
+    def record(self, model):
+        return self.registry / (model.removeprefix('hub-') + '.json')
+
+    def job(self, model):
+        return self.jobs / (PREFIX + model)
+
+    def run_ctl(self, *args, **env):
+        return subprocess.run([SCRIPT, *args], env={**self.env, **env}, text=True, capture_output=True, timeout=5)
+
+    def assert_command(self, *args, code=0, **env):
+        result = self.run_ctl(*args, **env)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return result.stdout.strip()
+
+    def test_overlapping_start_and_confirmed_switch(self):
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lambda model: self.run_ctl('start', model), (A, B)))
+        self.assertEqual(sorted(r.returncode for r in results), [0, 1], [(r.stdout, r.stderr) for r in results])
+        winner, loser = (A, B) if results[0].returncode == 0 else (B, A)
+        self.assertIn('switch ', next(r.stdout for r in results if r.returncode))
+        self.assertEqual(list(self.jobs.iterdir()), [self.job(winner)])
+        self.assert_command('switch', loser)
+        self.assertEqual(list(self.jobs.iterdir()), [self.job(loser)])
+        self.assert_command('stop', loser)
+        self.assertEqual(list(self.jobs.iterdir()), [])
+
+    def test_restart_serializes_with_start(self):
+        self.job(A).write_text('-')
+        with ThreadPoolExecutor(2) as pool:
+            restart = pool.submit(self.run_ctl, 'restart', A)
+            other = pool.submit(self.run_ctl, 'start', B)
+            r, s = restart.result(), other.result()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(s.returncode, 1, s.stdout + s.stderr)
+        self.assertIn('switch ', s.stdout)
+        self.assertEqual(list(self.jobs.iterdir()), [self.job(A)])
+        events = [line for line in self.events.read_text().splitlines() if not line.startswith('admit ' + B)]
+        self.assertEqual(events, [f'check {A}', 'remove ' + PREFIX + A, 'admit ' + A, 'submit ' + PREFIX + A])
+
+    def test_restart_never_converts_to_switch_or_trial(self):
+        self.job(A).write_text('-')
+        self.job(B).write_text('-')
+        self.assertIn('switch ', self.assert_command('restart', A, code=1))
+        self.assertEqual(list(self.jobs.iterdir()), [self.job(B)])
+        self.assertNotIn('remove ' + PREFIX + B, self.events.read_text())
+        self.assert_command('stop', B)
+        coder = 'deepseek41-coder'
+        self.job(coder).write_text('-')
+        self.assertIn('trial ', self.assert_command('restart', coder, code=1, DECISION='trial explicit consent'))
+        self.assertFalse(self.job(coder).exists())
+        self.assertNotIn('submit', self.events.read_text())
+
+    def test_restart_preflight_preserves_registered_job(self):
+        self.job(A).write_text(str(os.getpid()))
+        self.assertIn('missing shard', self.assert_command('restart', A, code=1, REQUIRED_MEMBER=str(self.home / 'missing.gguf')))
+        self.record(A).unlink()
+        self.assertIn('record', self.assert_command('restart', A, code=1))
+        os.mkfifo(self.record(A))
+        self.assertIn('record', self.assert_command('restart', A, code=1))
+        executable(self.helpers / 'llama-server', 'exit 1')
+        self.job(B).write_text(str(os.getpid()))
+        self.assertIn('could not load', self.assert_command('restart', B, code=1))
+        self.assertEqual(self.job(B).read_text(), str(os.getpid()))
+        (self.helpers / 'llama-server').unlink()
+        self.assertIn('runtime', self.assert_command('restart', A, code=1))
+        self.assertEqual(self.job(A).read_text(), str(os.getpid()))
+        self.assertNotIn('remove', self.events.read_text())
+
+    def test_orphan_discovery_stop_and_snapshot_failure(self):
+        self.record(A).unlink()
+        self.job(A).write_text('-')
+        self.job(B).write_text(str(os.getpid()))
+        self.job('qwen').write_text('-')
+        self.assertEqual(set(self.assert_command('registered').splitlines()), {A, B})
+        self.assertEqual(self.assert_command('endpoint', A, BAD_PORT='1'), '0 unknown (cannot verify endpoint)')
+        self.assert_command('stop', A, BAD_PORT='1')
+        self.assertEqual(self.assert_command('registered'), B)
+        self.assert_command('registered', code=1, BAD_LIST='1')
+        self.assertIn('Cannot inspect', self.assert_command('stop', B, code=1, BAD_LIST='1'))
+        self.assertTrue(self.job(B).is_file())
+
+    def test_dead_registration_relaunch_and_foreign_listener(self):
+        self.job(A).write_text('-')
+        self.assert_command('start', A)
+        self.assertEqual(self.events.read_text().splitlines(), [
+            'admit ' + A, 'remove ' + PREFIX + A, 'admit ' + A, 'submit ' + PREFIX + A])
+        port = str(8091 + 0xabcd % 20000)
+        self.assertIn('already in use', self.assert_command('restart', A, code=1, OCCUPIED=port))
+        self.assertFalse(self.job(A).exists())
+
+    def test_rejected_remove_rolls_back_its_own_intent(self):
+        self.job(A).write_text(str(os.getpid()))
+        self.assert_command('stop', A, code=1, FAIL_REMOVE='1')
+        self.assertFalse(self.drain.exists())
+        self.assertIn('Already registered', self.assert_command('start', A))
+
+    def test_reused_pid_and_unverifiable_journal(self):
+        pid = os.getpid()  # Current test process, deliberately never signalled.
+        self.drain.write_text(f'{pid} 1 {PREFIX}{B}\n')
+        self.assertTrue(self.assert_command('plan', A).startswith('start '))
+        self.drain.write_text(f'{pid}\n')
+        os.utime(self.drain, (1, 1))  # Legacy journal predating this process.
+        self.assertTrue(self.assert_command('plan', A).startswith('start '))
+        self.drain.write_text(f'{pid}\n')
+        self.assertIn('still stopping', self.assert_command('start', A, code=1))
+        self.drain.write_text('invalid\n')
+        self.assertIn('Cannot verify', self.assert_command('start', A, code=1))
+        self.assertEqual(self.drain.read_text(), 'invalid\n')
+        self.assertEqual(list(self.jobs.iterdir()), [])
+
+    def test_restart_waits_for_live_worker_exit_before_admission(self):
+        with subprocess.Popen(['/bin/sleep', '30']) as worker:
+            self.job(A).write_text(str(worker.pid))
+            with subprocess.Popen([SCRIPT, 'restart', A], env={**self.env, 'NOTIFY_REMOVE': '1'},
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as controller:
+                try:
+                    self.assertTrue(select.select([controller.stdout], [], [], 4)[0], 'remove was not reached')
+                    self.assertEqual(controller.stdout.readline(), b'unregistered\n')
+                    self.assertEqual(self.events.read_text().splitlines(), ['check ' + A, 'remove ' + PREFIX + A])
+                finally:
+                    worker.terminate()
+                    worker.wait(timeout=2)
+                out, err = controller.communicate(timeout=4)
+                self.assertEqual(controller.returncode, 0, (out, err))
+        self.assertEqual(self.events.read_text().splitlines()[-2:], ['admit ' + A, 'submit ' + PREFIX + A])
+
+    def test_deepseek_direct_entry_and_managed_worker(self):
+        worker = SCRIPT.parent / 'deepseek/run.sh'
+        direct = subprocess.run([worker], env={**self.env, 'DECISION': 'blocked not installed'},
+                                capture_output=True, text=True, timeout=4)
+        self.assertEqual(direct.returncode, 1)
+        self.assertIn('blocked not installed', direct.stdout)
+        capfile = self.control / 'caps/deepseek'
+        capfile.parent.mkdir()
+        capfile.write_text('tools')
+        marker = self.helpers.parent / 'Resources/llama-capabilities'
+        marker.parent.mkdir()
+        marker.touch()
+        self.assert_command('start', 'deepseek')
+        args = (self.home / 'argv').read_text().splitlines()
+        args = args[args.index('--') + 1:]
+        self.assertEqual(args[:3], ['/bin/sh', str(worker), '--worker'])
+        self.assertEqual(args[-2:], ['--capabilities', 'tools'])
+        runner = self.helpers / 'llama-server'
+        executable(runner, 'printf "%s\\n" "$@" > "$HOME/deepseek-argv"')
+        self.job('deepseek-flash').unlink()
+        lost = subprocess.run(args, env=self.env, timeout=3, capture_output=True)
+        self.assertNotEqual(lost.returncode, 0)
+        self.assertFalse(self.job('deepseek-flash').exists())
+        # Register only the worker about to exec, never a real launchd job.
+        registered = ['/bin/sh', '-c', 'echo $$ > "$HOME/jobs/local.doorman-training.deepseek-flash"; exec "$@"', '_', *args]
+        missing = subprocess.run(registered, env=self.env, timeout=3, capture_output=True)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn(b'Missing DeepSeek shard', missing.stderr)
+        shards = self.home / 'Models/DeepSeek-V4-Flash-0731/UD-IQ2_M'
+        shards.mkdir(parents=True)
+        for number in range(1, 4):
+            (shards / f'DeepSeek-V4-Flash-0731-UD-IQ2_M-{number:05d}-of-00003.gguf').write_bytes(b'x')
+        subprocess.run(registered, env=self.env, timeout=3, capture_output=True, check=True)
+        self.assertEqual((self.home / 'deepseek-argv').read_text().splitlines()[-2:], ['--capabilities', 'tools'])
+
+    def test_interruption_after_unregister_retains_exact_worker_reservation(self):
+        worker = subprocess.Popen(['/bin/sleep', '30'])
+        try:
+            self.job(A).write_text(str(worker.pid))
+            with subprocess.Popen([SCRIPT, 'stop', A], env={**self.env, 'INTERRUPT': '1'},
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as controller:
+                try:
+                    self.assertTrue(select.select([controller.stdout], [], [], 4)[0], 'remove was not reached')
+                    self.assertEqual(controller.stdout.readline(), b'unregistered\n')
+                    self.assertEqual(self.drain.read_text().split()[::2], [str(worker.pid), PREFIX + A])
+                finally:
+                    # Only our private controller/fixture group, never a launchd job.
+                    if controller.poll() is None:
+                        os.killpg(controller.pid, signal.SIGKILL)
+                    controller.wait(timeout=2)
+            self.assert_command('start', B, code=1)
+            self.assertIsNone(worker.poll())
+        finally:
+            worker.terminate()
+            worker.wait(timeout=2)
+        self.assert_command('restart', A)
+        self.assertFalse(self.drain.exists())
+        self.assertEqual(list(self.jobs.iterdir()), [self.job(A)])
+
+    def test_capabilities_require_matching_bundled_runtime_marker(self):
+        capfile = self.control / 'caps' / A
+        capfile.parent.mkdir()
+        capfile.write_text('tools')
+        self.assert_command('start', A)
+        argv = self.home / 'argv'
+        self.assertNotIn('--capabilities', argv.read_text().splitlines())
+        marker = self.helpers.parent / 'Resources/llama-capabilities'
+        marker.parent.mkdir()
+        marker.touch()
+        self.assert_command('restart', A)
+        self.assertEqual(argv.read_text().splitlines()[-2:], ['--capabilities', 'tools'])
+
+    def test_persistent_folder_scan_and_launch(self):
+        # Only memory policy and launchd are simulated. Use the production app
+        # index and helper for every receipt, grant and weight preflight.
+        helper = self.home / 'actual-admission'
+        compile_admission(helper)
+        repo = SCRIPT.parent.parent
+        sources = subprocess.check_output(['/bin/sh', '-c', '. scripts/sources.sh; app_sources'],
+                                          cwd=repo, text=True).splitlines()
+        driver = self.home / 'folder-driver'
+        subprocess.run(['/usr/bin/xcrun', 'swiftc', *[f for f in sources if f != 'main.swift'],
+                        'tests/test_local_import.swift', '-o', driver], check=True, cwd=repo)
+        self.env.update(CFFIXED_USER_HOME=str(self.home), FILE_ADMISSION=str(helper))
+        (self.home / '.folder-test-home').touch()
+
+        def fixture(*args):
+            subprocess.run([driver, *args], env=self.env, check=True, timeout=5)
+
+        def scan():
+            fixture('--folders', 'scan')
+
+        def model_id(path):
+            return 'hub-' + hashlib.sha256(os.fsencode(path)).hexdigest()
+
+        def preflight(model, expected):
+            for flag in ('--entry', '--check-files', '--context'):
+                result = subprocess.run([helper, flag, model], env=self.env, capture_output=True, text=True, timeout=3)
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0, (flag, model, result.stdout))
+                else:
+                    self.assertEqual(result.returncode, 0, (flag, result.stdout, result.stderr))
+                    self.assertEqual(result.stdout.strip(), {'--entry': str(expected), '--check-files': 'ok', '--context': '8192'}[flag])
+            if expected is not None:
+                mismatch = subprocess.run([helper, '--context', model, str(expected) + '.gguf'],
+                                          env=self.env, capture_output=True, timeout=3)
+                self.assertNotEqual(mismatch.returncode, 0)
+
+        def receipts():
+            return {f.stem: f.read_bytes() for f in self.registry.glob('*.json')}
+
+        def managed_weights():
+            return {f for f in (self.home / 'Models').rglob('*') if f.suffix.lower() == '.gguf'}
+
+        original_receipts, original_weights = receipts(), managed_weights()
+        folder = self.home / 'Offline Models'
+        nested = folder / 'two parts'
+        nested.mkdir(parents=True)
+        single = folder / "Small model's-Q4_K_M.GGUF"
+        one, two = [nested / f'pair-{n:05d}-of-00002.gguf' for n in (1, 2)]
+        fixture('--write-fixture', single)
+        fixture('--write-fixture', one, '0')
+        fixture('--write-fixture', two, '1')
+        data, part2 = single.read_bytes(), two.read_bytes()
+        sibling = self.home / 'Offline Models Other'
+        sibling.mkdir()
+        outside = sibling / 'outside.gguf'
+        outside.write_bytes(data)
+        (folder / 'linked.gguf').symlink_to(outside)
+        (folder / 'linked directory').symlink_to(sibling, target_is_directory=True)
+        os.link(outside, folder / 'hardlinked.gguf')
+        (folder / 'mmproj-small.gguf').write_bytes(data)
+        os.mkfifo(folder / 'blocked.gguf')
+        fixture('--folders', 'add', folder)
+        scan()
+        solo, pair = model_id(single), model_id(one)
+        indexed = receipts()
+        self.assertEqual(indexed.keys() - original_receipts.keys(), {solo[4:], pair[4:]})
+        for model, entry, sizes in [(solo, single, [len(data)]), (pair, one, [one.stat().st_size, len(part2)])]:
+            record = json.loads(indexed[model[4:]])
+            self.assertEqual((record['path'], record['sourceRoot'], record['sizes']), (str(entry), str(folder), sizes))
+            preflight(model, entry)
+        # Independent invocation: no reselection, extra rows or copied weights.
+        scan()
+        self.assertEqual(receipts(), indexed)
+        self.assertEqual(managed_weights(), original_weights)
+        self.assert_command('start', solo)
+        argv = (self.home / 'argv').read_text().splitlines()
+        self.assertEqual(argv[argv.index('--model') + 1], str(single))
+        self.assertEqual(argv[argv.index('--port') + 1], str(8091 + int(solo[4:8], 16) % 20000))
+        self.assertEqual(argv[argv.index('--alias') + 1], "Small model's")
+
+        # A receipt neither grants a folder nor selects an arbitrary path in it.
+        # Test a sibling prefix after releasing its hard link so containment is
+        # the only reason to reject this otherwise valid GGUF.
+        (folder / 'hardlinked.gguf').unlink()
+        for key, entry, root in [(model_id(outside), outside, str(folder)),
+                                 (model_id(outside), outside, str(sibling)),
+                                 (model_id(outside), outside, None),
+                                 ('hub-feed1234', single, str(folder))]:
+            record = dict(path=str(entry), sizes=[len(data)])
+            if root is not None:
+                record['sourceRoot'] = root
+            self.record(key).write_text(json.dumps(record))
+            preflight(key, None)
+            self.record(key).unlink()
+
+        # Replacing a granted root at the same path does not transfer its grant.
+        moved = self.home / 'moved'
+        folder.rename(moved)
+        folder.mkdir()
+        single.write_bytes(data)
+        preflight(solo, None)
+        single.unlink()
+        folder.rmdir()
+        folder.symlink_to(moved, target_is_directory=True)
+        preflight(solo, None)
+        folder.unlink()
+        moved.rename(folder)
+        preflight(solo, single)
+
+        # A running job is not evicted for a stale file. Even same-size invalid
+        # model metadata or a linked non-entry shard must fail before submission.
+        self.assertIn(b'llama', data)
+        single.write_bytes(data.replace(b'llama', b'llava'))
+        preflight(solo, None)
+        self.assert_command('restart', solo, code=1)
+        self.assertTrue(self.job(solo).exists())
+        self.assertNotIn('remove ', self.events.read_text())
+        two.unlink()
+        two.symlink_to(outside)
+        preflight(pair, None)
+        two.unlink()
+        two.write_bytes(part2)
+        os.link(two, sibling / 'also-part-two')
+        preflight(pair, None)
+        two.unlink()
+        scan()
+        self.assertEqual(receipts(), original_receipts)
+        self.assert_command('stop', solo)
+
+        # A valid replacement with a different size is re-indexed in place.
+        single.write_bytes(data)
+        later = nested / 'new.gguf'
+        later.write_bytes(data)
+        scan()
+        preflight(solo, single)
+        preflight(model_id(later), later)
+        single.write_bytes(data + bytes(32))
+        preflight(solo, None)
+        scan()
+        preflight(solo, single)
+        saved = self.record(solo).read_bytes()
+        fixture('--folders', 'remove', folder)
+        self.assertEqual(receipts(), original_receipts)
+        self.assertEqual((single.read_bytes(), later.read_bytes()), (data + bytes(32), data))
+        self.record(solo).write_bytes(saved)  # Revocation also blocks a replayed receipt.
+        preflight(solo, None)
+        self.assert_command('start', solo, code=1)
+        self.assertFalse(self.job(solo).exists())
+        self.assertEqual(managed_weights(), original_weights)
+
+
+class InstalledFilePreflight(unittest.TestCase):
+    """Exercise the production file reader, not the memory/launchd fixtures."""
+    @classmethod
+    def setUpClass(cls):
+        # Darwin canonicalizes /private/var to /var. Keep the synthetic model
+        # home on an ordinary path, like the production ~/Models directory.
+        tmp = tempfile.TemporaryDirectory(dir=Path.home())
+        cls.addClassCleanup(tmp.cleanup)
+        cls.home = Path(tmp.name).resolve()  # No /var alias in registered GGUF paths.
+        cls.helper = cls.home / 'admission'
+        compile_admission(cls.helper)
+
+    def test_split_and_damaged_records_without_machine_or_network(self):
+        hub = self.home / 'Models/Hub'
+        hub.mkdir(parents=True)
+        record = self.home / 'Models/LocalModels/installed/abcd1.json'
+        record.parent.mkdir(parents=True)
+        first, second = [hub / f'm-{i:05d}-of-00002.gguf' for i in (1, 2)]
+        data = struct.pack('<4sIQQ', b'GGUF', 3, 1, 0) + bytes(40)
+        for member in (first, second):
+            member.write_bytes(data)
+        record.write_text(json.dumps({'path': str(first), 'sizes': [len(data)] * 2}))
+
+        def check(*args):
+            return subprocess.run([self.helper, *args], capture_output=True, text=True, timeout=3,
+                                  env={**os.environ, 'CFFIXED_USER_HOME': str(self.home), 'HOME': str(self.home)})
+
+        self.assertEqual(check('--entry', A).stdout.strip(), str(first))
+        self.assertEqual(check('--check-files', A).stdout.strip(), 'ok')
+        second.write_bytes(data[:-1])
+        self.assertNotEqual(check('--check-files', A).returncode, 0)
+        second.unlink()
+        self.assertNotEqual(check('--check-files', A).returncode, 0)
+        record.unlink()
+        os.mkfifo(record)
+        self.assertNotEqual(check('--entry', A).returncode, 0)
+        self.assertNotEqual(check('--check-files', A).returncode, 0)
 
 
 if __name__ == '__main__':

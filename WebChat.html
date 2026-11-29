@@ -6,7 +6,7 @@
   <meta name="referrer" content="no-referrer">
   <meta http-equiv="x-dns-prefetch-control" content="off">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
-  <title>Local LLM · Chat</title>
+  <title>Local Models · Browser chat</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -21,24 +21,37 @@
     * { box-sizing: border-box; }
     [hidden] { display: none !important; }
     body { margin: 0; }
+    .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+      overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
     main { max-width: 54rem; height: 100vh; height: 100dvh; margin: auto; display: flex;
       flex-direction: column; background: var(--surface); border-inline: 1px solid var(--line); }
     header, footer, #history { padding: 1rem clamp(1rem, 4vw, 2.5rem); }
-    header { border-bottom: 1px solid var(--line); padding-top: max(1rem, env(safe-area-inset-top)); }
-    .eyebrow { margin: 0; font-size: .75rem; letter-spacing: .08em; text-transform: uppercase; color: var(--accent); font-weight: 700; }
-    h1 { margin: .2rem 0; font-size: clamp(1.2rem, 3.5vw, 1.6rem); line-height: 1.25; overflow-wrap: anywhere; }
-    #status, #empty, #hint { margin: 0; color: var(--muted); }
-    #status { display: inline-flex; align-items: center; gap: .45rem;
-      padding: .22rem .7rem; border: 1px solid var(--line); border-radius: 999px; background: var(--canvas); }
-    #status::before { content: "●"; font-size: .8em; }
-    #status[data-phase="ready"]::before { color: var(--accent); }
-    #status[data-phase="expired"]::before, #status[data-phase="offline"]::before { color: var(--warning); }
-    #status[data-phase="connecting"]::before, #status[data-phase="syncing"]::before { color: var(--muted); }
-    #status { font-size: .92rem; }
-    #history { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+    header { border-bottom: 1px solid var(--line); padding-top: max(1rem, env(safe-area-inset-top));
+      display: flex; flex-wrap: wrap; justify-content: space-between; gap: .45rem 1.2rem; align-items: center; }
+    .identity { min-width: 0; flex: 1 1 14rem; }
+    .eyebrow, .speaker, label { font-size: .85rem; font-weight: 650; }
+    .eyebrow { margin: 0; color: var(--muted); }
+    h1 { margin: .1rem 0 0; font-size: clamp(1.15rem, 3vw, 1.45rem); line-height: 1.25; overflow-wrap: anywhere; }
+    #status { margin: 0; max-width: 100%; display: flex; align-items: baseline; gap: .45rem;
+      font-size: .85rem; font-variant-numeric: tabular-nums; color: var(--muted); overflow-wrap: anywhere; }
+    #status::before { content: ""; width: .52rem; height: .52rem; flex: none; background: currentColor; border-radius: 50%; }
+    #status[data-phase="ready"] { color: var(--accent); }
+    #status[data-phase="expired"], #status[data-phase="offline"] { color: var(--warning); }
+    #history { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; display: flex; flex-direction: column; }
+    #history:focus-visible { outline-offset: -3px; }
+    #empty { margin: auto 0; padding: 1rem 0; max-width: 37rem; }
+    #empty h2 { margin: 0; font-size: 1.25rem; line-height: 1.3; }
+    #empty p { margin: .4rem 0 0; color: var(--muted); }
     #transcript { padding: 0; margin: 0; list-style: none; }
-    #transcript > li { padding-block: .8rem; }
-    .speaker { font-weight: 650; font-size: .85rem; color: var(--muted); overflow-wrap: anywhere; }
+    #transcript > li { padding-block: .65rem; }
+    #transcript > li + li { margin-top: .45rem; }
+    .speaker { color: var(--muted); overflow-wrap: anywhere; }
+    li[data-kind="user"] { width: fit-content; max-width: 90%; margin-inline-start: auto; }
+    li[data-kind="user"] .speaker { text-align: end; }
+    li[data-kind="user"] .body { background: var(--canvas); border: 1px solid var(--line); border-radius: .65rem; padding: .45rem .85rem; }
+    #transcript > :is([data-kind="access"], [data-kind="notice"], [data-kind="error"]) {
+      border-inline-start: 2px solid var(--line); padding: .2rem .75rem; font-size: .92rem; }
+    #transcript > [data-kind="error"] { border-color: var(--warning); }
     .body { margin: .18rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
     .body.rich { white-space: normal; }
     .rich > * { margin: 0; }
@@ -68,40 +81,53 @@
     .rich hr { border: 0; border-top: 1px solid var(--line); }
     li[data-kind="error"] .speaker, #feedback { color: var(--warning); }
     footer { border-top: 1px solid var(--line); padding-bottom: max(1rem, env(safe-area-inset-bottom)); }
-    #composer { display: grid; gap: .45rem; }
-    label { font-size: .9rem; font-weight: 650; }
-    textarea { resize: vertical; width: 100%; min-height: 2.8rem; max-height: 28vh; padding: .6rem .8rem;
-      background: var(--canvas); color: var(--ink); font: inherit; border: 1px solid var(--line); border-radius: .5rem; }
-    .actions { display: flex; gap: .6rem; align-items: center; justify-content: flex-end; }
-    #hint { margin-inline-end: auto; font-size: .8rem; }
+    #composer { display: grid; gap: .4rem; }
+    textarea { resize: vertical; width: 100%; min-height: 2.8rem; max-height: 26vh; padding: .6rem .8rem;
+      background: var(--surface); color: var(--ink); font: inherit; border: 1px solid var(--muted); border-radius: .5rem; }
+    textarea::placeholder { color: var(--muted); }
+    textarea:read-only { background: var(--canvas); border-color: var(--line); }
+    .actions { display: flex; gap: .75rem; align-items: center; justify-content: flex-end; }
+    #hint { margin: 0 auto 0 0; color: var(--muted); font-size: .82rem; }
     button { color: var(--accent-ink); background: var(--accent); border: 1px solid transparent;
       padding: .5rem 1.05rem; min-height: 2.75rem; border-radius: .5rem; font: inherit; font-weight: 650; cursor: pointer; }
-    button:disabled { opacity: .48; cursor: default; }
+    #stop:enabled { background: var(--surface); color: var(--ink); border-color: var(--muted); }
+    button:disabled { color: var(--muted); background: var(--canvas); border-color: var(--line); cursor: default; }
+    button:enabled:hover { filter: brightness(.92); }
     :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
     #feedback { font-size: .9rem; margin: 0; overflow-wrap: anywhere; }
-    #feedback:not(:empty) { margin-bottom: .5rem; }
+    #feedback:not(:empty) { margin-bottom: .5rem; border-inline-start: 2px solid currentColor; padding-inline-start: .65rem; }
+    @media (max-height: 30rem) {
+      header, footer, #history { padding-block: .5rem; }
+      textarea { height: 2.8rem; }
+    }
   </style>
 </head>
 <body>
   <main>
     <header>
-      <p class="eyebrow">Local LLM · Shared chat</p>
-      <h1 id="model">Chat</h1>
-      <p id="status" role="status">Connecting to the Mac app…</p>
+      <div class="identity">
+        <p class="eyebrow">Local Models · Browser chat</p>
+        <h1 id="model">Shared conversation</h1>
+      </div>
+      <p id="status">Connecting to the Mac app…</p>
+      <span class="sr-only" role="status" aria-atomic="true" id="announcement"></span>
     </header>
     <section id="history" aria-label="Conversation" tabindex="0">
       <ol id="transcript" aria-label="Messages"></ol>
-      <p id="empty" hidden>No messages yet. Start here or in the Mac app.</p>
+      <div id="empty" hidden>
+        <h2 id="empty-title"></h2>
+        <p id="empty-detail"></p>
+      </div>
     </section>
     <footer>
       <p id="feedback" role="alert"></p>
       <form id="composer" autocomplete="off">
         <label for="message">Message</label>
-        <textarea id="message" rows="2" aria-describedby="hint" readonly></textarea>
+        <textarea id="message" rows="2" placeholder="Write a message…" aria-describedby="hint" readonly></textarea>
         <div class="actions">
           <p id="hint">Enter to send · Shift+Enter for a new line</p>
           <button id="send" type="submit" disabled>Send</button>
-          <button id="stop" type="button" hidden disabled>Stop</button>
+          <button id="stop" type="button" aria-label="Stop response" hidden disabled>Stop</button>
         </div>
       </form>
       <noscript>Enable JavaScript to connect to the shared chat.</noscript>
@@ -244,15 +270,35 @@
 
     function updateControls() {
       const ready = phase === 'ready';
-      const status = phase === 'expired' ? 'This chat link is no longer available. Open Web Chat again in the Mac app.'
-        : phase === 'offline' ? 'Disconnected from the Mac app. Reconnecting…'
+      const status = phase === 'expired' ? 'Chat link expired'
+        : phase === 'offline' ? 'Disconnected · Reconnecting…'
         : phase === 'connecting' ? 'Connecting to the Mac app…'
         : phase === 'syncing' ? 'Updating the shared conversation…'
         : action === 'stop' ? 'Stopping the response…' : action === 'send' ? 'Sending…'
         : busy ? generationStatus || 'Generating a response…' : 'Connected to the Mac app';
       setText(byId('status'), status);
       byId('status').dataset.phase = phase;
-      byId('empty').hidden = !ready || rows.size !== 0;
+      // Keep live metrics readable without announcing a new token count every poll.
+      setText(byId('announcement'), ready && busy && !action ? status.split(' · ')[0] : status);
+      byId('empty').hidden = rows.size !== 0;
+      if (!rows.size) {
+        const title = phase === 'expired' ? 'This conversation is no longer available'
+          : phase === 'offline' ? 'Waiting for the Mac app' : ready ? 'Start a shared conversation' : 'Opening your conversation…';
+        const detail = phase === 'expired' ? 'To start again, use the browser chat menu in Local Models on your Mac.'
+          : phase === 'offline' ? 'Keep Local Models open on your Mac. This page will reconnect automatically.'
+          : 'Messages sent here appear in the Mac app, and replies from the same conversation appear here.';
+        setText(byId('empty-title'), title); setText(byId('empty-detail'), detail);
+      }
+      const hint = phase === 'expired' ? 'Open the browser chat menu in the Mac app to get a new link.'
+        : phase === 'offline' ? 'Sending is paused until the Mac app reconnects.'
+        : !ready ? 'Waiting for the shared conversation…'
+        : busy ? 'You can draft your next message while the model responds.'
+        : 'Enter to send · Shift+Enter for a new line';
+      setText(byId('hint'), hint);
+      // If an active button is about to disappear, keep keyboard focus in
+      // the composer; never steal it from someone reading the transcript.
+      if ((document.activeElement === send && (busy || action || !ready)) ||
+          (document.activeElement === stop && (!busy || action || !ready))) message.focus({ preventScroll: true });
       message.readOnly = !ready;
       send.hidden = busy;
       send.disabled = !ready || !!action || busy || !message.value.trim();
@@ -268,7 +314,7 @@
       }
       const model = state.model || 'Local model';
       setText(byId('model'), model);
-      if (document.title !== model + ' · Local LLM') document.title = model + ' · Local LLM';
+      if (document.title !== model + ' · Local Models') document.title = model + ' · Local Models';
       const follow = historyPane.scrollHeight - historyPane.clientHeight - historyPane.scrollTop < 48;
       let next = transcript.firstElementChild;
       for (const entry of state.entries) {
@@ -292,7 +338,6 @@
         const removed = next; next = next.nextElementSibling;
         rows.delete(removed.dataset.id); removed.remove();
       }
-      byId('empty').hidden = rows.size !== 0;
       if (follow) historyPane.scrollTop = historyPane.scrollHeight;
       revision = state.revision; busy = state.busy;
       generationStatus = state.status || '';
