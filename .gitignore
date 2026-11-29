@@ -1,2 +1,10 @@
 .DS_Store
 /dist/
+# Local credentials, model weights and private signing keys are not source artifacts.
+.env
+.env.*
+!.env.example
+*.gguf
+*.p12
+*.pfx
+*.key

@@ -39,3 +39,42 @@ struct IconTile: View {
             .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: corner, style: .continuous))
     }
 }
+
+struct PanelSearchField: View {
+    @Binding var text: String
+    var body: some View {
+        HStack {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+            TextField("Search…", text: $text).textFieldStyle(.plain)
+            if !text.isEmpty {
+                Button { text = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).accessibilityLabel("Clear search")
+            }
+        }.padding(8).rowSurface()
+    }
+}
+
+// Filtering never changes the underlying model collection or the target of a row action.
+struct FilteredModelRows<Item, ID: Hashable, Row: View>: View {
+    private final class Filter: ObservableObject { @Published var text = "" }
+    @StateObject private var filter = Filter()
+    let items: [Item], id: KeyPath<Item, ID>
+    let matches: (Item, String) -> Bool
+    @ViewBuilder let row: (Item) -> Row
+
+    var body: some View {
+        let term = filter.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let visible = term.isEmpty ? items : items.filter { matches($0, term) }
+        VStack(alignment: .leading, spacing: 8) {
+            if items.count > 1 || !filter.text.isEmpty {
+                PanelSearchField(text: $filter.text)
+            }
+            if visible.isEmpty && !term.isEmpty {
+                Text("No matching models").font(.callout).foregroundStyle(.secondary)
+            }
+            LazyVStack(alignment: .leading, spacing: 8) {
+                ForEach(visible, id: id, content: row)
+            }
+        }
+    }
+}

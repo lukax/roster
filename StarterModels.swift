@@ -89,22 +89,31 @@ struct StarterGuide: View {
     @ObservedObject var setup: StarterSetup
     @ObservedObject private var inventory = ToolInventory.shared
     @AppStorage("autoStartModel") private var autoStartID: String?
+    @ObservedObject private var repairSession = RepairSession.shared
     let models: [PanelModel]
     let settings: () -> SettingsStatus
     let externalServers: String, busy: Bool
     let restart: (String) -> Void
-    let changed: () -> Void, login: () -> Void, capabilities: () -> Void, tools: () -> Void
+    let changed: () -> Void, openModel: (String) -> Void, repair: () -> Void
+    private final class Search: ObservableObject { @Published var text = "" }
+    @StateObject private var search = Search()
+    @FocusState private var filterFocused: Bool
     var body: some View {
         TimelineView(.periodic(from: .now, by: 3)) { _ in
-            let prefs = settings()
             let runtime = StarterSetup.hasRuntime
             let api = APISetup(models: models, runtime: runtime)
+            let term = search.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let matches: (String) -> Bool = { term.isEmpty || $0.localizedCaseInsensitiveContains(term) }
+            let prefs = matches("Preferences GPU memory budget Auto-start last model Open at login")
+            let services = matches("Local services Repair assistant Model API Web UI server External llama.cpp servers") || LocalComponent.allCases.contains { matches($0.title) }
+            let listed = models.filter { matches("Model settings") || $0.matchesFilter(term) }.sorted { $0.running && !$1.running }
             VStack(alignment: .leading, spacing: 12) {
+                PanelSearchField(text: $search.text)
+                    .focused($filterFocused).onAppear { filterFocused = true }
+                if prefs {
                 heading("Preferences")
                 VStack(alignment: .leading, spacing: 0) {
-                    setting("Open at login", value: prefs.login, icon: "person.crop.circle", action: login)
-                    Divider()
-                    setting("Model capabilities", value: "Per model", icon: "checklist", action: capabilities)
+                    PanelPreferences(kind: .memory, current: settings, changed: changed)
                     Divider()
                     HStack(spacing: 8) {
                         Image(systemName: "power").frame(width: 20).foregroundStyle(.secondary).accessibilityHidden(true)
@@ -113,25 +122,40 @@ struct StarterGuide: View {
                         Toggle("Auto-start last model", isOn: Binding(get: { autoStartID != nil }, set: { autoStartID = $0 ? "last" : nil }))
                             .labelsHidden().toggleStyle(.switch).controlSize(.small)
                     }.padding(.vertical, 8).help("Start the last used model when the app opens.")
+                    Divider()
+                    PanelPreferences(kind: .login, current: settings, changed: changed)
                 }.font(.callout).padding(.horizontal, 12).rowSurface()
+                }
 
-                PanelPreferences(kind: .memory, current: settings, changed: changed)
-
+                if !listed.isEmpty || matches("Model settings") {
+                    heading("Model settings")
+                    if listed.isEmpty { Text("No models in the library.").foregroundStyle(.secondary) }
+                    else {
+                        VStack(spacing: 0) {
+                            ForEach(listed) { model in
+                                setting(model.name, value: model.running ? "Serving" : "", icon: model.icon) { openModel(model.id) }
+                                if model.id != listed.last?.id { Divider() }
+                            }
+                        }.font(.callout).padding(.horizontal, 12).rowSurface()
+                    }
+                } else if !prefs && !services { Text("No matching settings").foregroundStyle(.secondary) }
+                if services {
                 heading("Local services")
                 VStack(alignment: .leading, spacing: 0) {
-                    let ready = inventory.healthy && inventory.hasKit
-                    ServiceRow("Dependencies", status: inventory.checking ? "Checking…" : ready ? "Ready" : "Needs attention", icon: "shippingbox", color: inventory.checking ? .secondary : ready ? .green : .orange) {
-                        Text(inventory.healthy ? inventory.recoveryStatus : inventory.report)
-                        HStack {
-                            Button(ready ? "Check again" : "Check and repair", action: inventory.check).disabled(inventory.checking)
-                            Button("Details and troubleshooting", action: tools)
-                        }.controlSize(.small)
-                    }
+                    setting("Repair assistant", value: repairSession.ready ? "Ready" : "Not connected", icon: "stethoscope", action: repair)
+                        .font(.callout)
                     Divider()
-                    ServiceRow("Menu bar app", status: "Running", icon: "menubar.rectangle", color: .green) {
-                        Text("Click the menu bar icon to open the panel. Right-click it for app commands.")
+                    ForEach(LocalComponent.allCases, id: \.self) { item in
+                        let check = inventory.result(for: item)
+                        ServiceRow(item.title, status: inventory.checking ? "Checking…" : check.state.rawValue, icon: item.icon, color: check.state.color) {
+                            ComponentDetails(item: item, inventory: inventory)
+                        }.id(item == .signature ? "local-services" : item.rawValue)
+                        if check.state == .failed {
+                            Text(verbatim: String(check.detail.prefix(while: { !$0.isNewline })))
+                                .font(.caption).foregroundStyle(.secondary).padding(.leading, 28).padding(.bottom, 8)
+                        }
+                        Divider()
                     }
-                    Divider()
                     ServiceRow("Model API", status: api.rawValue, icon: "server.rack", color: api == .serving ? .green : api == .failed || api == .missingRuntime ? .red : .secondary) {
                     Text("\(runtime ? "Runtime bundled" : "Runtime missing") · \(api.detail)")
                         .font(.caption).foregroundStyle(.secondary)
@@ -168,6 +192,7 @@ struct StarterGuide: View {
                         Text("Servers under your account, managed outside this app. Local Models won’t stop or restart them.")
                     }
                 }.padding(.horizontal, 12).rowSurface()
+                }
 
             }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -196,13 +221,13 @@ struct StarterGuide: View {
     }
 }
 
-private struct ServiceRow<Detail: View>: View {
+struct ServiceRow<Detail: View>: View {
     private final class Expansion: ObservableObject { @Published var open = false }
     @StateObject private var expansion = Expansion()
-    let title: String, status: String, icon: String, color: Color
+    let title: String, status: String, icon: String, color: Color?
     @ViewBuilder let detail: () -> Detail
 
-    init(_ title: String, status: String, icon: String, color: Color, @ViewBuilder detail: @escaping () -> Detail) {
+    init(_ title: String, status: String, icon: String, color: Color? = nil, @ViewBuilder detail: @escaping () -> Detail) {
         self.title = title; self.status = status; self.icon = icon; self.color = color; self.detail = detail
     }
 
@@ -213,8 +238,8 @@ private struct ServiceRow<Detail: View>: View {
                     Image(systemName: icon).frame(width: 20).foregroundStyle(.secondary)
                     Text(title)
                     Spacer(minLength: 6)
-                    Circle().fill(color).frame(width: 6, height: 6)
-                    Text(status).font(.caption).foregroundStyle(.secondary)
+                    if let color { Circle().fill(color).frame(width: 6, height: 6) }
+                    Text(status).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                     Image(systemName: expansion.open ? "chevron.up" : "chevron.down").font(.caption).foregroundStyle(.secondary)
                 }.font(.callout).padding(.vertical, 8).contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityLabel("\(title): \(status)")
@@ -242,13 +267,19 @@ struct RecommendedModels: View {
     }
 
     private struct CatalogPick: Identifiable {
-        let id: String, name: String, file: String, bytes: Int64, need: Double
-        init(name: String, owner: String, bytes: Int64, extraGiB: Double) {
+        let id: String, name: String, file: String, bytes: Int64, standardNeed: Double, compactCacheGiB: Double?
+        var need: Double { need(on: RecommendedModels.physicalGiB) }
+        func need(on physical: Double) -> Double {
+            guard let compactCacheGiB, ModelFootprint.compactCandidate(bytes: Double(bytes), physicalGiB: physical) else { return standardNeed }
+            return ModelFootprint.compactGiB(bytes: Double(bytes), cacheGiB: compactCacheGiB)
+        }
+        init(name: String, owner: String, bytes: Int64, extraGiB: Double, compactCacheGiB: Double? = nil) {
             self.name = name
             self.bytes = bytes
             self.id = "\(owner)/\(name)-GGUF"
             self.file = "\(name)-Q4_K_M.gguf"
-            self.need = ModelFootprint.baseGiB(id: id, weightBytes: Double(bytes)) + extraGiB
+            self.standardNeed = ModelFootprint.baseGiB(id: id, weightBytes: Double(bytes)) + extraGiB
+            self.compactCacheGiB = compactCacheGiB
         }
     }
     // Largest to smallest launch footprint. Bytes are for the single Q4_K_M file in each HF repo.
@@ -257,7 +288,9 @@ struct RecommendedModels: View {
         CatalogPick(name: "Qwen3-8B", owner: "unsloth", bytes: 5_027_784_512, extraGiB: extraKV(tokens: 40_960, layers: 36, kvHeads: 8, headWidth: 128)),
         CatalogPick(name: "Qwen2.5-3B-Instruct", owner: "bartowski", bytes: 1_929_903_264, extraGiB: extraKV(tokens: 32_768, layers: 36, kvHeads: 2, headWidth: 128)),
         CatalogPick(name: "SmolLM2-1.7B-Instruct", owner: "bartowski", bytes: 1_055_609_824, extraGiB: 0),
-        CatalogPick(name: "SmolLM2-360M-Instruct", owner: "bartowski", bytes: 270_590_880, extraGiB: 0)
+        CatalogPick(name: "SmolLM2-360M-Instruct", owner: "bartowski", bytes: 270_590_880, extraGiB: 0),
+        CatalogPick(name: "SmolLM2-135M-Instruct", owner: "bartowski", bytes: 105_454_432, extraGiB: 0,
+                    compactCacheGiB: Double(ModelFootprint.compactContext * 30 * 3 * 64 * 4) / ModelFootprint.gib)
     ]
 
     init(setup: StarterSetup, settings: @escaping () -> SettingsStatus, browse: @escaping (String, String) -> Void) {
@@ -279,7 +312,7 @@ struct RecommendedModels: View {
     static func bestDefault(physicalGiB: Double, gpuGiB: Double) -> (budget: Double, id: String?) {
         let budget = max(0, min(gpuGiB, physicalGiB - max(2, physicalGiB * 0.08)))
         let id = StarterModel.defaults.first { need($0) <= budget }?.id
-            ?? smaller.first { $0.need <= budget }?.id
+            ?? smaller.first { $0.need(on: physicalGiB) <= budget }?.id
         return (budget, id)
     }
 
@@ -291,15 +324,6 @@ struct RecommendedModels: View {
         let fitsStarter = StarterModel.defaults.contains { $0.id == preferred }
         VStack(alignment: .leading, spacing: 10) {
             Text("Recommended models").font(.headline).accessibilityAddTraits(.isHeader)
-            VStack(alignment: .leading, spacing: 3) {
-                Text("\(Self.device?.name ?? "This Mac") · \(Self.memory(Self.physicalGiB)) RAM")
-                if gpu > 0 {
-                    Text("Model budget: \(Self.memory(budget)) · GPU limit \(Self.memory(gpu)) · macOS reserve \(Self.memory(reserve))")
-                } else {
-                    Text("GPU memory limit unavailable. No fit estimate for this Mac.")
-                }
-                Text("M1 and later: picks use this Mac’s memory budget, not the chip generation. Launch also checks current memory pressure.")
-            }.font(.caption).foregroundStyle(.secondary)
             if !fitsStarter && gpu > 0 {
                 let picks = Self.smaller.drop(while: { $0.need > budget }).prefix(2)
                 if picks.isEmpty, let smallest = Self.smaller.last {
@@ -325,6 +349,17 @@ struct RecommendedModels: View {
             }
             if let error = downloads.storageError { Text(error).font(.caption).foregroundStyle(.red) }
             if !setup.status.isEmpty { Text(setup.status).font(.callout).textSelection(.enabled) }
+            ServiceRow("System info", status: Self.device?.name ?? "This Mac", icon: "cpu") {
+                LabeledContent("Unified memory", value: Self.memory(Self.physicalGiB))
+                if gpu > 0 {
+                    LabeledContent("GPU limit", value: Self.memory(gpu))
+                    LabeledContent("Reserved for macOS", value: Self.memory(reserve))
+                    LabeledContent("Model budget", value: Self.memory(budget))
+                } else {
+                    Text("GPU limit unavailable. Model fit can’t be estimated.")
+                }
+                Text("Launch also checks current memory pressure.")
+            }.padding(.horizontal, 12).rowSurface()
         }
     }
 

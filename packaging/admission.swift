@@ -7,19 +7,24 @@ private struct Unavailable: Error { let reason: String; init(_ reason: String) {
 
 // Inputs and results are in GiB. Active jobs may be queued, only partly loaded, or
 // fully resident. Without evidence of residency never credit them against live demand.
-private func plan(physical: Double, metal: Double, live: Double, candidate: Double, active: Double, allowsTrial: Bool = false) -> String {
+private func plan(physical: Double, metal: Double, live: Double, candidate: Double, active: Double, allowsTrial: Bool = false, compactHeadroom: Bool = false) -> String {
     let reserve = max(2, physical * 0.08)
     let budget = min(metal, physical - reserve)
-    let available = min(physical, live) - reserve
-    let detail = String(format: "need %.1f GiB; registered %.1f GiB; model budget %.1f GiB (Metal %.1f GiB); live %.1f GiB before %.1f GiB OS reserve.", candidate, active, max(0, budget), metal, live, reserve)
-    if candidate > budget { return "blocked Even alone this model exceeds the budget: " + detail }
-    if candidate + active <= min(budget, available) { return "start " + detail }
+    // Live free/inactive memory already excludes the resident OS. Only a lone,
+    // bounded CPU launch under normal pressure may use the smaller live margin.
+    let margin = compactHeadroom && active == 0 ? 1.0 : reserve
+    let available = min(physical, live) - margin
+    // The library shows the first clause before launch; the remaining clauses are the full estimate.
+    let need = String(format: "needs about %.1f GiB", candidate)
+    let facts = String(format: "; registered %.1f GiB; model budget %.1f GiB (Metal %.1f GiB); live %.1f GiB before %.1f GiB headroom.", active, max(0, budget), metal, live, margin)
+    if candidate > budget { return "blocked " + need + String(format: ", budget is %.1f GiB", max(0, budget)) + facts }
+    if candidate + active <= min(budget, available) { return "start " + need + facts }
     // Release is only a best case. The launcher must check again after stopping.
-    if active > 0, candidate <= available + active { return "switch Stopping registered models may make room: " + detail }
+    if active > 0, candidate <= available + active { return "switch stopping other models may make room; " + need + facts }
     if allowsTrial && active == 0 && available > 0 {
-        return String(format: "trial %.1f GiB available after OS reserve; ", available) + detail
+        return String(format: "trial %.1f GiB available after OS reserve; starting may cause swapping; ", available) + need + facts
     }
-    return "blocked Not enough live memory: " + detail
+    return "blocked " + need + String(format: ", only %.1f GiB live after headroom", max(0, available)) + facts
 }
 
 private func normalMemoryPressure() -> Bool {
@@ -109,14 +114,14 @@ private func hubEntry(_ key: String) throws -> InstalledEntry {
     return InstalledEntry(url: entry, bytes: total, sourceDevice: device)
 }
 
-private func estimate(_ id: String, requireInstalled: Bool, includeContext: Bool = true) throws -> Double {
+private func estimate(_ id: String, requireInstalled: Bool, includeContext: Bool = true) throws -> (need: Double, cpu: Bool) {
     // Pinned artifact lengths match StarterModels.swift. Reserve the full expected
     // amount even while a starter is downloading, or after a mapped file is removed.
     let artifacts: [(String, Int)]
     switch id {
     case CoderModel.id:
         guard !requireInstalled || CoderModel.installed(in: models) else { throw Unavailable("Missing or incomplete pinned DeepSeek V4.1 Coder shards.") }
-        return CoderModel.requiredGiB
+        return (CoderModel.requiredGiB, false)
     case "qwen": artifacts = [("Qwen3.6-35B-A3B/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf", 22_134_528_992)]
     case "deepseek": artifacts = [5_257_664, 49_956_780_160, 40_964_890_464].enumerated().map {
         ("DeepSeek-V4-Flash-0731/UD-IQ2_M/DeepSeek-V4-Flash-0731-UD-IQ2_M-0000\($0.offset + 1)-of-00003.gguf", $0.element)
@@ -124,8 +129,9 @@ private func estimate(_ id: String, requireInstalled: Bool, includeContext: Bool
     default:
         guard id.hasPrefix("hub-") else { throw Unavailable("Unknown model identifier.") }
         let entry = try hubEntry(String(id.dropFirst(4)))
-        let extra = includeContext ? context(entry.url, device: entry.sourceDevice).extraGiB : 0
-        return ModelFootprint.baseGiB(id: id, weightBytes: entry.bytes) + extra
+        let profile = includeContext ? context(entry.url, device: entry.sourceDevice, weightBytes: entry.bytes) : (tokens: baseContext, extraGiB: 0.0, cpu: false)
+        if profile.cpu { return (ModelFootprint.compactGiB(bytes: entry.bytes, cacheGiB: profile.extraGiB), true) }
+        return (ModelFootprint.baseGiB(id: id, weightBytes: entry.bytes) + profile.extraGiB, false)
     }
     var bytes = 0.0
     for (path, expected) in artifacts {
@@ -141,7 +147,7 @@ private func estimate(_ id: String, requireInstalled: Bool, includeContext: Bool
         bytes += Double(max(expected, actual))
     }
     let extra = includeContext && id == "qwen" ? context(models.appendingPathComponent(artifacts[0].0), allowLinkedDirectories: true).extraGiB : 0
-    return ModelFootprint.baseGiB(id: id, weightBytes: bytes) + extra
+    return (ModelFootprint.baseGiB(id: id, weightBytes: bytes) + extra, false)
 }
 
 private func fileBytesAllowingDownload(_ url: URL) throws -> Int {
@@ -154,8 +160,8 @@ private func fileBytesAllowingDownload(_ url: URL) throws -> Int {
 // cache cannot be sized from its GGUF metadata keeps the 8K context covered above.
 private let baseContext = 8_192, longContext = 65_536
 
-private func context(_ id: String, expectedEntry: String? = nil) throws -> (tokens: Int, extraGiB: Double) {
-    if id == CoderModel.id { return (4096, 0) }
+private func context(_ id: String, expectedEntry: String? = nil) throws -> (tokens: Int, extraGiB: Double, cpu: Bool) {
+    if id == CoderModel.id { return (4096, 0, false) }
     if id == "qwen" {
         return context(models.appendingPathComponent("Qwen3.6-35B-A3B/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"), allowLinkedDirectories: true)
     }
@@ -164,16 +170,20 @@ private func context(_ id: String, expectedEntry: String? = nil) throws -> (toke
         if let expectedEntry, !entry.url.path.utf8.elementsEqual(expectedEntry.utf8) {
             throw Unavailable("Installed model changed during launch.")
         }
-        return context(entry.url, device: entry.sourceDevice)
+        return context(entry.url, device: entry.sourceDevice, weightBytes: entry.bytes)
     }
-    return (baseContext, 0)
+    return (baseContext, 0, false)
 }
 
-private func context(_ url: URL, device: dev_t? = nil, allowLinkedDirectories: Bool = false) -> (tokens: Int, extraGiB: Double) {
+private func context(_ url: URL, device: dev_t? = nil, allowLinkedDirectories: Bool = false, weightBytes: Double = 0) -> (tokens: Int, extraGiB: Double, cpu: Bool) {
     guard let meta = GGUFMetadata(url, device: device, allowLinkedDirectories: allowLinkedDirectories),
-          let trained = meta.trainedContext, let perToken = meta.kvBytesPerToken else { return (baseContext, 0) }
+          let trained = meta.trainedContext, let perToken = meta.kvBytesPerToken else { return (baseContext, 0, false) }
+    if meta.isLlama, ModelFootprint.compactCandidate(bytes: weightBytes, physicalGiB: Double(ProcessInfo.processInfo.physicalMemory) / gib) {
+        let tokens = min(trained, ModelFootprint.compactContext)
+        return (tokens, perToken * Double(tokens) / gib, true)
+    }
     let tokens = max(baseContext, min(longContext, trained))
-    return (tokens, perToken * Double(tokens - baseContext) / gib)
+    return (tokens, perToken * Double(tokens - baseContext) / gib, false)
 }
 
 // Reads a bounded GGUF header and metadata prefix; never tensor data. Metadata
@@ -246,6 +256,7 @@ private struct GGUFMetadata {
     private func list(_ suffix: String) -> [Int]? { numbers[architecture + suffix] }
     private func one(_ suffix: String) -> Int? { list(suffix).flatMap { $0.count == 1 ? $0[0] : nil } }
 
+    var isLlama: Bool { architecture == "llama" }
     var trainedContext: Int? { one(".context_length").flatMap { $0 > 0 ? $0 : nil } }
 
     // F16 K and V per token. Per-layer head counts or a full-attention interval mean
@@ -276,9 +287,9 @@ struct AdmissionMain {
         print(plan(physical: fixture[0], metal: fixture[1], live: fixture[2], candidate: fixture[3], active: fixture[4]))
         #else
         guard setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF) == 0 else { exit(1) }
-        if args.first == "--context", args.count == 2 || (args.count == 3 && args[1].hasPrefix("hub-")) {
+        if args.first == "--launch-profile", args.count == 2 || (args.count == 3 && args[1].hasPrefix("hub-")) {
             guard let result = try? context(args[1], expectedEntry: args.count == 3 ? args[2] : nil) else { exit(1) }
-            print(result.tokens); return
+            print("\(result.cpu ? "cpu" : "metal"):\(result.tokens)"); return
         }
         if args.count == 2, args[0] == "--entry", args[1].hasPrefix("hub-") {
             guard let entry = try? hubEntry(String(args[1].dropFirst(4))) else { exit(1) }
@@ -293,9 +304,9 @@ struct AdmissionMain {
         guard let candidate = args.first else { exit(2) }
         do {
             let machine = try snapshot(), need = try estimate(candidate, requireInstalled: true)
-            let active = try Set(args.dropFirst()).reduce(0.0) { total, id in total + (try estimate(id, requireInstalled: false)) }
-            let trial = candidate == CoderModel.id && active == 0 && normalMemoryPressure()
-            print(plan(physical: machine.physical, metal: machine.metal, live: machine.live, candidate: need, active: active, allowsTrial: trial))
+            let active = try Set(args.dropFirst()).reduce(0.0) { total, id in total + (try estimate(id, requireInstalled: false)).need }
+            let normal = active == 0 && (need.cpu || candidate == CoderModel.id) && normalMemoryPressure()
+            print(plan(physical: machine.physical, metal: machine.metal, live: machine.live, candidate: need.need, active: active, allowsTrial: normal && candidate == CoderModel.id, compactHeadroom: normal && need.cpu))
         } catch let problem as Unavailable { print("blocked " + problem.reason) }
         catch { print("blocked Cannot estimate all registered weights and GGUF shards. Check installed model files.") }
         #endif

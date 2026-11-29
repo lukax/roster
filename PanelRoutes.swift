@@ -2,18 +2,18 @@ import SwiftUI
 
 // App-owned destinations belong here, not in new windows or browser tabs.
 enum PanelRoute: Equatable {
-    case dashboard, settings, workspace, catalog, login, capabilities, tools, activity
+    case dashboard, settings, workspace, catalog, repair, activity
+    case modelSettings(String)
     case chat(id: String, name: String, port: Int)
     case log(name: String, url: URL)
     var title: String {
         switch self {
         case .dashboard: return "Local Models"
         case .settings: return "Settings"
+        case .modelSettings: return "Model settings"
         case .workspace: return "Workspace"
         case .catalog: return "Add model"
-        case .login: return "Open at login"
-        case .capabilities: return "Model capabilities"
-        case .tools: return "Dependencies"
+        case .repair: return "Repair assistant"
         case .activity: return "Model activity"
         case .chat(_, let name, _): return name
         case .log(let name, _): return "Log · " + name
@@ -24,10 +24,13 @@ struct PanelNotice {
     let title: String, detail: String
     var button: String? = nil
     var action: (() -> Void)? = nil
+    var copyReport: (() -> Void)? = nil
 }
 struct ModelPanel: View {
     let route: PanelRoute, dashboard: Dashboard, guide: StarterGuide
+    let focusLocalServices: Bool
     let catalog: CatalogModel, workspace: ChatSession?, localChat: ChatSession?
+    let settingsOrigin: ChatSession.Mode?
     let settings: () -> SettingsStatus, changed: () -> Void
     let notice: PanelNotice?, banner: String?, back: () -> Void, confirm: () -> Void
     let expanded: Bool, size: CGSize
@@ -35,7 +38,9 @@ struct ModelPanel: View {
     let capsRestart: (String) -> Void
     let toggleSize: () -> Void, resize: (CGSize) -> Void, resizeCommit: () -> Void
     let webLocation: (ChatSession) async throws -> URL, webFailure: (String) -> Void
+    let shareFolder: (String, String) -> Void
     let openActivity: () -> Void
+    let lastControlFailure: PanelNotice?
     let review: (PanelNotice) -> Void
     private var width: CGFloat { size.width }
     private var height: CGFloat { size.height }
@@ -56,6 +61,8 @@ struct ModelPanel: View {
                 if route == .dashboard {
                     Label(route.title, systemImage: "square.grid.2x2.fill").font(.headline)
                         .foregroundStyle(.primary)
+                    Text("\(dashboard.models.count) in library · \(dashboard.models.filter(\.running).count) serving")
+                        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
                 }
                 else if notice == nil, case .chat(let id, let name, _) = route {
                     Menu {
@@ -77,7 +84,7 @@ struct ModelPanel: View {
                             }
                         }
                     } label: {
-                        Text(verbatim: name).font(.headline).lineLimit(1).truncationMode(.middle)
+                        Text(verbatim: dashboard.models.first { $0.id == id }?.name ?? name).font(.headline).lineLimit(1).truncationMode(.middle)
                     }
                     .menuStyle(.borderlessButton).help("Switch model · \(name)")
                     .accessibilityLabel("Active model: \(name)")
@@ -85,9 +92,15 @@ struct ModelPanel: View {
                 else { Text(route.title).font(.headline).lineLimit(1).truncationMode(.middle) }
                 Spacer()
                 if notice == nil, let chat = headerChat {
-                    ChatActionsMenu(chat: chat, directory: capsDirectory, manage: guide.capabilities) {
+                    Menu {
                         if case .chat(_, _, let port) = route { conversationActions(chat, port: port) }
-                    }.id(ObjectIdentifier(chat))
+                        Button { dashboard.act(.modelSettings(chat.modelID)) } label: {
+                            Label("Model settings…", systemImage: "gearshape")
+                        }
+                    } label: { Image(systemName: "ellipsis") }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden)
+                    .frame(width: 26, height: 24).contentShape(Rectangle())
+                    .help("More chat actions").accessibilityLabel("More chat actions")
                 }
                 Button(action: toggleSize) {
                     Image(systemName: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
@@ -106,6 +119,7 @@ struct ModelPanel: View {
                     }
                     Divider()
                     HStack {
+                        if let copy = notice.copyReport { Button("Copy report", action: copy) }
                         Spacer()
                         Button(notice.button == nil ? "Done" : "Cancel", action: back).keyboardShortcut(.cancelAction)
                         if let button = notice.button { Button(button, action: confirm).buttonStyle(.borderedProminent) }
@@ -114,17 +128,30 @@ struct ModelPanel: View {
             } else {
                 switch route {
                 case .dashboard: dashboard
-                case .settings: ScrollView { guide }
-                case .tools: Dependencies(models: dashboard.models, settings: settings(), busy: dashboard.busy, restart: guide.restart, review: review)
-                case .activity: ActivityLogView()
+                case .modelSettings(let id):
+                    if let i = dashboard.models.firstIndex(where: { $0.id == id }) {
+                        modelSettings(dashboard.models[i], index: i).id(id)
+                    } else { Text("This model is no longer in the library.").padding() }
+                case .settings:
+                    ScrollViewReader { scroll in
+                        ScrollView { guide }
+                            .task(id: focusLocalServices) {
+                                if focusLocalServices { scroll.scrollTo("local-services", anchor: .top) }
+                            }
+                    }
+                case .repair: ScrollView { RepairAssistant(models: dashboard.models, settings: settings(), busy: dashboard.busy, restart: guide.restart, review: review).padding(14) }
+                case .activity:
+                    if let lastControlFailure {
+                        Button("Last failure report") { review(lastControlFailure) }
+                            .frame(maxWidth: .infinity, alignment: .trailing).padding(8)
+                    }
+                    ActivityLogView()
                 case .workspace: if let workspace { NativeChatView(chat: workspace) }
                 case .catalog: CatalogBrowser(model: catalog, recommendations: RecommendedModels(setup: guide.setup, settings: guide.settings) { repo, file in
                     catalog.select(repo); catalog.filter = file
-                })
+                }).disabled(!ToolInventory.shared.healthy || ToolInventory.shared.checking)
                 case .chat: if let localChat { NativeChatView(chat: localChat) }
                 case .log(_, let url): PanelLog(url: url)
-                case .login: PanelPreferences(kind: .login, current: settings, changed: changed)
-                case .capabilities: PanelPreferences(kind: .caps, current: settings, changed: changed, capsDirectory: capsDirectory, library: { dashboard.models.map { ($0.id, $0.name, $0.running) } }, restartModel: capsRestart).id(route.title)
                 }
             }
             if route != .activity && headerChat == nil {
@@ -148,6 +175,116 @@ struct ModelPanel: View {
         }
         .animation(.spring(duration: 0.25), value: banner)
         .overlay(alignment: .bottomTrailing) { ResizeGrip(size: size, onChange: resize, onEnded: resizeCommit) }
+    }
+
+    private func serverAction(_ title: String, _ symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).frame(width: 26, height: 24).contentShape(Rectangle())
+        }.buttonStyle(.borderless).help(title).accessibilityLabel(title)
+    }
+
+    private func modelSettings(_ model: PanelModel, index: Int) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(spacing: 12) {
+                    IconTile(symbol: model.icon, color: model.tint, size: 42)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(model.name).font(.title3.weight(.semibold)).textSelection(.enabled)
+                        Text(model.running ? "Serving" : model.caption).font(.callout).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+                toolAccess(model)
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Server").font(.headline)
+                    if PanelModel.registered(model.state) {
+                        Divider()
+                        HStack(spacing: 4) {
+                            if model.running { Text(verbatim: "127.0.0.1:\(model.port)/v1").font(.callout.monospaced()) }
+                            Spacer()
+                            if model.running { serverAction("Copy API URL", "doc.on.doc") { dashboard.act(.copy(index)) } }
+                            if !model.needsSetup {
+                                serverAction("Restart model…", "arrow.clockwise") { dashboard.act(.restart(model.id)) }.disabled(dashboard.busy)
+                            }
+                            serverAction("Stop model", "stop.fill") { dashboard.act(.stop(model.id)) }.disabled(dashboard.busy)
+                        }
+                    } else if model.stopped && !model.needsSetup {
+                        Button(model.decision == "blocked" ? "Why can’t this model start?" : "Start model") {
+                            if model.decision == "blocked" { dashboard.act(.explain(index)) }
+                            else { dashboard.act(.start(model.id)) }
+                        }.disabled(dashboard.busy || !["blocked", "start", "switch", "trial"].contains(model.decision))
+                    }
+                }.controlSize(.small).padding(12).rowSurface()
+                VStack(alignment: .leading, spacing: 0) {
+                    ServiceRow("Display alias", status: model.name == model.originalName ? "Default" : model.name, icon: "pencil") {
+                        ModelAliasEditor(model: model, changed: changed)
+                    }
+                    Divider()
+                    ServiceRow("Port", status: model.portMode == "auto" ? "Automatic" : model.portMode, icon: "network") {
+                        ModelPortEditor(model: model) { dashboard.act(.setPort(model.id, $0)) }
+                            .disabled(dashboard.busy || model.needsSetup || (!model.stopped && !PanelModel.registered(model.state)))
+                    }
+                    Divider()
+                    ServiceRow("Workspace folder", status: model.sharedFolderPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Not configured", icon: "folder") {
+                        FolderSetting(model: model, save: { shareFolder(model.id, $0) }, revoke: { dashboard.act(.revokeFolder(model.id)) })
+                    }
+                    Divider()
+                    ServiceRow("Advanced", status: "API capabilities", icon: "slider.horizontal.3") {
+                        Text("Overrides change what the server advertises to API clients. They do not grant chat access to files or the network.")
+                        if model.running { ReportedCapabilities(port: model.port) }
+                        PanelPreferences(kind: .modelCaps, current: settings, changed: changed, capsDirectory: capsDirectory,
+                                         model: model, restartModel: capsRestart)
+                    }
+                }.padding(.horizontal, 12).padding(.vertical, 3).rowSurface()
+                if let url = model.logURL {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Logs").font(.headline)
+                        PanelLog(url: url).frame(height: 240).rowSurface()
+                    }
+                }
+            }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func toolAccess(_ model: PanelModel) -> some View {
+        let title: String, fetch: String, read: String, create: String
+        switch model.running ? settingsOrigin : nil {
+        case .general:
+            title = "General chat"
+            fetch = "Public HTTPS only"
+            read = "Workspace only"
+            create = "Workspace only"
+        case .workspace:
+            title = "This Workspace"
+            if let workspace, workspace.modelID == model.id, let folder = workspace.folder {
+                fetch = "Public HTTPS only"
+                read = folder.name
+                create = workspace.allowsFileCreation ? "Approval for each file" : "Off · enable in Workspace"
+            } else {
+                fetch = "Choose a folder first"
+                read = "No accessible folder"
+                create = "Off"
+            }
+        case nil:
+            title = model.running ? "By chat type" : "When running"
+            fetch = "Public HTTPS only"
+            read = model.sharedFolderPath.map { "Workspace · " + URL(fileURLWithPath: $0).lastPathComponent } ?? "Workspace only"
+            create = "Workspace opt-in + approval"
+        }
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Chat tool access").font(.headline)
+                Spacer()
+                Text(title).font(.caption).foregroundStyle(.secondary)
+            }
+            LabeledContent("Fetch public URLs", value: fetch)
+            LabeledContent("Read Workspace files", value: read)
+            LabeledContent("Request a new file", value: create)
+            if !model.running || settingsOrigin != .general {
+                Text("Each new .txt or .md file needs your approval. Existing files can’t be overwritten.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }.font(.callout).padding(12).rowSurface()
     }
 
     @ViewBuilder private func conversationActions(_ chat: ChatSession, port: Int) -> some View {
@@ -231,14 +368,7 @@ private struct PanelLog: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                Image(systemName: "line.3.horizontal.decrease.circle").foregroundStyle(.secondary).accessibilityHidden(true)
-                TextField("Filter log lines", text: $tail.filter)
-                    .textFieldStyle(.roundedBorder).controlSize(.small)
-                    .accessibilityLabel("Filter log lines")
-                if !tail.filter.isEmpty {
-                    Button { tail.filter = "" } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.borderless).accessibilityLabel("Clear log filter")
-                }
+                PanelSearchField(text: $tail.filter).help("Filter log lines")
                 Button(tail.copied ? "Copied" : "Copy") {
                     guard !tail.copied, !tail.text.isEmpty else { return }
                     NSPasteboard.general.clearContents()
@@ -306,5 +436,80 @@ private struct PanelLog: View {
     private static func isErrorLine(_ line: Substring) -> Bool {
         let lower = line.lowercased()
         return errorMarkers.contains { lower.contains($0) }
+    }
+}
+
+private struct ModelPortEditor: View {
+    private final class Draft: ObservableObject {
+        @Published var automatic = true
+        @Published var number = ""
+    }
+    @StateObject private var draft = Draft()
+    let model: PanelModel
+    let apply: (Int?) -> Void
+
+    private var port: Int? {
+        guard draft.number.utf8.allSatisfy({ (48...57).contains($0) }),
+              let value = Int(draft.number), (1024...65535).contains(value) else { return nil }
+        return value
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Picker("Port mode", selection: $draft.automatic) {
+                Text("Automatic").tag(true)
+                Text("Custom").tag(false)
+            }.pickerStyle(.segmented).labelsHidden()
+            if !draft.automatic {
+                TextField("1024–65535", text: $draft.number).accessibilityLabel("Custom port")
+                if port == nil { Text("Enter a port from 1024 to 65535.") }
+            }
+            Button(PanelModel.registered(model.state) ? "Apply and restart…" : "Save port") {
+                apply(draft.automatic ? nil : port)
+            }.disabled(draft.automatic ? model.portMode == "auto" : port == nil || port.map(String.init) == model.portMode)
+        }.onAppear(perform: reset).onChange(of: model.portMode) { _, _ in reset() }
+    }
+    private func reset() {
+        draft.automatic = model.portMode == "auto"
+        draft.number = draft.automatic ? (model.port > 0 ? String(model.port) : "") : model.portMode
+    }
+}
+
+private struct ModelAliasEditor: View {
+    private final class Draft: ObservableObject { @Published var text = "" }
+    @StateObject private var draft = Draft()
+    let model: PanelModel
+    let changed: () -> Void
+    private var original: String { model.originalName ?? model.name }
+    private var alias: String { draft.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private func save() {
+        let key = PanelModel.aliasKey(model.id)
+        if alias.isEmpty || alias == original { UserDefaults.standard.removeObject(forKey: key) }
+        else { UserDefaults.standard.set(alias, forKey: key) }
+        changed()
+    }
+    var body: some View {
+        HStack {
+            TextField(original, text: $draft.text).accessibilityLabel("Display alias").onSubmit(save)
+            Button("Save", action: save).disabled((alias.isEmpty ? original : alias) == model.name)
+        }.help("Clear the alias to restore the original model name.")
+            .onAppear { draft.text = model.name == original ? "" : model.name }
+    }
+}
+
+private struct FolderSetting: View {
+    private final class Draft: ObservableObject { @Published var path = "" }
+    @StateObject private var draft = Draft()
+    let model: PanelModel, save: (String) -> Void, revoke: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: model.sharedFolderPath ?? "No shared folder").font(.caption).textSelection(.enabled)
+            TextField("Existing folder path", text: $draft.path)
+            HStack {
+                Button("Share folder…") { save(draft.path) }.disabled(draft.path.isEmpty)
+                Button("Use default…") { save(WorkspaceFolder.sharedURL.path) }
+                Button("Revoke…", action: revoke).disabled(model.sharedFolderPath == nil)
+            }.controlSize(.small)
+        }.frame(maxWidth: .infinity, alignment: .leading)
     }
 }

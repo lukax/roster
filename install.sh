@@ -55,6 +55,7 @@ else
   archive="$dist/Local Models-macOS-arm64.zip"
 fi
 /bin/sh packaging/bundle-runtime.sh "$app" "$work" "$runtime"
+cp LICENSE.md "$app/Contents/Resources/Licenses/LocalModels-LICENSE.txt"
 xcrun clang -target "arm64-apple-macosx$minimum" -std=c11 -O2 -Wall -Wextra packaging/recovery-kit.c -o "$app/Contents/Helpers/recovery-kit"
 /usr/bin/codesign --force --options runtime $timestamp --sign "${CODESIGN_IDENTITY:--}" "$app/Contents/Helpers/recovery-kit"
 xcrun swiftc -target "arm64-apple-macosx$minimum" -swift-version 5 -O packaging/admission.swift GGUFReader.swift ModelFootprint.swift CoderModel.swift -o "$app/Contents/Helpers/model-admission"
@@ -72,6 +73,9 @@ p="$app/Contents/Info.plist"
 /usr/bin/plutil -insert CFBundleShortVersionString -string '1.0' "$p"
 /usr/bin/plutil -insert CFBundleVersion -string '1' "$p"
 /usr/bin/plutil -insert CFBundleIconFile -string AppIcon "$p"
+for location in DesktopFolder DocumentsFolder DownloadsFolder RemovableVolumes; do
+  /usr/bin/plutil -insert "NS${location}UsageDescription" -string 'Local Models needs access to the location you selected for local files or model scanning.' "$p"
+done
 /usr/bin/codesign --force --options runtime $timestamp --sign "${CODESIGN_IDENTITY:--}" "$app"
 # Verify the ZIP after extraction, not just the bundle before compression.
 /usr/bin/ditto -c -k --norsrc --keepParent "$app" "$work/archive.zip"

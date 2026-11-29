@@ -1,10 +1,11 @@
 import AppKit
+import AuthenticationServices
 import SwiftUI
 
-@MainActor final class RepairSession: ObservableObject {
+@MainActor final class RepairSession: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
     static let shared = RepairSession()
+    var ready: Bool { !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     @Published var provider: RepairProvider = .openRouter
-    @Published var expanded = false
     @Published var issue = "Model won’t start"
     @Published var preview: String?
     @Published var key = ""
@@ -15,34 +16,44 @@ import SwiftUI
     @Published private(set) var working = false
     private var task: Task<Void, Never>?
     private var codeDeadline: ContinuousClock.Instant?
+    private var authentication: ASWebAuthenticationSession?
+    private var anchor: NSWindow?
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        anchor ?? ASPresentationAnchor()
+    }
     var awaitingBrowserCode: Bool {
-        guard expanded, signIn != nil, !working, let codeDeadline else { return false }
+        guard signIn != nil, !working, let codeDeadline else { return false }
         return ContinuousClock.now < codeDeadline
     }
 
     func disconnect() {
         task?.cancel(); task = nil; working = false
+        authentication?.cancel(); authentication = nil; anchor = nil
         key = ""; code = ""; signIn = nil; preview = nil; advice = ""; error = ""
         codeDeadline = nil
     }
 
-    func copySignInURL() {
+    func openSignIn() {
+        guard !working else { return }
         do {
             let challenge = try RepairSignIn()
-            NSPasteboard.general.clearContents()
-            guard NSPasteboard.general.setString(challenge.url.absoluteString, forType: .string) else {
-                error = "Could not copy the sign-in link."; return
-            }
+            authentication?.cancel()
+            anchor = NSApp.keyWindow ?? NSApp.windows.first(where: \.isVisible)
+            let auth = ASWebAuthenticationSession(url: challenge.url, callbackURLScheme: nil) { _, _ in }
+            auth.presentationContextProvider = self
+            authentication = auth
             signIn = challenge; code = ""; error = ""
             codeDeadline = ContinuousClock.now.advanced(by: .seconds(600))
+            if !auth.start() { disconnect(); error = "macOS could not open OpenRouter sign-in. Try again." }
         } catch { self.error = error.localizedDescription }
     }
 
     func connect() {
         guard let signIn, !code.isEmpty, !working else { return }
-        guard awaitingBrowserCode else { self.signIn = nil; error = "Sign-in expired. Copy a new link."; return }
+        guard awaitingBrowserCode else { self.signIn = nil; error = "Sign-in expired. Start a new sign-in."; return }
         let code = self.code.trimmingCharacters(in: .whitespacesAndNewlines)
         self.code = ""
+        authentication?.cancel(); authentication = nil; anchor = nil
         run {
             let key = try await signIn.exchange(code: code)
             try Task.checkCancellation()
@@ -51,7 +62,7 @@ import SwiftUI
     }
 
     func send() {
-        guard let preview, !key.isEmpty, !working else { return }
+        guard let preview, ready, !working else { return }
         let provider = self.provider, key = self.key
         advice = ""
         run {
@@ -82,22 +93,12 @@ struct RepairAssistant: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Button {
-                session.expanded.toggle()
-                if !session.expanded { session.disconnect() }
-            } label: {
-                HStack {
-                    Label("Troubleshoot with a provider", systemImage: "stethoscope")
-                    Spacer()
-                    Image(systemName: session.expanded ? "chevron.up" : "chevron.down")
-                }.contentShape(Rectangle())
-            }.buttonStyle(.plain)
-            if session.expanded {
                 Text("Optional and online. The provider gets only the diagnostic you approve. It cannot run commands, read files, or change your Mac.")
                     .font(.caption).foregroundStyle(.secondary)
                 Picker("Provider", selection: Binding(get: { session.provider }, set: { session.disconnect(); session.provider = $0 })) {
                     ForEach(RepairProvider.allCases) { provider in Text(provider.title).tag(provider) }
                 }.disabled(session.working)
+                connection
                 if session.preview == nil {
                     TextField("Describe the issue (no secrets or personal paths)", text: $session.issue)
                         .textFieldStyle(.roundedBorder).accessibilityLabel("Issue to include in the diagnostic")
@@ -112,11 +113,10 @@ struct RepairAssistant: View {
                 } else if let preview = session.preview {
                     Text("Exactly what will be sent").font(.headline)
                     Text(verbatim: preview).font(.caption.monospaced()).textSelection(.enabled)
-                    connection
                     HStack {
-                        Button("Discard") { session.disconnect() }
+                        Button("Edit diagnostic") { session.preview = nil; session.error = "" }.disabled(session.working)
                         Button("Send to \(session.provider.title)") { session.send() }
-                            .buttonStyle(.borderedProminent).disabled(session.working || session.key.isEmpty)
+                            .buttonStyle(.borderedProminent).disabled(session.working || !session.ready)
                     }
                 }
                 if session.working { ProgressView().controlSize(.small) }
@@ -129,31 +129,28 @@ struct RepairAssistant: View {
                     Button("Check and repair dependencies…") {
                         review(PanelNotice(title: "Run the local checklist?", detail: "Verify the installed app and repair missing offline recovery files from the verified bundle. No model will be stopped or started.", button: "Run checklist", action: inventory.check))
                     }.disabled(inventory.checking)
-                    ForEach(models.filter { PanelModel.registered($0.state) && !$0.needsSetup }) { model in
+                    FilteredModelRows(items: models.filter { PanelModel.registered($0.state) && !$0.needsSetup }, id: \.id, matches: { $0.matchesFilter($1) }) { model in
                         Button("Restart \(model.name)…") { restart(model.id) }.disabled(busy)
                     }
-                    Button("Disconnect and clear advice") { session.disconnect() }
                 }
-            }
-        }.padding(10).rowSurface().onDisappear {
-            if !session.awaitingBrowserCode { session.disconnect(); session.expanded = false }
-        }
+                if session.ready { Button("Disconnect", action: session.disconnect) }
+        }.padding(10).rowSurface()
     }
 
     @ViewBuilder private var connection: some View {
         if session.provider == .openRouter {
             if session.key.isEmpty {
-                Button(session.signIn == nil ? "Copy OpenRouter sign-in link" : "Copy a new sign-in link", action: session.copySignInURL)
+                Button(session.signIn == nil ? "Sign in with OpenRouter" : "Reopen OpenRouter sign-in", action: session.openSignIn)
                     .disabled(session.working)
                 if session.signIn != nil {
-                    Text("Paste the link in your browser, authorize OpenRouter, then paste its one-time code here.").font(.caption)
+                    Text("Authorize in the sign-in window, copy the one-time code, then return here to connect.").font(.caption)
                     SecureField("One-time authorization code", text: $session.code)
                     Button("Connect", action: session.connect).disabled(session.code.isEmpty || session.working)
                 }
             } else { Label("Connected to OpenRouter for this session", systemImage: "checkmark") }
         } else {
             SecureField("Developer API key", text: $session.key).disabled(session.working)
-            Text("Developer API billing applies, not your chat subscription. The key stays in memory until you leave or disconnect.")
+            Text("Developer API billing applies, not your chat subscription. The key stays in memory until you close the panel or disconnect.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }

@@ -352,6 +352,22 @@ private final class LocalChatAPI {
     }
 }
 
+struct ReportedCapabilities: View {
+    private final class Report: ObservableObject { @Published var value = "Reading…" }
+    @StateObject private var report = Report()
+    let port: Int
+
+    var body: some View {
+        LabeledContent("Reported by server", value: report.value)
+            .task(id: port) {
+                report.value = "Reading…"
+                let caps = try? await LocalChatAPI(port: port).capabilities()
+                guard !Task.isCancelled else { return }
+                report.value = caps.map { $0.isEmpty ? "None advertised" : $0.joined(separator: ", ") } ?? "Unavailable"
+            }
+    }
+}
+
 // Per-model conversation history: bounded JSONL of completed question/answer
 // pairs in the app's Application Support folder. Best-effort storage.
 private enum TranscriptStore {
@@ -1300,10 +1316,10 @@ struct NativeChatView: View {
                              : "Ask a question or bring text to work on. \(chat.modelName) runs on this Mac and has no access to your folders.")
                             .font(.body).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
-                    if !needsFolder && chat.draft.isEmpty && chat.attachments.isEmpty {
+                    if workspace && !needsFolder && chat.draft.isEmpty && chat.attachments.isEmpty {
                         HStack(spacing: 8) {
-                            starter(workspace ? "Folder overview" : "Brainstorm", draft: workspace ? "Give me an overview of this folder." : "Help me brainstorm ideas for ")
-                            starter(workspace ? "Find a file" : "Explain a topic", draft: workspace ? "Help me find the file that " : "Explain this in simple terms: ")
+                            starter("Folder overview", draft: "Give me an overview of this folder.")
+                            starter("Find a file", draft: "Help me find the file that ")
                         }
                     }
                 }

@@ -18,8 +18,8 @@ final class WorkspaceFolder: @unchecked Sendable {
     // The old unsuffixed key had no owner. Never restore it for any model.
     private static func bookmarkKey(_ modelID: String) -> String { "WorkspaceFolderGrant.\(modelID)" }
     private static let disabled = "disabled"
-    private static let sharedURL = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("repos", isDirectory: true).appendingPathComponent("shared", isDirectory: true)
+    static let sharedURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Models", isDirectory: true).appendingPathComponent("shared", isDirectory: true)
     private static let flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY | O_NOFOLLOW_ANY
     private static let maxFileBytes = 32 * 1024
     private static let maxNewFileBytes = 8 * 1024
@@ -68,8 +68,8 @@ final class WorkspaceFolder: @unchecked Sendable {
     }
 
     // Only a first Workspace session provisions the default. Create through
-    // verified parent descriptors: a linked ~/repos must never redirect mkdir.
-    private static func grantDefault(modelID: String) throws -> WorkspaceFolder {
+    // verified parent descriptors: a linked ~/Models must never redirect mkdir.
+    static func grantDefault(modelID: String) throws -> WorkspaceFolder {
         for url in [sharedURL.deletingLastPathComponent(), sharedURL] {
             let parent = try WorkspaceFolder(url: url.deletingLastPathComponent())
             guard mkdirat(parent.root, url.lastPathComponent, 0o700) == 0 || errno == EEXIST else {

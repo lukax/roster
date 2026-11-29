@@ -5,7 +5,7 @@ import PDFKit
     @MainActor static func main() async throws {
         let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"]!, isDirectory: true)
         let port = Int(CommandLine.arguments[1])!
-        let shared = root.appendingPathComponent("repos/shared", isDirectory: true)
+        let shared = root.appendingPathComponent("Models/shared", isDirectory: true)
         let generalFirst = ChatSession(port: port, modelID: "model-a", modelName: "Stream check", mode: .general)
         precondition(generalFirst.folder == nil && WorkspaceFolder.configuredPath(modelID: "model-a") == shared.path)
         precondition(!FileManager.default.fileExists(atPath: shared.path))

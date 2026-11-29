@@ -31,10 +31,17 @@ class Status(unittest.TestCase):
 [ "$SIM" != denied ] || exit 1
 if [ "$#" = 1 ]; then
   printf 'PID\\tStatus\\tLabel\\n'
-  [ "$SIM" = absent ] || printf '%s\\t0\\tlocal.doorman-training.hub-abcd\\n' "$LISTENER"
+  [ "$SIM" = absent ] || printf '%s\\t%s\\tlocal.doorman-training.%s\\n' "$LISTENER" "${LAST_STATUS:-0}" "$LABEL"
 else
   printf '\\t"ProgramArguments" = (\\n'
-  [ "$SIM" = malformed ] || printf '\\t\\t"--port";\\n\\t\\t"%s";\\n' "$PORT"
+  if [ "$SIM" = legacy ]; then
+    for arg in /bin/sh "$HOME/App/Contents/Resources/scripts/deepseek/run.sh" --worker "$HOME/App/Contents/Helpers/llama-server" "$HOME/Models/DeepSeek-V4-Flash-0731" --capabilities tools; do
+      printf '\\t\\t"%s";\\n' "$arg"
+    done
+  elif [ "$SIM" != malformed ]; then
+    printf '\\t\\t"--port";\\n\\t\\t"%s";\\n' "$PORT"
+    [ "$SIM" != duplicate ] || printf '\\t\\t"--port";\\n\\t\\t"8089";\\n'
+  fi
   printf '\\t);\\n'
 fi
 ''')
@@ -47,10 +54,17 @@ fi
         self.addCleanup(thread.join)
         self.addCleanup(self.server.shutdown)
         self.port = self.server.server_port
+        self.conflict = f'; Port {self.port} is already in use.'
+        # Advertise only this fixture's real listener, not unrelated machine
+        # services (e.g. a real DeepSeek registration on legacy port 8088).
+        netstat = root / 'netstat'
+        netstat.write_text('#!/bin/sh\nprintf "tcp4 0 0 127.0.0.1.%s *.* LISTEN\\n" "$PORT"\n')
+        netstat.chmod(0o700)
         self.env = dict(HOME=str(root), PATH=f'{root}:/usr/bin:/bin:/usr/sbin:/sbin', PORT=str(self.port), LISTENER=str(os.getpid()))
 
-    def endpoint(self, sim='', verb='endpoint', **overrides):
-        r = subprocess.run([self.script, verb, 'hub-abcd'], env=dict(self.env, SIM=sim, **overrides), timeout=4, capture_output=True, text=True, check=True)
+    def endpoint(self, sim='', verb='endpoint', model='hub-abcd', **overrides):
+        label = 'deepseek-flash' if model == 'deepseek' else model
+        r = subprocess.run([self.script, verb, model], env=dict(self.env, SIM=sim, LABEL=label, **overrides), timeout=4, capture_output=True, text=True, check=True)
         self.assertEqual(r.stderr, '')
         return r.stdout.strip()
 
@@ -61,6 +75,23 @@ fi
         self.server.health = 302
         self.assertEqual(self.endpoint(), f'{self.port} queued/loading (see server.log)')
 
+    def test_every_model_reports_submitted_port_not_preference(self):
+        prefs = Path(self.env['HOME']) / 'Models/LocalModels/ports'
+        prefs.mkdir(parents=True)
+        for model in ('qwen', 'deepseek', 'deepseek41-coder', 'hub-abcd'):
+            with self.subTest(model=model):
+                (prefs / model).write_text('1024\n')
+                self.assertEqual(self.endpoint(model=model), f'{self.port} ready')
+                self.assertEqual(self.endpoint(verb='inspect', model=model), f'{os.getpid()} {self.port} ready')
+                self.assertEqual(self.endpoint(verb='inspect-port', model=model), f'{os.getpid()} {self.port} 1024 ready')
+                for sim in ('malformed', 'duplicate'):
+                    self.assertEqual(self.endpoint(sim, model=model), '0 unknown (cannot verify endpoint)')
+                self.assertEqual(self.endpoint('absent', model=model), '0 stopped')
+
+    def test_legacy_deepseek_worker_without_port(self):
+        self.assertEqual(self.endpoint('legacy', model='deepseek', LISTENER='-'), '8088 not running (check log)')
+        self.assertEqual(self.endpoint('legacy', model='qwen', LISTENER='-'), '0 unknown (cannot verify endpoint)')
+
     def test_health_ignores_user_proxy_and_curl_configuration(self):
         (Path(self.env['HOME']) / '.curlrc').write_text('header = "X-Test-Curlrc: present"\n')
         # If used as a proxy, our listener receives an absolute URL and returns 404.
@@ -70,17 +101,27 @@ fi
 
     def test_inspect_identifies_registration_and_unverified_endpoint(self):
         self.assertEqual(self.endpoint(verb='inspect'), f'{os.getpid()} {self.port} ready')
-        self.assertEqual(self.endpoint(verb='inspect', LISTENER='-'), f'- {self.port} not running (check log)')
+        self.assertEqual(self.endpoint(verb='inspect', LISTENER='-'), f'- {self.port} not running (check log)' + self.conflict)
+        self.assertEqual(self.endpoint(verb='inspect', LISTENER='-', LAST_STATUS='78'), f'- {self.port} not running (last exit status 78; check log)' + self.conflict)
+        self.assertEqual(self.endpoint(verb='inspect', LISTENER='-', LAST_STATUS='-9'), f'- {self.port} not running (terminated by signal 9; check log)' + self.conflict)
         self.assertEqual(self.endpoint('denied', verb='inspect'), '- 0 unknown (cannot read launchd)')
         self.assertEqual(self.endpoint('malformed', verb='inspect'), '- 0 unknown (cannot verify endpoint)')
-        self.assertEqual(self.endpoint('absent', verb='inspect'), f'- {8091 + 0xabcd % 20000} stopped')
+        self.assertEqual(self.endpoint('absent', verb='inspect'), '- 0 stopped')
+        self.assertEqual(self.endpoint('absent', verb='inspect-port'), '- 0 auto stopped')
+
+    def test_invalid_preference_does_not_override_verified_endpoint(self):
+        pref = Path(self.env['HOME']) / 'Models/LocalModels/ports/hub-abcd'
+        pref.parent.mkdir(parents=True)
+        pref.write_text('65536\n')
+        self.assertEqual(self.endpoint(verb='inspect-port'), f'{os.getpid()} {self.port} invalid ready')
+        self.assertEqual(self.endpoint('absent', verb='inspect-port'), '- 0 invalid stopped')
 
     def test_other_process_must_not_count_as_ready(self):
-        self.assertEqual(self.endpoint(LISTENER=str(os.getppid())), f'{self.port} queued/loading (see server.log)')
+        self.assertEqual(self.endpoint(LISTENER=str(os.getppid())), f'{self.port} queued/loading (see server.log)' + self.conflict)
 
     def test_stopped_failed_and_unknown(self):
-        self.assertEqual(self.endpoint('absent'), f'{8091 + 0xabcd % 20000} stopped')
-        self.assertEqual(self.endpoint(LISTENER='-'), f'{self.port} not running (check log)')
+        self.assertEqual(self.endpoint('absent'), '0 stopped')
+        self.assertEqual(self.endpoint(LISTENER='-'), f'{self.port} not running (check log)' + self.conflict)
         self.assertEqual(self.endpoint('malformed'), '0 unknown (cannot verify endpoint)')
         self.assertEqual(self.endpoint('denied'), '0 unknown (cannot read launchd)')
 

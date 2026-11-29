@@ -18,6 +18,22 @@ import Foundation
             let actual = APISetup(models: models, runtime: runtime)
             precondition(actual == expected, "Expected \(expected), got \(actual) for \(models.map(\.state))")
         }
+        let plans = [
+            ("start needs about 0.7 GiB; model budget 4.0 GiB", "Ready to start · needs about 0.7 GiB"),
+            ("blocked needs about 5.1 GiB, budget is 4.0 GiB; registered 0.0 GiB", "Can’t start · needs about 5.1 GiB, budget is 4.0 GiB"),
+            ("blocked needs about 3.0 GiB, only 1.0 GiB live after headroom; registered 0.0 GiB", "Can’t start · needs about 3.0 GiB, only 1.0 GiB live after headroom"),
+            ("switch stopping other models may make room; needs about 3.0 GiB", "Other models may need to stop to free memory."),
+            ("trial 2.0 GiB available after OS reserve; starting may cause swapping", "Low-memory trial · 2.0 GiB available after OS reserve"),
+            ("blocked Missing or incomplete installed GGUF files.", "Can’t start · Missing or incomplete installed GGUF files."),
+            ("blocked Port 8089 is already in use.", "Can’t start · Port 8089 is already in use."),
+            ("unexpected result", "Start check unavailable"), ("", "Start check unavailable")
+        ]
+        for (plan, expected) in plans {
+            var row = stopped
+            row.plan = plan
+            precondition(row.caption == expected, "Unexpected admission caption: \(row.caption)")
+        }
+        precondition(model("stopped", needsSetup: true).caption == "Not installed")
         print("Verified \(cases.count) component states: installing weights or opening the UI never implies an API is serving.")
     }
 }

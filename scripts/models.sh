@@ -13,17 +13,17 @@ esac
 select_model() {
   id=$1
   case "$id" in
-    qwen) label=${prefix}qwen; port=8089; dir="$root/Qwen3.6-35B-A3B"
+    qwen) label=${prefix}qwen; base_port=8089; dir="$root/Qwen3.6-35B-A3B"
       weights="$dir/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"; log="$dir/server.log";;
-    deepseek) label=${prefix}deepseek-flash; port=8088; dir="$root/DeepSeek-V4-Flash-0731"; log="$dir/server.log";;
-    deepseek41-coder) label=$prefix$id; port=8087; alias=DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder
+    deepseek) label=${prefix}deepseek-flash; base_port=8088; dir="$root/DeepSeek-V4-Flash-0731"; log="$dir/server.log";;
+    deepseek41-coder) label=$prefix$id; base_port=8087; alias=DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder
       dir="$root/$alias/54229d38d588a66d1c6cff08af7b281b9326c656"
       weights="$dir/IQ2_XXS/$alias-IQ2_XXS-00001-of-00006.gguf"; log="$dir/server.log";;
     hub-*)
       key=${id#hub-}
       case "$key" in *[!a-zA-Z0-9_-]*) return 1;; esac
       case "$key" in [[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]]*) ;; *) return 1;; esac
-      first=${key%"${key#????}"}; port=$((8091 + 0x$first % 20000))
+      first=${key%"${key#????}"}; base_port=$((8091 + 0x$first % 20000))
       label=$prefix$id; dir="$control/installed"; log="$dir/$label.log";;
     *) return 1;;
   esac
@@ -38,7 +38,7 @@ snapshot() {
     /(^|[[:space:]])local\.doorman-training\.(qwen($|[[:space:]])|deepseek-flash($|[[:space:]])|deepseek41-coder($|[[:space:]])|hub-)/ {
       if (NF != 3 || $1 !~ /^(-|[1-9][0-9]*)$/ || $2 !~ /^-?[0-9]+$/ || seen[$3]++ ||
           $3 !~ /^local\.doorman-training\.(qwen|deepseek-flash|deepseek41-coder|hub-[[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]][a-zA-Z0-9_-]*)$/) exit 1
-      print $1, $3
+      print $1, $3, $2
     }
     END {if (NR == 0) exit 1}')
 }
@@ -47,42 +47,157 @@ lookup_pid() {
   printf '%s\n' "$jobs" | awk -v label="$1" '$2 == label {print $1}'
 }
 submitted_port() {
+  # A registration (even one without a PID) reserves its submitted argv, never
+  # a prediction from a preference or from today's automatic selection rules.
+  args=$(launchctl list "$1") || return 1
+  printf '%s\n' "$args" | LC_ALL=C awk -v service="$1" -v deepseek="${prefix}deepseek-flash" '
+    /^[[:space:]]*"ProgramArguments" = \($/ {if (opened++) bad=1; args=1; next}
+    args && /^[[:space:]]*\);$/ {args=0; next}
+    args {
+      if ($0 !~ /^[[:space:]]*".*";$/) {bad=1; next}
+      sub(/^[[:space:]]*"/,""); sub(/";$/,""); argv[++n]=$0
+    }
+    END {
+      if (bad || args || !opened) exit 1
+      for (i=1; i<=n; i++) if (argv[i]=="--port") {
+        value=argv[i+1]
+        if (++count>1 || value !~ /^[1-9][0-9]*$/ || value+0>65535) exit 1
+      }
+      if (count==1) {print value+0; exit}
+      # Older registrations passed no port to this specific fixed-port wrapper.
+      if (service==deepseek && argv[1]=="/bin/sh" && argv[2] ~ /^\/.*\/deepseek\/run\.sh$/ &&
+          argv[3]=="--worker" && argv[4] ~ /^\/.*\/llama-server$/ && argv[5] ~ /^\/.*\/DeepSeek-V4-Flash-0731$/ &&
+          (n==5 || (n==7 && argv[6]=="--capabilities" && length(argv[7])))) {print 8088; exit}
+      exit 1
+    }'
+}
+
+valid_port() {
   case "$1" in
-    "${prefix}qwen") echo 8089;;
-    "${prefix}deepseek-flash") echo 8088;;
-    "${prefix}deepseek41-coder") echo 8087;;
-    *)
-      # Read the actual submitted argv, not the current hash mapping. Previously
-      # installed apps submitted every Hub job on 8090, including loading jobs.
-      args=$(launchctl list "$1") || return 1
-      printf '%s\n' "$args" | awk '
-        /^[[:space:]]*"ProgramArguments" = \($/ {args=1; next}
-        /^[[:space:]]*\);$/ {args=0}
-        args && /^[[:space:]]*"--port";$/ {
-          if (getline <= 0 || $0 !~ /^[[:space:]]*"[0-9]+";$/) exit 1
-          gsub(/[^0-9]/,""); port=$0; count++
-        }
-        END {if (count != 1 || port < 1 || port+0 > 65535) exit 1; print port+0}'
-      ;;
+    [1-9][0-9][0-9][0-9]|[1-9][0-9][0-9][0-9][0-9]) [ "$1" -ge 1024 ] && [ "$1" -le 65535 ];;
+    *) return 1;;
   esac
+}
+port_path_ok() {
+  [ ! -L "$control" ] && [ ! -L "$1" ] && { [ ! -e "$1" ] || { [ -d "$1" ] && [ -x "$1" ]; }; } &&
+    [ ! -L "$1/$id" ] && { [ ! -e "$1/$id" ] || [ -f "$1/$id" ]; }
+}
+read_port() {
+  port_path_ok "$1" || return 1
+  if [ ! -e "$1/$id" ]; then printf '%s\n' "$2"; return; fi
+  {
+    IFS= read -r number && valid_port "$number" || return 1
+    if IFS= read -r extra || [ -n "$extra" ]; then return 1; fi
+  } < "$1/$id" || return 1
+  printf '%s\n' "$number"
+}
+# Stage before stopping a working job. Both preferences and the separate Auto
+# history use atomic replacement; the lifecycle lock covers every writer.
+stage_port() {
+  setting="$1/$id"
+  port_path_ok "$1" && mkdir -p "$1" && [ -w "$1" ] || return 1
+  if [ "$2" != auto ]; then
+    staged=$(mktemp "$1/.port.XXXXXXXX") && printf '%s\n' "$2" > "$staged" || return 1
+  fi
+}
+commit_port() {
+  if [ -z "$staged" ]; then rm -f "$setting"; else mv -f "$staged" "$setting" && staged=; fi
+}
+
+listener_snapshot() {
+  table=$(netstat -an -p tcp) || return 1
+  # Some macOS GUI launches get success with no netstat table (not even
+  # column headers). Do not interpret that as proof every port is unused.
+  if [ -z "$table" ]; then
+    sockets=$(/usr/sbin/lsof -nP -iTCP -sTCP:LISTEN -Fn) || return 1
+    listening=$(printf '%s\n' "$sockets" | LC_ALL=C awk '/^n/ {
+      sub(/^.*:/,""); if ($0 !~ /^[0-9]+$/ || $0+0<1 || $0+0>65535) exit 1
+      print $0+0
+    }')
+    return $?
+  fi
+  listening=$(printf '%s\n' "$table" | LC_ALL=C awk '/[[:space:]]LISTEN([[:space:]]|$)/ {
+    if ($6!="LISTEN") exit 1
+    p=$4; sub(/^.*[.:]/,"",p)
+    if (p !~ /^[0-9]+$/ || p+0<1 || p+0>65535) exit 1
+    print p+0
+  }')
+}
+owns_listener() {
+  [ -n "$1" ] && [ "$1" != - ] &&
+    /usr/sbin/lsof -nP -a -p "$1" -i4TCP:"$2" -sTCP:LISTEN -Fn 2>/dev/null |
+    grep -Fqx "n127.0.0.1:$2"
+}
+listener_count() {
+  printf '%s\n' "$listening" | awk -v p="$1" '$1==p {n++} END {print n+0}'
+}
+
+# Choose against both reservations and actual listeners. Ignore a listener on a
+# restart only when its exact loopback socket belongs to the registered PID.
+choose_port() {
+  mode=$1; own_pid=$2; reserved=${raced_ports:-}; ignore=0; remembered=0
+  while read -r peer_pid service last_status; do
+    [ -n "$service" ] && [ "$service" != "$label" ] || continue
+    other=$(submitted_port "$service") || { verdict="blocked Cannot verify the endpoint for $service."; return 1; }
+    reserved="$reserved $other"
+  done <<EOF
+$jobs
+EOF
+  listener_snapshot || { verdict='blocked Cannot inspect listening ports.'; return 1; }
+  if [ -n "$own_pid" ] && [ "$own_pid" != - ]; then
+    own_port=$(submitted_port "$label") || { verdict='blocked Cannot verify the registered endpoint.'; return 1; }
+    if [ "$(listener_count "$own_port")" = 1 ] && owns_listener "$own_pid" "$own_port"; then ignore=$own_port; fi
+  fi
+  if [ "$mode" = auto ]; then
+    remembered=$(read_port "$control/last-ports" 0) || { verdict='blocked Cannot read the last automatic port.'; return 1; }
+  fi
+  port=$(printf '%s\n' "$listening" | awk -v reserved="$reserved" -v ignore="$ignore" -v mode="$mode" \
+    -v remembered="$remembered" -v base="$base_port" '
+    BEGIN {n=split(reserved,r," "); for(i=1;i<=n;i++) used[r[i]]=1}
+    NF && $1!=ignore {used[$1]=1}
+    END {
+      if (mode!="auto") {if (!(mode in used)) print mode; exit}
+      if (remembered && !(remembered in used)) {print remembered; exit}
+      p=base
+      do {
+        if (!(p in used)) {print p; exit}
+        p=(p==65535 ? 1024 : p+1)
+      } while (p!=base)
+    }') || { verdict='blocked Cannot select a listening port.'; return 1; }
+  if [ -z "$port" ]; then
+    if [ "$mode" = auto ]; then verdict='blocked No available loopback port.'; else verdict="blocked Port $mode is already in use."; fi
+    return 1
+  fi
 }
 
 status() {
   worker=-; actual=0; state='unknown (cannot read launchd)'
   snapshot || return
   pid=$(lookup_pid "$label")
-  if [ -z "$pid" ]; then actual=$port; state=stopped; return; fi
+  if [ -z "$pid" ]; then state=stopped; return; fi
   actual=$(submitted_port "$label") || { actual=0; state='unknown (cannot verify endpoint)'; return; }
-  if [ "$pid" = - ]; then state='not running (check log)'; return; fi
-  worker=$pid
-  # Never route chat to a different server that happens to occupy this port.
-  if /usr/sbin/lsof -nP -a -p "$pid" -iTCP:"$actual" -sTCP:LISTEN >/dev/null 2>&1 &&
-     health=$(/usr/bin/curl -q --noproxy '*' -fsS --max-time 1 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$actual/health" 2>/dev/null) &&
-     [ "$health" = 200 ]; then
-    state=ready
+  if [ "$pid" = - ]; then
+    last=$(printf '%s\n' "$jobs" | awk -v label="$label" '$2 == label {print $3}')
+    case "$last" in
+      0) state='not running (check log)';;
+      -*) state="not running (terminated by signal ${last#-}; check log)";;
+      *) state="not running (last exit status $last; check log)";;
+    esac
   else
+    worker=$pid
+    # Never route chat to a different server that happens to occupy this port.
     state='queued/loading (see server.log)'
+    if owns_listener "$pid" "$actual"; then
+      # Do not probe a possibly shared address or publish an endpoint if the
+      # worker lost its socket while the HTTP request was in flight.
+      if listener_snapshot && [ "$(listener_count "$actual")" = 1 ] &&
+         health=$(/usr/bin/curl -q --noproxy '*' -fsS --max-time 1 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$actual/health" 2>/dev/null) &&
+         [ "$health" = 200 ] && owns_listener "$pid" "$actual"; then state=ready; fi
+      return
+    fi
   fi
+  # The external process may have bound after submission, while weights loaded.
+  if listener_snapshot && [ "$(listener_count "$actual")" -gt 0 ]; then state="$state; Port $actual is already in use."; fi
 }
 
 # launchctl may unregister a job before its process exits. Journal its identity
@@ -103,7 +218,7 @@ process_birth() {
 }
 drained() {
   pending_label=; pending_pid=
-  drain_problem="Cannot verify the previous server shutdown recorded in $drain. Do not remove it while servers may be running. Restart the Mac; before starting models, move the old file aside and retry."
+  drain_problem='Cannot verify the previous server shutdown recorded in ~/Models/LocalModels/stopping.pid. Do not remove it while servers may be running. Restart the Mac; before starting models, move the old file aside and retry.'
   [ -e "$drain" ] || [ -L "$drain" ] || return 0
   [ -f "$drain" ] && [ ! -L "$drain" ] || return 1
   {
@@ -167,27 +282,20 @@ plan() {
   # A dash means launchd still holds the job while its process is gone (crash, or a
   # respawn backoff gap). That must not read as "already running": Start has to relaunch it.
   if [ -n "$existing" ] && [ "$existing" != - ]; then verdict='start Already registered; no change needed.'; return; fi
+  mode=$(read_port "$control/ports" auto) || { verdict='blocked Cannot read the port preference. Set a valid port or choose Automatic.'; return; }
+  choose_port "$mode" "$existing" || return
 
   set -- "$id"
   first_active=
-  used=" $port "
-  while read -r pid service; do
+  while read -r pid service last_status; do
     [ -n "$service" ] || continue
     [ "$service" != "$label" ] || continue  # Do not count a dead candidate twice.
     active=${service#"$prefix"}; [ "$active" != deepseek-flash ] || active=deepseek
-    other_port=$(submitted_port "$service") || { verdict="blocked Cannot verify the endpoint for $active."; return; }
-    case "$used" in *" $other_port "*) verdict="blocked Managed endpoints collide on port $other_port. Stop the conflicting model first."; return;; esac
-    used="$used$other_port "
     set -- "$@" "$active"
     [ -n "$first_active" ] || first_active=$service
   done <<EOF
 $jobs
 EOF
-  # Include listeners outside this app (the server itself still has to bind).
-  listeners=$(netstat -an -p tcp) || { verdict='blocked Cannot inspect listening ports.'; return; }
-  if ! printf '%s\n' "$listeners" | awk -v port="$port" '$NF == "LISTEN" && $4 ~ ("[.:]" port "$") {exit 1}'; then
-    verdict="blocked Port $port is already in use."; return
-  fi
   result=$("$helpers/model-admission" "$@") || { verdict='blocked Cannot estimate model memory.'; return; }
   case "$result" in
     'start '?*|'blocked '?*) verdict=$result;;
@@ -219,7 +327,7 @@ stop_job() {
         fresh=yes
       fi
     fi
-    if ! launchctl remove "$1"; then
+    if ! launchctl remove "$1" >&2; then
       # Roll back a rejected request only if this call created the journal and
       # launchd still registers the exact worker. Otherwise preserve evidence.
       if [ "$fresh" = yes ] && snapshot && [ "$(lookup_pid "$1")" = "$old_pid" ] &&
@@ -244,6 +352,8 @@ prepare_log() {
 }
 
 mutate() (
+  action=$1; raced_ports=; attempts=0; staged=
+  trap '[ -z "$staged" ] || rm -f "$staged"' EXIT
   umask 077
   mkdir -p "$control" || exit 1
   if [ -L "$control/lifecycle.lock" ] || { [ -e "$control/lifecycle.lock" ] && [ ! -f "$control/lifecycle.lock" ]; }; then
@@ -252,7 +362,24 @@ mutate() (
   exec 9>>"$control/lifecycle.lock" || exit 1
   /usr/bin/lockf -s -t 30 9 || { echo 'Another model operation is in progress, or the lock is unavailable.'; exit 1; }
   if [ "$1" = stop ]; then stop_job "$label"; exit $?; fi
-  if [ "$1" = restart ]; then
+  case "$action" in
+    set-port|restart-port|restart)
+      snapshot || { echo 'Cannot inspect managed jobs.'; exit 1; }
+      existing=$(lookup_pid "$label")
+      if [ "$action" = restart ]; then
+        requested=$(read_port "$control/ports" auto) || { echo 'Cannot read the port preference. Choose Automatic or set a valid port.'; exit 1; }
+      else
+        requested=$2
+        if [ "$action" = set-port ] && [ -n "$existing" ]; then echo 'The model is registered. Confirm a restart to change its port.'; exit 1; fi
+        if [ "$action" = restart-port ] && [ -z "$existing" ]; then echo 'The model is stopped. Set its port without a restart.'; exit 1; fi
+      fi
+      if [ "$action" = set-port ]; then choose_port "$requested" "$existing" || { echo "$verdict"; exit 1; }; fi
+      if [ "$action" != restart ]; then
+        stage_port "$control/ports" "$requested" || { echo 'Cannot save the port preference.'; exit 1; }
+        if [ "$action" = set-port ]; then commit_port || { echo 'Cannot save the port preference.'; exit 1; }; echo 'Port preference saved.'; exit 0; fi
+      fi;;
+  esac
+  if [ "$action" = restart ] || [ "$action" = restart-port ]; then
     # A broken install must not evict a working (possibly already mmap'd) model.
     # File preflight deliberately does not check live capacity until after drain.
     runtime_and_entry || { echo "$verdict"; exit 1; }
@@ -263,28 +390,67 @@ mutate() (
       case "$checked" in 'blocked '*) echo "$checked";; *) echo 'blocked Cannot verify all installed model files.';; esac
       exit 1
     }
-    prepare_log && stop_job "$label" || exit 1
+    prepare_log || exit 1
+    # File validation may take time. Recheck availability and registration as
+    # close to removal as possible, without mistaking our own PID for a conflict.
+    snapshot || { echo 'Cannot inspect managed jobs.'; exit 1; }
+    existing=$(lookup_pid "$label")
+    if [ "$action" = restart-port ] && [ -z "$existing" ]; then echo 'The model is no longer registered. No port was changed.'; exit 1; fi
+    choose_port "$requested" "$existing" || { echo "$verdict"; exit 1; }
+    stop_job "$label" || exit 1
+    if [ "$action" = restart-port ]; then commit_port || { echo 'Model stopped, but the port preference could not be saved.'; exit 1; }; fi
   fi
   while :; do
     plan
     case "$verdict" in
       'blocked '*) echo "$verdict"; exit 1;;
-      'trial '*) if [ "$1" != trial ]; then echo "$verdict Explicit confirmation required."; exit 1; fi;;
+      'trial '*) if [ "$action" != trial ]; then echo "$verdict Explicit confirmation required."; exit 1; fi;;
       'start '*) if [ -n "$existing" ] && [ "$existing" != - ]; then echo "$verdict"; exit 0; fi;;
-      'switch '*) if [ "$1" != switch ]; then echo "$verdict Use Switch to stop other models."; exit 1; fi;;
+      'switch '*) if [ "$action" != switch ]; then echo "$verdict Use Switch to stop other models."; exit 1; fi;;
     esac
     prepare_log || exit 1
     case "$verdict" in
       'start '*|'trial '*)
         if [ "$existing" = - ]; then stop_job "$label" || exit 1; continue; fi
-        break;;
+        if [ "$mode" = auto ]; then
+          stage_port "$control/last-ports" "$port" || { echo 'Cannot save the automatic port. No server was submitted.'; exit 1; }
+        fi
+        submit_job || exit $?
+        # The kernel, not our advisory lifecycle lock, arbitrates with external
+        # binders. Recheck after submission; never inspect health by port alone.
+        listener_snapshot || { echo 'Model submitted, but listening ports could not be checked. Inspect its status.'; exit 1; }
+        count=$(listener_count "$port")
+        if [ "$count" != 0 ]; then
+          snapshot && [ "$(submitted_port "$label")" = "$port" ] || {
+            echo 'Cannot verify the newly submitted job. Inspect its status.'; exit 1;
+          }
+          current=$(lookup_pid "$label")
+          if [ "$count" != 1 ] || ! owns_listener "$current" "$port"; then
+            stop_job "$label" || exit 1
+            attempts=$((attempts + 1))
+            if [ "$mode" != auto ] || [ "$attempts" -ge 3 ]; then echo "blocked Port $port is already in use."; exit 1; fi
+            raced_ports="$raced_ports $port"
+            rm -f "$staged" || exit 1
+            staged=
+            [ "$action" != switch ] || action=start
+            continue
+          fi
+        fi
+        if [ "$mode" = auto ]; then
+          commit_port || { echo 'Model submitted, but its automatic port could not be saved. Inspect its status.'; exit 1; }
+        fi
+        printf '%s submitted. Check status for the verified endpoint.\n' "$id"
+        exit 0;;
       # Re-read both live capacity and registrations after each removal. Never
       # stop another job once the candidate fits, even with switch consent.
       *) stop_job "$first_active" || exit 1;;
     esac
   done
+)
+
+submit_job() {
   if [ "$id" = deepseek ]; then
-    set -- /bin/sh "$scripts/deepseek/run.sh" --worker "$server" "$dir"
+    set -- /bin/sh "$scripts/deepseek/run.sh" --worker "$server" "$dir" --port "$port"
   else
     # Clients see the same short name as the library, not the internal registry hash.
     case "$id" in
@@ -298,11 +464,16 @@ mutate() (
       set -- --ctx-size 4096 --parallel 1 --batch-size 512 --ubatch-size 128 --load-mode mmap --lazy-mode on --gpu-layers all
     else
       case "$id" in
-        hub-*) ctx=$("$helpers/model-admission" --context "$id" "$weights");;
-        *) ctx=$("$helpers/model-admission" --context "$id");;
-      esac || { echo 'Cannot verify the model and choose a context size.'; exit 1; }
+        hub-*) profile=$("$helpers/model-admission" --launch-profile "$id" "$weights");;
+        *) profile=$("$helpers/model-admission" --launch-profile "$id");;
+      esac || { echo 'Cannot verify the model and choose a launch profile.'; exit 1; }
+      ctx=${profile#*:}
       case "$ctx" in ''|0*|*[!0-9]*) echo 'Invalid context size from memory admission helper.'; exit 1;; esac
-      set -- --ctx-size "$ctx" --parallel 1 --gpu-layers all
+      case "$profile" in
+        cpu:*) set -- --ctx-size "$ctx" --parallel 1 --gpu-layers 0 --batch-size 128 --ubatch-size 64;;
+        metal:*) set -- --ctx-size "$ctx" --parallel 1 --gpu-layers all;;
+        *) echo 'Unknown launch profile.'; exit 1;;
+      esac
     fi
     set -- "$server" --model "$weights" --alias "$alias" --host 127.0.0.1 --port "$port" "$@"
   fi
@@ -315,9 +486,10 @@ mutate() (
       echo 'The installed runtime does not support capability overrides; using its defaults.'
     fi
   fi
-  launchctl submit -l "$label" -o "$log" -e "$log" -- "$@" || exit 1
-  printf '%s submitted: http://127.0.0.1:%s/v1\n' "$id" "$port"
-)
+  launchctl submit -l "$label" -o "$log" -e "$log" -- "$@" >&2 || {
+    code=$?; printf 'launchd could not submit the model server (exit status %s).\n' "$code"; exit "$code"
+  }
+}
 
 choose() {
   printf '  1) Qwen3.6-35B-A3B\n  2) DeepSeek V4 Flash\n  3) DeepSeek V4.1 Flash Coder\n  Enter) Back\nModel: '
@@ -344,10 +516,17 @@ if [ "$#" -eq 1 ] && [ "$1" = registered ]; then
   exit $?
 fi
 if [ "$#" -gt 0 ]; then
-  [ "$#" -eq 2 ] && select_model "$2" || { echo 'Unknown model or invalid arguments.' >&2; exit 2; }
+  case "$1" in
+    set-port|restart-port)
+      [ "$#" = 3 ] && select_model "$2" || { echo 'Unknown model or invalid arguments.' >&2; exit 2; }
+      [ "$3" = auto ] || valid_port "$3" || { echo 'Use Automatic or a decimal port from 1024 to 65535.'; exit 2; }
+      mutate "$1" "$3"; exit $?;;
+  esac
+  [ "$#" = 2 ] && select_model "$2" || { echo 'Unknown model or invalid arguments.' >&2; exit 2; }
   case "$1" in
     state) status; printf '%s\n' "$state";;
     inspect) status; printf '%s %s %s\n' "$worker" "$actual" "$state";;
+    inspect-port) status; mode=$(read_port "$control/ports" auto) || mode=invalid; printf '%s %s %s %s\n' "$worker" "$actual" "$mode" "$state";;
     endpoint) status; printf '%s %s\n' "$actual" "$state";;
     plan) plan; printf '%s\n' "$verdict";;
     start|restart|switch|stop) mutate "$1";;

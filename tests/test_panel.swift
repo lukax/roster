@@ -24,48 +24,114 @@ import WebKit
         return (request.results ?? []).compactMap { $0.topCandidates(1).first }
     }
 
-    func expect(_ description: String, _ matches: ([String]) -> Bool) async {
+    func expect(_ description: String, scrolling: Bool = false, _ matches: ([String]) -> Bool) async {
         var text: [String] = []
-        for _ in 0..<15 {
+        for attempt in 0..<15 {
             text = lines().map(\.string)
             if matches(text) { return }
+            if scrolling && attempt > 0 { scrollForward() }
             try? await Task.sleep(for: .milliseconds(100))
         }
         print("Missing \(description). Panel contents: \(text)"); exit(1)
     }
 
+    func requireRow(_ title: String, value: String) {
+        let hits = lines()
+        func boxes(_ text: String) -> [CGRect] {
+            hits.compactMap { line in
+                guard let range = line.string.range(of: text, options: .caseInsensitive) else { return nil }
+                return try? line.boundingBox(for: range)?.boundingBox
+            }
+        }
+        let values = boxes(value)
+        guard boxes(title).contains(where: { label in
+            values.contains { $0.midX > label.midX && (label.minY...label.maxY).contains($0.midY) }
+        }) else {
+            print("Missing \(title): \(value) on the same row. Panel contents: \(hits.map(\.string))"); exit(1)
+        }
+    }
+
+    private func click(at point: NSPoint) {
+        guard let window = view.window else { print("Panel has no window"); exit(1) }
+        let location = view.convert(point, to: nil)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+            NSApp.postEvent(event, atStart: false)
+        }
+    }
+
     func press(_ title: String) async {
         var text: [String] = []
-        for _ in 0..<15 {
+        for attempt in 0..<15 {
             let hits = lines()
             for line in hits {
                 guard let range = line.string.range(of: title, options: .caseInsensitive),
-                      let box = try? line.boundingBox(for: range)?.boundingBox, let window = view.window else { continue }
-                let point = view.convert(NSPoint(x: view.bounds.width * box.midX,
-                    y: view.bounds.height * (view.isFlipped ? 1 - box.midY : box.midY)), to: nil)
-                for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-                    let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
-                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                        context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
-                    NSApp.postEvent(event, atStart: false)
-                }
+                      let box = try? line.boundingBox(for: range)?.boundingBox else { continue }
+                click(at: NSPoint(x: view.bounds.width * box.midX,
+                    y: view.bounds.height * (view.isFlipped ? 1 - box.midY : box.midY)))
                 try? await Task.sleep(for: .milliseconds(150))
                 return
             }
             text = hits.map(\.string)
+            if attempt > 0 { scrollForward() }
             try? await Task.sleep(for: .milliseconds(100))
         }
         print("Could not click \(title). Panel contents: \(text)"); exit(1)
     }
 
-    func scrollToLastRow() {
-        func scrollView(in parent: NSView) -> NSScrollView? {
-            if let scroll = parent as? NSScrollView { return scroll }
-            for child in parent.subviews {
-                if let scroll = scrollView(in: child) { return scroll }
-            }
-            return nil
+    @MainActor private final class ChatMenuSelection: NSObject {
+        @objc func began(_ notification: Notification) {
+            guard let menu = notification.object as? NSMenu else { return }
+            perform(#selector(selectSettings(_:)), with: menu, afterDelay: 0,
+                    inModes: [.eventTracking, .modalPanel, .default])
         }
+
+        @objc private func selectSettings(_ menu: NSMenu) {
+            guard let index = menu.items.firstIndex(where: { $0.title == "Model settings…" && $0.isEnabled }) else {
+                print("No enabled Model settings item in chat menu: \(menu.items.map(\.title))"); exit(1)
+            }
+            menu.cancelTrackingWithoutAnimation()
+            menu.performActionForItem(at: index)
+        }
+    }
+
+    func openChatModelSettings() async {
+        // Select the actual item from the menu AppKit starts tracking. Schedule
+        // selection in its tracking loop; it may not return to the normal loop
+        // until the menu is dismissed.
+        let center = NotificationCenter.default
+        let observer = ChatMenuSelection()
+        center.addObserver(observer, selector: #selector(ChatMenuSelection.began(_:)),
+                           name: NSMenu.didBeginTrackingNotification, object: nil)
+        defer { center.removeObserver(observer) }
+        // The ellipsis sits immediately before Expand: 14pt trailing inset,
+        // 26pt Expand button, 8pt gap and half the 26pt menu target.
+        click(at: NSPoint(x: view.bounds.maxX - 61,
+                          y: view.isFlipped ? view.bounds.minY + 20 : view.bounds.maxY - 20))
+        await expect("model settings opened from the chat menu") { $0.contains { $0.contains("Chat tool access") } }
+    }
+
+    private func scrollForward() {
+        guard let doc = scrollView(in: view)?.documentView else { return }
+        let viewport = doc.visibleRect, step = doc.visibleRect.height * 0.65
+        let next = doc.isFlipped ? viewport.maxY + step : viewport.minY - step
+        let lower = doc.bounds.minY, upper = doc.bounds.maxY - 1
+        let reachedEnd = doc.isFlipped ? viewport.maxY >= upper : viewport.minY <= lower + 1
+        let y = reachedEnd ? (doc.isFlipped ? lower : upper) : min(upper, max(lower, next))
+        doc.scrollToVisible(NSRect(x: doc.bounds.midX, y: y, width: 1, height: 1))
+    }
+
+    private func scrollView(in parent: NSView) -> NSScrollView? {
+        if let scroll = parent as? NSScrollView { return scroll }
+        for child in parent.subviews {
+            if let scroll = scrollView(in: child) { return scroll }
+        }
+        return nil
+    }
+
+    func scrollToLastRow() {
         if let document = scrollView(in: view)?.documentView {
             let bounds = document.bounds
             document.scrollToVisible(NSRect(x: bounds.midX, y: document.isFlipped ? bounds.maxY - 1 : bounds.minY, width: 1, height: 1))
@@ -75,7 +141,7 @@ import WebKit
     func memory(expanded: Bool) async {
         await expect(expanded ? "inline budget editor" : "collapsed memory row") { rows in
             rows.contains { $0.contains("GPU memory budget") } &&
-                rows.contains { $0.contains("Proposed budget") } == expanded
+                rows.contains { $0.contains("Double-click for Auto") || $0.contains("Current limit unavailable") } == expanded
         }
     }
 }
@@ -84,6 +150,7 @@ import WebKit
     guard !inspecting, button.window != nil, button.toolTip != "Checking model readiness" else { return }
     inspecting = true
     Task { @MainActor in
+        guard NSApp.activationPolicy() == .accessory else { print("Local Models is visible in the Dock and app switcher"); exit(1) }
         panel.behavior = .applicationDefined
         if panel.isShown {
             panel.performClose(nil)
@@ -125,27 +192,25 @@ import WebKit
         // Automation is not a mouse click. Keep the popover open when the invoking terminal takes focus.
         panel.behavior = .applicationDefined; openPanel(); return
     }
-    if ProcessInfo.processInfo.environment["PANEL_TEST_TOOLS"] == "1" {
-        guard !inspecting, panel.isShown, host.view.window?.isVisible == true else { return }
+    if let mode = ProcessInfo.processInfo.environment["PANEL_TEST_TOOLS"], ["1", "missing"].contains(mode) {
+        guard !inspecting, panel.isShown, host.view.window?.isVisible == true, ToolInventory.shared.hasChecked else { return }
         inspecting = true
-        dashboard.act(.settings)
-        host.rootView.guide.tools()
+        if mode == "1" { dashboard.act(.settings) }
         Task { @MainActor in
-            do {
-                var text = ""
-                for _ in 0..<20 {
-                    try await Task.sleep(for: .milliseconds(250))
-                    let view = host.view, bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
-                    view.cacheDisplay(in: view.bounds, to: bitmap)
-                    let request = VNRecognizeTextRequest()
-                    try VNImageRequestHandler(cgImage: bitmap.cgImage!).perform([request])
-                    text = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
-                    if text.contains("Installation verified"), text.contains("embedded Web UI") {
-                        print("Verified bundled tools screen:\\n\(text)"); exit(0)
-                    }
+            let ui = PanelControls(view: host.view)
+            if mode == "missing" {
+                guard !ToolInventory.shared.healthy, ToolInventory.shared.result(for: .admission).state == .failed,
+                      host.rootView.route == .settings else {
+                    print("Missing admission helper did not route to Settings: \(host.rootView.route), \(ToolInventory.shared.report)"); exit(1)
                 }
-                print("Missing tool status or versions: \(text)"); exit(1)
-            } catch { print(error); exit(1) }
+                await ui.press("Memory admission helper")
+                await ui.expect("missing helper diagnosis") { $0.joined(separator: " ").contains("model-admission is missing") }
+            } else {
+                await ui.press("App signature")
+                await ui.expect("signature result") { $0.joined(separator: " ").contains("passed verification") }
+            }
+            await ui.expect("local component report") { $0.joined(separator: " ").contains("Copy report") }
+            print("Verified Local services component status (\(mode))"); exit(0)
         }
         return
     }
@@ -220,43 +285,85 @@ import WebKit
         exit(0)
     }
     if ProcessInfo.processInfo.environment["PANEL_TEST_BROWSE"] == "1" {
-        guard !inspecting, panel.isShown, host.view.window?.isVisible == true,
-              label != "Checking model readiness" || !dashboard.models.isEmpty else { return }
+        guard !inspecting, panel.isShown, host.view.window?.isVisible == true, !dashboard.models.isEmpty else { return }
         inspecting = true
         Task { @MainActor in
             let ui = PanelControls(view: host.view)
-            if host.rootView.route == .dashboard, let index = dashboard.models.firstIndex(where: { $0.running }) {
-                dashboard.act(.chat(index))
-            }
-            if case .chat = host.rootView.route {
-                // The header actions are icon-only. Check the visible navigation
-                // anchor and that the Activity button isn't rendered in the footer.
-                await ui.expect("chat without Activity footer") { rows in
-                    rows.contains { $0.contains("Back") } && !rows.contains { $0.contains("Activity") }
-                }
+            guard let model = dashboard.models.first(where: { $0.id == expectedID && $0.running && $0.port == expectedPort }) else {
+                print("Browse needs ready model \(expectedID) on port \(expectedPort). Inspected: \(dashboard.models.map { "\($0.id): \($0.port) \($0.state)" })"); exit(1)
             }
             if host.rootView.route != .dashboard { await ui.press("Back") }
             await ui.expect("library without exposed Stop, Restart or Why? buttons") { rows in
-                rows.contains { $0.contains("Model library") } && !rows.contains { ["Stop", "Restart", "Why?"].contains($0) }
+                rows.contains { $0.contains("in library") } && rows.contains { $0.contains("Settings") } && !rows.contains { ["Stop", "Restart", "Why?"].contains($0) }
             }
+            await ui.press(model.name)
+            let chatRoute = PanelRoute.chat(id: expectedID, name: model.name, port: expectedPort)
+            guard host.rootView.route == chatRoute, let chat = host.rootView.localChat, chat.modelID == expectedID else {
+                print("Model row did not open its chat"); exit(1)
+            }
+            await ui.expect("chat without Activity footer") { rows in
+                rows.contains { $0.contains("Back") } && !rows.contains { $0.contains("Activity") }
+            }
+            await ui.press("Write a message")
+            guard let composer = host.view.window?.firstResponder as? NSTextView, composer.isEditable else {
+                print("Chat composer did not receive keyboard focus"); exit(1)
+            }
+            let draft = "Keep this unsent draft"
+            composer.insertText(draft, replacementRange: NSRange(location: 0, length: composer.string.utf16.count))
+            await ui.expect("unsent draft before opening model settings") { $0.contains { $0.contains(draft) } }
+            await ui.openChatModelSettings()
+            guard host.rootView.route == .modelSettings(expectedID) else {
+                print("Chat menu opened settings for the wrong model: \(host.rootView.route)"); exit(1)
+            }
+            await ui.expect("tool access in the general chat context") { rows in
+                rows.contains { $0.contains("General chat") }
+            }
+            // The create-file row also says “Workspace only”; it must not mask a read permission regression.
+            ui.requireRow("Read Workspace files", value: "Workspace only")
+            await ui.press("Back")
+            guard host.rootView.route == chatRoute, host.rootView.localChat === chat, chat.draft == draft else {
+                print("Back from model settings lost the original chat or its draft"); exit(1)
+            }
+            await ui.expect("restored draft in the chat composer") { $0.contains { $0.contains(draft) } }
+            await ui.press("Back")
+            guard let libraryEditor = host.view.window?.firstResponder as? NSTextView, libraryEditor.isEditable else {
+                print("Library search not focused"); exit(1)
+            }
+            libraryEditor.insertText("no-such-model-fixture", replacementRange: NSRange(location: 0, length: 0))
+            await ui.expect("filtered library empty state") { rows in rows.contains { $0.contains("No matching models") } }
+            libraryEditor.insertText("", replacementRange: NSRange(location: 0, length: libraryEditor.string.utf16.count))
             await ui.press("Settings")
             await ui.memory(expanded: false)
-            await ui.press("Dependencies")
-            await ui.press("Details and troubleshooting")
-            await ui.expect("startup dependency checklist") { rows in
-                rows.contains { $0.contains("Installation verified") } && rows.contains { $0.contains("Troubleshoot with a provider") }
+            guard let editor = host.view.window?.firstResponder as? NSTextView, editor.isEditable else { print("Settings filter not focused"); exit(1) }
+            editor.insertText(expectedID, replacementRange: NSRange(location: 0, length: 0))
+            if let model = dashboard.models.first(where: { $0.id == expectedID }) {
+                await ui.press(model.name)
+                guard host.rootView.route == .modelSettings(model.id) else { print("Wrong model settings"); exit(1) }
+                await ui.press("Port")
+                await ui.press(model.portMode == "auto" ? "Custom" : "Automatic")
+                await ui.press("Apply and restart")
+                guard host.rootView.notice?.button == "Restart" else { print("Port change did not require restart confirmation"); exit(1) }
+                await ui.press("Cancel")
+                guard host.rootView.notice == nil, host.rootView.dashboard.models.contains(where: { $0.id == expectedID && $0.running && $0.port == expectedPort })
+                else { print("Cancelled port change did not leave the serving model unchanged"); exit(1) }
+                await ui.expect("inline server logs", scrolling: true) { rows in
+                    rows.contains { $0.contains("Live log") } && rows.contains { $0.contains("Search") }
+                }
+                await ui.press("Workspace folder")
+                await ui.expect("scoped folder controls", scrolling: true) { $0.joined(separator: " ").contains("Use default") }
+                await ui.press("Back")
             }
-            await ui.press("Troubleshoot with a provider")
+            await ui.press("App signature")
+            await ui.expect("copyable component report", scrolling: true) { $0.contains { $0.contains("Copy report") } }
+            await ui.press("App signature")
+            await ui.press("Repair assistant")
+            await ui.expect("OpenRouter sign-in before diagnostic preview") { $0.contains { $0.contains("Sign in with OpenRouter") } }
             await ui.press("Preview diagnostic")
             await ui.expect("unsent diagnostic preview") { $0.contains { $0.contains("Exactly what will be sent") } }
             await ui.press("Back")
-            await ui.expect("Local services rows without details") { rows in
-                rows.contains { $0.contains("Local services") } && rows.contains { $0.contains("Menu bar app") }
-                    && !rows.contains { $0.contains("Right-click") || $0.contains("Quit Local Models") }
-            }
-            await ui.press("Menu bar app")
-            await ui.expect("expanded menu bar service") { $0.contains { $0.contains("Right-click") } }
-            await ui.press("Menu bar app")
+            await ui.press("Not connected")
+            await ui.expect("repair connection options") { $0.contains { $0.contains("Sign in with OpenRouter") } }
+            await ui.press("Back")
             await ui.press("GPU memory budget")
             await ui.memory(expanded: true)
             guard host.rootView.route == .settings else { print("Budget editor navigated away from Settings"); exit(1) }
@@ -289,7 +396,8 @@ import WebKit
                 (8, 5.4, "bartowski/SmolLM2-360M-Instruct-GGUF"), (8, 6, "bartowski/SmolLM2-1.7B-Instruct-GGUF"),
                 (16, 10, "bartowski/Qwen2.5-3B-Instruct-GGUF"), (24, 16, "unsloth/Qwen3-8B-GGUF"),
                 (32, 24, "unsloth/Qwen3-14B-GGUF"), (48, 32, "qwen"), (64, 48, "qwen"), (128, 96, "qwen"),
-                (192, 144, "qwen"), (512, 384, "qwen"), (128, 6, "bartowski/SmolLM2-1.7B-Instruct-GGUF"), (8, 4, nil)
+                (192, 144, "qwen"), (512, 384, "qwen"), (128, 6, "bartowski/SmolLM2-1.7B-Instruct-GGUF"),
+                (6, 4, "bartowski/SmolLM2-135M-Instruct-GGUF"), (8, 4, "bartowski/SmolLM2-135M-Instruct-GGUF")
             ]
             for (ram, gpu, expected) in tiers {
                 guard RecommendedModels.bestDefault(physicalGiB: ram, gpuGiB: gpu).id == expected else {
@@ -298,10 +406,32 @@ import WebKit
             }
             await ui.press("Add model")
             await ui.expect("catalog recommendations") { rows in
-                rows.contains { $0.contains("Recommended models") } && rows.contains { $0.contains("Model budget") } &&
+                rows.contains { $0.contains("Recommended models") } &&
                     !rows.contains { $0.contains("Starter models") || $0.contains("Browse catalog") }
             }
-            print("Verified inline Settings editor, live Activity readings and model catalog.")
+            guard let editor = host.view.window?.firstResponder as? NSTextView, editor.isFieldEditor, editor.isEditable else {
+                print("Add model search did not receive keyboard focus"); exit(1)
+            }
+            ui.scrollToLastRow()
+            await ui.expect("collapsed system info") { rows in
+                rows.contains { $0.contains("System info") } && !rows.contains { $0.contains("Model budget") }
+            }
+            let foldersBefore = host.rootView.catalog.modelFolders
+            await ui.press("Scan for local models")
+            var picker: NSOpenPanel?
+            for _ in 0..<30 {
+                picker = NSApp.windows.compactMap { $0 as? NSOpenPanel }.first(where: \.isVisible)
+                if picker != nil { break }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            guard let picker, picker.canChooseDirectories, !picker.canChooseFiles else {
+                print("Scan did not present the macOS folder access dialog"); exit(1)
+            }
+            picker.cancel(nil)
+            await ui.expect("catalog after cancelling folder access") { $0.contains { $0.contains("Scan for local models") } }
+            guard panel.isShown, host.rootView.catalog.modelFolders == foldersBefore,
+                  !host.rootView.catalog.showingLocalImport else { print("Cancelling scan changed the library or left Add model"); exit(1) }
+            print("Verified chat menu settings and draft restoration, Settings, Activity, catalog and cancellation of the native folder scan picker.")
             exit(0)
         }
         return
@@ -464,8 +594,7 @@ import WebKit
                 await ui.press("GPU memory budget"); await ui.memory(expanded: true)
                 verify(.settings); try capture(".memory.png")
                 await ui.press("GPU memory budget"); await ui.memory(expanded: false)
-                host.rootView.guide.login(); verify(.login); try capture(".login.png"); host.rootView.back()
-                host.rootView.guide.capabilities(); verify(.capabilities); try capture(".capabilities.png"); host.rootView.back()
+                host.rootView.guide.openModel(expectedID); verify(.modelSettings(expectedID)); try capture(".model-settings.png"); host.rootView.back()
                 host.rootView.back(); dashboard.act(.addModel); verify(.catalog); try capture(".catalog.png")
                 let catalog = host.rootView.catalog
                 catalog.query = "ggml-org/models-moved"; catalog.search()
@@ -505,12 +634,12 @@ import WebKit
             try VNImageRequestHandler(cgImage: image.cgImage!).perform([request])
             let hits = try (request.results ?? []).compactMap { observation -> CGPoint? in
                 guard let line = observation.topCandidates(1).first,
-                      let word = line.string.range(of: #"\bChat\b"#, options: .regularExpression),
+                      let word = line.string.range(of: #"Model [AB]\b"#, options: .regularExpression),
                       let box = try line.boundingBox(for: word)?.boundingBox else { return nil }
                 let y = view.isFlipped ? 1 - box.midY : box.midY
                 return view.convert(NSPoint(x: box.midX * view.bounds.width, y: y * view.bounds.height), to: nil)
             }.sorted { $0.y > $1.y }
-            require(hits.count == models.count, "expected two visible Chat buttons: \(request.results?.compactMap { $0.topCandidates(1).first?.string } ?? [])")
+            require(hits.count == models.count, "Expected two visible model names")
             for (index, point) in hits.enumerated() {
                 for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
                     let click = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
@@ -518,8 +647,8 @@ import WebKit
                 }
                 for _ in 0..<50 where selected.count <= index { try await Task.sleep(for: .milliseconds(10)) }
             }
-            require(selected == ["a", "b"], "Chat buttons targeted the wrong model: \(selected)")
-            print("Verified native Chat buttons for two ready rows.")
+            require(selected == ["a", "b"], "Model rows targeted the wrong chat: \(selected)")
+            print("Verified clicking each ready model opens its chat.")
         }
         do {
             verify(.chat(id: expectedID, name: ready.name, port: expectedPort))
@@ -602,7 +731,7 @@ import WebKit
             }
             try capture(".catalog.png"); host.rootView.back(); verify(.catalog); require(catalog.repo == nil, "Back did not return to results")
             host.rootView.back(); verify(.dashboard); dashboard.act(.settings); verify(.settings)
-            host.rootView.guide.login(); verify(.login); host.rootView.back(); verify(.settings); host.rootView.back(); verify(.dashboard)
+            verify(.settings); host.rootView.back(); verify(.dashboard)
             dashboard.act(.log(index)); require(host.rootView.route.title.hasPrefix("Log"), "missing inline log"); host.rootView.back()
             dashboard.act(.chat(index)); verify(.chat(id: expectedID, name: ready.name, port: expectedPort))
             guard let conversation = host.rootView.localChat else { require(false, "native chat missing"); return }

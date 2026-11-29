@@ -6,8 +6,10 @@ import os
 from pathlib import Path
 import select
 import signal
+import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -38,6 +40,7 @@ class Lifecycle(unittest.TestCase):
         self.registry.mkdir(parents=True)
         self.jobs = self.home / 'jobs'
         self.jobs.mkdir()
+        (self.home / 'job-argv').mkdir()
         self.events = self.home / 'events'
         self.events.touch()
         self.drain = self.control / 'stopping.pid'
@@ -49,10 +52,10 @@ class Lifecycle(unittest.TestCase):
         executable(self.helpers / 'llama-server', '[ "$1" = --help ]')
         executable(self.helpers / 'model-admission', '''
 case "$1" in
- --entry|--context|--check-files) [ -z "$FILE_ADMISSION" ] || exec "$FILE_ADMISSION" "$@";;
+ --entry|--launch-profile|--check-files) [ -z "$FILE_ADMISSION" ] || exec "$FILE_ADMISSION" "$@";;
 esac
 case "$1" in
- --context) echo 65536;;
+ --launch-profile) echo metal:65536;;
  --entry)
    record="$HOME/Models/LocalModels/installed/${2#hub-}.json"
    [ -f "$record" ] && [ ! -L "$record" ] || exit 1
@@ -66,14 +69,33 @@ case "$1" in
     elif [ "$#" = 1 ]; then sleep .1; echo 'start fits'
     else echo 'switch one model fits'; fi;;
 esac''')
-        executable(bindir / 'netstat', '[ -z "$OCCUPIED" ] || echo "tcp4 0 0 127.0.0.1.$OCCUPIED *.* LISTEN"')
+        executable(bindir / 'netstat', '''
+if [ -n "$REAL_NETSTAT" ]; then exec /usr/sbin/netstat "$@"; fi
+[ -z "$BAD_NETSTAT" ] || exit 1
+[ -z "$EMPTY_NETSTAT" ] || exit 0
+echo 'Proto Recv-Q Send-Q Local Address Foreign Address (state)'
+if [ -f "$HOME/stolen" ]; then OCCUPIED="$OCCUPIED $(cat "$HOME/stolen")"; fi
+for port in $OCCUPIED; do printf 'tcp4 0 0 127.0.0.1.%s *.* LISTEN\\n' "$port"; done''')
         executable(bindir / 'launchctl', '''
 case "$1" in
  list)
    if [ "$#" = 2 ]; then
      [ -z "$BAD_PORT" ] || exit 1
-     key=${2##*hub-}; hex=${key%"${key#????}"}
-     printf '"ProgramArguments" = (\\n"--port";\\n"%s";\\n);\\n' "$((8091 + 0x$hex % 20000))"
+     [ -f "$HOME/jobs/$2" ] || exit 1
+     printf '"ProgramArguments" = (\\n'
+     if [ -f "$HOME/job-argv/$2" ]; then
+       while IFS= read -r arg; do printf '"%s";\\n' "$arg"; done < "$HOME/job-argv/$2"
+     else
+       # Old registrations seeded directly by the drain/restart fixtures.
+       case "$2" in
+         *.qwen) port=8089;;
+         *.deepseek41-coder) port=8087;;
+         *.hub-*) key=${2##*hub-}; hex=${key%"${key#????}"}; port=$((8091 + 0x$hex % 20000));;
+         *) exit 1;;
+       esac
+       printf '"--port";\\n"%s";\\n' "$port"
+     fi
+     printf ');\\n'
    else
      [ -z "$BAD_LIST" ] || exit 0
      printf 'PID\\tStatus\\tLabel\\n'
@@ -85,11 +107,20 @@ case "$1" in
  submit)
    echo "submit $3" >> "$HOME/events"
    printf '%s\\n' "$@" > "$HOME/argv"
-   echo '-' > "$HOME/jobs/$3";;
+   label=$3
+   while [ "$1" != -- ]; do shift; done; shift
+   printf '%s\\n' "$@" > "$HOME/job-argv/$label"
+   case "$STEAL_ON_SUBMIT" in
+     each) awk '/^--port$/ { getline; print; exit }' "$HOME/job-argv/$label" >> "$HOME/stolen";;
+     '') ;;
+     *) echo "$STEAL_ON_SUBMIT" > "$HOME/stolen";;
+   esac
+   echo '-' > "$HOME/jobs/$label";;
  remove)
    echo "remove $2" >> "$HOME/events"
    [ -z "$FAIL_REMOVE" ] || exit 1
    rm "$HOME/jobs/$2" || exit 1
+   rm -f "$HOME/job-argv/$2"
    [ -z "$NOTIFY_REMOVE" ] || echo unregistered
    if [ -n "$INTERRUPT" ]; then echo unregistered; exec /bin/sleep 30; fi;;
  *) exit 90;;
@@ -114,6 +145,15 @@ esac''')
         result = self.run_ctl(*args, **env)
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result.stdout.strip()
+
+    def submitted_port(self, model):
+        args = (self.home / 'job-argv' / (PREFIX + model)).read_text().splitlines()
+        self.assertEqual(args.count('--port'), 1)
+        port = args[args.index('--port') + 1]
+        self.assertTrue(1024 <= int(port) <= 65535)
+        self.assertEqual(self.assert_command('inspect', model), f'- {port} not running (check log)')
+        self.assertEqual(self.assert_command('endpoint', model), f'{port} not running (check log)')
+        return port
 
     def test_overlapping_start_and_confirmed_switch(self):
         with ThreadPoolExecutor(2) as pool:
@@ -187,8 +227,124 @@ esac''')
         self.assert_command('start', A)
         self.assertEqual(self.events.read_text().splitlines(), [
             'admit ' + A, 'remove ' + PREFIX + A, 'admit ' + A, 'submit ' + PREFIX + A])
-        port = str(8091 + 0xabcd % 20000)
-        self.assertIn('already in use', self.assert_command('restart', A, code=1, OCCUPIED=port))
+        default = self.submitted_port(A)
+        self.assertEqual(default, str(8091 + 0xabcd % 20000))
+        self.assert_command('restart', A, OCCUPIED=default)
+        fallback = self.submitted_port(A)
+        self.assertNotEqual(fallback, default)
+        self.assert_command('stop', A)
+        self.assert_command('start', A)
+        self.assertEqual(self.submitted_port(A), fallback)
+        self.assert_command('restart', A, OCCUPIED=f'{default} {fallback}')
+        self.assertNotIn(self.submitted_port(A), (default, fallback))
+        self.assertFalse((self.control / 'ports' / A).exists())
+
+    def test_confirmed_restart_port_and_automatic_recovery(self):
+        pref = self.control / 'ports' / A
+        self.assertNotEqual(self.run_ctl('restart-port', A, '43210').returncode, 0)
+        self.assertFalse(pref.exists())
+        self.assert_command('set-port', A, '43210')
+        self.assertEqual(pref.read_bytes(), b'43210\n')
+        conflict = self.assert_command('start', A, code=1, OCCUPIED='43210')
+        self.assertIn('Port 43210 is already in use', conflict)
+        self.assertFalse(self.job(A).exists())
+        self.assertEqual(pref.read_bytes(), b'43210\n')
+        self.assert_command('start', A)
+        self.assertEqual(self.submitted_port(A), '43210')
+        self.assertNotEqual(self.run_ctl('set-port', A, '43211').returncode, 0)
+        self.assertEqual(pref.read_bytes(), b'43210\n')
+        for invalid in ('65536', 'not-a-port'):
+            self.assertNotEqual(self.run_ctl('restart-port', A, invalid).returncode, 0)
+        self.assertNotIn('remove ', self.events.read_text())
+        self.assert_command('restart-port', A, '43211')
+        self.assertEqual(self.submitted_port(A), '43211')
+        self.assertEqual(pref.read_bytes(), b'43211\n')
+        self.assert_command('restart-port', A, 'auto', OCCUPIED='43211')
+        self.assertNotEqual(self.submitted_port(A), '43211')
+        self.assertFalse(pref.exists())
+
+    def test_port_preflight_preserves_job_and_unrelated_listener(self):
+        self.assert_command('start', A)
+        old_port = self.submitted_port(A)
+        events = self.events.read_text()
+        # A different PID, not a job managed by our private launchctl.
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1', 0))
+            listener.listen()
+            port = str(listener.getsockname()[1])
+            with subprocess.Popen([sys.executable, '-c',
+                                   'import socket,sys; s=socket.socket(fileno=int(sys.argv[1])); '
+                                   'c,_=s.accept(); c.sendall(b"alive"); c.close()', str(listener.fileno())],
+                                  pass_fds=(listener.fileno(),)) as owner:
+                listener.close()
+                try:
+                    for verb, model in [('restart-port', A), ('set-port', B)]:
+                        probe = {'EMPTY_NETSTAT': '1'} if verb == 'set-port' else {'REAL_NETSTAT': '1'}
+                        result = self.run_ctl(verb, model, port, **probe)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(f'Port {port} is already in use', result.stdout)
+                        self.assertFalse((self.control / 'ports' / model).exists())
+                    with socket.create_connection(('127.0.0.1', int(port)), timeout=2) as client:
+                        self.assertEqual(client.makefile('rb').read(), b'alive')
+                finally:
+                    owner.terminate()
+        self.assertEqual(self.submitted_port(A), old_port)
+        self.assertNotIn('remove ', self.events.read_text()[len(events):])
+
+    def test_invalid_custom_port_and_unverifiable_availability(self):
+        pref = self.control / 'ports' / A
+        for valid in ('1024', '65535'):
+            self.assert_command('set-port', A, valid)
+            self.assertEqual(pref.read_text(), valid + '\n')
+        for invalid in ('', '0', '1023', '65536', '-1', '+1234', '1e4', '10 24', '9' * 40):
+            with self.subTest(invalid=invalid):
+                self.assertNotEqual(self.run_ctl('set-port', A, invalid).returncode, 0)
+                self.assertEqual(pref.read_text(), '65535\n')
+        self.assertNotEqual(self.run_ctl('set-port', A, '1234', BAD_NETSTAT='1').returncode, 0)
+        self.assertEqual(pref.read_text(), '65535\n')
+        self.assert_command('set-port', A, 'auto')
+        self.assertFalse(pref.exists())
+
+    def test_registered_loading_job_reserves_its_custom_port(self):
+        self.assert_command('set-port', B, '23456')
+        self.assert_command('start', B)
+        self.assertEqual(self.submitted_port(B), '23456')
+        self.assertIn('Port 23456 is already in use', self.assert_command('set-port', A, '23456', code=1))
+        self.assertFalse((self.control / 'ports' / A).exists())
+        self.assertEqual(list(self.jobs.iterdir()), [self.job(B)])
+
+    def test_automatic_skips_reserved_port_before_worker_binds(self):
+        default = str(8091 + 0xabcd % 20000)
+        self.assert_command('set-port', B, default)
+        self.assert_command('start', B)
+        self.assert_command('start', A, DECISION='start both fit')
+        self.assertNotEqual(self.submitted_port(A), default)
+        self.assertEqual(self.submitted_port(B), default)
+        self.assertNotIn('remove ', self.events.read_text())
+
+    def test_late_port_theft_retries_only_in_automatic_mode(self):
+        default = str(8091 + 0xabcd % 20000)
+        self.assert_command('start', A, STEAL_ON_SUBMIT=default)
+        self.assertNotEqual(self.submitted_port(A), default)
+        events = self.events.read_text().splitlines()
+        self.assertEqual(events.count('submit ' + PREFIX + A), 2)
+        self.assertEqual(events.count('remove ' + PREFIX + A), 1)
+        self.assert_command('stop', A)
+
+        self.assert_command('set-port', B, '23456')
+        error = self.assert_command('start', B, code=1, STEAL_ON_SUBMIT='23456')
+        self.assertIn('Port 23456 is already in use', error)
+        self.assertFalse(self.job(B).exists())
+        self.assertEqual(self.events.read_text().splitlines().count('submit ' + PREFIX + B), 1)
+        self.assertEqual((self.control / 'ports' / B).read_text(), '23456\n')
+
+    def test_automatic_late_conflict_retries_are_bounded(self):
+        result = self.run_ctl('start', A, STEAL_ON_SUBMIT='each')
+        self.assertNotEqual(result.returncode, 0)
+        attempts = (self.home / 'stolen').read_text().splitlines()
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(len(set(attempts)), len(attempts))
+        self.assertIn(f'Port {attempts[-1]} is already in use', result.stdout)
         self.assertFalse(self.job(A).exists())
 
     def test_rejected_remove_rolls_back_its_own_intent(self):
@@ -217,8 +373,8 @@ esac''')
             with subprocess.Popen([SCRIPT, 'restart', A], env={**self.env, 'NOTIFY_REMOVE': '1'},
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE) as controller:
                 try:
-                    self.assertTrue(select.select([controller.stdout], [], [], 4)[0], 'remove was not reached')
-                    self.assertEqual(controller.stdout.readline(), b'unregistered\n')
+                    self.assertTrue(select.select([controller.stderr], [], [], 4)[0], 'remove was not reached')
+                    self.assertEqual(controller.stderr.readline(), b'unregistered\n')
                     self.assertEqual(self.events.read_text().splitlines(), ['check ' + A, 'remove ' + PREFIX + A])
                 finally:
                     worker.terminate()
@@ -239,8 +395,11 @@ esac''')
         marker = self.helpers.parent / 'Resources/llama-capabilities'
         marker.parent.mkdir()
         marker.touch()
+        self.assert_command('set-port', 'deepseek', '42345')
         self.assert_command('start', 'deepseek')
         args = (self.home / 'argv').read_text().splitlines()
+        self.assertEqual(args[args.index('--port') + 1], '42345')
+        self.assertEqual(self.assert_command('endpoint', 'deepseek'), '42345 not running (check log)')
         args = args[args.index('--') + 1:]
         self.assertEqual(args[:3], ['/bin/sh', str(worker), '--worker'])
         self.assertEqual(args[-2:], ['--capabilities', 'tools'])
@@ -260,7 +419,10 @@ esac''')
         for number in range(1, 4):
             (shards / f'DeepSeek-V4-Flash-0731-UD-IQ2_M-{number:05d}-of-00003.gguf').write_bytes(b'x')
         subprocess.run(registered, env=self.env, timeout=3, capture_output=True, check=True)
-        self.assertEqual((self.home / 'deepseek-argv').read_text().splitlines()[-2:], ['--capabilities', 'tools'])
+        server_args = (self.home / 'deepseek-argv').read_text().splitlines()
+        self.assertEqual(server_args[-2:], ['--capabilities', 'tools'])
+        self.assertEqual(server_args.count('--port'), 1)
+        self.assertEqual(server_args[server_args.index('--port') + 1], '42345')
 
     def test_interruption_after_unregister_retains_exact_worker_reservation(self):
         worker = subprocess.Popen(['/bin/sleep', '30'])
@@ -269,8 +431,8 @@ esac''')
             with subprocess.Popen([SCRIPT, 'stop', A], env={**self.env, 'INTERRUPT': '1'},
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as controller:
                 try:
-                    self.assertTrue(select.select([controller.stdout], [], [], 4)[0], 'remove was not reached')
-                    self.assertEqual(controller.stdout.readline(), b'unregistered\n')
+                    self.assertTrue(select.select([controller.stderr], [], [], 4)[0], 'remove was not reached')
+                    self.assertEqual(controller.stderr.readline(), b'unregistered\n')
                     self.assertEqual(self.drain.read_text().split()[::2], [str(worker.pid), PREFIX + A])
                 finally:
                     # Only our private controller/fixture group, never a launchd job.
@@ -323,15 +485,15 @@ esac''')
             return 'hub-' + hashlib.sha256(os.fsencode(path)).hexdigest()
 
         def preflight(model, expected):
-            for flag in ('--entry', '--check-files', '--context'):
+            for flag in ('--entry', '--check-files', '--launch-profile'):
                 result = subprocess.run([helper, flag, model], env=self.env, capture_output=True, text=True, timeout=3)
                 if expected is None:
                     self.assertNotEqual(result.returncode, 0, (flag, model, result.stdout))
                 else:
                     self.assertEqual(result.returncode, 0, (flag, result.stdout, result.stderr))
-                    self.assertEqual(result.stdout.strip(), {'--entry': str(expected), '--check-files': 'ok', '--context': '8192'}[flag])
+                    self.assertEqual(result.stdout.strip(), {'--entry': str(expected), '--check-files': 'ok', '--launch-profile': 'metal:8192'}[flag])
             if expected is not None:
-                mismatch = subprocess.run([helper, '--context', model, str(expected) + '.gguf'],
+                mismatch = subprocess.run([helper, '--launch-profile', model, str(expected) + '.gguf'],
                                           env=self.env, capture_output=True, timeout=3)
                 self.assertNotEqual(mismatch.returncode, 0)
 

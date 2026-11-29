@@ -5,7 +5,7 @@ import SwiftUI
 final class CatalogModel: ObservableObject {
     @Published var query = ""
     @Published var showingLocalImport = false
-    @Published var localPath = "" {
+    @Published var localPath = "~/Models" {
         didSet { if oldValue != localPath { localEntries = []; localMessage = nil; detectedFolder = nil } }
     }
     @Published private(set) var localEntries: [URL] = []
@@ -16,6 +16,7 @@ final class CatalogModel: ObservableObject {
     @Published private(set) var modelFolders: [URL] = []
     @Published private(set) var scanningFolders = false
     @Published private(set) var folderIssue: String?
+    @Published private(set) var folderScanSummary: String?
     @Published private(set) var detectedFolder: URL?
     private var lastScan: ContinuousClock.Instant?
     private enum FolderAction: Sendable {
@@ -45,6 +46,11 @@ final class CatalogModel: ObservableObject {
         guard !scanningFolders else { return }
         scanningFolders = true
         Task {
+            // Keep the native picker's URL grant alive for both registration and discovery.
+            let selected: URL?
+            if case .add(let folder) = action, folder.startAccessingSecurityScopedResource() { selected = folder }
+            else { selected = nil }
+            defer { selected?.stopAccessingSecurityScopedResource() }
             let hadFolders = !modelFolders.isEmpty
             defer {
                 lastScan = .now
@@ -72,14 +78,19 @@ final class CatalogModel: ObservableObject {
                 let result: (models: Int, changed: Bool)
                 if folders.isEmpty { result = (0, false) }
                 else { result = try await Task.detached(priority: .utility) { try ModelFolderIndex.scan() }.value }
+                folderScanSummary = folders.isEmpty ? nil : "\(result.models) \(result.models == 1 ? "model" : "models") indexed across \(folders.count) \(folders.count == 1 ? "folder" : "folders")."
                 if manual || result.changed || folderIssue != nil || (lastScan == nil && !folders.isEmpty) {
                     ModelActivity.shared.record("Model folder scan: \(folders.count) folder(s), \(result.models) model(s) indexed.")
                 }
                 folderIssue = nil
             } catch {
                 let detail = error.localizedDescription
-                if manual || folderIssue != detail { ModelActivity.shared.record(failure, error: true) }
-                folderIssue = detail
+                let code = error as NSError
+                let denied = (code.domain == NSPOSIXErrorDomain && [Int(EACCES), Int(EPERM)].contains(code.code)) ||
+                    (code.domain == NSCocoaErrorDomain && code.code == NSFileReadNoPermissionError)
+                let message = denied ? "\(detail) Choose the model folder again to grant read access. If access is still blocked, check System Settings → Privacy & Security → Files & Folders." : detail
+                if manual || folderIssue != message { ModelActivity.shared.record(failure, error: true) }
+                folderIssue = message
             }
         }
     }
@@ -134,7 +145,11 @@ final class CatalogModel: ObservableObject {
     private var fileTask: Task<Void, Never>?
     private let onInstall: () -> Void
 
-    init(onInstall: @escaping () -> Void) { self.onInstall = onInstall }
+    let requestScanFolder: () -> Void
+    init(onInstall: @escaping () -> Void, requestScanFolder: @escaping () -> Void) {
+        self.onInstall = onInstall
+        self.requestScanFolder = requestScanFolder
+    }
 
     func scanLocal() {
         guard !localBusy else { return }
@@ -185,7 +200,27 @@ final class CatalogModel: ObservableObject {
         }
     }
 
-    func search() {
+    private var pendingSearch: Task<Void, Never>?
+
+    func updateQuery(_ text: String) {
+        query = text
+        cancelPendingSearch()
+        searchTask?.cancel()
+        searching = false
+        searchError = nil
+        submitted = ""
+        repos = []
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        pendingSearch = Task {
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            search(openExactMatch: false)
+        }
+    }
+
+    func cancelPendingSearch() { pendingSearch?.cancel(); pendingSearch = nil }
+
+    func search(openExactMatch: Bool = true) {
+        cancelPendingSearch()
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty else { return }
         searchTask?.cancel()
@@ -197,7 +232,7 @@ final class CatalogModel: ObservableObject {
         if term.components(separatedBy: "/").count == 2 && !term.contains(where: \.isWhitespace) {
             searching = false
             repos = [term]
-            select(term)
+            if openExactMatch { select(term) }
             return
         }
         searching = true
@@ -340,7 +375,10 @@ struct CatalogBrowser: View {
             HStack {
                 TextField("~/path/to/model or folder", text: $model.localPath)
                     .disabled(model.localBusy).onSubmit { model.scanLocal() }
-                Button("Choose…") { model.choose(in: FileManager.default.homeDirectoryForCurrentUser) }.disabled(model.localBusy)
+                Button("Choose…") {
+                    let models = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Models", isDirectory: true)
+                    model.choose(in: FileManager.default.fileExists(atPath: models.path) ? models : models.deletingLastPathComponent())
+                }.disabled(model.localBusy)
                 Button("Detect", action: model.scanLocal).disabled(model.localBusy || model.localPath.isEmpty)
             }
             if let message = model.localMessage {
@@ -360,7 +398,13 @@ struct CatalogBrowser: View {
                     Button(model.scanningFolders ? "Scanning…" : "Rescan") { model.refreshModelFolders(force: true) }
                         .disabled(model.scanningFolders)
                 }
+                if !model.scanningFolders, model.folderIssue == nil, let summary = model.folderScanSummary {
+                    Text(verbatim: summary).font(.caption).foregroundStyle(.secondary)
+                }
                 if let issue = model.folderIssue { Text(verbatim: issue).font(.caption).foregroundStyle(.secondary) }
+                if model.folderIssue != nil {
+                    Button("Choose folder…", action: model.requestScanFolder).disabled(model.scanningFolders)
+                }
             }
             List {
                 ForEach(model.modelFolders, id: \.self) { folder in
@@ -394,24 +438,23 @@ struct CatalogBrowser: View {
     private var search: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-                    TextField("Name or owner/repository", text: $model.query)
-                        .textFieldStyle(.plain).focused($searchingField).onSubmit { model.search() }
-                        .accessibilityLabel("Model name or Hugging Face repository ID")
-                    if !model.query.isEmpty {
-                        Button { model.query = ""; searchingField = true } label: { Image(systemName: "xmark.circle.fill") }
-                            .buttonStyle(.plain).foregroundStyle(.secondary)
-                            .help("Clear search text").accessibilityLabel("Clear search text")
-                    }
-                }.padding(.horizontal, 9).padding(.vertical, 6).rowSurface()
-                Button("Search") { model.search() }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                PanelSearchField(text: Binding(get: { model.query }, set: { model.updateQuery($0) }))
+                    .focused($searchingField).onSubmit { model.search() }
+                    .help("Search by model name or Hugging Face repository ID. Return searches immediately.")
+                    .onDisappear { model.cancelPendingSearch() }
+                    .onAppear { searchingField = true }
+                Button { model.showingLocalImport = true } label: {
+                    Image(systemName: "folder.badge.plus")
+                }.buttonStyle(.bordered).help("Add from Mac: import a GGUF file or scan a folder")
+                    .accessibilityLabel("Add from Mac")
             }.padding(.horizontal, 14).padding(.vertical, 10)
-            Button { model.showingLocalImport = true } label: {
-                Label("Add from Mac…", systemImage: "folder.badge.plus")
-            }.padding(.horizontal, 14).padding(.bottom, 8)
+            Button(action: model.requestScanFolder) {
+                Label("Scan for local models…", systemImage: "doc.text.magnifyingglass")
+                    .labelStyle(.titleAndIcon)
+            }
+            .disabled(model.scanningFolders)
+            .help("Choose a local folder to index its GGUF models in place. No files are copied.")
+            .padding(.horizontal, 14).padding(.bottom, 10)
             Divider()
             if model.searching {
                 loading("Searching for “\(model.submitted)”…").padding()
@@ -506,8 +549,7 @@ struct CatalogBrowser: View {
                     .disabled(model.chosen.count == count)
                 Button("Deselect All") { model.clearSelection() }.disabled(model.chosen.isEmpty)
             }.controlSize(.small)
-            TextField("Filter \(count) files by path", text: $model.filter)
-                .textFieldStyle(.roundedBorder).accessibilityLabel("Filter repository files by path")
+            PanelSearchField(text: $model.filter).help("Filter repository files by path")
             if !model.filter.isEmpty {
                 Text("Showing \(model.visibleFiles.count) of \(count) files · Select All includes hidden files.")
                     .font(.caption).foregroundStyle(.secondary)

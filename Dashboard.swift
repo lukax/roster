@@ -1,9 +1,16 @@
 import SwiftUI
 
-enum PanelAction { case chat(Int), selectChat(String), workspace(Int), revokeFolder(String), copy(Int), start(String), stop(String), restart(String), log(Int), explain(Int), addModel, settings }
+enum PanelAction { case chat(Int), selectChat(String), workspace(Int), revokeFolder(String), copy(Int), start(String), stop(String), restart(String), setPort(String, Int?), log(Int), explain(Int), modelSettings(String), addModel, settings }
 
 struct PanelModel: Identifiable {
     let id: String, name: String, state: String, port: Int
+    var originalName: String? = nil
+    var logURL: URL? = nil
+    var portMode = "auto"
+    static func aliasKey(_ id: String) -> String { "ModelDisplayAlias." + id }
+    func matchesFilter(_ term: String) -> Bool {
+        name.localizedCaseInsensitiveContains(term) || id.localizedCaseInsensitiveContains(term) || originalName?.localizedCaseInsensitiveContains(term) == true
+    }
     var needsSetup = false
     var plan = ""
     var sharedFolderPath: String? = nil
@@ -16,14 +23,34 @@ struct PanelModel: Identifiable {
     static func registered(_ state: String) -> Bool {
         state == "ready" || state.hasPrefix("queued/loading") || state.hasPrefix("not running") || state == "unknown (cannot verify endpoint)"
     }
+    var icon: String {
+        let family = (originalName ?? name).lowercased()
+        if family.contains("deepseek") { return "water.waves" }
+        if family.contains("qwen") { return "hexagon" }
+        if family.contains("gemma") { return "diamond" }
+        if family.contains("llama") { return "mountain.2" }
+        if family.contains("mistral") { return "wind" }
+        if family.contains("smollm") { return "cube" }
+        if let initial = family.first(where: { $0.isASCII && ($0.isLetter || $0.isNumber) }) {
+            return "\(initial).square"
+        }
+        return "shippingbox"
+    }
     var caption: String {
         if running { return "Serving on localhost:\(port)" }
-        if stopped && needsSetup { return "Not installed" }
-        if stopped && decision == "blocked" { return "Cannot start · see memory estimate" }
-        if stopped && decision == "trial" {
-            return String(plan.dropFirst("trial ".count).prefix { $0 != ";" })
+        if stopped {
+            if needsSetup { return "Not installed" }
+            let label: String
+            switch decision {
+            case "start": label = "Ready to start"
+            case "switch": return "Other models may need to stop to free memory."
+            case "trial": label = "Low-memory trial"
+            case "blocked": label = "Can’t start"
+            default: return "Start check unavailable"
+            }
+            guard let reason = PlanContract.detail(plan).split(separator: ";", maxSplits: 1).first else { return label }
+            return "\(label) · \(reason)"
         }
-        if stopped { return "Stopped" }
         if failed { return "Launch failed" }
         if unavailable { return "Status unavailable · cannot verify server" }
         return "Starting or waiting for weights"
@@ -40,22 +67,23 @@ struct SettingsStatus: Equatable {
     }
 }
 
-private final class LibraryHover: ObservableObject {
+private final class LibraryInteraction: ObservableObject {
     @Published var modelID: String?
     @Published var adding = false
+    @Published var search = ""
 }
 
 struct Dashboard: View {
     @ObservedObject private var downloads = Downloads.shared
     @ObservedObject private var inventory = ToolInventory.shared
-    @StateObject private var hover = LibraryHover()
+    @StateObject private var hover = LibraryInteraction()
+    @FocusState private var searchFocused: Bool
     let models: [PanelModel], busy: Bool
     let act: (PanelAction) -> Void
-    private static let mark = Bundle.main.url(forResource: "AppIcon", withExtension: "icns").flatMap { NSImage(contentsOf: $0) }
     private var setupHint: String? {
-        guard !inventory.checking, !inventory.report.isEmpty else { return nil }
-        if !inventory.healthy { return "Open Settings → Dependencies to repair the installation." }
-        if !inventory.hasKit { return "Open Settings → Dependencies to check offline recovery." }
+        guard inventory.hasChecked else { return nil }
+        if !inventory.healthy { return "Open Settings → Local services to see the failed check." }
+        if !inventory.hasKit { return "Open Settings → Local services to check offline recovery." }
         if models.isEmpty || models.allSatisfy(\.needsSetup) { return "Use Add model to install or import your first model." }
         return nil
     }
@@ -76,21 +104,14 @@ struct Dashboard: View {
             let ra = models[a].running ? 0 : 1, rb = models[b].running ? 0 : 1
             return ra == rb ? a < b : ra < rb
         }
+        let term = hover.search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let visible = term.isEmpty ? ordered : ordered.filter { models[$0].matchesFilter(term) }
         GeometryReader { geometry in
             let inset: CGFloat = geometry.size.width >= 650 ? 24 : 16
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 10) {
-                    if let mark = Self.mark {
-                        Image(nsImage: mark).resizable().interpolation(.high)
-                            .frame(width: 26, height: 26)
-                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            .accessibilityHidden(true)
-                    }
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Model library").font(.title2.weight(.semibold))
-                        Text("\(models.count) in library · \(models.filter(\.running).count) serving").font(.callout).foregroundStyle(.secondary)
-                    }
-                    Spacer()
+                    PanelSearchField(text: $hover.search)
+                        .focused($searchFocused).onAppear { searchFocused = true }
                     Button { act(.settings) } label: {
                         HStack(spacing: 5) {
                             Label("Settings", systemImage: "gearshape")
@@ -100,15 +121,18 @@ struct Dashboard: View {
                         .buttonStyle(.bordered).keyboardShortcut(",", modifiers: .command)
                         .help(setupHint ?? "Settings")
                         .accessibilityLabel(setupHint.map { "Settings. Setup needed: \($0)" } ?? "Settings")
-                }.padding(.horizontal, inset).padding(.vertical, 14)
+                }.padding(.horizontal, inset).padding(.vertical, 8)
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
                         if let error = downloads.storageError {
                             Label(error, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.red)
                         }
-                        if !models.isEmpty {
-                            ForEach(ordered, id: \.self) { i in
+                        if !term.isEmpty && visible.isEmpty {
+                            Text("No matching models").font(.callout).foregroundStyle(.secondary)
+                        }
+                        LazyVStack(alignment: .leading, spacing: 8) {
+                            ForEach(visible, id: \.self) { i in
                                 let m = models[i]
                                 VStack(spacing: 0) {
                                     modelRow(i, m)
@@ -150,11 +174,28 @@ struct Dashboard: View {
         }
     }
     @ViewBuilder private func modelRow(_ i: Int, _ m: PanelModel) -> some View {
-        let canStart = m.stopped && !busy && ["start", "trial", "switch"].contains(m.decision)
+        let canStart = m.stopped && !m.needsSetup && !busy && ["start", "trial", "switch"].contains(m.decision)
+        let showReport = m.stopped && !m.needsSetup && m.decision == "blocked"
         let row = HStack(spacing: 9) {
             statusTile(m, i)
             VStack(alignment: .leading, spacing: 4) {
                 Text(verbatim: m.name).font(.headline).lineLimit(2).truncationMode(.middle).help(m.name)
+                if m.running || canStart || showReport {
+                    HStack(spacing: 3) {
+                        Text(m.running ? "Chat" : showReport ? "Details" : m.decision == "switch" ? "Switch" : "Start")
+                            .fixedSize()
+                        Image(systemName: "chevron.right").imageScale(.small)
+                        if canStart && m.decision == "switch" {
+                            Text(verbatim: m.caption).font(.caption).lineLimit(1)
+                                .padding(.leading, 3).help(m.caption)
+                        }
+                    }.font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
+                if m.stopped && !(canStart && m.decision == "switch") {
+                    Text(verbatim: m.caption).font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(2).help(PlanContract.detail(m.plan))
+                }
                 statusLine(m, i)
                 if let source = m.source {
                     Text(verbatim: source.label).font(.caption2).foregroundStyle(.secondary)
@@ -166,16 +207,19 @@ struct Dashboard: View {
                 }
             }
             Spacer(minLength: 6)
-            actions(m, i)
-        }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityElement(children: .contain)
-        if canStart {
+        }.padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading).accessibilityElement(children: .contain)
+        if m.running || canStart || showReport {
             let outline = RoundedRectangle(cornerRadius: 10, style: .continuous)
             let highlighted = hover.modelID == m.id
-            Button { act(.start(m.id)) } label: {
+            Button {
+                if showReport { act(.explain(i)) }
+                else { act(m.running ? .chat(i) : .start(m.id)) }
+            } label: {
                 row.contentShape(Rectangle())
             }.buttonStyle(.plain)
-                .accessibilityLabel("\(m.decision == "switch" ? "Switch to" : "Start") \(m.name)")
+                .accessibilityLabel(showReport ? "Why \(m.name) can’t start" : m.running ? "Chat with \(m.name)" : "\(m.decision == "switch" ? "Switch to" : "Start") \(m.name)")
+                .accessibilityHint(m.stopped ? m.caption : "")
                 .background(Color.accentColor.opacity(highlighted ? 0.12 : 0), in: outline)
                 .overlay { outline.strokeBorder(Color.accentColor.opacity(highlighted ? 0.65 : 0)).allowsHitTesting(false) }
                 .onHover { inside in
@@ -188,11 +232,12 @@ struct Dashboard: View {
         }
     }
 
+
     @ViewBuilder private func statusTile(_ m: PanelModel, _ i: Int) -> some View {
         let lowMemory = m.stopped && m.decision == "trial"
         let symbol = lowMemory ? "exclamationmark" : m.running ? "play.fill" : m.stopped ? "stop.fill" : m.failed ? "exclamationmark" : m.unavailable ? "questionmark" : "clock"
         let badgeColor: Color = lowMemory ? .orange : m.tint
-        let tile = IconTile(symbol: "shippingbox", color: m.tint, size: 32)
+        let tile = IconTile(symbol: m.icon, color: m.tint, size: 32)
             .overlay(alignment: .bottomTrailing) {
                 Image(systemName: symbol).font(.system(size: 8, weight: .bold))
                     .foregroundStyle(badgeColor).frame(width: 14, height: 14)
@@ -201,14 +246,12 @@ struct Dashboard: View {
             }
             .contentShape(Rectangle())
         if m.running {
-            Button { act(.copy(i)) } label: { tile }.buttonStyle(.plain)
-                .accessibilityLabel("\(m.caption). Copy API URL for \(m.name)")
-                .help("Serving · Click to copy http://127.0.0.1:\(m.port)/v1")
+            tile.help(m.caption)
         } else if !m.stopped && !m.unavailable {
             Button { act(.log(i)) } label: { tile }.buttonStyle(.plain)
                 .accessibilityLabel("\(m.caption). Show log for \(m.name)").help("\(m.caption) · Show log")
         } else {
-            let detail = lowMemory ? "Stopped · \(m.caption). Starting may cause swapping." : m.caption
+            let detail = lowMemory ? "\(m.caption). Starting may cause swapping." : m.caption
             tile.accessibilityElement(children: .ignore)
                 .accessibilityLabel("\(m.name): \(detail)")
                 .help(detail)
@@ -223,44 +266,11 @@ struct Dashboard: View {
                 Text(verbatim: name.isEmpty ? path : name).lineLimit(1).truncationMode(.middle)
                     .accessibilityLabel("Workspace folder: \(path)")
                 Text("· Read-only").fixedSize()
-                Button("Revoke") { act(.revokeFolder(m.id)) }
-                    .buttonStyle(.link).fixedSize()
-                    .accessibilityLabel("Revoke folder access for \(m.name)")
             }.font(.caption).foregroundStyle(.secondary).help("Read-only Workspace folder: \(path)")
         }
         if m.failed {
-            Button("Launch failed · Show log") { act(.log(i)) }.buttonStyle(.link).font(.caption)
-                .accessibilityLabel("Launch failed. Show log for \(m.name)")
-        }
-    }
-
-    @ViewBuilder private func actions(_ m: PanelModel, _ i: Int) -> some View {
-        if m.running {
-            Button { act(.chat(i)) } label: { Label("Chat", systemImage: "bubble.left.fill") }
-                .buttonStyle(.borderedProminent).controlSize(.small)
-                .accessibilityLabel("Chat with \(m.name)")
-                .help("Open a conversation without folder access")
-        }
-        if PanelModel.registered(m.state) {
-            Menu {
-                if !m.needsSetup {
-                    Button { act(.restart(m.id)) } label: { Label("Restart", systemImage: "arrow.clockwise") }
-                }
-                Button { act(.stop(m.id)) } label: { Label("Stop", systemImage: "stop.fill") }
-            } label: { Image(systemName: "ellipsis") }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden)
-                .frame(width: 26, height: 24).contentShape(Rectangle()).disabled(busy)
-                .accessibilityLabel("More actions for \(m.name)").help("Model actions")
-        } else if m.stopped && m.decision == "blocked" {
-            Button { act(.explain(i)) } label: {
-                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                    .frame(width: 26, height: 24).contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityLabel("Why \(m.name) cannot start")
-                .help(PlanContract.detail(m.plan))
-        } else if m.stopped && m.decision == "switch" {
-            Text("Switch…").font(.callout).foregroundStyle(.secondary)
-        } else if m.stopped && (m.decision == "start" || m.decision == "trial") {
-            rowChevron
+            Button("Launch failed · Show report") { act(.explain(i)) }.buttonStyle(.link).font(.caption)
+                .help(m.state).accessibilityLabel("\(m.state). Show failure report for \(m.name)")
         }
     }
 
@@ -277,3 +287,12 @@ struct Dashboard: View {
     }
 }
 
+
+// The plan line is a contract with model-admission/models.sh: "<decision> <detail>".
+enum PlanContract {
+    static func decision(_ plan: String) -> String? { plan.split(separator: " ").first.map(String.init) }
+    static func detail(_ plan: String) -> String {
+        String(plan.drop(while: \.isWhitespace).drop(while: { !$0.isWhitespace }).dropFirst())
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
