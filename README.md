@@ -8,7 +8,9 @@
 
 Download the Apple Silicon DMG from [Releases](https://github.com/lukax/roster/releases), open it, and copy **Roster.app** to `~/Applications` (create the folder if needed). Eject the image and launch the installed copy. Quit the app and stop running models before replacing an existing installation.
 
-Maintainers: push a `vX.Y.Z` tag to build and publish its DMG, or run **macOS release** manually with an existing tag to rebuild it. The workflow uses the portable app build, not this Mac’s installed runtime. By default the app is ad-hoc signed, not notarized. For Developer ID signing set `APPLE_CERTIFICATE_P12` (base64) and `APPLE_CERTIFICATE_PASSWORD`; for notarization also set `APPLE_API_KEY_P8` (PEM text), `APPLE_API_KEY_ID`, and `APPLE_API_ISSUER` as Actions secrets.
+Maintainers: push a `vX.Y.Z` tag to build and publish its DMG, or run **macOS release** manually with an existing tag to rebuild it. The workflow uses the portable app build, not this Mac’s installed runtime. By default the app is ad-hoc signed, not notarized. For Developer ID signing set `APPLE_CERTIFICATE_P12` (base64) and `APPLE_CERTIFICATE_PASSWORD`; for notarization also set `APPLE_API_KEY_P8` (PEM text), `APPLE_API_KEY_ID`, and `APPLE_API_ISSUER` as Actions secrets. The DMG opens a Finder window with an Applications shortcut for drag-and-drop installation.
+
+To release from a Mac instead, store notarization credentials once with `xcrun notarytool store-credentials roster-notary --key AuthKey_KEYID.p8 --key-id KEYID --issuer ISSUER_ID`, then run `APP_VERSION=X.Y.Z CODESIGN_IDENTITY='Developer ID Application: …' ./install.sh --package-only` followed by `CODESIGN_IDENTITY=… NOTARY_PROFILE=roster-notary bash packaging/release-dmg.sh X.Y.Z`. The script fails unless Apple accepts both the app and the DMG, then staples the tickets.
 
 ## Install from source
 
