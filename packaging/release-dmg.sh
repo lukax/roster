@@ -4,7 +4,7 @@ set -euo pipefail
 version=${1:?expected x.y.z}
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 2
 zip='dist/Local Models-macOS-arm64.zip'
-image="dist/Local-Models-$version-macOS-arm64.dmg"
+image="dist/Roster-$version-macOS-arm64.dmg"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/volume"

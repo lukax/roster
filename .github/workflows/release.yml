@@ -67,8 +67,8 @@ jobs:
           bash packaging/release-dmg.sh "${TAG#v}"
       - uses: actions/upload-artifact@v4
         with:
-          name: local-models-mac
-          path: dist/*.dmg
+          name: roster-mac
+          path: dist/Roster-*-macOS-arm64.dmg
           if-no-files-found: error
           retention-days: 14
   publish:
@@ -79,7 +79,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: local-models-mac
+          name: roster-mac
           path: artifacts
       - name: Publish DMG to tagged release
         env:
@@ -90,5 +90,5 @@ jobs:
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --verify-tag --draft --title "Roster ${TAG#v}" --generate-notes
           fi
-          gh release upload "$TAG" --clobber "artifacts/Local-Models-${TAG#v}-macOS-arm64.dmg"
+          gh release upload "$TAG" --clobber "artifacts/Roster-${TAG#v}-macOS-arm64.dmg"
           gh release edit "$TAG" --draft=false
