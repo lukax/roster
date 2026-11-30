@@ -1,0 +1,82 @@
+diff -r llama.cpp-b12785/common/arg.cpp /tmp/lle/llama.cpp-b12785/common/arg.cpp
+--- llama.cpp-b12785/common/arg.cpp	2026-11-26 09:47:55.000000000 -0300
++++ /tmp/lle/llama.cpp-b12785/common/arg.cpp	2026-11-27 23:23:22.472485547 -0300
+@@ -3016,6 +3016,13 @@
+         }
+     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ALIAS"));
+     add_opt(common_arg(
++        {"--capabilities"}, "STRING",
++        "advertise these /v1/models capabilities instead of the runtime defaults (comma-separated)",
++        [](common_params & params, const std::string & value) {
++            params.advertised_capabilities = value;
++        }
++    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CAPABILITIES"));
++    add_opt(common_arg(
+         {"--tags"}, "STRING",
+         "set model tags, comma-separated (informational, not used for routing)",
+         [](common_params & params, const std::string & value) {
+diff -r llama.cpp-b12785/common/common.h /tmp/lle/llama.cpp-b12785/common/common.h
+--- llama.cpp-b12785/common/common.h	2026-11-26 09:47:55.000000000 -0300
++++ /tmp/lle/llama.cpp-b12785/common/common.h	2026-11-27 23:23:22.472019506 -0300
+@@ -534,6 +534,7 @@
+ 
+     std::set<std::string> model_alias;     // model aliases                                                 // NOLINT
+     std::set<std::string> model_tags;      // model tags (informational, not used for routing)              // NOLINT
++    std::string advertised_capabilities = ""; // /v1/models capabilities override (comma list)          // NOLINT
+     std::string hf_token             = ""; // HF token (aka bearer token)                                   // NOLINT
+     std::string prompt               = "";                                                                  // NOLINT
+     std::string system_prompt        = "";                                                                  // NOLINT
+diff -r llama.cpp-b12785/tools/server/server-context.cpp /tmp/lle/llama.cpp-b12785/tools/server/server-context.cpp
+--- llama.cpp-b12785/tools/server/server-context.cpp	2026-11-26 09:47:55.000000000 -0300
++++ /tmp/lle/llama.cpp-b12785/tools/server/server-context.cpp	2026-11-27 23:23:22.473649339 -0300
+@@ -5611,7 +5611,7 @@
+     };
+ }
+ 
+-static json get_res_models(const server_context_meta & meta) {
++static json get_res_models(const server_context_meta & meta, const std::string & advertised) {
+     // note: do NOT use ctx_server here, otherwise it's not possible to use this during sleep
+ 
+     return json{
+@@ -5625,7 +5625,22 @@
+                 {"type", "model"},
+                 {"description", ""},
+                 {"tags", json::array({""})},
+-                {"capabilities", meta.has_mtmd ? json::array({"completion","multimodal"}) : json::array({"completion"})},
++                {"capabilities", [&meta, &advertised]() {
++                    json caps = json::array({"completion"});
++                    if (advertised.empty()) {
++                        if (meta.has_mtmd) { caps.push_back("multimodal"); }
++                        if (meta.has_cap_chat) { caps.push_back("chat"); caps.push_back("tools"); }
++                    } else {
++                        caps = json::array();
++                        std::string current;
++                        for (char c : advertised) {
++                            if (c == ',') { if (!current.empty()) { caps.push_back(current); current.clear(); } }
++                            else if (c != ' ') { current += c; }
++                        }
++                        if (!current.empty()) { caps.push_back(current); }
++                    }
++                    return caps;
++                }()},
+                 {"parameters", ""},
+                 {"details", {
+                     {"parent_model", ""},
+@@ -6411,7 +6426,7 @@
+             std::unique_lock<std::mutex> lock(mutex_cache);
+             res->ok(cached_models);
+         } else {
+-            res->ok(get_res_models(*meta));
++            res->ok(get_res_models(*meta, params.advertised_capabilities));
+         }
+         return res;
+     };
+@@ -7281,7 +7296,7 @@
+     std::unique_lock<std::mutex> lock(mutex_cache);
+ 
+     if (is_sleeping) {
+-        cached_models  = get_res_models(*meta);
++        cached_models  = get_res_models(*meta, params.advertised_capabilities);
+         cached_props   = get_res_props(*meta, params, true);
+         cached_metrics = ctx_server.get_metrics();
+ 

@@ -1,0 +1,171 @@
+"""Run with the compiled test_chat_stream.swift executable. No external model or network."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class Stream(BaseHTTPRequestHandler):
+    def log_message(self, *_): pass
+
+    def do_GET(self):
+        if self.path == '/props':
+            self.send_response(200); self.end_headers()
+            self.wfile.write(json.dumps({'modalities': {'vision': not (self.server.home / 'text-only').exists()}}).encode())
+            return
+        if self.path != '/v1/models': return self.send_error(404)
+        self.send_response(200); self.end_headers()
+        self.wfile.write(b'{"data":[{"id":"fixture"}]}')
+
+    def do_POST(self):
+        payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        assert self.path == '/v1/chat/completions' and payload['stream'] is True
+        messages = payload['messages']
+        if messages[-1].get('content') == 'tool':
+            assert all(m.get('content') != 'cancel' for m in messages), 'canceled turn entered chat history'
+        question = next(m['content'] for m in reversed(messages) if m['role'] == 'user')
+        if isinstance(question, list):
+            question = question[0]['text']
+        elif question.startswith('Image text (OCR):') and question.endswith('Describe the attached files.'):
+            question = 'attachments-ocr'
+        self.server.requests.append((question, payload))
+        self.send_response(200); self.send_header('Content-Type', 'text/event-stream'); self.end_headers()
+
+        def event(delta, reason=None, timings=None):
+            body = {'choices': [{'index': 0, 'delta': delta, 'finish_reason': reason}]}
+            if timings is not None: body['timings'] = timings
+            self.wfile.write(('data: ' + json.dumps(body) + '\r\n\r\n').encode()); self.wfile.flush()
+
+        def finish(reason='stop'):
+            event({}, reason); self.wfile.write(b'data: [DONE]\n\n'); self.wfile.flush()
+
+        def release(label=None):
+            from time import monotonic, sleep
+            limit = monotonic() + 4
+            while not (self.server.home / (label or question)).exists():
+                if monotonic() > limit: raise TimeoutError('UI never observed the provisional answer')
+                sleep(.005)
+
+        if question.startswith('attachments-'):
+            event({'content': 'Media fixture reply.'}); finish()
+            return
+        if question in ('stream', 'cancel', 'general-stream', 'general-cancel'):
+            if question == 'general-stream':
+                assert payload['timings_per_token']
+                event({'reasoning_content': 'private reasoning'}, timings={'predicted_n': 37, 'predicted_per_second': 58.25})
+                release('observed-timings')
+            else:
+                event({'reasoning_content': 'private reasoning'})
+            event({'content': 'First '}); release()
+            try: event({'content': 'second.'}); finish()
+            except (BrokenPipeError, ConnectionResetError): pass  # Cancel legitimately closes the socket.
+        elif question == 'tool' and messages[-1]['role'] == 'user':
+            event({'tool_calls': [{'index': 0, 'id': 'call1', 'type': 'function', 'function': {'name': 'read_file', 'arguments': '{"pa'}}]})
+            event({'tool_calls': [{'index': 0, 'function': {'arguments': 'th":"note.txt"}'}}]}); finish('tool_calls')
+        elif question == 'tool':
+            assert messages[-1]['role'] == 'tool' and messages[-1]['tool_call_id'] == 'call1' and 'fixture note' in messages[-1]['content']
+            event({'content': 'Read the note.'}); finish()
+        elif question.startswith('write-'):
+            if messages[-1]['role'] == 'user':
+                args = json.dumps({'path': question + '.txt', 'content': 'Exact café text.\nSecond line.\n'})
+                event({'tool_calls': [{'index': 0, 'id': 'draft', 'type': 'function', 'function': {'name': 'create_text_file', 'arguments': args}}]})
+                finish('tool_calls')
+            else:
+                event({'content': 'Reviewed.'}); finish()
+        elif question == 'general-tool':
+            # Even complete, otherwise valid calls must not trigger access or a tool-result POST.
+            if messages[-1]['role'] == 'user':
+                calls = [{'index': i, 'id': f'call{i}', 'type': 'function',
+                          'function': {'name': name, 'arguments': json.dumps({'path': path})}}
+                         for i, (name, path) in enumerate([('list_directory', '.'), ('read_file', 'note.txt')])]
+                try: event({'tool_calls': calls}); finish('tool_calls')
+                except (BrokenPipeError, ConnectionResetError): pass  # Early protocol rejection is also valid.
+            else:
+                event({'content': 'Unexpected tool result.'}); finish()
+        elif question == 'research widgets':
+            # Candidate URLs are untrusted model output: only well-formed public
+            # https strings may reach the gate, and these two are denied locally.
+            event({'content': 'Widget docs: https://127.0.0.1/a, https://user:pw@127.0.0.1/b https://127.0.0.1/a#frag and https://169.254.169.254/latest'})
+            finish()
+        elif question.startswith('Question:\nresearch widgets'):
+            event({'content': 'No source was reachable. [1]'}); finish()
+        elif question == 'general-followup':
+            event({'content': 'Still here.'}); finish()
+        elif question == 'truncated':
+            event({'tool_calls': [{'index': 0, 'id': 'unfinished', 'type': 'function', 'function': {'name': 'read_file', 'arguments': '{"path":"note.txt"}'}}]})
+            # No finish_reason and no [DONE]. A syntactically complete argument is not authorization to run.
+        else: raise AssertionError(question)
+
+
+def is_research(payload):
+    first = payload['messages'][0]
+    return first.get('role') == 'system' and first['content'].startswith(
+        ('Plan source lookups', 'Answer the question using only'))
+
+
+def check_requests(requests):
+    # Assert on the main thread: an HTTP handler assertion must not masquerade as
+    # the expected client-side protocol error.
+    media = {q: p for q, p in requests if q.startswith('attachments-')}
+    assert set(media) == {'attachments-browser-before-send', 'attachments-vision', 'attachments-followup', 'attachments-ocr'}
+    before = media['attachments-browser-before-send']['messages']
+    assert all(isinstance(m['content'], str) and 'diagram.png' not in m['content'] for m in before)
+    parts = media['attachments-vision']['messages'][-1]['content']
+    assert any('invoice.pdf' in p.get('text', '') and '47' in p['text'] for p in parts)
+    from base64 import b64decode
+    url, = [p['image_url']['url'] for p in parts if p['type'] == 'image_url']
+    assert url.startswith('data:image/jpeg;base64,') and b64decode(url.split(',', 1)[1]).startswith(b'\xff\xd8')
+    assert any(m['content'] == parts for m in media['attachments-followup']['messages'])
+    ocr = media['attachments-ocr']['messages'][-1]['content']
+    assert isinstance(ocr, str) and 'Image text (OCR): diagram.png' in ocr and '47' in ocr
+    requests = [(q, p) for q, p in requests if not q.startswith('attachments-')]
+    research = [p for _, p in requests if is_research(p)]
+    workspace = [p for q, p in requests if not q.startswith('general-') and not is_research(p)]
+    prompts = {m['content'] for p in workspace for m in p['messages'] if m['role'] == 'system'}
+    assert prompts
+    for payload in workspace:
+        q = next(m['content'] for m in reversed(payload['messages']) if m['role'] == 'user')
+        tools = {'list_directory', 'read_file', 'fetch_url'}
+        if q in ('write-deny', 'write-approve', 'write-cancel', 'write-revoke'): tools.add('create_text_file')
+        assert {t['function']['name'] for t in payload['tools']} == tools
+        assert not any(m.get('content', '').startswith('general-') for m in payload['messages'])
+
+    general = [(q, p) for q, p in requests if q.startswith('general-') and not is_research(p)]
+    # General chat gets only fetch_url; file-tool calls are rejected per call,
+    # which produces one extra tool round for 'general-tool'.
+    assert [q for q, _ in general] == ['general-stream', 'general-cancel', 'general-tool', 'general-tool', 'general-followup'], [q for q, _ in general]
+    for question, payload in general:
+        assert 'tool_choice' not in payload
+        assert {t['function']['name'] for t in payload['tools']} == {'fetch_url'}, payload['tools']
+        messages = payload['messages']
+        assert not any(prompt in m['content'] for m in messages if m['role'] == 'system' for prompt in prompts)
+    tool_msgs = [m for q, p in general if q == 'general-tool' for m in p['messages'] if m['role'] == 'tool']
+    assert len(tool_msgs) == 2 and all('Error:' in t['content'] and 'no workspace' in t['content'] for t in tool_msgs), tool_msgs
+
+    # /research is app-driven: a plan completion and an answer completion, both
+    # tool-free. Only the two well-formed public-https candidates survive parsing;
+    # credentials, fragments and duplicates never reach the gate, and the answer
+    # prompt reports each denied address as unavailable.
+    assert len(research) == 2, [p['messages'][-1]['content'] for p in research]
+    for payload in research:
+        assert 'tools' not in payload and 'tool_choice' not in payload
+    answer = research[1]['messages'][-1]['content']
+    assert answer.startswith('Question:\nresearch widgets'), answer
+    assert answer.count('Unavailable: this fetch failed.') == 2, answer
+    assert 'https://127.0.0.1/a' in answer and 'https://169.254.169.254/latest' in answer
+    assert 'user:pw@' not in answer and '#frag' not in answer
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory(dir=Path.home() / 'Library/Caches') as tmp, ThreadingHTTPServer(('127.0.0.1', 0), Stream) as server:
+        server.home = Path(tmp)
+        server.requests = []
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            subprocess.run([sys.argv[1], str(server.server_port)], env=dict(os.environ, CFFIXED_USER_HOME=tmp), timeout=45, check=True)
+            check_requests(server.requests)
+        finally: server.shutdown()

@@ -1,0 +1,35 @@
+#!/bin/sh
+# Compile and run the standalone Swift harness tests that check-panel.sh does not
+# cover (download resume, local imports, streaming, markdown, ranges, component
+# states, external writers). Each is a self-contained @main executable; they cannot link against
+# main.swift, so they build into their own binary per test.
+# Run from the repo root after ./install.sh --no-open. Needs only swiftc + python3.
+set -eu
+cd "$(dirname "$0")/.."
+app_srcs=$(. ./scripts/sources.sh; app_sources | grep -v '^main.swift$' | tr '\n' ' ')
+out=$(mktemp -d "$HOME/harness-build.XXXXXXXX")
+qhome=$(mktemp -d "$HOME/queue-test.XXXXXXXX")
+trap 'rm -rf "$out" "$qhome"' EXIT
+for t in test_queue test_local_import test_chat_stream test_ranges test_external test_markdown test_components test_fetch_gate test_activity; do
+    echo "compiling ${t}…"
+    xcrun swiftc -o "$out/$t" $app_srcs "tests/$t.swift"
+done
+xcrun swiftc -o "$out/test-hosted-repair" HostedRepair.swift tests/test_hosted_repair.swift
+echo "--- running ---"
+"$out/test-hosted-repair"
+python3 tests/test_recovery_repair.py
+"$out/test_activity"
+"$out/test_markdown"
+"$out/test_components"
+"$out/test_ranges"
+"$out/test_external"
+# Download resume/restore writes an isolated home that must not sit under /var.
+CFFIXED_USER_HOME="$qhome" "$out/test_queue"
+mkdir "$out/import-home"
+HOME="$out/import-home" CFFIXED_USER_HOME="$out/import-home" "$out/test_local_import"
+# Streaming + tool calls run against an in-process mock OpenAI server (its own temp home).
+python3 tests/test_chat_stream.py "$out/test_chat_stream"
+python3 tests/test_name_contract.py
+python3 tests/test_deepseek_contract.py
+sh scripts/check-architecture.sh
+echo "harness-tests: all green"

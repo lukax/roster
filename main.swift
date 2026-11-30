@@ -1,0 +1,982 @@
+// Native menu bar controls for local launchd-managed model servers.
+import AppKit
+import SwiftUI
+import ServiceManagement
+import UserNotifications
+
+private let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Models")
+
+private struct LocalModel: Equatable {
+    let id: String, name: String
+    var source: (label: String, url: URL)? = nil
+    var weightsPath: String? = nil
+    var port = 0 // Only the lifecycle controller supplies an endpoint.
+    var portMode = "auto"
+    let logPath: String
+    var needsSetup = false
+    var workerPID = 0
+    var plan = ""
+    static func == (a: Self, b: Self) -> Bool {
+        a.id == b.id && a.name == b.name && a.port == b.port && a.portMode == b.portMode && a.workerPID == b.workerPID && a.needsSetup == b.needsSetup && a.plan == b.plan && a.source?.url == b.source?.url && a.weightsPath == b.weightsPath
+    }
+    // Hugging Face repository, revision and entry file for the source link under each alias.
+    static func reference(repo: String, revision: String, file: String) -> (label: String, url: URL)? {
+        URL(string: "https://huggingface.co/\(repo)/blob/\(revision)/\(file)").map { ("\(repo) · \((file as NSString).lastPathComponent)", $0) }
+    }
+    static func candidates(registeredHubIDs: [Substring]) -> [Self] {
+        var result = StarterModel.defaults.map { model in
+            Self(id: model.id, name: model.name, source: model.artifacts.first.flatMap { reference(repo: model.repo, revision: model.revision, file: $0.file) },
+                 weightsPath: model.artifacts.first.map { root.appendingPathComponent(model.folder).appendingPathComponent($0.file).path },
+                 logPath: "\(model.folder)/server.log", needsSetup: !model.installed(in: root))
+        }
+        result.append(Self(id: CoderModel.id, name: CoderModel.name,
+                           source: reference(repo: "ISTA-DASLab/\(CoderModel.name)-GGUF", revision: CoderModel.revision, file: CoderModel.firstShard),
+                           weightsPath: root.appendingPathComponent(CoderModel.directory).appendingPathComponent(CoderModel.firstShard).path,
+                           logPath: "\(CoderModel.directory)/server.log", needsSetup: !CoderModel.installed(in: root)))
+        let dir = root.appendingPathComponent("LocalModels/installed")
+        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+        for file in files.filter({ $0.pathExtension == "json" }).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            guard let entry = Hub.registryEntry(at: file) else { continue }
+            let key = file.deletingPathExtension().lastPathComponent
+            guard key.count >= 4, Int(key.prefix(4), radix: 16) != nil else { continue }
+            // Show the weights' file name; the repository and revision stay in the registry record.
+            let stem = URL(fileURLWithPath: entry.path).deletingPathExtension().lastPathComponent
+            // Drop shard numbering and the quantization tag (for example -UD-Q6_K, -IQ2_M, -BF16).
+            let name = stem.replacingOccurrences(of: #"-[0-9]+-of-[0-9]+$"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: #"(-UD)?-(I?Q[0-9][A-Z0-9_]*|B?F16|F32)$"#, with: "", options: [.regularExpression, .caseInsensitive])
+            // Registry paths are ~/Models/Hub/<owner>/<repo>/<revision>/<file>.
+            let parts = entry.path.components(separatedBy: "/")
+            let hub = parts.lastIndex(of: "Hub").flatMap { i in parts.count > i + 4 ? i : nil }
+            let source = entry.sourceRoot == nil ? hub.flatMap { reference(repo: parts[$0 + 1] + "/" + parts[$0 + 2], revision: parts[$0 + 3], file: parts[($0 + 4)...].joined(separator: "/")) } : nil
+            let id = "hub-" + key
+            result.append(Self(id: id, name: name, source: source, weightsPath: entry.path, logPath: "LocalModels/installed/local.roster.\(id).log",
+                               needsSetup: !Hub.installedEntry(entry.path, sizes: entry.sizes, sourceRoot: entry.sourceRoot)))
+        }
+        // A lost or unreadable registry record must not strand a launchd job.
+        let known = Set(result.map(\.id))
+        for raw in registeredHubIDs where !known.contains(String(raw)) {
+            let id = String(raw)
+            result.append(Self(id: id, name: "Model with missing record · \(id.prefix(12))",
+                               logPath: "LocalModels/installed/local.roster.\(id).log", needsSetup: true))
+        }
+        return result
+    }
+}
+private func control(_ verb: String, _ model: LocalModel? = nil, argument: String? = nil) -> (Bool, String) {
+    let task = Process(), pipe = Pipe()
+    task.executableURL = Bundle.main.resourceURL?.appendingPathComponent("scripts/models.sh")
+    task.arguments = (model.map { [verb, $0.id] } ?? [verb]) + (argument.map { [$0] } ?? [])
+    task.environment = ProcessInfo.processInfo.environment.merging(["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]) { _, new in new }
+    task.standardInput = FileHandle.nullDevice; task.standardOutput = pipe
+    // Only controller stdout is suitable for a shareable report. System tools can
+    // put private paths and environment-specific diagnostics on stderr.
+    task.standardError = FileHandle.standardError
+    do { try task.run() } catch { return (false, "Could not run the model controller (error \((error as NSError).code)).") }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile(); task.waitUntilExit()
+    let ok = task.terminationStatus == 0
+    let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    return (ok, !ok && text.isEmpty ? "Model controller exited with status \(task.terminationStatus)." : text)
+}
+
+private final class ModelNotifier {
+    private var authorized = false
+    func notify(_ title: String, _ body: String) {
+        let center = UNUserNotificationCenter.current()
+        if authorized { deliver(center, title, body); return }
+        center.requestAuthorization(options: [.alert, .sound]) { [weak self] _, _ in
+            self?.authorized = true
+            self?.deliver(center, title, body)
+        }
+    }
+    private func deliver(_ center: UNUserNotificationCenter, _ title: String, _ body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        center.add(request)
+    }
+}
+
+@MainActor
+final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let panel = NSPopover()
+    private var host: NSHostingController<ModelPanel>?
+    private var scanPicker: NSOpenPanel?
+    private lazy var catalog = CatalogModel(onInstall: { [weak self] in self?.refresh() },
+                                            requestScanFolder: { [weak self] in self?.chooseScanFolder() })
+    private lazy var setup = StarterSetup(root: root, onInstall: { [weak self] in self?.refresh() })
+    private var path: [PanelRoute] = [.dashboard]
+    private var route: PanelRoute { path.last ?? .dashboard }
+    private var notice: PanelNotice?
+    // Kept only in memory; the persistent activity journal contains safe categories.
+    private var lastControlFailure: PanelNotice?
+    private var pendingServiceLanding = false, focusLocalServices = false
+    private var hadRequiredFailure = false
+    // Transient status shown as a floating toast, never as a content replacement.
+    private var banner: String?
+    private static let autoStartKey = "autoStartModel"
+    private var didAutoStart = false
+    private let notifier = ModelNotifier()
+    private var preferredModel: String?
+    private typealias Session = (id: String, port: Int, workerPID: Int, chat: ChatSession)
+    private var conversations = [String: Session]()
+    private let sharedWebChat = SharedWebChat()
+    private var externalServers = "Checking…"
+    private enum ChatLanding { case firstReady, model(String) }
+    private var landing: ChatLanding?
+    private let pasteboard: NSPasteboard
+    init(pasteboard: NSPasteboard) { self.pasteboard = pasteboard; super.init() }
+    private var expanded = UserDefaults.standard.bool(forKey: "panelExpanded")
+    private static let customW = "panelCustomWidth", customH = "panelCustomHeight"
+    private var customSize: CGSize? {
+        get {
+            let w = UserDefaults.standard.double(forKey: Self.customW), h = UserDefaults.standard.double(forKey: Self.customH)
+            return w > 0 && h > 0 ? CGSize(width: w, height: h) : nil
+        }
+        set {
+            if let s = newValue {
+                UserDefaults.standard.set(Double(s.width), forKey: Self.customW); UserDefaults.standard.set(Double(s.height), forKey: Self.customH)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.customW); UserDefaults.standard.removeObject(forKey: Self.customH)
+            }
+        }
+    }
+    private var workspace: Session?
+    private var models = [LocalModel](), states = [String]()
+    // UI states may be invalidated eagerly. Only compare actual inspections for activity.
+    private var inspectedStates = [String]()
+    // Keep the initiating page until the accepted launch is actually ready or failed.
+    private var submitted = [String: PanelRoute]()
+    private var registrationCheckFailed = false
+    private var busy = false, refreshing = false
+    private var activeIndex: Int? {
+        models.indices.first { models[$0].id == preferredModel && PanelModel.verifiedEndpointState(states[$0]) }
+            ?? states.firstIndex(of: "ready") ?? states.firstIndex(where: PanelModel.verifiedEndpointState)
+    }
+    private enum MenuBarState: CaseIterable {
+        case idle, ready, waiting, failed
+        var badge: NSColor? {
+            switch self {
+            case .idle: return nil
+            case .ready: return .systemGreen
+            case .waiting: return .systemOrange
+            case .failed: return .systemRed
+            }
+        }
+    }
+    private static let menuBarImages: [MenuBarState: NSImage] = {
+        let source = Bundle.main.url(forResource: "MenuBarLlama", withExtension: "png").flatMap(NSImage.init(contentsOf:))
+            ?? NSImage(systemSymbolName: "bird.fill", accessibilityDescription: "Roster")
+        guard let mask = source?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return [:] }
+        return Dictionary(uniqueKeysWithValues: MenuBarState.allCases.map { state in
+            let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { bounds in
+                guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+                let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+                func fillMask(_ area: CGRect, _ gray: CGFloat) {
+                    ctx.saveGState()
+                    ctx.clip(to: area, mask: mask)
+                    ctx.setFillColor(gray: gray, alpha: 1)
+                    ctx.fill(area)
+                    ctx.restoreGState()
+                }
+                // A light face stays visible on dark wallpaper; a half-point
+                // outline keeps the same silhouette legible on a light menu bar.
+                for (dx, dy): (CGFloat, CGFloat) in [(-0.5, 0), (0.5, 0), (0, -0.5), (0, 0.5)] {
+                    fillMask(rect.offsetBy(dx: dx, dy: dy), 0.32)
+                }
+                fillMask(rect, 0.94)
+                if let color = state.badge {
+                    let dot = CGRect(x: bounds.maxX - 6, y: 0.5, width: 5.5, height: 5.5)
+                    ctx.setFillColor(gray: 0.26, alpha: 1); ctx.fillEllipse(in: dot)
+                    ctx.setFillColor(color.cgColor); ctx.fillEllipse(in: dot.insetBy(dx: 0.75, dy: 0.75))
+                }
+                return true
+            }
+            return (state, image)
+        })
+    }()
+    private static func readSettings() -> SettingsStatus {
+        let login: String
+        switch SMAppService.mainApp.status {
+        case .enabled: login = "On"
+        case .notRegistered: login = "Off"
+        case .requiresApproval: login = "Needs approval"
+        default: login = "Unavailable"
+        }
+        var mb: UInt64 = 0, size = MemoryLayout<UInt64>.size
+        let ok = sysctlbyname("iogpu.wired_limit_mb", &mb, &size, nil, 0) == 0
+        return SettingsStatus(login: login, wiredMB: ok ? mb : nil)
+    }
+    private var settings = Controls.readSettings()
+    private let queue = DispatchQueue(label: "local.models.control")
+    @MainActor func applicationDidFinishLaunching(_ note: Notification) {
+        ModelActivity.shared.record("Roster started.")
+        ToolInventory.shared.didCheck = { [weak self] in self?.inventoryChecked() }
+        ToolInventory.shared.check()
+        item.button?.imagePosition = .imageOnly
+        item.button?.target = self; item.button?.action = #selector(showPanel)
+        item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        panel.delegate = self; panel.behavior = .transient; render(); refresh()
+        let timer = Timer(timeInterval: 8, target: self, selector: #selector(refresh), userInfo: nil, repeats: true); RunLoop.main.add(timer, forMode: .common)
+        let first = !UserDefaults.standard.bool(forKey: "didCheckStarterModels")
+        let arguments = CommandLine.arguments
+        if arguments.contains("--browse") { navigate(.catalog) }
+        else if arguments.contains("--setup") { navigate(.settings) }
+        else if arguments.contains("--panel") { showPanel() }
+        else if first { showPanel() }
+        UserDefaults.standard.set(true, forKey: "didCheckStarterModels")
+    }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        ModelActivity.shared.record("Roster closed.")
+        Task { @MainActor in
+            await ModelActivity.shared.flush()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+    func applicationWillTerminate(_ notification: Notification) { Downloads.shared.save() }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showPanel(); return true
+    }
+    @objc private func browse() { navigate(.catalog) }
+    private func inventoryChecked() {
+        let inventory = ToolInventory.shared
+        let failed = inventory.hasChecked && !inventory.healthy
+        if failed && !hadRequiredFailure {
+            didAutoStart = true // A later repair is not an unattended launch request.
+            landing = nil
+            states = Array(repeating: "Unavailable", count: states.count)
+            switch route {
+            case .dashboard, .catalog, .workspace, .chat, .settings:
+                if panel.isShown { selectLocalServices() }
+                else { pendingServiceLanding = true }
+            default: break // Don't interrupt troubleshooting or a sign-in.
+            }
+        } else if !failed { pendingServiceLanding = false }
+        hadRequiredFailure = failed
+        render()
+        if inventory.healthy { refresh() }
+    }
+
+    private func selectLocalServices() {
+        pendingServiceLanding = false; focusLocalServices = true
+        landing = nil; notice = nil; banner = nil
+        path = [.dashboard, .settings]
+    }
+    private func navigate(_ page: PanelRoute) {
+        if page == .catalog && ToolInventory.shared.hasChecked && !ToolInventory.shared.healthy {
+            _ = canRunModelControls(); return
+        }
+        pendingServiceLanding = false
+        focusLocalServices = page == .settings && hadRequiredFailure
+        landing = nil
+        notice = nil
+        banner = nil
+        if route != page { path.append(page) }
+        if panel.isShown { render() } else { presentPanel() }
+    }
+    private func back() {
+        if notice == nil { focusLocalServices = false }
+        landing = nil
+        if route == .repair && notice == nil && !RepairSession.shared.ready { RepairSession.shared.disconnect() }
+        if notice != nil { notice = nil }
+        else if route == .catalog && catalog.showingLocalImport && catalog.directory != nil { catalog.closeChooser() }
+        else if route == .catalog && catalog.showingLocalImport { catalog.showingLocalImport = false }
+        else if route == .catalog && catalog.confirming { catalog.confirming = false }
+        else if route == .catalog && catalog.repo != nil { catalog.select(nil) }
+        else if route == .workspace && workspace?.chat.browsing != nil { workspace?.chat.finishBrowsing(grant: false) }
+        else if route == .catalog && setup.pending != nil { setup.cancelReview() }
+        else if path.count > 1 {
+            if route == .workspace { workspace?.chat.stopInteraction() }
+            path.removeLast()
+        }
+        render()
+    }
+    func popoverDidClose(_ notification: Notification) {
+        if route == .workspace { workspace?.chat.stopInteraction() }
+        if route != .repair || !RepairSession.shared.awaitingBrowserCode { RepairSession.shared.disconnect() }
+    }
+    @objc private func showPanel() {
+        if NSApp.currentEvent?.type == .rightMouseUp { showContextMenu(); return }
+        if panel.isShown { panel.performClose(nil); return }
+        if pendingServiceLanding { selectLocalServices(); presentPanel(); return }
+        if route == .repair && RepairSession.shared.awaitingBrowserCode {
+            // Headless PKCE: the user left to sign in. Keep only the pending challenge and preview.
+            landing = nil
+        } else {
+            if !hadRequiredFailure && landing == nil { landing = .firstReady }
+            path = [.dashboard]
+        }
+        presentPanel()
+    }
+    private func chooseScanFolder() {
+        guard scanPicker == nil, route == .catalog, !catalog.scanningFolders, canRunModelControls() else { return }
+        let picker = NSOpenPanel()
+        picker.title = "Scan for local models"
+        picker.message = "Choose a folder to read now and on future scans. Complete GGUF models are added to your library without copying them. Remove the folder in Roster to stop scanning it."
+        picker.prompt = "Scan folder"
+        picker.canChooseFiles = false
+        picker.canChooseDirectories = true
+        picker.canCreateDirectories = false
+        picker.directoryURL = Hub.models
+        scanPicker = picker
+        let previous = panel.behavior
+        panel.behavior = .applicationDefined
+        picker.begin { [weak self] response in
+            guard let self else { return }
+            self.scanPicker = nil
+            self.panel.behavior = previous
+            guard response == .OK, let url = picker.url, self.route == .catalog, self.canRunModelControls() else { return }
+            self.catalog.showingLocalImport = true
+            self.catalog.addModelFolder(url)
+        }
+    }
+
+    private func presentPanel() {
+        guard let button = item.button else { return }
+        settings = Self.readSettings(); render(); refresh()
+        NSApp.activate()
+        panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        clampPanel()
+    }
+
+    // NSPopover's anchored frame can overshoot the visible frame (e.g. top edge
+    // under the menu bar) depending on size and anchor state. Keep every show and
+    // reflow on screen; this is what makes "expanded fixed it" automatic.
+    private func clampPanel() {
+        guard let window = panel.contentViewController?.view.window, let button = item.button,
+              let screen = button.window?.screen else { return }
+        let vis = screen.visibleFrame
+        var f = window.frame, changed = false
+        if f.maxY > vis.maxY { f.origin.y = vis.maxY - f.height; changed = true }
+        if f.minY < vis.minY { f.origin.y = vis.minY; changed = true }
+        if f.minX < vis.minX { f.origin.x = vis.minX; changed = true }
+        if f.maxX > vis.maxX { f.origin.x = vis.maxX - f.width; changed = true }
+        if changed { window.setFrame(f, display: true) }
+    }
+    // Right-clicking the status item offers model shortcuts without opening the panel.
+    private func showContextMenu() {
+        let menu = NSMenu()
+        menu.addItem(NSMenuItem(title: "Roster", action: nil, keyEquivalent: ""))
+        for (i, m) in models.enumerated() where PanelModel.verifiedEndpointState(states[i]) {
+            let chat = NSMenuItem(title: "Chat with \(m.name)", action: #selector(menuChat(_:)), keyEquivalent: "")
+            chat.target = self; chat.representedObject = m.id
+            menu.addItem(chat)
+        }
+        let running = models.indices.filter { PanelModel.registered(states[$0]) }
+        if !running.isEmpty {
+            menu.addItem(.separator())
+            let stop = NSMenuItem(title: "Stop all models", action: #selector(menuStopAll), keyEquivalent: "")
+            stop.target = self
+            menu.addItem(stop)
+        }
+        menu.addItem(.separator())
+        let settings = NSMenuItem(title: "Settings…", action: #selector(menuSettings), keyEquivalent: ",")
+        settings.target = self
+        menu.addItem(settings)
+        let quit = NSMenuItem(title: "Quit Roster", action: #selector(quitFromMenu), keyEquivalent: "")
+        quit.target = self
+        menu.addItem(quit)
+        guard let button = item.button else { return }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 6), in: button)
+    }
+    @objc private func menuChat(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String, let i = models.firstIndex(where: { $0.id == id }) else { return }
+        perform(.chat(i)); if !panel.isShown { presentPanel() }
+    }
+    @objc private func menuSettings() { navigate(.settings) }
+    @objc private func quitFromMenu() { NSApp.terminate(nil) }
+    @objc private func menuStopAll() {
+        guard canRunModelControls() else { return }
+        let targets = models.indices.filter { PanelModel.registered(states[$0]) }
+        guard !busy, !targets.isEmpty else {
+            ModelActivity.shared.record(busy ? "Stop all blocked: another operation is in progress." : "Stop all skipped: no models are registered.", error: busy)
+            return
+        }
+        busy = true
+        for i in targets {
+            ModelActivity.shared.record("Stop requested by Stop All.", model: models[i].name)
+            states[i] = "Unavailable"
+        }
+        render()
+        let snapshot = models, indexes = targets, requestPage = route
+        queue.async {
+            var failed: [String] = []
+            for i in indexes {
+                let (ok, text) = control("stop", snapshot[i])
+                let model = snapshot[i]
+                DispatchQueue.main.async {
+                    ModelActivity.shared.record(ok ? "Stop accepted (Stop All)." : "Stop All: " + Self.failureCategory(text), model: model.name, error: !ok)
+                    if ok { self.submitted.removeValue(forKey: model.id) }
+                }
+                if !ok { failed.append("\(snapshot[i].name): \(text)") }
+            }
+            DispatchQueue.main.async {
+                if !failed.isEmpty {
+                    self.reportFailure(self.failureNotice("Couldn’t stop all models", detail: failed.joined(separator: "\n")), on: requestPage)
+                }
+                self.busy = false; self.render(); self.refresh()
+            }
+        }
+    }
+    private func panelSize() -> CGSize {
+        let screen = item.button?.window?.screen ?? NSScreen.main
+        let available = screen?.visibleFrame.size ?? CGSize(width: 1024, height: 768)
+        // One stable size per state: expanded is always the large default; collapse
+        // returns to the corner-grip size when set, else the compact default.
+        // Navigation never changes it.
+        return expanded
+            ? CGSize(width: min(900, max(1, available.width - 40)),
+                     height: min(720, max(1, available.height - 148)))
+            : (customSize.map { sz in
+                CGSize(width: min(max(320, sz.width), max(320, available.width - 40)),
+                       height: min(max(280, sz.height), max(280, available.height - 148)))
+              } ?? CGSize(width: min(560, max(1, available.width - 40)),
+                          height: min(465, max(1, available.height - 148))))
+    }
+
+    private func render() {
+        // A worker can be replaced between two polls without ever changing its port.
+        func verified(_ session: Session) -> Bool {
+            models.indices.contains { models[$0].id == session.id && models[$0].workerPID == session.workerPID &&
+                models[$0].port == session.port && PanelModel.verifiedEndpointState(states[$0]) }
+        }
+        if let workspace, !verified(workspace) { closeWorkspace() }
+        for (id, session) in conversations where !verified(session) {
+            session.chat.invalidate(); conversations.removeValue(forKey: id)
+        }
+        if ToolInventory.shared.healthy, notice == nil, let landing {
+            let target: Int?
+            switch landing {
+            case .firstReady: target = activeIndex
+            case .model(let id): target = models.indices.first { models[$0].id == id && PanelModel.verifiedEndpointState(states[$0]) }
+            }
+            if let target {
+                self.landing = nil
+                let m = models[target]
+                preferredModel = m.id
+                if conversations[m.id] == nil { conversations[m.id] = (m.id, m.port, m.workerPID, ChatSession(port: m.port, modelID: m.id, modelName: m.name, mode: .general)) }
+                path = [.dashboard, .chat(id: m.id, name: m.name, port: m.port)]
+            }
+        }
+        let index = activeIndex
+        let dependenciesFailed = ToolInventory.shared.hasChecked && !ToolInventory.shared.healthy
+        let failed = dependenciesFailed || states.contains { $0.hasPrefix("not running") }
+        let waiting = !didAutoStart || states.contains { $0 != "stopped" && !$0.hasPrefix("not running") }
+        let activeLabel = index.map { i in
+            (states[i] == "ready" ? "Serving " : states[i] == "sleeping" ? "Sleeping: " : "Checking readiness: ") + models[i].name
+        }
+        let label = dependenciesFailed ? (ToolInventory.shared.blockerSummary ?? "Required local service unavailable") + " · see Settings" : activeLabel ?? (failed ? "Model launch failed" : waiting ? "Checking model readiness" : "No model running")
+        let activeBadge: MenuBarState? = index.map { states[$0] == "ready" ? .ready : states[$0] == "sleeping" ? .idle : .waiting }
+        item.button?.image = Self.menuBarImages[dependenciesFailed ? .failed : activeBadge ?? (failed ? .failed : waiting ? .waiting : .idle)]
+        item.button?.toolTip = label; item.button?.setAccessibilityLabel("Roster: " + label)
+        let rows = zip(models, states).map { model, state in
+            PanelModel(id: model.id, name: UserDefaults.standard.string(forKey: PanelModel.aliasKey(model.id)) ?? model.name,
+                       state: state, port: model.port, originalName: model.name, logURL: root.appendingPathComponent(model.logPath),
+                       portMode: model.portMode, needsSetup: model.needsSetup, plan: model.plan,
+                       sharedFolderPath: WorkspaceFolder.configuredPath(modelID: model.id), source: model.source, weightsPath: model.weightsPath)
+        }
+        let dashboard = Dashboard(models: rows, busy: busy) { [weak self] action in self?.perform(action) }
+        let changed: () -> Void = { [weak self] in self?.settings = Self.readSettings(); self?.render() }
+        let guide = StarterGuide(setup: setup, models: rows, settings: Self.readSettings, externalServers: externalServers, busy: busy, restart: { [weak self] in self?.restartModel($0) }, changed: changed, openModel: { [weak self] id in self?.navigate(.modelSettings(id)) }, repair: { [weak self] in self?.navigate(.repair) })
+        let size = panelSize()
+        let settingsOrigin: ChatSession.Mode?
+        switch path.dropLast().last {
+        case .chat: settingsOrigin = .general
+        case .workspace: settingsOrigin = .workspace
+        default: settingsOrigin = nil
+        }
+        let localChat: ChatSession?
+        if case .chat(let id, _, let port) = route {
+            // Never substitute another active model (or its port) for a stopped chat.
+            localChat = conversations[id].flatMap { $0.port == port ? $0.chat : nil }
+        } else { localChat = index.flatMap { conversations[models[$0].id]?.chat } }
+        let content = ModelPanel(route: route, dashboard: dashboard, guide: guide, focusLocalServices: focusLocalServices, catalog: catalog, workspace: workspace?.chat, localChat: localChat, settingsOrigin: settingsOrigin, settings: Self.readSettings, changed: changed, notice: notice, banner: banner, back: { [weak self] in self?.back() }, confirm: { [weak self] in
+            let action = self?.notice?.action; self?.notice = nil; action?(); self?.render()
+        }, expanded: expanded, size: size, capsDirectory: root.appendingPathComponent("LocalModels/caps"), capsRestart: { [weak self] id in self?.restartModel(id) }, toggleSize: { [weak self] in
+            guard let self else { return }
+            // The grip size survives Expand/Restore: collapse returns to it.
+            self.expanded.toggle(); UserDefaults.standard.set(self.expanded, forKey: "panelExpanded")
+            // Reflow an open popover immediately; a closed one picks it up on render.
+            if self.panel.isShown { let s = self.panelSize(); self.panel.contentSize = NSSize(width: s.width, height: s.height); self.clampPanel() }
+            self.render()
+        }, resize: { [weak self] newSize in
+            guard let self else { return }
+            // Live shell resize while dragging; content follows on the commit render.
+            let clamped = CGSize(width: max(320, newSize.width), height: max(280, newSize.height))
+            self.customSize = clamped
+            self.panel.contentSize = NSSize(width: clamped.width, height: clamped.height)
+        }, resizeCommit: { [weak self] in self?.render(); self?.clampPanel() },
+        webLocation: { [weak self] session in
+            guard let self, self.conversations[session.modelID]?.chat === session else { throw URLError(.cancelled) }
+            return try await self.sharedWebChat.url(for: session)
+        }, webFailure: { [weak self] message in
+            ModelActivity.shared.record("Web chat could not be opened.", error: true)
+            self?.notice = PanelNotice(title: "Couldn’t open Web chat", detail: message); self?.render()
+        }, shareFolder: { [weak self] id, path in
+            guard let self, let model = self.models.first(where: { $0.id == id }) else { return }
+            let path = (path as NSString).expandingTildeInPath
+            guard path.hasPrefix("/") else { self.notice = PanelNotice(title: "Choose an absolute folder path", detail: "Use / or ~/ at the start of the path."); self.render(); return }
+            let url = URL(fileURLWithPath: path, isDirectory: true)
+            self.notice = PanelNotice(title: "Share folder with \(model.name)?", detail: "\(url.path)\n\nWorkspace can read files here. New files still require separate approval. Changing folders closes this model’s current Workspace.", button: "Share folder", action: { [weak self] in
+                do {
+                    if url.path == WorkspaceFolder.sharedURL.path { _ = try WorkspaceFolder.grantDefault(modelID: id) }
+                    else { _ = try WorkspaceFolder.grant(url, modelID: id) }
+                    if self?.workspace?.id == id { self?.closeWorkspace() }
+                    ModelActivity.shared.record("Workspace folder updated.", model: model.name)
+                } catch {
+                    self?.notice = PanelNotice(title: "Cannot share folder", detail: error.localizedDescription)
+                    ModelActivity.shared.record("Could not update Workspace folder.", model: model.name, error: true)
+                }
+            })
+            self.render()
+        }, openActivity: { [weak self] in self?.navigate(.activity) }, lastControlFailure: lastControlFailure, review: { [weak self] notice in self?.notice = notice; self?.render() })
+        if let host { host.rootView = content }
+        else { let controller = NSHostingController(rootView: content); host = controller; panel.contentViewController = controller }
+        // Popover size is applied when closed (next open) or by the explicit expand/resize
+        // gestures; a background refresh must never reflow an open popover, or its anchored
+        // frame goes stale and the next open lands off-position.
+        if !panel.isShown { panel.contentSize = NSSize(width: size.width, height: size.height) }
+        #if PANEL_TEST
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            if ProcessInfo.processInfo.environment["PANEL_TEST_STATUS_ITEM"] == "1" {
+                if let button = self.item.button { checkStatusItem(button, panel: self.panel) }
+            } else { checkPanel(self.panel, self.item.button?.toolTip, self.showPanel) }
+        }
+        #endif
+    }
+    private func restartModel(_ id: String, portMode: String? = nil) {
+        guard canRunModelControls() else { return }
+        guard let i = models.firstIndex(where: { $0.id == id }), PanelModel.registered(states[i]), !busy else {
+            ModelActivity.shared.record(busy ? "Restart blocked: another operation is in progress." : "Restart blocked: no registered server.", model: id, error: true)
+            return
+        }
+        let model = models[i]
+        guard !model.needsSetup else {
+            ModelActivity.shared.record("Restart blocked: local model files or installation record missing.", model: model.name, error: true)
+            reportFailure(failureNotice("Cannot restart \(model.name)", detail: "Restore its local model files and installation record first. The server has not been stopped."), on: route)
+            render(); return
+        }
+        let target = portMode.map { $0 == "auto" ? "Use an available loopback port." : "Use loopback port \($0)." }
+        notice = PanelNotice(title: "Restart \(model.name)?", detail: [target, "This ends the model’s active requests and disconnects its browser chat. Only this model will stop. Starting again requires its local files and enough available memory."].compactMap { $0 }.joined(separator: "\n\n"),
+                             button: "Restart", action: { [weak self] in
+            guard let self else { return }
+            guard let current = self.models.firstIndex(where: { $0.id == id }), PanelModel.registered(self.states[current]),
+                  self.models[current].workerPID == model.workerPID, self.models[current].port == model.port else {
+                ModelActivity.shared.record("Restart cancelled: the registered server changed.", model: model.name, error: true)
+                self.notice = PanelNotice(title: "Server changed", detail: "Review its current status before restarting.")
+                return
+            }
+            self.mutate(self.models[current], verb: portMode == nil ? "restart" : "restart-port", openChat: false, argument: portMode)
+        })
+        render()
+    }
+
+    private func perform(_ action: PanelAction) {
+        switch action {
+        case .start, .confirmStart, .restart, .stop, .setPort, .selectChat, .chat, .workspace, .copy, .explain, .addModel:
+            guard canRunModelControls() else { return }
+        case .revokeFolder, .log, .settings, .modelSettings: break
+        }
+        switch action {
+        case .revokeFolder(let id):
+            guard let model = models.first(where: { $0.id == id }), let folder = WorkspaceFolder.configuredPath(modelID: id) else { return }
+            notice = PanelNotice(title: "Remove \(model.name)’s folder access?", detail: "\(folder)\n\nThis removes only this model’s saved Workspace permission.", button: "Remove access", action: { [weak self] in
+                if let workspace = self?.workspace, workspace.id == id { workspace.chat.revoke() }
+                else { WorkspaceFolder.forget(modelID: id) }
+            })
+            render()
+        case .explain(let i):
+            guard models.indices.contains(i) else { return }
+            if states[i].hasPrefix("not running") {
+                notice = launchFailureNotice(models[i], reason: "The registered server is not running.", state: states[i])
+                render(); return
+            }
+            showStartRestriction(models[i], attempted: false)
+        case .chat(let i):
+            guard models.indices.contains(i), PanelModel.verifiedEndpointState(states[i]) else { return }
+            landing = .model(models[i].id); render()
+        case .selectChat(let id):
+            guard !busy, let i = models.firstIndex(where: { $0.id == id }) else { return }
+            if PanelModel.verifiedEndpointState(states[i]) { perform(.chat(i)) }
+            else if states[i] == "stopped" {
+                if models[i].needsSetup { browse() }
+                else if ["start", "switch", "trial"].contains(PlanContract.decision(models[i].plan) ?? "") { start(i, openChat: true) }
+                else { showStartRestriction(models[i], attempted: true) }
+            }
+        case .workspace(let i):
+            guard models.indices.contains(i), PanelModel.verifiedEndpointState(states[i]) else { return }
+            let model = models[i]
+            if workspace?.id != model.id || workspace?.port != model.port {
+                closeWorkspace()
+                workspace = (model.id, model.port, model.workerPID, ChatSession(port: model.port, modelID: model.id, modelName: model.name, mode: .workspace))
+            }
+            navigate(.workspace)
+        case .copy(let i): copyURL(i)
+        case .confirmStart(let id):
+            guard !busy, let i = models.firstIndex(where: { $0.id == id }), states[i] == "stopped" else { return }
+            if PlanContract.decision(models[i].plan) != "start" { start(i, openChat: false); return }
+            notice = PanelNotice(title: "Start \(models[i].name)?", detail: "Load the model into memory and serve it on this Mac.", button: "Start", action: { [weak self] in
+                guard let self, !self.busy, let current = self.models.firstIndex(where: { $0.id == id }), self.states[current] == "stopped" else { return }
+                self.start(current, openChat: false)
+            })
+            render()
+        case .start(let id):
+            if let i = models.firstIndex(where: { $0.id == id }) { start(i, openChat: activeIndex == nil) }
+            else { ModelActivity.shared.record("Start blocked: model is no longer available.", model: id, error: true) }
+        case .stop(let id):
+            if let i = models.firstIndex(where: { $0.id == id }), PanelModel.registered(states[i]) {
+                let model = models[i]
+                notice = PanelNotice(title: "Stop \(model.name)?", detail: "This ends its active requests and disconnects its chats. Unlike idle sleep, the server stays stopped until you start it again.", button: "Stop", action: { [weak self] in
+                    guard let self else { return }
+                    guard let current = self.models.firstIndex(where: { $0.id == id }), PanelModel.registered(self.states[current]),
+                          self.models[current].workerPID == model.workerPID, self.models[current].port == model.port else {
+                        self.notice = PanelNotice(title: "Server changed", detail: "Review its current status before stopping.")
+                        return
+                    }
+                    self.mutate(self.models[current], verb: "stop", openChat: false)
+                })
+                render()
+            } else { ModelActivity.shared.record("Stop blocked: no registered server.", model: id, error: true) }
+        case .restart(let id): restartModel(id)
+        case let .setPort(id, port):
+            guard !busy, let i = models.firstIndex(where: { $0.id == id }) else { return }
+            let mode = port.map(String.init) ?? "auto"
+            if PanelModel.registered(states[i]) { restartModel(id, portMode: mode) }
+            else if states[i] == "stopped" { mutate(models[i], verb: "set-port", openChat: false, argument: mode) }
+        case .log(let i): showLog(i)
+        case .addModel: browse()
+        case .modelSettings(let id): navigate(.modelSettings(id))
+        case .settings: navigate(.settings)
+        }
+    }
+    private func closeWorkspace() {
+        workspace?.chat.invalidate(); workspace = nil; path.removeAll { $0 == .workspace }
+    }
+    private func showStartRestriction(_ model: LocalModel, attempted: Bool) {
+        let reason = Self.explainDetail(model.plan)
+        let explanation = controlFailure("Cannot start \(model.name)", detail: reason, model: model)
+        if attempted {
+            ModelActivity.shared.record("Start: " + Self.failureCategory(model.plan), model: model.name, error: true)
+            reportFailure(explanation, on: route)
+        } else { notice = explanation }
+        render()
+    }
+    private static func explainDetail(_ plan: String) -> String {
+        let reason = PlanContract.detail(plan)
+        // Admission joins its facts with "; ". One per line reads far better in a notice.
+        return reason.split(separator: "; ").map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: "\n")
+    }
+
+    // Activity persists across launches: classify the failure, never journal a
+    // command's output, a filename, a URL, or a server log excerpt.
+    private static func failureCategory(_ detail: String) -> String {
+        let text = detail.lowercased()
+        if ["memory", "budget", "gib", "metal"].contains(where: text.contains) { return "Memory admission check did not pass." }
+        if ["port", "endpoint", "listener"].contains(where: text.contains) { return "Server endpoint unavailable." }
+        if ["runtime", "launcher", "admission helper"].contains(where: text.contains) { return "Required runtime or helper unavailable." }
+        if ["gguf", "weights", "model files", "model record", "model location", "shard"].contains(where: text.contains) { return "Model files or installation record could not be verified." }
+        if ["stopping", "shutdown", "remove", "previous stop"].contains(where: text.contains) { return "Previous server shutdown not verified." }
+        if text.contains("lifecycle lock") || text.contains("lock is unavailable") || text.contains("in progress") { return "Model operation lock unavailable." }
+        if text.contains("log") { return "Model log unavailable." }
+        if text.contains("launchd") || text.contains("managed jobs") { return "Launch service request failed." }
+        return "Model controller could not complete the operation."
+    }
+
+    private func failureNotice(_ title: String, detail: String, button: String? = nil, action: (() -> Void)? = nil) -> PanelNotice {
+        let inventoryReport = ToolInventory.shared.report
+        return PanelNotice(title: title, detail: detail, button: button, action: action, copyReport: { [weak self] in
+            guard let self else { return }
+            let report = [title, detail, inventoryReport].filter { !$0.isEmpty }.joined(separator: "\n\n")
+            self.pasteboard.clearContents()
+            self.toast(self.pasteboard.setString(report, forType: .string) ? "Copied report" : "Couldn’t copy report")
+        })
+    }
+    private func controlFailure(_ title: String, detail: String, model: LocalModel) -> PanelNotice {
+        if detail.contains("is already in use"), detail.contains("Port ") {
+            return failureNotice(title, detail: detail, button: "Use available port") { [weak self] in
+                self?.perform(.setPort(model.id, nil))
+            }
+        }
+        return failureNotice(title, detail: detail)
+    }
+
+    private func reportFailure(_ failure: PanelNotice, on requestPage: PanelRoute) {
+        lastControlFailure = failure
+        if notice == nil, route == requestPage, !hadRequiredFailure { notice = failure }
+    }
+    private func showLog(_ i: Int) {
+        let model = models[i]
+        navigate(.log(name: model.name, url: root.appendingPathComponent(model.logPath)))
+    }
+    private func copyURL(_ i: Int) {
+        guard models.indices.contains(i), PanelModel.verifiedEndpointState(states[i]) else { return }
+        let base = "http://127.0.0.1:\(models[i].port)/v1"
+        pasteboard.clearContents()
+        pasteboard.setString(base, forType: .string)
+        toast("Copied \(base)")
+    }
+    private func toast(_ message: String) {
+        banner = message
+        render()
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.6))
+            if self.banner == message { self.banner = nil; self.render() }
+        }
+    }
+    private func recordInspections(_ snapshots: [(LocalModel, String)]) {
+        let activity = ModelActivity.shared
+        var previous = Dictionary(uniqueKeysWithValues: models.indices.map { (models[$0].id, $0) })
+        for (model, state) in snapshots {
+            let index = previous.removeValue(forKey: model.id)
+            let old = index.map { inspectedStates[$0] }
+            let replaced = index.map { models[$0].workerPID > 0 && model.workerPID > 0 && models[$0].workerPID != model.workerPID } ?? false
+            let requestPage = submitted[model.id]
+            let afterSubmission = requestPage != nil
+            let finished = state == "ready" || state == "sleeping" || state == "stopped" || state.hasPrefix("not running")
+            guard state != old || replaced || (afterSubmission && finished) else { continue }
+            if finished { submitted.removeValue(forKey: model.id) }
+            switch state {
+            case "ready":
+                activity.record(replaced ? "Replacement server verified ready." : "Server verified ready.", model: model.name)
+                #if !PANEL_TEST
+                if let old, !PanelModel.verifiedEndpointState(old) { notifier.notify("\(model.name) ready", "http://127.0.0.1:\(model.port)/v1") }
+                #endif
+            case "sleeping":
+                activity.record("Model sleeping; the next request wakes it.", model: model.name)
+            case "checking":
+                activity.record("Server reachable; checking model readiness.", model: model.name)
+            case "stopped":
+                if afterSubmission {
+                    launchFailed(model, reason: "The server was unregistered before its endpoint became ready.", state: state, requestPage: requestPage)
+                } else if old != nil {
+                    activity.record("Server verified stopped.", model: model.name)
+                }
+            case let value where value.hasPrefix("queued/loading"):
+                let message = old == "ready" && !replaced ? "Server no longer ready; checking health." :
+                    (replaced ? "Replacement server loading." : "Server queued or loading.")
+                activity.record(message, model: model.name)
+            case let value where value.hasPrefix("not running"):
+                let loading = old?.hasPrefix("queued/loading") == true || afterSubmission
+                let message = loading ? "Server failed before becoming ready." :
+                    (old == "ready" ? "Server exited after becoming ready." : "Registered server is not running.")
+                if loading {
+                    launchFailed(model, reason: message, state: state, requestPage: requestPage)
+                } else {
+                    activity.record(message + Self.exitDetail(state), model: model.name, error: true)
+                }
+                #if !PANEL_TEST
+                if old == "ready" || loading { notifier.notify("\(model.name) is not running", "Check its log in Roster.") }
+                #endif
+            default:
+                activity.record("Could not verify server status.", model: model.name, error: true)
+            }
+        }
+        for i in previous.values where PanelModel.registered(inspectedStates[i]) || submitted[models[i].id] != nil {
+            let model = models[i]
+            if let page = submitted.removeValue(forKey: model.id) {
+                launchFailed(model, reason: "The submitted model disappeared from the managed model list before readiness could be verified.", state: nil, requestPage: page)
+            } else { activity.record("Server no longer visible in the managed model list.", model: model.name) }
+        }
+    }
+    private static func exitDetail(_ state: String) -> String {
+        // Only persist validated numeric facts, never a command's output.
+        for (prefix, label) in [("not running (last exit status ", "Exit status"), ("not running (terminated by signal ", "Signal")] where state.hasPrefix(prefix) {
+            if let code = UInt32(state.dropFirst(prefix.count).prefix(while: \.isNumber)) { return " \(label) \(code)." }
+        }
+        return ""
+    }
+    private func launchFailed(_ model: LocalModel, reason: String, state: String?, requestPage: PanelRoute?) {
+        ModelActivity.shared.record(reason + (state.map(Self.exitDetail) ?? ""), model: model.name, error: true)
+        reportFailure(launchFailureNotice(model, reason: reason, state: state), on: requestPage ?? .dashboard)
+    }
+    private func launchFailureNotice(_ model: LocalModel, reason: String, state: String?) -> PanelNotice {
+        let detail = state.map { reason + "\nController status: " + $0 } ?? reason
+        return failureNotice("Could not start \(model.name)", detail: detail + "\n\nOpen the model log for the server’s own diagnostics. Raw logs are not included in the report.", button: "Show model log") { [weak self] in
+            self?.navigate(.log(name: model.name, url: root.appendingPathComponent(model.logPath)))
+        }
+    }
+    private func canRunModelControls() -> Bool {
+        let inventory = ToolInventory.shared
+        guard inventory.healthy && !inventory.checking else {
+            if inventory.hasChecked && !inventory.healthy {
+                selectLocalServices()
+            } else {
+                notice = PanelNotice(title: "Checking local services", detail: "Wait for verification to finish before using model controls.")
+            }
+            if panel.isShown { render() } else { presentPanel() }
+            return false
+        }
+        return true
+    }
+    @objc private func refresh() {
+        guard ToolInventory.shared.healthy && !ToolInventory.shared.checking else { return }
+        if scanPicker == nil { catalog.refreshModelFolders() }
+        guard !busy && !refreshing else { return }; refreshing = true
+        let scanExternal = route == .settings && panel.isShown
+        queue.async {
+            let external = scanExternal ? control("external") : nil
+            let observed = external.map { ok, text in ok ? (text.isEmpty ? "None detected" : text) : "Detection unavailable" }
+            let (listed, registrations) = control("registered")
+            let snapshots = LocalModel.candidates(registeredHubIDs: listed ? registrations.split(separator: "\n") : []).compactMap { entry -> (LocalModel, String)? in
+                var m = entry
+                let (ok, output) = control("inspect-port", m)
+                let parts = output.split(separator: " ", maxSplits: 3)
+                // Incomplete staging isn't a library entry. A registered server remains
+                // manageable even if its weights are moved after launch (or the UI restarts).
+                guard ok, parts.count == 4, let port = Int(parts[1]) else { return m.needsSetup ? nil : (m, "Unavailable") }
+                m.port = port
+                m.workerPID = Int(parts[0]) ?? 0
+                m.portMode = String(parts[2])
+                let state = String(parts[3])
+                if m.needsSetup {
+                    guard PanelModel.registered(state) else { return nil }
+                }
+                if state == "stopped" && !m.needsSetup {
+                    let (known, plan) = control("plan", m)
+                    m.plan = known ? plan : "blocked " + plan
+                }
+                return (m, PanelModel.verifiedEndpointState(state) && (m.workerPID <= 0 || !(1...65535).contains(port)) ? "Unavailable" : state)
+            }
+            let list = snapshots.map(\.0), values = snapshots.map(\.1)
+            DispatchQueue.main.async {
+                self.refreshing = false
+                guard !self.busy, ToolInventory.shared.healthy && !ToolInventory.shared.checking else { return }
+                let initial = !self.didAutoStart
+                self.didAutoStart = true
+                let latest = Self.readSettings()
+                if case .model(let id) = self.landing,
+                   !zip(list, values).contains(where: { $0.0.id == id && !$0.1.hasPrefix("not running") && $0.1 != "Unavailable" && $0.1 != "stopped" }) {
+                    self.landing = nil
+                }
+                let externalChanged = observed.map { $0 != self.externalServers } ?? false
+                if externalChanged, let observed {
+                    if observed == "Detection unavailable" {
+                        ModelActivity.shared.record("External server detection failed.", error: true)
+                    } else if observed != "None detected" {
+                        ModelActivity.shared.record("External server listeners detected or changed.")
+                    } else if self.externalServers != "Checking…" {
+                        ModelActivity.shared.record("No external server listeners detected.")
+                    }
+                    self.externalServers = observed
+                }
+                if !listed != self.registrationCheckFailed {
+                    self.registrationCheckFailed = !listed
+                    ModelActivity.shared.record(listed ? "Managed server listing restored." : "Could not list managed servers.", error: !listed)
+                }
+                if initial || externalChanged || self.models != list || self.states != values || self.inspectedStates != values || !self.submitted.isEmpty || self.settings != latest {
+                    self.recordInspections(snapshots)
+                    self.models = list; self.states = values; self.inspectedStates = values; self.settings = latest; self.render()
+                }
+                // Startup is a one-shot decision, even if nothing was eligible.
+                // Otherwise a later explicit Stop can trigger an immediate restart.
+                guard initial else { return }
+                #if !PANEL_TEST
+                guard let auto = UserDefaults.standard.string(forKey: Self.autoStartKey) else { return }
+                guard let i = self.models.firstIndex(where: { $0.id == auto }) else {
+                    ModelActivity.shared.record("Automatic start skipped: saved model is unavailable.", error: true)
+                    return
+                }
+                guard self.states[i] == "stopped" else { return }
+                guard !self.models[i].needsSetup, PlanContract.decision(self.models[i].plan) == "start" else {
+                    ModelActivity.shared.record("Automatic start skipped: model not cleared for an unattended launch.", model: self.models[i].name)
+                    return
+                }
+                ModelActivity.shared.record("Starting automatically at app launch.", model: self.models[i].name)
+                self.start(i)
+                #endif
+            }
+        }
+    }
+    private func start(_ i: Int, openChat: Bool = false) {
+        guard !busy, states[i] == "stopped", !models[i].needsSetup else {
+            ModelActivity.shared.record(busy ? "Start blocked: another operation is in progress." : "Start blocked: model is not available for launch.", model: models[i].name, error: true)
+            return
+        }
+        let model = models[i], decision = PlanContract.decision(models[i].plan)
+        let running = models.indices.filter { $0 != i && PanelModel.registered(states[$0]) }
+        if decision == "trial" {
+            mutate(model, verb: "trial", openChat: openChat)
+            return
+        }
+        if decision == "switch" {
+            notice = PanelNotice(title: "Switch to \(model.name)?", detail: "\(PlanContract.detail(model.plan))\n\nStop other models as needed? Their active requests will end.\n\nCurrently registered: \(running.map { models[$0].name }.joined(separator: ", ")).", button: "Switch", action: { [weak self] in self?.mutate(model, verb: "switch", openChat: openChat) })
+            render(); return
+        }
+        if decision == "start" { mutate(model, verb: "start", openChat: openChat) }
+        else { showStartRestriction(model, attempted: true) }
+    }
+    private func mutate(_ model: LocalModel, verb: String, openChat: Bool, argument: String? = nil) {
+        guard canRunModelControls() else { return }
+        let operation = verb == "set-port" ? "Port change" : verb == "restart-port" ? "Restart with new port" : verb.capitalized
+        guard !busy else {
+            ModelActivity.shared.record("\(operation) blocked: another operation is in progress.", model: model.name, error: true)
+            return
+        }
+        ModelActivity.shared.record("\(operation) requested.", model: model.name)
+        if openChat { landing = .model(model.id); path = [.dashboard] }
+        let interruptsTarget = verb == "stop" || verb == "restart" || verb == "restart-port"
+        if verb == "switch" || (interruptsTarget && workspace?.id == model.id) { closeWorkspace() }
+        // These endpoints are no longer verified until the post-operation refresh.
+        if interruptsTarget || verb == "switch" {
+            for i in models.indices where PanelModel.verifiedEndpointState(states[i]) && (verb == "switch" || models[i].id == model.id) {
+                states[i] = "Unavailable"
+            }
+        }
+        busy = true; render()
+        let requestPage = route
+        queue.async {
+            let (ok, text) = control(verb, model, argument: argument)
+            DispatchQueue.main.async {
+                if ok {
+                    if verb == "stop" { self.submitted.removeValue(forKey: model.id) }
+                    else if verb != "set-port" { self.submitted[model.id] = requestPage }
+                    let message = verb == "set-port" ? "Port preference saved." : verb == "stop" ? "Stop accepted." : "\(operation) accepted; awaiting readiness check."
+                    ModelActivity.shared.record(message, model: model.name)
+                } else {
+                    ModelActivity.shared.record(operation + ": " + Self.failureCategory(text), model: model.name, error: true)
+                }
+                if !ok {
+                    self.landing = nil
+                    self.reportFailure(self.controlFailure("\(operation) failed for \(model.name)", detail: text, model: model), on: requestPage)
+                }
+                else if (verb == "start" || verb == "switch") && UserDefaults.standard.string(forKey: Self.autoStartKey) != nil {
+                    // Follow the last accepted launch; readiness is checked separately.
+                    UserDefaults.standard.set(model.id, forKey: Self.autoStartKey)
+                }
+                self.busy = false; self.render(); self.refresh()
+            }
+        }
+    }
+}
+let app = NSApplication.shared, controls = MainActor.assumeIsolated {
+    #if PANEL_TEST
+    Controls(pasteboard: panelTestPasteboard)
+    #else
+    Controls(pasteboard: .general)
+    #endif
+}
+app.delegate = controls; app.setActivationPolicy(.accessory)
+// This accessory app never shows a menu bar, but SwiftUI text fields only honor
+// the standard edit key equivalents (⌘Z ⌘X ⌘C ⌘V ⌘A) when the equivalent exists
+// in a real menu, so install an App + Edit menu bar for text entry.
+let mainMenu = NSMenu()
+let appItem = NSMenuItem()
+let appMenu = NSMenu(title: "Roster")
+appMenu.addItem(withTitle: "Quit Roster", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+appItem.submenu = appMenu
+mainMenu.addItem(appItem)
+let editItem = NSMenuItem()
+let editMenu = NSMenu(title: "Edit")
+editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+editMenu.addItem(.separator())
+editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+editItem.submenu = editMenu
+mainMenu.addItem(editItem)
+NSApp.mainMenu = mainMenu
+app.run()
