@@ -1,6 +1,6 @@
 import SwiftUI
 
-enum PanelAction { case chat(Int), selectChat(String), workspace(Int), revokeFolder(String), copy(Int), start(String), stop(String), restart(String), setPort(String, Int?), log(Int), explain(Int), modelSettings(String), addModel, settings }
+enum PanelAction { case chat(Int), selectChat(String), workspace(Int), revokeFolder(String), copy(Int), start(String), confirmStart(String), stop(String), restart(String), setPort(String, Int?), log(Int), explain(Int), modelSettings(String), addModel, settings }
 
 struct PanelModel: Identifiable {
     let id: String, name: String, state: String, port: Int
@@ -15,13 +15,28 @@ struct PanelModel: Identifiable {
     var plan = ""
     var sharedFolderPath: String? = nil
     var source: (label: String, url: URL)? = nil
+    var weightsPath: String? = nil
     var decision: String { String(plan.prefix { !$0.isWhitespace }) }
     var running: Bool { state == "ready" }
+    // The controller verifies listener ownership and HTTP health separately
+    // from weight residency. A sleeping endpoint can accept the next request.
+    static func verifiedEndpointState(_ state: String) -> Bool {
+        state == "ready" || state == "sleeping" || state == "checking"
+    }
+    var endpointVerified: Bool { Self.verifiedEndpointState(state) && (1...65535).contains(port) }
+    var chatReadiness: String {
+        if endpointVerified {
+            if running { return "Ready" }
+            if state == "sleeping" { return "Sleeping" }
+        }
+        if stopped || failed { return "Stopped" }
+        return "Checking…"
+    }
     var stopped: Bool { state == "stopped" }
     var failed: Bool { state.hasPrefix("not running") }
     var unavailable: Bool { state == "Unavailable" || state.hasPrefix("unknown") }
     static func registered(_ state: String) -> Bool {
-        state == "ready" || state.hasPrefix("queued/loading") || state.hasPrefix("not running") || state == "unknown (cannot verify endpoint)"
+        verifiedEndpointState(state) || state.hasPrefix("queued/loading") || state.hasPrefix("not running") || state == "unknown (cannot verify endpoint)"
     }
     var icon: String {
         let family = (originalName ?? name).lowercased()
@@ -38,6 +53,8 @@ struct PanelModel: Identifiable {
     }
     var caption: String {
         if running { return "Serving on localhost:\(port)" }
+        if state == "sleeping" { return "Sleeping · send a message to wake" }
+        if state == "checking" { return "Checking model readiness" }
         if stopped {
             if needsSetup { return "Not installed" }
             let label: String
@@ -101,7 +118,7 @@ struct Dashboard: View {
     var body: some View {
         let (matched, pending) = transferRows()
         let ordered = models.indices.sorted { a, b in
-            let ra = models[a].running ? 0 : 1, rb = models[b].running ? 0 : 1
+            let ra = models[a].endpointVerified ? 0 : 1, rb = models[b].endpointVerified ? 0 : 1
             return ra == rb ? a < b : ra < rb
         }
         let term = hover.search.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -135,12 +152,28 @@ struct Dashboard: View {
                             ForEach(visible, id: \.self) { i in
                                 let m = models[i]
                                 VStack(spacing: 0) {
-                                    modelRow(i, m)
                                     if let job = matched[m.id] {
-                                        Divider()
-                                        DownloadActivity.nativeRow(job, title: "Installation").padding(10)
+                                        DownloadActivity.nativeRow(job, title: m.name).lineLimit(1).padding(10)
+                                    } else {
+                                        modelRow(i, m)
                                     }
                                 }.rowSurface()
+                                .contextMenu {
+                                    if PanelModel.registered(m.state) {
+                                        Button("Stop model…") { act(.stop(m.id)) }.disabled(busy)
+                                    } else {
+                                        Button("Start model…") { act(.confirmStart(m.id)) }
+                                            .disabled(!canStart(m))
+                                    }
+                                    Divider()
+                                    Button("Model settings…") { act(.modelSettings(m.id)) }
+                                    if let source = m.source {
+                                        Button("Copy model source URL") {
+                                            NSPasteboard.general.clearContents()
+                                            NSPasteboard.general.setString(source.url.absoluteString, forType: .string)
+                                        }
+                                    }
+                                }
                             }
                         }
                         ForEach(pending) { job in
@@ -173,53 +206,47 @@ struct Dashboard: View {
             }.background(.thinMaterial)
         }
     }
+    private func canStart(_ m: PanelModel) -> Bool {
+        m.stopped && !m.needsSetup && !busy && ["start", "trial", "switch"].contains(m.decision)
+    }
     @ViewBuilder private func modelRow(_ i: Int, _ m: PanelModel) -> some View {
-        let canStart = m.stopped && !m.needsSetup && !busy && ["start", "trial", "switch"].contains(m.decision)
+        let canStart = canStart(m)
         let showReport = m.stopped && !m.needsSetup && m.decision == "blocked"
         let row = HStack(spacing: 9) {
             statusTile(m, i)
             VStack(alignment: .leading, spacing: 4) {
-                Text(verbatim: m.name).font(.headline).lineLimit(2).truncationMode(.middle).help(m.name)
-                if m.running || canStart || showReport {
+                Text(verbatim: m.name).font(.headline).lineLimit(1).truncationMode(.middle).help(m.name)
+                if m.endpointVerified || canStart || showReport {
                     HStack(spacing: 3) {
-                        Text(m.running ? "Chat" : showReport ? "Details" : m.decision == "switch" ? "Switch" : "Start")
+                        Text(m.endpointVerified ? "Chat · \(m.chatReadiness)" : showReport ? "Details" : m.decision == "switch" ? "Switch" : "Start")
                             .fixedSize()
                         Image(systemName: "chevron.right").imageScale(.small)
-                        if canStart && m.decision == "switch" {
+                        if m.stopped {
                             Text(verbatim: m.caption).font(.caption).lineLimit(1)
                                 .padding(.leading, 3).help(m.caption)
                         }
                     }.font(.caption.weight(.medium)).foregroundStyle(.secondary)
                         .accessibilityHidden(true)
-                }
-                if m.stopped && !(canStart && m.decision == "switch") {
+                } else if m.stopped {
                     Text(verbatim: m.caption).font(.caption).foregroundStyle(.secondary)
-                        .lineLimit(2).help(PlanContract.detail(m.plan))
+                        .lineLimit(1).help(PlanContract.detail(m.plan))
                 }
                 statusLine(m, i)
-                if let source = m.source {
-                    Text(verbatim: source.label).font(.caption2).foregroundStyle(.secondary)
-                        .lineLimit(1).truncationMode(.middle).help(source.label)
-                        .contextMenu { Button("Copy model source URL") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(source.url.absoluteString, forType: .string)
-                        } }
-                }
             }
             Spacer(minLength: 6)
         }.padding(10)
             .frame(maxWidth: .infinity, alignment: .leading).accessibilityElement(children: .contain)
-        if m.running || canStart || showReport {
+        if m.endpointVerified || canStart || showReport {
             let outline = RoundedRectangle(cornerRadius: 10, style: .continuous)
             let highlighted = hover.modelID == m.id
             Button {
                 if showReport { act(.explain(i)) }
-                else { act(m.running ? .chat(i) : .start(m.id)) }
+                else { act(m.endpointVerified ? .chat(i) : .start(m.id)) }
             } label: {
                 row.contentShape(Rectangle())
             }.buttonStyle(.plain)
-                .accessibilityLabel(showReport ? "Why \(m.name) can’t start" : m.running ? "Chat with \(m.name)" : "\(m.decision == "switch" ? "Switch to" : "Start") \(m.name)")
-                .accessibilityHint(m.stopped ? m.caption : "")
+                .accessibilityLabel(showReport ? "Why \(m.name) can’t start" : m.endpointVerified ? "Chat with \(m.name)" : "\(m.decision == "switch" ? "Switch to" : "Start") \(m.name)")
+                .accessibilityHint(m.caption)
                 .background(Color.accentColor.opacity(highlighted ? 0.12 : 0), in: outline)
                 .overlay { outline.strokeBorder(Color.accentColor.opacity(highlighted ? 0.65 : 0)).allowsHitTesting(false) }
                 .onHover { inside in
@@ -235,7 +262,7 @@ struct Dashboard: View {
 
     @ViewBuilder private func statusTile(_ m: PanelModel, _ i: Int) -> some View {
         let lowMemory = m.stopped && m.decision == "trial"
-        let symbol = lowMemory ? "exclamationmark" : m.running ? "play.fill" : m.stopped ? "stop.fill" : m.failed ? "exclamationmark" : m.unavailable ? "questionmark" : "clock"
+        let symbol = lowMemory ? "exclamationmark" : m.state == "sleeping" ? "moon.fill" : m.running ? "play.fill" : m.stopped ? "stop.fill" : m.failed ? "exclamationmark" : m.unavailable ? "questionmark" : "clock"
         let badgeColor: Color = lowMemory ? .orange : m.tint
         let tile = IconTile(symbol: m.icon, color: m.tint, size: 32)
             .overlay(alignment: .bottomTrailing) {
@@ -245,7 +272,7 @@ struct Dashboard: View {
                     .overlay { Circle().strokeBorder(badgeColor, lineWidth: 1) }
             }
             .contentShape(Rectangle())
-        if m.running {
+        if m.endpointVerified {
             tile.help(m.caption)
         } else if !m.stopped && !m.unavailable {
             Button { act(.log(i)) } label: { tile }.buttonStyle(.plain)

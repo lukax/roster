@@ -49,6 +49,9 @@ class Lifecycle(unittest.TestCase):
         bindir = self.home / 'bin'
         bindir.mkdir()
         self.env = dict(HOME=str(self.home), PATH=f'{bindir}:/usr/bin:/bin:/usr/sbin:/sbin')
+        executable(bindir / 'defaults', '''
+[ "$*" = 'read local.doorman-training.model-controls modelIdleMinutes' ] && [ -n "$IDLE_MINUTES" ] || exit 1
+echo "$IDLE_MINUTES"''')
         executable(self.helpers / 'llama-server', '[ "$1" = --help ]')
         executable(self.helpers / 'model-admission', '''
 case "$1" in
@@ -154,6 +157,14 @@ esac''')
         self.assertEqual(self.assert_command('inspect', model), f'- {port} not running (check log)')
         self.assertEqual(self.assert_command('endpoint', model), f'{port} not running (check log)')
         return port
+
+    def test_idle_preference_applies_on_launch(self):
+        for action, minutes, seconds in [('start', '', '900'), ('restart', '2', '120'), ('restart', '0', '0')]:
+            with self.subTest(minutes=minutes):
+                self.assert_command(action, A, IDLE_MINUTES=minutes)
+                args = (self.home / 'job-argv' / (PREFIX + A)).read_text().splitlines()
+                self.assertEqual(args.count('--sleep-idle-seconds'), 1)
+                self.assertEqual(args[args.index('--sleep-idle-seconds') + 1], seconds)
 
     def test_empty_listener_fallback_allows_start_but_errors_block(self):
         lsof = self.home / 'bin/lsof'
@@ -405,7 +416,7 @@ esac''')
         marker.parent.mkdir()
         marker.touch()
         self.assert_command('set-port', 'deepseek', '42345')
-        self.assert_command('start', 'deepseek')
+        self.assert_command('start', 'deepseek', IDLE_MINUTES='3')
         args = (self.home / 'argv').read_text().splitlines()
         self.assertEqual(args[args.index('--port') + 1], '42345')
         self.assertEqual(self.assert_command('endpoint', 'deepseek'), '42345 not running (check log)')
@@ -430,6 +441,8 @@ esac''')
         subprocess.run(registered, env=self.env, timeout=3, capture_output=True, check=True)
         server_args = (self.home / 'deepseek-argv').read_text().splitlines()
         self.assertEqual(server_args[-2:], ['--capabilities', 'tools'])
+        self.assertEqual(server_args.count('--sleep-idle-seconds'), 1)
+        self.assertEqual(server_args[server_args.index('--sleep-idle-seconds') + 1], '180')
         self.assertEqual(server_args.count('--port'), 1)
         self.assertEqual(server_args[server_args.index('--port') + 1], '42345')
 

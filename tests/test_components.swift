@@ -12,6 +12,7 @@ import Foundation
             ([model("stopped", needsSetup: true), stopped], true, .stopped),
             ([model("queued/loading (see server.log)")], true, .starting), ([failed], true, .failed),
             ([model("unknown (cannot verify endpoint)")], true, .unknown), ([model("ready", port: 0)], true, .unknown),
+            ([model("sleeping")], true, .sleeping), ([ready, model("sleeping")], true, .serving),
             ([ready, failed], true, .serving), ([ready], false, .serving)
         ]
         for (models, runtime, expected) in cases {
@@ -34,6 +35,13 @@ import Foundation
             precondition(row.caption == expected, "Unexpected admission caption: \(row.caption)")
         }
         precondition(model("stopped", needsSetup: true).caption == "Not installed")
+        for (state, text) in [("ready", "Ready"), ("sleeping", "Sleeping"), ("checking", "Checking…")] {
+            let row = model(state)
+            precondition(row.endpointVerified && PanelModel.registered(state) && row.chatReadiness == text)
+            precondition(!model(state, port: 0).endpointVerified)
+        }
+        precondition(!stopped.endpointVerified && stopped.chatReadiness == "Stopped")
+        precondition(!model("queued/loading (see server.log)").endpointVerified)
         print("Verified \(cases.count) component states: installing weights or opening the UI never implies an API is serving.")
     }
 }

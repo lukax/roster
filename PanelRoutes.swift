@@ -51,6 +51,17 @@ struct ModelPanel: View {
         default: return nil
         }
     }
+    private var chatModel: PanelModel? {
+        let id: String
+        switch route {
+        case .chat(let modelID, _, _): id = modelID
+        case .workspace:
+            guard let workspace else { return nil }
+            id = workspace.modelID
+        default: return nil
+        }
+        return dashboard.models.first { $0.id == id }
+    }
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
@@ -71,10 +82,10 @@ struct ModelPanel: View {
                                 dashboard.act(.selectChat(model.id))
                             } label: {
                                 if model.id == id { Label(model.name, systemImage: "checkmark") }
-                                else { Text("\(model.name) · \(model.running ? "Ready" : model.caption)") }
-                            }.disabled(dashboard.busy || (!model.running && !model.stopped))
+                                else { Text("\(model.name) · \(model.endpointVerified ? model.chatReadiness : model.caption)") }
+                            }.disabled(dashboard.busy || (!model.endpointVerified && !model.stopped))
                         }
-                        if let i = dashboard.models.firstIndex(where: { $0.id == id && $0.running }) {
+                        if let i = dashboard.models.firstIndex(where: { $0.id == id && $0.endpointVerified }) {
                             Divider()
                             Button { dashboard.act(.copy(i)) } label: { Label("Copy API base URL", systemImage: "doc.on.doc") }
                             Button { dashboard.act(.workspace(i)) } label: {
@@ -84,12 +95,18 @@ struct ModelPanel: View {
                             }
                         }
                     } label: {
-                        Text(verbatim: dashboard.models.first { $0.id == id }?.name ?? name).font(.headline).lineLimit(1).truncationMode(.middle)
+                        Text(verbatim: chatModel?.name ?? name).font(.headline).lineLimit(1).truncationMode(.middle)
                     }
                     .menuStyle(.borderlessButton).help("Switch model · \(name)")
                     .accessibilityLabel("Active model: \(name)")
                 }
                 else { Text(route.title).font(.headline).lineLimit(1).truncationMode(.middle) }
+                if notice == nil, let model = chatModel {
+                    Text(verbatim: model.chatReadiness).font(.caption.weight(.medium)).fixedSize()
+                        .foregroundStyle(model.tint)
+                        .accessibilityLabel("Chat status: \(model.chatReadiness)")
+                        .help(model.caption)
+                }
                 Spacer()
                 if notice == nil, let chat = headerChat {
                     Menu {
@@ -97,6 +114,10 @@ struct ModelPanel: View {
                         Button { dashboard.act(.modelSettings(chat.modelID)) } label: {
                             Label("Model settings…", systemImage: "gearshape")
                         }
+                        Divider()
+                        Button(role: .destructive) { dashboard.act(.stop(chat.modelID)) } label: {
+                            Label("Stop model…", systemImage: "stop.fill")
+                        }.disabled(dashboard.busy)
                     } label: { Image(systemName: "ellipsis") }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden)
                     .frame(width: 26, height: 24).contentShape(Rectangle())
@@ -150,7 +171,17 @@ struct ModelPanel: View {
                 case .catalog: CatalogBrowser(model: catalog, recommendations: RecommendedModels(setup: guide.setup, settings: guide.settings) { repo, file in
                     catalog.select(repo); catalog.filter = file
                 }).disabled(!ToolInventory.shared.healthy || ToolInventory.shared.checking)
-                case .chat: if let localChat { NativeChatView(chat: localChat) }
+                case .chat(let id, _, _):
+                    if let localChat { NativeChatView(chat: localChat) }
+                    else {
+                        VStack(spacing: 10) {
+                            Text(chatModel?.stopped == true ? "The model is stopped." : "Chat is disconnected.")
+                            if let model = chatModel, model.endpointVerified || model.stopped {
+                                Button(model.endpointVerified ? "Reconnect chat" : "Start model") { dashboard.act(.selectChat(id)) }
+                                    .disabled(dashboard.busy)
+                            }
+                        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
                 case .log(_, let url): PanelLog(url: url)
                 }
             }
@@ -195,34 +226,51 @@ struct ModelPanel: View {
                     Spacer(minLength: 0)
                 }
                 toolAccess(model)
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Server").font(.headline)
-                    if PanelModel.registered(model.state) {
-                        Divider()
-                        HStack(spacing: 4) {
-                            if model.running { Text(verbatim: "127.0.0.1:\(model.port)/v1").font(.callout.monospaced()) }
-                            Spacer()
-                            if model.running { serverAction("Copy API URL", "doc.on.doc") { dashboard.act(.copy(index)) } }
-                            if !model.needsSetup {
-                                serverAction("Restart model…", "arrow.clockwise") { dashboard.act(.restart(model.id)) }.disabled(dashboard.busy)
-                            }
-                            serverAction("Stop model", "stop.fill") { dashboard.act(.stop(model.id)) }.disabled(dashboard.busy)
-                        }
-                    } else if model.stopped && !model.needsSetup {
-                        Button(model.decision == "blocked" ? "Why can’t this model start?" : "Start model") {
-                            if model.decision == "blocked" { dashboard.act(.explain(index)) }
-                            else { dashboard.act(.start(model.id)) }
-                        }.disabled(dashboard.busy || !["blocked", "start", "switch", "trial"].contains(model.decision))
-                    }
-                }.controlSize(.small).padding(12).rowSurface()
                 VStack(alignment: .leading, spacing: 0) {
+                    let registered = PanelModel.registered(model.state)
+                    HStack(spacing: 8) {
+                        Image(systemName: "server.rack").frame(width: 20).foregroundStyle(.secondary)
+                        if model.endpointVerified {
+                            Button { dashboard.act(.copy(index)) } label: {
+                                Text(verbatim: "http://127.0.0.1:\(model.port)/v1")
+                                    .font(.callout.monospaced()).lineLimit(1)
+                            }.buttonStyle(.plain).help("Copy API URL")
+                        } else {
+                            Text("Server · \(model.chatReadiness)").font(.callout)
+                        }
+                        Spacer(minLength: 4)
+                        if model.stopped && model.decision == "blocked" {
+                            serverAction("Why can’t this model start?", "exclamationmark.triangle") { dashboard.act(.explain(index)) }
+                        } else if registered && !model.needsSetup {
+                            serverAction("Restart model…", "arrow.clockwise") { dashboard.act(.restart(model.id)) }.disabled(dashboard.busy)
+                        }
+                        Toggle("Run model", isOn: Binding(get: { registered }, set: { enable in
+                            dashboard.act(enable ? .confirmStart(model.id) : .stop(model.id))
+                        }))
+                        .labelsHidden().toggleStyle(.switch)
+                        .disabled(dashboard.busy || (!registered && (!model.stopped || model.needsSetup || !["start", "trial", "switch"].contains(model.decision))))
+                    }.controlSize(.small).padding(.vertical, 8)
+                    Divider()
                     ServiceRow("Display alias", status: model.name == model.originalName ? "Default" : model.name, icon: "pencil") {
                         ModelAliasEditor(model: model, changed: changed)
                     }
                     Divider()
-                    ServiceRow("Port", status: model.portMode == "auto" ? "Automatic" : model.portMode, icon: "network") {
-                        ModelPortEditor(model: model) { dashboard.act(.setPort(model.id, $0)) }
-                            .disabled(dashboard.busy || model.needsSetup || (!model.stopped && !PanelModel.registered(model.state)))
+                    ModelPortEditor(model: model) { dashboard.act(.setPort(model.id, $0)) }
+                        .disabled(dashboard.busy || model.needsSetup || (!model.stopped && !PanelModel.registered(model.state)))
+                    Divider()
+                    ServiceRow("GGUF file", status: model.weightsPath == nil ? "Unknown location" : "Location and source", icon: "doc") {
+                        if let path = model.weightsPath {
+                            Text(verbatim: path).font(.caption.monospaced()).textSelection(.enabled)
+                        } else {
+                            Text("No model file is recorded.").font(.caption)
+                        }
+                        if let source = model.source {
+                            Text(verbatim: source.label).font(.caption).textSelection(.enabled)
+                            Button("Copy source URL") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(source.url.absoluteString, forType: .string)
+                            }
+                        }
                     }
                     Divider()
                     ServiceRow("Workspace folder", status: model.sharedFolderPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Not configured", icon: "folder") {
@@ -361,6 +409,7 @@ private struct PanelLog: View {
         @Published var text = "Loading…"
         @Published var copied = false
         @Published var filter = ""
+        @Published var follow = true
     }
     @StateObject private var tail = Tail()
     private static let errorMarkers = ["error", "fail", "fatal", "panic", "abort", "exception", "assert", "unusable"]
@@ -369,6 +418,8 @@ private struct PanelLog: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 PanelSearchField(text: $tail.filter).help("Filter log lines")
+                Toggle("Follow", isOn: $tail.follow).toggleStyle(.button).controlSize(.small)
+                    .help("Keep the newest matching log line visible. Turn off to read earlier lines.")
                 Button(tail.copied ? "Copied" : "Copy") {
                     guard !tail.copied, !tail.text.isEmpty else { return }
                     NSPasteboard.general.clearContents()
@@ -382,6 +433,7 @@ private struct PanelLog: View {
                     .accessibilityLabel("Copy the shown log to the clipboard")
             }.padding(.horizontal, 12).padding(.vertical, 8)
             Divider()
+            ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     let lines = tail.text.split(separator: "\n", omittingEmptySubsequences: false)
@@ -405,7 +457,12 @@ private struct PanelLog: View {
                             }
                         }
                     }
+                    Color.clear.frame(height: 1).id("log-bottom")
                 }.padding()
+            }
+            .onChange(of: tail.text, initial: true) { _, _ in if tail.follow { proxy.scrollTo("log-bottom", anchor: .bottom) } }
+            .onChange(of: tail.filter) { _, _ in if tail.follow { proxy.scrollTo("log-bottom", anchor: .bottom) } }
+            .onChange(of: tail.follow) { _, follow in if follow { proxy.scrollTo("log-bottom", anchor: .bottom) } }
             }
             .task(id: url) {
                 while !Task.isCancelled {
@@ -455,18 +512,30 @@ private struct ModelPortEditor: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Picker("Port mode", selection: $draft.automatic) {
-                Text("Automatic").tag(true)
-                Text("Custom").tag(false)
-            }.pickerStyle(.segmented).labelsHidden()
-            if !draft.automatic {
-                TextField("1024–65535", text: $draft.number).accessibilityLabel("Custom port")
-                if port == nil { Text("Enter a port from 1024 to 65535.") }
+            HStack(spacing: 8) {
+                Image(systemName: "network").frame(width: 20).foregroundStyle(.secondary)
+                Text("Auto port").font(.callout)
+                Spacer()
+                if !draft.automatic {
+                    TextField("1024–65535", text: $draft.number)
+                        .frame(width: 88).accessibilityLabel("Custom port")
+                }
+                Toggle("Auto port", isOn: $draft.automatic).labelsHidden().toggleStyle(.switch)
             }
-            Button(PanelModel.registered(model.state) ? "Apply and restart…" : "Save port") {
-                apply(draft.automatic ? nil : port)
-            }.disabled(draft.automatic ? model.portMode == "auto" : port == nil || port.map(String.init) == model.portMode)
-        }.onAppear(perform: reset).onChange(of: model.portMode) { _, _ in reset() }
+            if draft.automatic != (model.portMode == "auto") || (!draft.automatic && draft.number != model.portMode) {
+                if !draft.automatic && port == nil { Text("Use 1024–65535.").font(.caption).foregroundStyle(.secondary) }
+                HStack {
+                    Spacer()
+                    Button("Cancel", action: reset)
+                    Button(PanelModel.registered(model.state) ? "Restart to apply…" : "Save") {
+                        let selection = draft.automatic ? nil : port
+                        reset()
+                        apply(selection)
+                    }.disabled(!draft.automatic && port == nil)
+                }
+            }
+        }.controlSize(.small).padding(.vertical, 8)
+            .onAppear(perform: reset).onChange(of: model.portMode) { _, _ in reset() }
     }
     private func reset() {
         draft.automatic = model.portMode == "auto"

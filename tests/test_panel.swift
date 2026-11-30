@@ -51,10 +51,10 @@ import WebKit
         }
     }
 
-    private func click(at point: NSPoint) {
+    private func click(at point: NSPoint, right: Bool = false) {
         guard let window = view.window else { print("Panel has no window"); exit(1) }
         let location = view.convert(point, to: nil)
-        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+        for type in (right ? [NSEvent.EventType.rightMouseDown, .rightMouseUp] : [.leftMouseDown, .leftMouseUp]) {
             let event = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
                 context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
@@ -82,6 +82,7 @@ import WebKit
     }
 
     @MainActor private final class ChatMenuSelection: NSObject {
+        var requiredItem: String?
         @objc func began(_ notification: Notification) {
             guard let menu = notification.object as? NSMenu else { return }
             perform(#selector(selectSettings(_:)), with: menu, afterDelay: 0,
@@ -89,6 +90,9 @@ import WebKit
         }
 
         @objc private func selectSettings(_ menu: NSMenu) {
+            if let requiredItem, !menu.items.contains(where: { $0.title == requiredItem && $0.isEnabled }) {
+                print("Missing \(requiredItem) in row menu: \(menu.items.map(\.title))"); exit(1)
+            }
             guard let index = menu.items.firstIndex(where: { $0.title == "Model settings…" && $0.isEnabled }) else {
                 print("No enabled Model settings item in chat menu: \(menu.items.map(\.title))"); exit(1)
             }
@@ -97,19 +101,30 @@ import WebKit
         }
     }
 
-    func openChatModelSettings() async {
+    func openChatModelSettings(libraryRow: String? = nil, requiredItem: String? = nil) async {
         // Select the actual item from the menu AppKit starts tracking. Schedule
         // selection in its tracking loop; it may not return to the normal loop
         // until the menu is dismissed.
         let center = NotificationCenter.default
         let observer = ChatMenuSelection()
+        observer.requiredItem = requiredItem
         center.addObserver(observer, selector: #selector(ChatMenuSelection.began(_:)),
                            name: NSMenu.didBeginTrackingNotification, object: nil)
         defer { center.removeObserver(observer) }
         // The ellipsis sits immediately before Expand: 14pt trailing inset,
         // 26pt Expand button, 8pt gap and half the 26pt menu target.
-        click(at: NSPoint(x: view.bounds.maxX - 61,
-                          y: view.isFlipped ? view.bounds.minY + 20 : view.bounds.maxY - 20))
+        if let libraryRow {
+            guard let line = lines().first(where: { $0.string.contains(libraryRow) }),
+                  let range = line.string.range(of: libraryRow),
+                  let box = try? line.boundingBox(for: range)?.boundingBox else {
+                print("Missing library row: \(libraryRow)"); exit(1)
+            }
+            click(at: NSPoint(x: view.bounds.width * box.midX,
+                              y: view.bounds.height * (view.isFlipped ? 1 - box.midY : box.midY)), right: true)
+        } else {
+            click(at: NSPoint(x: view.bounds.maxX - 61,
+                              y: view.isFlipped ? view.bounds.minY + 20 : view.bounds.maxY - 20))
+        }
         await expect("model settings opened from the chat menu") { $0.contains { $0.contains("Chat tool access") } }
     }
 
@@ -191,6 +206,61 @@ import WebKit
         openedForTest = true
         // Automation is not a mouse click. Keep the popover open when the invoking terminal takes focus.
         panel.behavior = .applicationDefined; openPanel(); return
+    }
+    if ProcessInfo.processInfo.environment["PANEL_TEST_ROW_POWER"] == "1" {
+        guard !inspecting, panel.isShown,
+              let running = dashboard.models.first(where: { $0.id == expectedID && $0.endpointVerified }),
+              let stopped = dashboard.models.first(where: { $0.stopped && !$0.needsSetup && ["start", "switch", "trial"].contains($0.decision) }) else { return }
+        inspecting = true
+        Task { @MainActor in
+            let ui = PanelControls(view: host.view)
+            for (model, action) in [(running, "Stop model…"), (stopped, "Start model…")] {
+                if host.rootView.route != .dashboard { host.rootView.back() }
+                let label = String(model.name.prefix(7))
+                await ui.expect("library row") { $0.contains { $0.contains(label) } }
+                await ui.openChatModelSettings(libraryRow: label, requiredItem: action)
+            }
+            print("Verified Start and Stop in library row menus"); exit(0)
+        }
+        return
+    }
+    if ProcessInfo.processInfo.environment["PANEL_TEST_MODEL_FILES"] == "1" {
+        guard !inspecting, panel.isShown, dashboard.models.contains(where: { $0.id == expectedID && $0.endpointVerified }) else { return }
+        inspecting = true
+        dashboard.act(.modelSettings(expectedID))
+        Task { @MainActor in
+            let ui = PanelControls(view: host.view)
+            await ui.expect("inline server URL") { $0.joined().lowercased().contains(":\(expectedPort)/v1") }
+            await ui.expect("inline Auto port switch") { $0.joined().localizedCaseInsensitiveContains("Auto port") }
+            await ui.press("GGUF file")
+            await ui.expect("GGUF source details", scrolling: true) { $0.joined().contains("Copy source URL") }
+            print("Verified model file and server disclosures"); exit(0)
+        }
+        return
+    }
+    if ProcessInfo.processInfo.environment["PANEL_TEST_IDLE_CHAT"] == "1" {
+        guard !inspecting, panel.isShown, let model = dashboard.models.first(where: { $0.id == expectedID }),
+              model.state == "sleeping", model.port == expectedPort else { return }
+        inspecting = true
+        dashboard.act(.selectChat(expectedID))
+        Task { @MainActor in
+            let ui = PanelControls(view: host.view)
+            await ui.expect("sleeping chat status") { $0.joined(separator: " ").localizedCaseInsensitiveContains("sleep") }
+            guard let chat = host.rootView.localChat else { print("No sleeping chat session"); exit(1) }
+            chat.draft = "Say hello in one short sentence."
+            chat.send()
+            for _ in 0..<200 where chat.status != nil { try? await Task.sleep(for: .milliseconds(100)) }
+            guard let reply = chat.entries.last, reply.kind == .assistant, !reply.text.isEmpty else {
+                print("No reply after sending to sleeping model: \(chat.entries.last?.text ?? "no transcript")"); exit(1)
+            }
+            dashboard.act(.settings)
+            await ui.expect("idle model preference") { $0.joined(separator: " ").contains("Sleep idle models") }
+            while host.rootView.route != .dashboard { host.rootView.back() }
+            await ui.expect("model library row") { $0.contains { $0.contains(model.name) } }
+            await ui.openChatModelSettings(libraryRow: model.name)
+            print("Sleeping chat accepted a message and replied; idle preference is visible."); exit(0)
+        }
+        return
     }
     if let mode = ProcessInfo.processInfo.environment["PANEL_TEST_TOOLS"], ["1", "missing"].contains(mode) {
         guard !inspecting, panel.isShown, host.view.window?.isVisible == true, ToolInventory.shared.hasChecked else { return }
@@ -521,6 +591,8 @@ import WebKit
                !library.models[i].stopped && !library.models[i].unavailable && !library.busy {
                 // Stop only the model this explicit lifecycle run started.
                 library.act(.stop(expectedID))
+                guard host.rootView.notice?.button == "Stop" else { print("Stop confirmation missing"); exit(1) }
+                host.rootView.confirm()
             }
             let stopped = await until(20) { row()?.stopped == true && !host.rootView.dashboard.busy }
             print("Native reply: \(reply); stopped: \(stopped)")

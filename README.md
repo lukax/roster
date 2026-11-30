@@ -30,6 +30,8 @@ The installer builds and verifies the app, installs it in `~/Applications/Local 
 
 **Model settings → Port** defaults to Automatic. Each launch tries loopback port 8091, then 8092 and up, skipping occupied and reserved ports. No administrator privileges are needed. Choose Custom (1024–65535) for clients that need a fixed URL. A collision never stops the other listener; choose **Use available port** to return to Automatic. Applying a port change to a registered model requires restart confirmation. Copy the API URL once the model is serving.
 
+**Settings → Sleep idle models** unloads a managed model after 15 minutes without requests by default. Choose a different timeout or Never; changes apply on the next model start. Sleep keeps the local endpoint available so sending a message loads the model again. Stop ends the server instead.
+
 Managed downloads and imports live under `~/Models`. A **model folder** supplies weights; a **shared folder** gives one model’s Workspace read-only access to documents. Configure or revoke access in that model’s **Workspace folder** settings. The default Workspace folder is `~/Models/shared`; general chat does not inherit that access.
 
 ## Offline install and recovery

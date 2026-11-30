@@ -40,14 +40,14 @@ extension Downloads.State {
                         .accessibilityLabel("Dismiss download").accessibilityHint("Keeps partial files on disk")
                 }
             }
-            if let error = item.error { issue(error) }
+            if let error = item.error { issue(error).help(error) }
         }
     }
     static func row<Actions: View>(_ title: String, _ p: Hub.Transfer?, state: String, symbol: String,
                                    indeterminate: Bool = false, @ViewBuilder actions: () -> Actions) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                Text(title).font(.body.weight(.semibold)).lineLimit(2).truncationMode(.middle).help(title)
+                Text(title).font(.body.weight(.semibold)).lineLimit(1).truncationMode(.middle).help(title)
                 Spacer(minLength: 2)
                 actions().controlSize(.small)
             }

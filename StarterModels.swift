@@ -60,11 +60,12 @@ final class StarterSetup: ObservableObject {
 }
 
 enum APISetup: String {
-    case serving = "Serving", stopped = "Stopped", starting = "Starting"
+    case serving = "Serving", sleeping = "Sleeping", stopped = "Stopped", starting = "Starting"
     case missingRuntime = "Runtime missing", needsModel = "Needs a model", failed = "Launch failed", unknown = "Unverified"
 
     init(models: [PanelModel], runtime: Bool) {
-        if models.contains(where: { $0.running && (1...65535).contains($0.port) }) { self = .serving }
+        if models.contains(where: { $0.endpointVerified && $0.state == "ready" }) { self = .serving }
+        else if models.contains(where: { $0.endpointVerified && $0.state == "sleeping" }) { self = .sleeping }
         else if !runtime { self = .missingRuntime }
         else if models.contains(where: { $0.unavailable || $0.running }) { self = .unknown }
         else if models.contains(where: { !$0.stopped && !$0.failed }) { self = .starting }
@@ -75,6 +76,7 @@ enum APISetup: String {
     var detail: String {
         switch self {
         case .serving: return "Verified local API endpoints:"
+        case .sleeping: return "Model memory released. The next request wakes the model."
         case .stopped: return "No managed server is running. Start an installed model from the library."
         case .starting: return "The server is loading; its API is not ready yet."
         case .missingRuntime: return "Restore the complete Local Models.app from your offline copy or app ZIP."
@@ -89,6 +91,7 @@ struct StarterGuide: View {
     @ObservedObject var setup: StarterSetup
     @ObservedObject private var inventory = ToolInventory.shared
     @AppStorage("autoStartModel") private var autoStartID: String?
+    @AppStorage("modelIdleMinutes") private var idleMinutes = 15
     @ObservedObject private var repairSession = RepairSession.shared
     let models: [PanelModel]
     let settings: () -> SettingsStatus
@@ -104,9 +107,9 @@ struct StarterGuide: View {
             let api = APISetup(models: models, runtime: runtime)
             let term = search.text.trimmingCharacters(in: .whitespacesAndNewlines)
             let matches: (String) -> Bool = { term.isEmpty || $0.localizedCaseInsensitiveContains(term) }
-            let prefs = matches("Preferences GPU memory budget Auto-start last model Open at login")
+            let prefs = matches("Preferences GPU memory budget Auto-start last model Sleep idle models Open at login")
             let services = matches("Local services Repair assistant Model API Web UI server External llama.cpp servers") || LocalComponent.allCases.contains { matches($0.title) }
-            let listed = models.filter { matches("Model settings") || $0.matchesFilter(term) }.sorted { $0.running && !$1.running }
+            let listed = models.filter { matches("Model settings") || $0.matchesFilter(term) }.sorted { $0.endpointVerified && !$1.endpointVerified }
             VStack(alignment: .leading, spacing: 12) {
                 PanelSearchField(text: $search.text)
                     .focused($filterFocused).onAppear { filterFocused = true }
@@ -123,6 +126,16 @@ struct StarterGuide: View {
                             .labelsHidden().toggleStyle(.switch).controlSize(.small)
                     }.padding(.vertical, 8).help("Start the last used model when the app opens.")
                     Divider()
+                    HStack(spacing: 8) {
+                        Image(systemName: "moon").frame(width: 20).foregroundStyle(.secondary).accessibilityHidden(true)
+                        Text("Sleep idle models")
+                        Spacer()
+                        Picker("Sleep idle models", selection: $idleMinutes) {
+                            Text("Never").tag(0)
+                            ForEach([5, 15, 30, 60], id: \.self) { Text("\($0) min").tag($0) }
+                        }.labelsHidden().fixedSize()
+                    }.padding(.vertical, 8).help("Release model memory after inactivity. A message wakes the model. Changes apply on the next model start.")
+                    Divider()
                     PanelPreferences(kind: .login, current: settings, changed: changed)
                 }.font(.callout).padding(.horizontal, 12).rowSurface()
                 }
@@ -133,7 +146,7 @@ struct StarterGuide: View {
                     else {
                         VStack(spacing: 0) {
                             ForEach(listed) { model in
-                                setting(model.name, value: model.running ? "Serving" : "", icon: model.icon) { openModel(model.id) }
+                                setting(model.name, value: model.endpointVerified ? model.chatReadiness : "", icon: model.icon) { openModel(model.id) }
                                 if model.id != listed.last?.id { Divider() }
                             }
                         }.font(.callout).padding(.horizontal, 12).rowSurface()
@@ -161,7 +174,7 @@ struct StarterGuide: View {
                         .font(.caption).foregroundStyle(.secondary)
                     Text("Local chat and the API work without internet. To recover offline, restore ~/Models from backup, including every shard and the LocalModels/installed registry. Catalog search, downloads and web research need a connection.")
                         .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                    ForEach(models.filter { $0.running && (1...65535).contains($0.port) }) { model in
+                    ForEach(models.filter(\.endpointVerified)) { model in
                         VStack(alignment: .leading, spacing: 2) {
                             Text(model.name).fontWeight(.medium)
                             Text(verbatim: "http://127.0.0.1:\(model.port)/v1").font(.caption.monospaced()).textSelection(.enabled)
@@ -176,7 +189,7 @@ struct StarterGuide: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(model.name + " · " + model.caption).font(.caption)
                             HStack {
-                                if model.running, (1...65535).contains(model.port),
+                                if model.endpointVerified,
                                    let url = URL(string: "http://127.0.0.1:\(model.port)/") {
                                     Link("Open Web UI", destination: url)
                                 }

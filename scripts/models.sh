@@ -185,7 +185,17 @@ status() {
       # worker lost its socket while the HTTP request was in flight.
       if listener_snapshot && [ "$(listener_count "$actual")" = 1 ] &&
          health=$(/usr/bin/curl -q --noproxy '*' -fsS --max-time 1 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$actual/health" 2>/dev/null) &&
-         [ "$health" = 200 ] && owns_listener "$pid" "$actual"; then state=ready; fi
+         [ "$health" = 200 ]; then
+        # /health stays OK while weights are unloaded. GET /props is also
+        # passive, but can block while llama-server is reloading the model.
+        observed=checking
+        if props=$(/usr/bin/curl -q --noproxy '*' -fsS --max-time 1 --max-filesize 1048576 -w ' %{http_code}' "http://127.0.0.1:$actual/props" 2>/dev/null) &&
+           [ "${props##* }" = 200 ] &&
+           sleeping=$(printf '%s' "${props% *}" | /usr/bin/plutil -extract is_sleeping raw -expect bool - 2>/dev/null); then
+          case "$sleeping" in true) observed=sleeping;; false) observed=ready;; esac
+        fi
+        if owns_listener "$pid" "$actual"; then state=$observed; fi
+      fi
       return
     fi
   fi
@@ -462,6 +472,15 @@ submit_job() {
     fi
     set -- "$server" --model "$weights" --alias "$alias" --host 127.0.0.1 --port "$port" "$@"
   fi
+  # Capture the preference in launchd's argv; changing it never perturbs a live job.
+  minutes=$(defaults read local.doorman-training.model-controls modelIdleMinutes 2>/dev/null) || minutes=15
+  # llama-server accepts a signed int in seconds. Reject malformed or overflowing defaults.
+  case "$minutes" in
+    0) ;;
+    ''|0*|*[!0-9]*|?????????*) minutes=15;;
+    *) [ "$minutes" -le 35791394 ] || minutes=15;;
+  esac
+  set -- "$@" --sleep-idle-seconds "$((minutes * 60))"
   capfile="$control/caps/$id"
   if [ -f "$capfile" ] && [ ! -L "$capfile" ] && [ -s "$capfile" ]; then
     if [ "$server" = "$helpers/llama-server" ] && [ -f "$helpers/../Resources/llama-capabilities" ]; then

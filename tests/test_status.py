@@ -11,8 +11,11 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 class Health(BaseHTTPRequestHandler):
     def do_GET(self):
         self.server.curlrc_header = self.headers.get('X-Test-Curlrc')
-        self.send_response(self.server.health if self.path == '/health' else 404)
+        self.server.requests.append(self.path)
+        self.send_response(self.server.health if self.path == '/health' else self.server.props_status if self.path == '/props' else 404)
         self.end_headers()
+        if self.path == '/props':
+            self.wfile.write(self.server.props)
 
     def log_message(self, *args):
         pass
@@ -51,6 +54,9 @@ fi
         thread = threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': 0.01})
         thread.start()
         self.addCleanup(self.server.server_close)
+        self.server.props_status = 200
+        self.server.props = b'{"is_sleeping":false}'
+        self.server.requests = []
         self.addCleanup(thread.join)
         self.addCleanup(self.server.shutdown)
         self.port = self.server.server_port
@@ -74,6 +80,20 @@ fi
         self.assertEqual(self.endpoint(), f'{self.port} queued/loading (see server.log)')
         self.server.health = 302
         self.assertEqual(self.endpoint(), f'{self.port} queued/loading (see server.log)')
+
+    def test_sleep_probes_are_passive_and_fail_closed(self):
+        self.server.props = b'{"is_sleeping":true}'
+        self.assertEqual(self.endpoint(), f'{self.port} sleeping')
+        self.assertEqual(self.server.requests, ['/health', '/props'])
+        for body in (b'{}', b'{"is_sleeping":"false"}', b'not JSON'):
+            self.server.props = body
+            self.assertEqual(self.endpoint(), f'{self.port} checking')
+        self.server.props = b'{"is_sleeping":false}'
+        self.server.props_status = 302
+        self.assertEqual(self.endpoint(), f'{self.port} checking')
+        self.server.requests.clear()
+        self.assertIn('queued/loading', self.endpoint(LISTENER=str(os.getppid())))
+        self.assertEqual(self.server.requests, [])
 
     def test_every_model_reports_submitted_port_not_preference(self):
         prefs = Path(self.env['HOME']) / 'Models/LocalModels/ports'
