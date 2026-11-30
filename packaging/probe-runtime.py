@@ -176,7 +176,9 @@ def inspect_ui(http):
 
 
 def inventory(server, home):
-    env = {'HOME': str(home), 'TMPDIR': str(home), 'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'}
+    # The probe reads versions only. Skipping Metal avoids a first-run GPU initialization
+    # that exceeds the startup deadline on virtualized CI Macs without a real GPU.
+    env = {'HOME': str(home), 'TMPDIR': str(home), 'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'GGML_METAL_DEVICES': '0'}
     output = subprocess.check_output([server, '--version'], env=env, cwd=home,
                                      stderr=subprocess.STDOUT, text=True, timeout=15)
     version = re.search(r'^version: ([0-9][^\r\n]{0,159})$', output, re.M)
@@ -191,7 +193,7 @@ def inventory(server, home):
         proc = subprocess.Popen(args, env=env, cwd=home, stdout=out, stderr=out, stdin=subprocess.DEVNULL)
     try:
         # Ask the OS to assign the server a port. Never probe an existing listener.
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 60
         while time.monotonic() < deadline and proc.poll() is None:
             address = re.search(rb'listening on http://127\.0\.0\.1:([0-9]+)\b', log.read_bytes())
             if address:
