@@ -2,6 +2,8 @@
 
 **Add local LLMs to your roster.** Roster is a macOS menu bar app for running GGUF language models on your Mac. It bundles llama.cpp for native chat and a loopback API. Model weights are not included.
 
+[Install the app](#install-from-a-release) · [Build from source](#install-from-source) · [Contribute](CONTRIBUTING.md)
+
 ## Install from a release
 
 Download the Apple Silicon DMG from [Releases](https://github.com/lukax/roster/releases), open it, and copy **Roster.app** to `~/Applications` (create the folder if needed). Eject the image and launch the installed copy. Quit the app and stop running models before replacing an existing installation.
