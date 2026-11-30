@@ -207,6 +207,17 @@ import WebKit
         // Automation is not a mouse click. Keep the popover open when the invoking terminal takes focus.
         panel.behavior = .applicationDefined; openPanel(); return
     }
+    if ProcessInfo.processInfo.environment["PANEL_TEST_MEMORY_STATUS"] == "1" {
+        guard !inspecting, panel.isShown, host.view.window?.isVisible == true else { return }
+        inspecting = true
+        Task { @MainActor in
+            let ui = PanelControls(view: host.view)
+            if host.rootView.route != .dashboard { host.rootView.back() }
+            await ui.expect("unified memory status") { $0.joined().contains("RAM/GPU") }
+            print("Verified combined RAM/GPU status in the library"); exit(0)
+        }
+        return
+    }
     if ProcessInfo.processInfo.environment["PANEL_TEST_ROW_POWER"] == "1" {
         guard !inspecting, panel.isShown,
               let running = dashboard.models.first(where: { $0.id == expectedID && $0.endpointVerified }),

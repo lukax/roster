@@ -211,7 +211,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var settings = Controls.readSettings()
     private let queue = DispatchQueue(label: "local.models.control")
     @MainActor func applicationDidFinishLaunching(_ note: Notification) {
-        ModelActivity.shared.record("Local Models started.")
+        ModelActivity.shared.record("Roster started.")
         ToolInventory.shared.didCheck = { [weak self] in self?.inventoryChecked() }
         ToolInventory.shared.check()
         item.button?.imagePosition = .imageOnly
@@ -228,7 +228,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         UserDefaults.standard.set(true, forKey: "didCheckStarterModels")
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        ModelActivity.shared.record("Local Models closed.")
+        ModelActivity.shared.record("Roster closed.")
         Task { @MainActor in
             await ModelActivity.shared.flush()
             sender.reply(toApplicationShouldTerminate: true)
@@ -314,7 +314,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard scanPicker == nil, route == .catalog, !catalog.scanningFolders, canRunModelControls() else { return }
         let picker = NSOpenPanel()
         picker.title = "Scan for local models"
-        picker.message = "Choose a folder to read now and on future scans. Complete GGUF models are added to your library without copying them. Remove the folder in Local models to stop scanning it."
+        picker.message = "Choose a folder to read now and on future scans. Complete GGUF models are added to your library without copying them. Remove the folder in Roster to stop scanning it."
         picker.prompt = "Scan folder"
         picker.canChooseFiles = false
         picker.canChooseDirectories = true
@@ -767,7 +767,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     activity.record(message + Self.exitDetail(state), model: model.name, error: true)
                 }
                 #if !PANEL_TEST
-                if old == "ready" || loading { notifier.notify("\(model.name) is not running", "Check its log in Local Models.") }
+                if old == "ready" || loading { notifier.notify("\(model.name) is not running", "Check its log in Roster.") }
                 #endif
             default:
                 activity.record("Could not verify server status.", model: model.name, error: true)

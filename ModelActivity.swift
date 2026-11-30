@@ -355,8 +355,8 @@ private struct ResourceReadout: View {
             if compact {
                 HStack(spacing: 8) {
                     Text("CPU \(cpu)")
-                    Text("RAM avail. \(available)")
-                    Text("GPU avail. \(reading.gpuAvailableGiB.map { $0.formatted(.number.precision(.fractionLength(1))) + " GiB" } ?? "—")")
+                    let gpu = reading.gpuAvailableGiB.map { $0.formatted(.number.precision(.fractionLength(1))) + " GiB" } ?? "—"
+                    Text(gpu == available ? "RAM/GPU \(available)" : "RAM/GPU \(available) / \(gpu)")
                         .help("Estimated GPU headroom: wired limit (or Metal recommendation) minus GPU memory in use, capped by available unified RAM.")
                 }.font(.caption).monospacedDigit().accessibilityElement(children: .combine)
             } else {

@@ -44,7 +44,7 @@ class Lifecycle(unittest.TestCase):
         self.events = self.home / 'events'
         self.events.touch()
         self.drain = self.control / 'stopping.pid'
-        self.helpers = self.home / 'Applications/Local Models.app/Contents/Helpers'
+        self.helpers = self.home / 'Applications/Roster.app/Contents/Helpers'
         self.helpers.mkdir(parents=True)
         bindir = self.home / 'bin'
         bindir.mkdir()

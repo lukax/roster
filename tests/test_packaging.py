@@ -12,6 +12,7 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
+BUNDLE_ID = 'local.doorman-training.model-controls'
 
 
 class OfflinePackaging(unittest.TestCase):
@@ -30,7 +31,7 @@ class OfflinePackaging(unittest.TestCase):
                               env=dict(os.environ, HOME=str(self.home), TMPDIR=str(self.work)))
 
     def bundle(self):
-        return self.shell('-x', 'packaging/bundle-runtime.sh', self.work / 'Local Models.app', self.work, 'offline')
+        return self.shell('-x', 'packaging/bundle-runtime.sh', self.work / 'Roster.app', self.work, 'offline')
 
     def test_missing_and_corrupt_archive_never_fall_back_to_a_build_or_download(self):
         archive = self.cache / 'llama-b12785-bin-macos-arm64.tar.gz'
@@ -53,7 +54,26 @@ class OfflinePackaging(unittest.TestCase):
         result = self.bundle()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Incomplete llama.cpp runtime', result.stderr)
-        self.assertFalse((self.work / 'Local Models.app/Contents/Resources/runtime-kind').exists())
+        self.assertFalse((self.work / 'Roster.app/Contents/Resources/runtime-kind').exists())
+
+    def test_host_only_reuse_verifies_legacy_bundle_before_copying(self):
+        contents = self.home / 'Applications/Local Models.app/Contents'
+        contents.mkdir(parents=True)
+        (contents / 'Info.plist').write_bytes(plistlib.dumps({
+            'CFBundleIdentifier': BUNDLE_ID, 'CFBundleExecutable': 'LocalModels'}))
+        result = self.shell('packaging/bundle-runtime.sh', self.work / 'Roster.app', self.work, 'host-only')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('signature or sealed resources failed', result.stderr)
+        self.assertFalse((self.work / 'Roster.app/Contents/Resources/runtime-kind').exists())
+
+    def test_legacy_archive_requires_its_own_restore_kit(self):
+        archive = self.home / 'legacy.zip'
+        with zipfile.ZipFile(archive, 'w') as z:
+            z.writestr('Local Models.app/Contents/Info.plist', plistlib.dumps({'CFBundleIdentifier': BUNDLE_ID}))
+        result = self.shell('install.sh', '--restore', archive, '--no-open')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('matching old recovery kit', result.stderr)
+        self.assertEqual(list((self.home / 'Applications').iterdir()), [])
 
     def test_unsealed_restore_does_not_replace_existing_app_or_models(self):
         app = self.home / 'Applications/Local Models.app'; app.mkdir(parents=True)
@@ -64,13 +84,15 @@ class OfflinePackaging(unittest.TestCase):
         (kit / 'restore.command').write_text('previous launcher')
         archive = self.home / 'bad.zip'
         with zipfile.ZipFile(archive, 'w') as z:
-            z.writestr('Local Models.app/Contents/Resources/runtime-kind', 'portable b12785\n')
-            z.writestr('Local Models.app/Contents/Info.plist', plistlib.dumps({
-                'CFBundleIdentifier': 'local.doorman-training.model-controls', 'LSMinimumSystemVersion': '14.0'}))
+            z.writestr('Roster.app/Contents/Resources/runtime-kind', 'portable b12785\n')
+            z.writestr('Roster.app/Contents/Info.plist', plistlib.dumps({
+                'CFBundleIdentifier': BUNDLE_ID, 'CFBundleExecutable': 'LocalModels',
+                'LSMinimumSystemVersion': '14.0', 'RosterRecoveryBundle': 'Roster.app'}))
         result = self.shell('install.sh', '--restore', archive, '--no-open')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('signature or sealed resources failed', result.stderr)
         self.assertEqual(existing.read_text(), 'existing app')
+        self.assertFalse((app.parent / 'Roster.app').exists())
         self.assertEqual(model.read_bytes(), b'existing weights')
         self.assertEqual((kit / 'recovery.zip').read_bytes(), b'previous archive')
         self.assertEqual((kit / 'restore.command').read_text(), 'previous launcher')
@@ -78,13 +100,20 @@ class OfflinePackaging(unittest.TestCase):
         self.assertFalse(list(app.parent.glob('.local-models.*')))
 
     @unittest.skipUnless(os.environ.get('LOCAL_MODELS_TEST_RECOVERY_ZIP'),
-                         'set LOCAL_MODELS_TEST_RECOVERY_ZIP to a trusted signed test archive')
+                         'set LOCAL_MODELS_TEST_RECOVERY_ZIP to a trusted signed Roster archive')
     def test_installed_kit_restores_itself_without_checkout_or_app(self):
         source = Path(os.environ['LOCAL_MODELS_TEST_RECOVERY_ZIP']).resolve(strict=True)
         archive = self.work / 'trusted input.zip'
         shutil.copyfile(source, archive)
+        # An unrelated application at the old name is not part of the migration.
+        legacy = self.home / 'Applications/Local Models.app'
+        (legacy / 'Contents').mkdir(parents=True)
+        sentinel = legacy / 'Contents/Info.plist'
+        unrelated = plistlib.dumps({'CFBundleIdentifier': 'com.example.unrelated', 'CFBundleExecutable': 'LocalModels'})
+        sentinel.write_bytes(unrelated)
         installed = self.shell('install.sh', '--restore', archive, '--no-open', timeout=30)
         self.assertEqual(installed.returncode, 0, installed.stderr)
+        self.assertEqual(sentinel.read_bytes(), unrelated)
         kit = self.home / 'Library/Application Support/Local Models/Recovery'
         launcher = kit / 'restore.command'
         self.assertIn(str(launcher), installed.stdout)
@@ -92,16 +121,22 @@ class OfflinePackaging(unittest.TestCase):
         self.assertTrue(filecmp.cmp(kit / 'recovery.zip', archive, shallow=False))
         archive.unlink()
 
-        app = self.home / 'Applications/Local Models.app'
-        # Fail the kit publication after the app was published. Both previous
-        # directories must remain in place, rather than leaving a mixed install.
-        previous = app.stat().st_ino, kit.stat().st_ino
+        app = self.home / 'Applications/Roster.app'
+        # Both names can exist during migration. Publishing the new kit last
+        # must not lose either original app if that publication fails.
+        sentinel.write_bytes((app / 'Contents/Info.plist').read_bytes())
+        previous = app.stat().st_ino, legacy.stat().st_ino, kit.stat().st_ino
         failed = self.shell(launcher, cwd=self.work, timeout=30,
                             deny=f'(deny file-write-unlink (literal {json.dumps(str(kit.resolve()))}))')
         self.assertNotEqual(failed.returncode, 0)
-        self.assertEqual((app.stat().st_ino, kit.stat().st_ino), previous)
+        self.assertEqual((app.stat().st_ino, legacy.stat().st_ino, kit.stat().st_ino), previous)
         self.assertFalse(list(kit.parent.glob('.recovery.*')))
         self.assertFalse(list(app.parent.glob('.local-models.*')))
+
+        migrated = self.shell(launcher, cwd=self.work, timeout=30)
+        self.assertEqual(migrated.returncode, 0, migrated.stderr)
+        self.assertFalse(legacy.exists())
+        self.assertTrue(app.is_dir())
 
         shutil.rmtree(app)
         restored = self.shell(launcher, cwd=self.work, timeout=30,

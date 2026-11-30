@@ -7,7 +7,7 @@ scripts=$(/bin/zsh -fc 'print -r -- ${1:A:h}' _ "$0") || exit 1
 prefix=local.doorman-training.
 case "$scripts" in
   */Contents/Resources/scripts) helpers="${scripts%/Resources/scripts}/Helpers"; bundled=yes;;
-  *) helpers="$HOME/Applications/Local Models.app/Contents/Helpers"; bundled=no;;
+  *) helpers="$HOME/Applications/Roster.app/Contents/Helpers"; bundled=no;;
 esac
 
 select_model() {
@@ -259,7 +259,7 @@ runtime_and_entry() {
   server="$helpers/llama-server"
   if [ "$bundled" = no ] && [ ! -x "$server" ]; then server=$(command -v llama-server) || server=; fi
   [ -f "$helpers/model-admission" ] && [ -x "$helpers/model-admission" ] && [ -f "$server" ] && [ -x "$server" ] || {
-    verdict='blocked The inference runtime or admission helper is missing. Install the complete Local Models app.'; return 1;
+    verdict='blocked The inference runtime or admission helper is missing. Install the complete Roster app.'; return 1;
   }
   # Validate the weights before any registration verdict, so a relaunch of a
   # dead job cannot promise what a missing record or file would deny.
@@ -387,7 +387,7 @@ mutate() (
     # File preflight deliberately does not check live capacity until after drain.
     runtime_and_entry || { echo "$verdict"; exit 1; }
     /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin "$server" --help >/dev/null 2>&1 || {
-      echo 'blocked The inference runtime could not load. Restore the complete Local Models app.'; exit 1;
+      echo 'blocked The inference runtime could not load. Restore the complete Roster app.'; exit 1;
     }
     checked=$("$helpers/model-admission" --check-files "$id") && [ "$checked" = ok ] || {
       case "$checked" in 'blocked '*) echo "$checked";; *) echo 'blocked Cannot verify all installed model files.';; esac

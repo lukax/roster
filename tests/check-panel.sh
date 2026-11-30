@@ -7,7 +7,7 @@ mkdir -p "$3"
 work=$(mktemp -d "${TMPDIR:-/tmp}/local-models-panel.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 app="$work/Panel Check.app"
-/usr/bin/ditto "$HOME/Applications/Local Models.app" "$app"
+/usr/bin/ditto "$HOME/Applications/Roster.app" "$app"
 /usr/bin/plutil -replace CFBundleIdentifier -string local.models.panel-check "$app/Contents/Info.plist"
 app_srcs=$(. ./scripts/sources.sh; app_sources | tr '\n' ' ')
 xcrun swiftc -D PANEL_TEST $app_srcs tests/test_web_chat.swift tests/test_panel.swift -o "$app/Contents/MacOS/LocalModels"

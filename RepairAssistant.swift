@@ -159,7 +159,7 @@ struct RepairAssistant: View {
         let ready = models.filter(\.running).count, failed = models.filter(\.failed).count
         let blocked = models.filter { $0.stopped && $0.decision == "blocked" }.count
         return """
-        Diagnose this Local Models macOS installation: \(session.issue).
+        Diagnose this Roster macOS installation: \(session.issue).
         Dependency check: \(inventory.healthy ? "passed" : "failed"). Offline recovery kit: \(inventory.hasKit ? "ready" : "not verified").
         Unified memory: \(ProcessInfo.processInfo.physicalMemory >> 30) GiB. Wired GPU limit: \(settings.wiredLabel).
         Library: \(models.count) models; \(ready) serving, \(failed) failed, \(blocked) blocked by admission.

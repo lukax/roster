@@ -896,7 +896,7 @@ enum ModelFolderIndex {
     }
 
     static func add(_ url: URL) throws {
-        guard !managed(url) else { throw HubError("This folder is already managed by Local Models. Choose a different models folder.") }
+        guard !managed(url) else { throw HubError("This folder is already managed by Roster. Choose a different models folder.") }
         let grant = try Hub.localAccess(url) { try ModelFolderGrant.capture(url) }
         try locked(create: true) { dir, saved in
             if saved.contains(grant) { return }

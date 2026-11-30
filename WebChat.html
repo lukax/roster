@@ -284,8 +284,8 @@
       if (!rows.size) {
         const title = phase === 'expired' ? 'This conversation is no longer available'
           : phase === 'offline' ? 'Waiting for the Mac app' : ready ? 'Start a shared conversation' : 'Opening your conversation…';
-        const detail = phase === 'expired' ? 'To start again, use the browser chat menu in Local Models on your Mac.'
-          : phase === 'offline' ? 'Keep Local Models open on your Mac. This page will reconnect automatically.'
+        const detail = phase === 'expired' ? 'To start again, use the browser chat menu in Roster on your Mac.'
+          : phase === 'offline' ? 'Keep Roster open on your Mac. This page will reconnect automatically.'
           : 'Messages sent here appear in the Mac app, and replies from the same conversation appear here.';
         setText(byId('empty-title'), title); setText(byId('empty-detail'), detail);
       }

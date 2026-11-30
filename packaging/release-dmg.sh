@@ -9,7 +9,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/volume"
 ditto -x -k "$zip" "$work/volume"
-app="$work/volume/Local Models.app"
+app="$work/volume/Roster.app"
 grep -q '^portable ' "$app/Contents/Resources/runtime-kind"
 codesign --verify --deep --strict "$app"
 if [[ -n ${NOTARY_KEY:-} ]]; then
@@ -19,7 +19,7 @@ if [[ -n ${NOTARY_KEY:-} ]]; then
   xcrun stapler staple "$app"
   spctl --assess --type execute "$app"
 fi
-hdiutil create -ov -format UDZO -fs HFS+ -volname 'Local Models' -srcfolder "$work/volume" "$image"
+hdiutil create -ov -format UDZO -fs HFS+ -volname 'Roster' -srcfolder "$work/volume" "$image"
 if [[ -n ${CODESIGN_IDENTITY:-} ]]; then codesign --timestamp --sign "$CODESIGN_IDENTITY" "$image"; fi
 if [[ -n ${NOTARY_KEY:-} ]]; then
   notarize "$image"

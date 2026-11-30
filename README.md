@@ -4,7 +4,7 @@
 
 ## Install from a release
 
-Download the Apple Silicon DMG from [Releases](https://github.com/lukax/roster/releases), open it, and copy **Local Models.app** to `~/Applications` (create the folder if needed). Eject the image and launch the installed copy. Quit the app and stop running models before replacing an existing installation.
+Download the Apple Silicon DMG from [Releases](https://github.com/lukax/roster/releases), open it, and copy **Roster.app** to `~/Applications` (create the folder if needed). Eject the image and launch the installed copy. Quit the app and stop running models before replacing an existing installation.
 
 Maintainers: push a `vX.Y.Z` tag to build and publish its DMG, or run **macOS release** manually with an existing tag to rebuild it. The workflow uses the portable app build, not this Mac’s installed runtime. By default the app is ad-hoc signed, not notarized. For Developer ID signing set `APPLE_CERTIFICATE_P12` (base64) and `APPLE_CERTIFICATE_PASSWORD`; for notarization also set `APPLE_API_KEY_P8` (PEM text), `APPLE_API_KEY_ID`, and `APPLE_API_ISSUER` as Actions secrets.
 
@@ -20,7 +20,7 @@ Download and extract a trusted copy of this repository, or clone it. In Terminal
 
 On a clean Mac, leave the internet connected: the installer fetches a pinned llama.cpp runtime or its build inputs. Node.js with `npm` is needed **only to build the patched runtime**, which supports per-model capability overrides. If that build is unavailable, the installer falls back to a checksum-verified upstream binary without those overrides. You do not need Homebrew or a separate llama.cpp installation.
 
-The installer builds and verifies Roster, installs it in `~/Applications/Local Models.app` for compatibility with existing recovery kits, and opens it. Click the rooster in the menu bar. Use `./install.sh --no-open` to install without launching. When replacing an installation, stop running models and quit the app first.
+The installer builds and verifies `~/Applications/Roster.app` and opens it. Click the rooster in the menu bar. Use `./install.sh --no-open` to install without launching. When replacing an installation, stop running models and quit the app first.
 
 ## Run your first model
 
@@ -32,13 +32,15 @@ The installer builds and verifies Roster, installs it in `~/Applications/Local M
 
 **Settings → Sleep idle models** unloads a managed model after 15 minutes without requests by default. Choose a different timeout or Never; changes apply on the next model start. Sleep keeps the local endpoint available so sending a message loads the model again. Stop ends the server instead.
 
+The status bar combines available RAM and estimated GPU headroom. When the rounded values match it shows one value; otherwise it shows RAM first and GPU second. They share physical memory, but the GPU also has a working-set limit.
+
 Managed downloads and imports live under `~/Models`. A **model folder** supplies weights; a **shared folder** gives one model’s Workspace read-only access to documents. Configure or revoke access in that model’s **Workspace folder** settings. The default Workspace folder is `~/Models/shared`; general chat does not inherit that access.
 
 ## Offline install and recovery
 
 If a required check fails, open **Settings → Local services**. Expand the affected component to see the cause, copy the report or run the check again. Model controls stay blocked while required checks fail; the settings panel and offline recovery remain accessible.
 
-**Reinstall without building:** A successful installation saves a recovery kit. Stop the models, quit Local Models, then run:
+**Reinstall without building:** A successful installation saves a recovery kit. Stop the models, quit Roster, then run:
 
 ```sh
 "$HOME/Library/Application Support/Local Models/Recovery/restore.command"

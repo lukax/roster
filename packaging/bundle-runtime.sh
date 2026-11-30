@@ -15,8 +15,19 @@ mkdir -p "$helpers" "$licenses"
 kind=portable
 case "$mode" in
   host-only)
-    installed="$HOME/Applications/Local Models.app"
-    verify_app "$installed" "$work/existing-help"
+    if recognized_app "$installed_app"; then
+      installed=$installed_app
+      verify_app "$installed" "$work/existing-help"
+      # If both names exist, don't lose the only capability-enabled runtime.
+      if ! has_capabilities "$work/existing-help" && recognized_app "$legacy_app" &&
+         installed_capabilities "$legacy_app" "$work/legacy-help"; then
+        installed=$legacy_app
+        verify_app "$installed" "$work/existing-help"
+      fi
+    else
+      installed=$legacy_app
+      verify_app "$installed" "$work/existing-help"
+    fi
     src="$installed/Contents/Helpers"
     cp -R "$installed/Contents/Resources/Licenses/." "$licenses/"
     kind=host-only
@@ -36,7 +47,7 @@ case "$mode" in
       archive="$cache/$asset"
       verified() { printf '%s  %s\n' "$sha" "$1" | /usr/bin/shasum -a 256 -c - >/dev/null; }
       if [ ! -f "$archive" ] || ! verified "$archive"; then
-        [ "$mode" = online ] || fail "Offline: missing or corrupt $archive. Restore a trusted Local Models ZIP with --restore, or supply the pinned archive (SHA-256 $sha)."
+        [ "$mode" = online ] || fail "Offline: missing or corrupt $archive. Restore a trusted Roster ZIP with --restore, or supply the pinned archive (SHA-256 $sha)."
         mkdir -p "$cache"
         /usr/bin/curl --disable --proto '=https' --proto-redir '=https' -fLSs \
           "https://github.com/ggml-org/llama.cpp/releases/download/$release/$asset" -o "$work/$asset"

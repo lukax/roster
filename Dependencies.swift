@@ -67,11 +67,11 @@ struct ComponentCheck {
         return "\(item.title): \(check.detail.prefix(while: { !$0.isNewline }))"
     }
 
-    static let restoreAdvice = "Stop your models and quit Local Models. Reinstall the complete app from a trusted offline copy or use ./repair.sh restore /path/to/trusted-recovery.zip. Keep your model weights in place."
+    static let restoreAdvice = "Stop your models and quit Roster. Reinstall the complete app from a trusted offline copy or use ./repair.sh restore /path/to/trusted-recovery.zip. Keep your model weights in place."
     var report: String {
         guard hasChecked else { return "" }
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
-        var lines = ["Local Models \(version) · Local services"]
+        var lines = ["Roster \(version) · Local services"]
         for item in LocalComponent.allCases {
             let check = result(for: item)
             lines.append("\(item.title) [\(check.state.rawValue)]: \(check.detail)")
@@ -144,12 +144,12 @@ struct ComponentCheck {
             checks[.recovery] = ComponentCheck(state: .notChecked, detail: "Recovery maintenance was skipped until the required local services pass.")
             return checks
         }
-        let installed = fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Local Models.app")
+        let installed = fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Roster.app")
         guard bundle.standardizedFileURL.path == installed.standardizedFileURL.path else {
-            checks[.recovery] = ComponentCheck(state: .notChecked, detail: "Open ~/Applications/Local Models.app to check and maintain its offline recovery kit.")
+            checks[.recovery] = ComponentCheck(state: .notChecked, detail: "Open ~/Applications/Roster.app to check and maintain its offline recovery kit.")
             return checks
         }
-        let physicalApp = fm.homeDirectoryForCurrentUser.resolvingSymlinksInPath().appendingPathComponent("Applications/Local Models.app")
+        let physicalApp = fm.homeDirectoryForCurrentUser.resolvingSymlinksInPath().appendingPathComponent("Applications/Roster.app")
         let script = scripts.appendingPathComponent("ensure-recovery.sh")
         let helper = bundle.appendingPathComponent("Contents/Helpers/recovery-kit")
         guard installed.resolvingSymlinksInPath().standardizedFileURL.path == physicalApp.standardizedFileURL.path,
@@ -174,7 +174,7 @@ struct ComponentDetails: View {
         if item == .recovery {
             Text("The offline kit is for reinstalling the app. A missing kit does not prevent models from running.")
             if inventory.hasKit {
-                Text("Stop your models and quit Local Models, then run this command in Terminal. Your weights stay in place.")
+                Text("Stop your models and quit Roster, then run this command in Terminal. Your weights stay in place.")
                 Text(verbatim: Self.restoreCommand).font(.caption.monospaced()).textSelection(.enabled)
                 Button("Copy restore command") { copy(Self.restoreCommand) }
             } else if inventory.hasChecked {

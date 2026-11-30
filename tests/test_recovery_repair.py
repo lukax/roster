@@ -23,7 +23,7 @@ class RecoveryRepair(unittest.TestCase):
         cls.addClassCleanup(cls.temp.cleanup)
         root = Path(cls.temp.name).resolve()
         cls.env = {'HOME': str(root), 'TMPDIR': str(root), 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'}
-        cls.template = root / 'Local Models.app'
+        cls.template = root / 'Roster.app'
         c = cls.template / 'Contents'
         (c / 'Helpers').mkdir(parents=True)
         assets = c / 'Resources/RecoveryKit'
@@ -49,7 +49,7 @@ class RecoveryRepair(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(dir=self.temp.name)
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name).resolve()
-        self.app = self.home / 'Applications/Local Models.app'
+        self.app = self.home / 'Applications/Roster.app'
         shutil.copytree(self.template, self.app)
         self.kit = self.home / 'Library/Application Support/Local Models/Recovery'
         self.scripts = self.app / 'Contents/Resources/scripts'

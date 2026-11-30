@@ -26,13 +26,13 @@ if [ "$(id -u)" = 0 ]; then echo 'Run repair.sh as the signed-in user, without s
 case "$1" in
   doctor)
     [ "$#" = 1 ] || { usage >&2; exit 2; }
-    exec /bin/sh "$repo/scripts/tool-inventory.sh" "$HOME/Applications/Local Models.app";;
+    exec /bin/sh "$repo/scripts/tool-inventory.sh" "$HOME/Applications/Roster.app";;
   list)
     [ "$#" = 1 ] || { usage >&2; exit 2; }
     jobs=$(sh "$ctl" registered) || exit 1
     {
       printf '%s\n' qwen deepseek41-coder
-      helper="$HOME/Applications/Local Models.app/Contents/Helpers/model-admission"
+      helper="$HOME/Applications/Roster.app/Contents/Helpers/model-admission"
       if launchctl list local.doorman-training.deepseek-flash >/dev/null 2>&1 ||
          { [ -x "$helper" ] && [ "$("$helper" --check-files deepseek)" = ok ]; }; then echo deepseek; fi
       for record in "$HOME/Models/LocalModels/installed/"*.json; do

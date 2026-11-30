@@ -1,4 +1,4 @@
-# Architecture progress — Local Models (menu-bar app)
+# Architecture progress — Roster (menu-bar app)
 
 Status: converging. Every round is a closed loop: baseline → migrate → delete → verify → gate → record.
 
@@ -86,7 +86,7 @@ Settings → Local services and `./repair.sh doctor` report local tool versions.
 
 1. If a model is stuck loading or failed, open its log from the library. **Restart** (or **Retry**) targets just that model. **Stop** removes its job even when a model record or weight has gone missing. Do not delete lifecycle locks to force another start.
 2. If local files are missing, restore them to their original paths from the backup. Restore the installation record as well as the GGUFs for a catalog model. Check available memory and port conflicts before retrying.
-3. To restore the application, stop its models, quit Local Models, then run `./install.sh --restore "$PWD/dist/Local Models-this-Mac.zip" --no-open`. Reopen `~/Applications/Local Models.app`. Restoring the trusted ZIP does not compile code or download models.
+3. To restore the application, stop its models, quit Roster, then run `./install.sh --restore "$PWD/dist/Local Models-this-Mac.zip" --no-open`. Reopen `~/Applications/Roster.app`. Restoring the trusted ZIP does not compile code or download models.
 4. Without the menu bar, run `./repair.sh list` from this checkout. Use `./repair.sh plan ID`, `start ID`, `status ID`, `restart ID`, or `stop ID` (each via `./repair.sh`). Stop works without weights or an intact app bundle. To reinstall without opening the UI, use `./repair.sh restore "dist/Local Models-this-Mac.zip"`. Keep the checkout with the recovery archive and run as your normal macOS user, not root.
 
 Installed models, native chat, Workspace and the loopback web chat can run without internet. Downloading uncached models, searching the public catalog, and fetching public sources for research require connectivity.

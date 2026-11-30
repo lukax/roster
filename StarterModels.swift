@@ -79,7 +79,7 @@ enum APISetup: String {
         case .sleeping: return "Model memory released. The next request wakes the model."
         case .stopped: return "No managed server is running. Start an installed model from the library."
         case .starting: return "The server is loading; its API is not ready yet."
-        case .missingRuntime: return "Restore the complete Local Models.app from your offline copy or app ZIP."
+        case .missingRuntime: return "Restore the complete Roster.app from your offline copy or app ZIP."
         case .needsModel: return "No complete model weights found. Restore your local files, or download a model when online."
         case .failed: return "Open the model’s launch log in the library."
         case .unknown: return "The app could not verify the local endpoint."
@@ -202,7 +202,7 @@ struct StarterGuide: View {
                     Divider()
                     ServiceRow("External llama.cpp servers", status: externalSummary, icon: "network", color: .secondary) {
                         Text(verbatim: externalServers).font(.caption.monospaced()).textSelection(.enabled)
-                        Text("Servers under your account, managed outside this app. Local Models won’t stop or restart them.")
+                        Text("Servers under your account, managed outside this app. Roster won’t stop or restart them.")
                     }
                 }.padding(.horizontal, 12).rowSurface()
                 }

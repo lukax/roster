@@ -57,7 +57,7 @@ struct RepairSignIn {
         parts.scheme = "https"; parts.host = "openrouter.ai"; parts.path = "/auth"
         parts.queryItems = [URLQueryItem(name: "code_challenge", value: base64URL(Data(challenge))),
                             URLQueryItem(name: "code_challenge_method", value: "S256"),
-                            URLQueryItem(name: "key_label", value: "Local Models troubleshooting"),
+                            URLQueryItem(name: "key_label", value: "Roster troubleshooting"),
                             URLQueryItem(name: "expiration", value: "1-hour")]
         guard let url = parts.url else { throw RepairFailure.signIn }
         self.url = url

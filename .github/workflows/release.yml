@@ -88,7 +88,7 @@ jobs:
         run: |
           set -euo pipefail
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --verify-tag --draft --title "Local Models ${TAG#v}" --generate-notes
+            gh release create "$TAG" --verify-tag --draft --title "Roster ${TAG#v}" --generate-notes
           fi
           gh release upload "$TAG" --clobber "artifacts/Local-Models-${TAG#v}-macOS-arm64.dmg"
           gh release edit "$TAG" --draft=false

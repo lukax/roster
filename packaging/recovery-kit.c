@@ -20,7 +20,7 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
-#define APP "Local Models.app"
+#define APP "Roster.app"
 #define READ (O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK)
 #define DIRFLAGS (READ | O_DIRECTORY)
 #define ATTR "local.doorman-training.recovery-verified.v1"

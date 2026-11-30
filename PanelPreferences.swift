@@ -209,7 +209,7 @@ struct PanelPreferences: View {
             guard state == (enable ? "Off" : "On") else {
                 form.loginError = true
                 switch state {
-                case "Needs approval": form.message = "Allow Local Models in Login Items."
+                case "Needs approval": form.message = "Allow Roster in Login Items."
                 case "On", "Off": form.message = "The login setting changed. Try again."
                 default: form.message = "macOS couldn’t access this login item."
                 }
@@ -219,7 +219,7 @@ struct PanelPreferences: View {
             do {
                 if enable { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
                 form.loginError = current().login == "Needs approval"
-                form.message = form.loginError ? "Allow Local Models in Login Items." : "Login setting updated."
+                form.message = form.loginError ? "Allow Roster in Login Items." : "Login setting updated."
             } catch {
                 form.message = error.localizedDescription
                 form.loginError = true

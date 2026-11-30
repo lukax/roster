@@ -351,7 +351,7 @@ struct CatalogBrowser: View {
 
     private var localImport: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label("Local models", systemImage: "folder").font(.headline)
+            Label("Roster", systemImage: "folder").font(.headline)
             Text("Add a model folder to use its GGUFs in place. It is scanned at launch and about once a minute. To copy an individual model instead, drop its file or paste a path.")
                 .font(.callout).foregroundStyle(.secondary)
             if let directory = model.directory {
