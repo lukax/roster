@@ -1,4 +1,5 @@
 import SwiftUI
+import ServiceManagement
 
 // App-owned destinations belong here, not in new windows or browser tabs.
 enum PanelRoute: Equatable {
@@ -28,6 +29,7 @@ struct PanelNotice {
 }
 struct ModelPanel: View {
     let route: PanelRoute, dashboard: Dashboard, guide: StarterGuide
+    @ObservedObject private var inventory = ToolInventory.shared
     let focusLocalServices: Bool
     let catalog: CatalogModel, workspace: ChatSession?, localChat: ChatSession?
     let settingsOrigin: ChatSession.Mode?
@@ -42,6 +44,45 @@ struct ModelPanel: View {
     let openActivity: () -> Void
     let lastControlFailure: PanelNotice?
     let review: (PanelNotice) -> Void
+    @ViewBuilder private var setupAttention: some View {
+        if inventory.hasChecked {
+            if let component = LocalComponent.allCases.first(where: { inventory.result(for: $0).state != .ready }) {
+                let check = inventory.result(for: component)
+                attention("\(component.title) needs attention", action: "Review") {
+                    review(PanelNotice(title: component.title, detail: check.detail + "\n\n" + ToolInventory.restoreAdvice,
+                                       button: "Check again", action: inventory.check, copyReport: {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(inventory.report, forType: .string)
+                    }))
+                }
+            } else if settings().login == "Needs approval" {
+                attention("Open at login needs macOS approval", action: "Review") {
+                    SMAppService.openSystemSettingsLoginItems()
+                }
+            } else if let model = dashboard.models.first(where: { $0.failed || $0.unavailable }) {
+                attention("\(model.name): \(model.caption)", action: "Model settings") {
+                    dashboard.act(.modelSettings(model.id))
+                }
+            } else if dashboard.models.allSatisfy(\.needsSetup) {
+                attention("Install or import a model to start chatting", action: "Add model") {
+                    dashboard.act(.addModel)
+                }
+            } else if let model = dashboard.models.first(where: { $0.needsSetup && $0.id.hasPrefix("hub-") }) {
+                attention("\(model.name): model files are unavailable", action: "Model settings") {
+                    dashboard.act(.modelSettings(model.id))
+                }
+            }
+        }
+    }
+
+    private func attention(_ message: String, action: String, perform: @escaping () -> Void) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).accessibilityHidden(true)
+            Text(verbatim: message).font(.callout)
+            Spacer(minLength: 4)
+            Button(action, action: perform).controlSize(.small)
+        }.padding(.horizontal, 12).padding(.vertical, 6)
+    }
     private var width: CGFloat { size.width }
     private var height: CGFloat { size.height }
     private var headerChat: ChatSession? {
@@ -147,6 +188,7 @@ struct ModelPanel: View {
                     }.padding(12)
                 }
             } else {
+                if route == .dashboard || route == .settings { setupAttention }
                 switch route {
                 case .dashboard: dashboard
                 case .modelSettings(let id):

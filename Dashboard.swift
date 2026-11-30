@@ -92,18 +92,10 @@ private final class LibraryInteraction: ObservableObject {
 
 struct Dashboard: View {
     @ObservedObject private var downloads = Downloads.shared
-    @ObservedObject private var inventory = ToolInventory.shared
     @StateObject private var hover = LibraryInteraction()
     @FocusState private var searchFocused: Bool
     let models: [PanelModel], busy: Bool
     let act: (PanelAction) -> Void
-    private var setupHint: String? {
-        guard inventory.hasChecked else { return nil }
-        if !inventory.healthy { return "Open Settings → Local services to see the failed check." }
-        if !inventory.hasKit { return "Open Settings → Local services to check offline recovery." }
-        if models.isEmpty || models.allSatisfy(\.needsSetup) { return "Use Add model to install or import your first model." }
-        return nil
-    }
     private func transferRows() -> (matched: [String: Downloads.Item], pending: [Downloads.Item]) {
         var matched = [String: Downloads.Item](), pending = [Downloads.Item]()
         for item in downloads.items {
@@ -130,14 +122,10 @@ struct Dashboard: View {
                     PanelSearchField(text: $hover.search)
                         .focused($searchFocused).onAppear { searchFocused = true }
                     Button { act(.settings) } label: {
-                        HStack(spacing: 5) {
-                            Label("Settings", systemImage: "gearshape")
-                            if setupHint != nil { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange) }
-                        }
+                        Label("Settings", systemImage: "gearshape")
                     }
                         .buttonStyle(.bordered).keyboardShortcut(",", modifiers: .command)
-                        .help(setupHint ?? "Settings")
-                        .accessibilityLabel(setupHint.map { "Settings. Setup needed: \($0)" } ?? "Settings")
+                        .help("Settings")
                 }.padding(.horizontal, inset).padding(.vertical, 8)
 
                 ScrollView {
