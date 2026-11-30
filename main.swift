@@ -167,7 +167,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
     private static let menuBarImages: [MenuBarState: NSImage] = {
         let source = Bundle.main.url(forResource: "MenuBarLlama", withExtension: "png").flatMap(NSImage.init(contentsOf:))
-            ?? NSImage(systemSymbolName: "cpu", accessibilityDescription: "Local Models")
+            ?? NSImage(systemSymbolName: "bird.fill", accessibilityDescription: "Roster")
         guard let mask = source?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return [:] }
         return Dictionary(uniqueKeysWithValues: MenuBarState.allCases.map { state in
             let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { bounds in
@@ -358,7 +358,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // Right-clicking the status item offers model shortcuts without opening the panel.
     private func showContextMenu() {
         let menu = NSMenu()
-        menu.addItem(NSMenuItem(title: "Local Models", action: nil, keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Roster", action: nil, keyEquivalent: ""))
         for (i, m) in models.enumerated() where PanelModel.verifiedEndpointState(states[i]) {
             let chat = NSMenuItem(title: "Chat with \(m.name)", action: #selector(menuChat(_:)), keyEquivalent: "")
             chat.target = self; chat.representedObject = m.id
@@ -375,7 +375,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let settings = NSMenuItem(title: "Settings…", action: #selector(menuSettings), keyEquivalent: ",")
         settings.target = self
         menu.addItem(settings)
-        let quit = NSMenuItem(title: "Quit Local Models", action: #selector(quitFromMenu), keyEquivalent: "")
+        let quit = NSMenuItem(title: "Quit Roster", action: #selector(quitFromMenu), keyEquivalent: "")
         quit.target = self
         menu.addItem(quit)
         guard let button = item.button else { return }
@@ -470,7 +470,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let label = dependenciesFailed ? (ToolInventory.shared.blockerSummary ?? "Required local service unavailable") + " · see Settings" : activeLabel ?? (failed ? "Model launch failed" : waiting ? "Checking model readiness" : "No model running")
         let activeBadge: MenuBarState? = index.map { states[$0] == "ready" ? .ready : states[$0] == "sleeping" ? .idle : .waiting }
         item.button?.image = Self.menuBarImages[dependenciesFailed ? .failed : activeBadge ?? (failed ? .failed : waiting ? .waiting : .idle)]
-        item.button?.toolTip = label; item.button?.setAccessibilityLabel("Local Models: " + label)
+        item.button?.toolTip = label; item.button?.setAccessibilityLabel("Roster: " + label)
         let rows = zip(models, states).map { model, state in
             PanelModel(id: model.id, name: UserDefaults.standard.string(forKey: PanelModel.aliasKey(model.id)) ?? model.name,
                        state: state, port: model.port, originalName: model.name, logURL: root.appendingPathComponent(model.logPath),
@@ -963,8 +963,8 @@ app.delegate = controls; app.setActivationPolicy(.accessory)
 // in a real menu, so install an App + Edit menu bar for text entry.
 let mainMenu = NSMenu()
 let appItem = NSMenuItem()
-let appMenu = NSMenu(title: "Local Models")
-appMenu.addItem(withTitle: "Quit Local Models", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+let appMenu = NSMenu(title: "Roster")
+appMenu.addItem(withTitle: "Quit Roster", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 appItem.submenu = appMenu
 mainMenu.addItem(appItem)
 let editItem = NSMenuItem()

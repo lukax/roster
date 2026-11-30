@@ -8,7 +8,7 @@ enum PanelRoute: Equatable {
     case log(name: String, url: URL)
     var title: String {
         switch self {
-        case .dashboard: return "Local Models"
+        case .dashboard: return "Roster"
         case .settings: return "Settings"
         case .modelSettings: return "Model settings"
         case .workspace: return "Workspace"

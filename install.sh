@@ -44,7 +44,7 @@ cp packaging/runtime.sh "$assets/packaging/"
 cp -R scripts "$app/Contents/Resources/"
 cp WebChat.html "$app/Contents/Resources/"
 cp AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
-cp packaging/MenuBarLlama.png "$app/Contents/Resources/MenuBarLlama.png"
+cp packaging/MenuBarRooster.png "$app/Contents/Resources/MenuBarLlama.png" # Existing offline recovery kits verify this resource name.
 if [ "$reuse" = yes ]; then
   runtime=host-only
   minimum=$(/usr/bin/sw_vers -productVersion)
@@ -66,7 +66,8 @@ xcrun swiftc -target "arm64-apple-macosx$minimum" -swift-version 5 -O $app_srcs 
 p="$app/Contents/Info.plist"
 /usr/bin/plutil -insert CFBundleIdentifier -string local.doorman-training.model-controls "$p"
 /usr/bin/plutil -insert CFBundleExecutable -string LocalModels "$p"
-/usr/bin/plutil -insert CFBundleName -string 'Local Models' "$p"
+/usr/bin/plutil -insert CFBundleName -string Roster "$p"
+/usr/bin/plutil -insert CFBundleDisplayName -string Roster "$p"
 /usr/bin/plutil -insert CFBundlePackageType -string APPL "$p"
 /usr/bin/plutil -insert LSUIElement -bool YES "$p"
 /usr/bin/plutil -insert LSMinimumSystemVersion -string "$minimum" "$p"

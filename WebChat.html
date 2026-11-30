@@ -6,7 +6,7 @@
   <meta name="referrer" content="no-referrer">
   <meta http-equiv="x-dns-prefetch-control" content="off">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
-  <title>Local Models · Browser chat</title>
+  <title>Roster · Browser chat</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -106,7 +106,7 @@
   <main>
     <header>
       <div class="identity">
-        <p class="eyebrow">Local Models · Browser chat</p>
+        <p class="eyebrow">Roster · Browser chat</p>
         <h1 id="model">Shared conversation</h1>
       </div>
       <p id="status">Connecting to the Mac app…</p>
@@ -314,7 +314,7 @@
       }
       const model = state.model || 'Local model';
       setText(byId('model'), model);
-      if (document.title !== model + ' · Local Models') document.title = model + ' · Local Models';
+      if (document.title !== model + ' · Roster') document.title = model + ' · Roster';
       const follow = historyPane.scrollHeight - historyPane.clientHeight - historyPane.scrollTop < 48;
       let next = transcript.firstElementChild;
       for (const entry of state.entries) {

@@ -1,10 +1,10 @@
-# Local Models
+# Roster
 
-Local Models is a macOS menu bar app for running GGUF language models on your Mac. It bundles the llama.cpp server for local chat and a loopback API. **Model weights are not included.**
+**Add local LLMs to your roster.** Roster is a macOS menu bar app for running GGUF language models on your Mac. It bundles llama.cpp for native chat and a loopback API. Model weights are not included.
 
 ## Install from a release
 
-Download the Apple Silicon DMG from [Releases](https://github.com/lukax/local-llm/releases), open it, and copy **Local Models.app** to `~/Applications` (create the folder if needed). Eject the image and launch the installed copy. Quit the app and stop running models before replacing an existing installation.
+Download the Apple Silicon DMG from [Releases](https://github.com/lukax/roster/releases), open it, and copy **Local Models.app** to `~/Applications` (create the folder if needed). Eject the image and launch the installed copy. Quit the app and stop running models before replacing an existing installation.
 
 Maintainers: push a `vX.Y.Z` tag to build and publish its DMG, or run **macOS release** manually with an existing tag to rebuild it. The workflow uses the portable app build, not this Mac’s installed runtime. By default the app is ad-hoc signed, not notarized. For Developer ID signing set `APPLE_CERTIFICATE_P12` (base64) and `APPLE_CERTIFICATE_PASSWORD`; for notarization also set `APPLE_API_KEY_P8` (PEM text), `APPLE_API_KEY_ID`, and `APPLE_API_ISSUER` as Actions secrets.
 
@@ -20,7 +20,7 @@ Download and extract a trusted copy of this repository, or clone it. In Terminal
 
 On a clean Mac, leave the internet connected: the installer fetches a pinned llama.cpp runtime or its build inputs. Node.js with `npm` is needed **only to build the patched runtime**, which supports per-model capability overrides. If that build is unavailable, the installer falls back to a checksum-verified upstream binary without those overrides. You do not need Homebrew or a separate llama.cpp installation.
 
-The installer builds and verifies the app, installs it in `~/Applications/Local Models.app` and opens it. Click the llama icon in the menu bar. Use `./install.sh --no-open` to install without launching. When replacing an installation, stop running models and quit the app first.
+The installer builds and verifies Roster, installs it in `~/Applications/Local Models.app` for compatibility with existing recovery kits, and opens it. Click the rooster in the menu bar. Use `./install.sh --no-open` to install without launching. When replacing an installation, stop running models and quit the app first.
 
 ## Run your first model
 
