@@ -1,5 +1,6 @@
 #!/bin/sh
 # Default: inspect a ready model. PANEL_TEST_LIFECYCLE=1 tests start/chat/stop on a stopped one.
+# PANEL_TEST_QUANT_REPO=owner/repo checks the live catalog and review without installing or starting a model.
 set -eu
 : "${1:?Usage: tests/check-panel.sh MODEL_ID PORT OUTPUT_DIRECTORY}"
 : "${2:?Missing live endpoint port}"; : "${3:?Missing screenshot output directory}"

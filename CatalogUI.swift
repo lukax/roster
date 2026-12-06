@@ -2,6 +2,42 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// A pre-download estimate for one runnable family, not a plan for a particular context.
+struct CatalogFit {
+    let need: Double?
+    let remaining: Double?
+
+    init(bytes: Int64, budget: Double?) {
+        need = bytes > 0 ? ModelFootprint.baseGiB(weightBytes: Double(bytes)) : nil
+        if let need, let budget { remaining = budget - need }
+        else { remaining = nil }
+    }
+
+    func caption(showHeadroom: Bool = false) -> String {
+        guard let need else { return "Base estimate unavailable · unknown weight size" }
+        let estimate = "Base estimate: needs about \(SizeText.gib(need))"
+        guard let remaining else { return "\(estimate) · budget unknown" }
+        guard showHeadroom else { return "\(estimate) · \(remaining >= 0 ? "fits" : "over budget")" }
+        let amount = abs(remaining)
+        let headroom = amount > 0 && amount < 0.1 ? "<\(SizeText.gib(0.1))" : SizeText.gib(amount)
+        return "\(estimate) · \(headroom) \(remaining >= 0 ? "left in budget" : "over budget")"
+    }
+}
+
+enum CatalogPick: String, CaseIterable {
+    case largest = "Largest that fits"
+    case smaller = "More memory headroom"
+    case speed = "Speed candidate"
+
+    var reason: String {
+        switch self {
+        case .largest: return "Largest model whose base estimate fits this budget."
+        case .smaller: return "Next smaller quant of the same model; leaves more memory for other work."
+        case .speed: return "Try Q4_K_M for decode speed: compact weights can reduce memory traffic. Speed on this Mac is unmeasured."
+        }
+    }
+}
+
 @MainActor
 final class CatalogModel: ObservableObject {
     @Published var query = ""
@@ -133,11 +169,13 @@ final class CatalogModel: ObservableObject {
     @Published private(set) var revision: HubRevision? {
         didSet {
             modelFiles = revision.map(Hub.modelFiles) ?? []
+            cachedBestFit = nil
             updateVisibleFiles()
         }
     }
     private(set) var modelFiles: [HubFile] = []
     private(set) var visibleFiles: [HubFile] = []
+    private var cachedBestFit: (budget: Double, paths: [CatalogPick: String])?
     @Published private(set) var searching = false
     @Published private(set) var loading = false
     enum SearchIssue { case unsupportedLink, request(String) }
@@ -327,6 +365,54 @@ final class CatalogModel: ObservableObject {
         visibleFiles = filter.isEmpty ? modelFiles : modelFiles.filter { $0.path.localizedCaseInsensitiveContains(filter) }
     }
 
+    func rankedVisibleFiles(budget: Double?) -> [HubFile] {
+        let picks = recommendations(budget: budget)
+        var ordered = visibleFiles
+        var position = 0
+        for pick in CatalogPick.allCases {
+            guard let path = picks[pick], let index = ordered.firstIndex(where: { $0.path == path }), index >= position else { continue }
+            if position != index { ordered.insert(ordered.remove(at: index), at: position) }
+            position += 1
+        }
+        return ordered
+    }
+
+    func badges(for path: String, budget: Double?) -> [CatalogPick] {
+        let picks = recommendations(budget: budget)
+        return CatalogPick.allCases.filter { picks[$0] == path }
+    }
+
+    // Only compare recognizable quant suffixes on the same model path. A repo can
+    // contain unrelated weights; a cheaper file alone doesn't make it an alternative.
+    private static let quantName = #/(?i)(.+?)[.-](?:(?:AD|UD)-)?(I?Q[1-8][A-Z0-9_]*|BF16|F16|F32)(?:-\d+-of-\d+)?\.gguf/#
+
+    private func recommendations(budget: Double?) -> [CatalogPick: String] {
+        guard let budget else { return [:] }
+        if let cachedBestFit, cachedBestFit.budget == budget { return cachedBestFit.paths }
+        func preferred(_ file: HubFile, over other: HubFile?) -> Bool {
+            guard let other else { return true }
+            return file.bytes > other.bytes || (file.bytes == other.bytes && file.path < other.path)
+        }
+        var best: HubFile?, smaller: HubFile?, speed: HubFile?
+        for file in modelFiles where preferred(file, over: best) {
+            if let remaining = CatalogFit(bytes: file.bytes, budget: budget).remaining, remaining >= 0 { best = file }
+        }
+        if let best, let winner = best.path.wholeMatch(of: Self.quantName) {
+            for file in modelFiles where file.bytes <= best.bytes {
+                guard let quant = file.path.wholeMatch(of: Self.quantName), quant.1 == winner.1 else { continue }
+                if file.bytes < best.bytes && preferred(file, over: smaller) { smaller = file }
+                if quant.2.uppercased() == "Q4_K_M",
+                   speed.map({ (file.bytes, file.path) < ($0.bytes, $0.path) }) ?? true { speed = file }
+            }
+        }
+        var paths = [CatalogPick: String]()
+        paths[.largest] = best?.path
+        paths[.smaller] = smaller?.path
+        paths[.speed] = speed?.path
+        cachedBestFit = (budget, paths)
+        return paths
+    }
+
     func set(_ file: HubFile, selected: Bool) {
         guard let file = modelFiles.first(where: { $0.path == file.path }) else { return }
         if selected {
@@ -477,9 +563,11 @@ struct CatalogBrowser: View {
     @ObservedObject var model: CatalogModel
     @StateObject private var interaction = CatalogInteraction()
 
+    private let budget: () -> Double?
     let recommendations: RecommendedModels
-    init(model: CatalogModel, recommendations: RecommendedModels) {
+    init(model: CatalogModel, budget: @escaping () -> Double?, recommendations: RecommendedModels) {
         self.model = model
+        self.budget = budget
         self.recommendations = recommendations
     }
 
@@ -679,7 +767,8 @@ struct CatalogBrowser: View {
     }
 
     private func repository(_ repo: String) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let budget = self.budget()
+        return VStack(alignment: .leading, spacing: 0) {
             // The header can contain a queue error or several download controls.
             // Let it scroll with the files, leaving Review reachable at any panel height.
             catalogRows {
@@ -707,8 +796,10 @@ struct CatalogBrowser: View {
                                 Button("Clear Filter") { model.filter = "" }
                             }
                         } else {
-                            ForEach(model.visibleFiles, id: \.path) { file in
-                                CatalogFileRow(file: file, selected: model.chosen.contains(file.path)) {
+                            ForEach(model.rankedVisibleFiles(budget: budget), id: \.path) { file in
+                                CatalogFileRow(file: file, fit: CatalogFit(bytes: file.bytes, budget: budget),
+                                               badges: model.badges(for: file.path, budget: budget),
+                                               selected: model.chosen.contains(file.path)) {
                                     model.set(file, selected: $0)
                                 }
                             }
@@ -749,7 +840,8 @@ struct CatalogBrowser: View {
     }
 
     private func confirmation(_ revision: HubRevision) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let budget = self.budget()
+        return VStack(alignment: .leading, spacing: 0) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 8) {
                     Text("Review installation").font(.title3.weight(.semibold))
@@ -764,11 +856,15 @@ struct CatalogBrowser: View {
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(9).rowSurface()
                     Text("Selected files").font(.headline).padding(.top, 2)
                     ForEach(model.modelFiles.filter { model.chosen.contains($0.path) }, id: \.path) { file in
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text(verbatim: file.path).font(.callout).textSelection(.enabled)
-                            Spacer(minLength: 0)
-                            Text(SizeText.bytes(file.bytes)).font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary).fixedSize()
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text(verbatim: file.path).font(.callout).textSelection(.enabled)
+                                Spacer(minLength: 0)
+                                Text(SizeText.bytes(file.bytes)).font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary).fixedSize()
+                            }
+                            Text(CatalogFit(bytes: file.bytes, budget: budget).caption(showHeadroom: true))
+                                .font(.caption).foregroundStyle(.secondary)
                         }.accessibilityElement(children: .combine)
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(14)
@@ -856,18 +952,30 @@ private final class RowHover: ObservableObject {
 
 @MainActor private struct CatalogFileRow: View {
     let file: HubFile
+    let fit: CatalogFit
+    let badges: [CatalogPick]
     let selected: Bool
     let setSelected: (Bool) -> Void
     var body: some View {
-        Toggle(isOn: Binding(get: { selected }, set: { setSelected($0) })) {
-            HStack(spacing: 6) {
-                Text(verbatim: file.path).lineLimit(2).truncationMode(.middle)
-                Spacer(minLength: 0)
-                Text(SizeText.bytes(file.bytes)).font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary).fixedSize()
+        let size = SizeText.bytes(file.bytes)
+        let caption = fit.caption()
+        return Toggle(isOn: Binding(get: { selected }, set: { setSelected($0) })) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(verbatim: file.path).lineLimit(2).truncationMode(.middle)
+                    Spacer(minLength: 0)
+                    Text(size).font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
+                }
+                Text(caption).font(.caption).foregroundStyle(.secondary)
+                ForEach(badges, id: \.self) { badge in
+                    Text(badge.rawValue).font(.caption.weight(.semibold))
+                        .padding(.horizontal, 7).padding(.vertical, 2).pillSurface()
+                    Text(badge.reason)
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }.padding(.vertical, 2).contentShape(Rectangle())
         }.toggleStyle(.checkbox).padding(9).rowSurface().help(file.path)
-            .accessibilityLabel("\(file.path), \(SizeText.bytes(file.bytes))")
+            .accessibilityLabel("\(file.path), \(size), \(caption)\(badges.map { ", \($0.rawValue). \($0.reason)" }.joined())")
     }
 }
 

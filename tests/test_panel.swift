@@ -207,6 +207,49 @@ import WebKit
         // Automation is not a mouse click. Keep the popover open when the invoking terminal takes focus.
         panel.behavior = .applicationDefined; openPanel(); return
     }
+    // Opt-in live catalog check. Reads the repository listing but never presses Install.
+    if let repo = ProcessInfo.processInfo.environment["PANEL_TEST_QUANT_REPO"] {
+        guard !inspecting, panel.isShown, host.view.window?.isVisible == true else { return }
+        inspecting = true
+        Task { @MainActor in
+            let size = panel.contentSize
+            let ui = PanelControls(view: host.view)
+            dashboard.act(.addModel)
+            let catalog = content.catalog
+            catalog.select(repo)
+            for _ in 0..<200 where catalog.loading { try? await Task.sleep(for: .milliseconds(100)) }
+            guard catalog.revision != nil, catalog.chosen.isEmpty else {
+                print("Expected an unselected catalog listing: \(catalog.fileError ?? repo)"); exit(1)
+            }
+            if let alternative = ProcessInfo.processInfo.environment["PANEL_TEST_QUANT_ALTERNATIVE"] {
+                catalog.filter = alternative
+                await ui.expect("lighter alternative", scrolling: true) { rows in
+                    rows.contains { $0.contains("More memory headroom") }
+                }
+                catalog.filter = ""
+            }
+            if let speed = ProcessInfo.processInfo.environment["PANEL_TEST_QUANT_SPEED"] {
+                catalog.filter = speed
+                await ui.expect("speed candidate", scrolling: true) { rows in
+                    rows.contains { $0.contains("Speed candidate") }
+                }
+                catalog.filter = ""
+            }
+            await ui.expect("catalog recommendation and fit estimate", scrolling: true) { rows in
+                rows.contains { $0.contains("Largest that fits") } && rows.contains { $0.contains("needs about") }
+            }
+            await ui.press("Largest that fits")
+            guard catalog.chosen.count == 1 else { print("Could not select the recommended family"); exit(1) }
+            await ui.press("Review Install")
+            await ui.expect("selected model's budget headroom", scrolling: true) { rows in
+                rows.contains { $0.contains("left in budget") }
+            }
+            guard panel.isShown, panel.contentSize == size else { print("Catalog navigation resized the panel"); exit(1) }
+            print("Verified catalog recommendation, review headroom and unchanged panel size: \(catalog.chosen)")
+            exit(0)
+        }
+        return
+    }
     if ProcessInfo.processInfo.environment["PANEL_TEST_MEMORY_STATUS"] == "1" {
         guard !inspecting, panel.isShown, host.view.window?.isVisible == true else { return }
         inspecting = true

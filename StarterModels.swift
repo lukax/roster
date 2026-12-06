@@ -273,6 +273,16 @@ struct RecommendedModels: View {
     private static let physicalGiB = Double(ProcessInfo.processInfo.physicalMemory) / ModelFootprint.gib
     private static let device = MTLCreateSystemDefaultDevice()
 
+    private var gpuGiB: Double {
+        let wired = settings().wiredMB ?? 0
+        return wired > 0 ? Double(wired) / 1024 : Double(Self.device?.recommendedMaxWorkingSetSize ?? 0) / ModelFootprint.gib
+    }
+
+    var budgetGiB: Double? {
+        let gpu = gpuGiB
+        return gpu > 0 ? ModelFootprint.budgetGiB(physical: Self.physicalGiB, metal: gpu) : nil
+    }
+
     // Same F16 KV allowance above the base 8K context as packaging/admission.swift.
     // Cache dimensions are from the curated models' configs; launch reads the actual GGUF.
     private static func extraKV(tokens: Int, layers: Int, kvHeads: Int, headWidth: Int) -> Double {
@@ -291,7 +301,7 @@ struct RecommendedModels: View {
             self.bytes = bytes
             self.id = "\(owner)/\(name)-GGUF"
             self.file = "\(name)-Q4_K_M.gguf"
-            self.standardNeed = ModelFootprint.baseGiB(id: id, weightBytes: Double(bytes)) + extraGiB
+            self.standardNeed = ModelFootprint.baseGiB(weightBytes: Double(bytes)) + extraGiB
             self.compactCacheGiB = compactCacheGiB
         }
     }
@@ -312,10 +322,6 @@ struct RecommendedModels: View {
         self.browse = browse
     }
 
-    private static func memory(_ gib: Double) -> String {
-        gib.formatted(.number.precision(.fractionLength(0...1))) + " GiB"
-    }
-
     private static func need(_ starter: StarterModel) -> Double {
         // The Qwen hybrid uses full attention on 10 of its 40 layers; Flash uses its compact 4K profile.
         let extra = starter.id == "qwen" ? extraKV(tokens: 65_536, layers: 10, kvHeads: 2, headWidth: 256) : 0
@@ -323,15 +329,14 @@ struct RecommendedModels: View {
     }
 
     static func bestDefault(physicalGiB: Double, gpuGiB: Double) -> (budget: Double, id: String?) {
-        let budget = max(0, min(gpuGiB, physicalGiB - max(2, physicalGiB * 0.08)))
+        let budget = ModelFootprint.budgetGiB(physical: physicalGiB, metal: gpuGiB)
         let id = StarterModel.defaults.first { need($0) <= budget }?.id
             ?? smaller.first { $0.need(on: physicalGiB) <= budget }?.id
         return (budget, id)
     }
 
     var body: some View {
-        let wired = Double(settings().wiredMB ?? 0) / 1024
-        let gpu = wired > 0 ? wired : Double(Self.device?.recommendedMaxWorkingSetSize ?? 0) / ModelFootprint.gib
+        let gpu = gpuGiB
         let (budget, preferred) = Self.bestDefault(physicalGiB: Self.physicalGiB, gpuGiB: gpu)
         let fitsStarter = StarterModel.defaults.contains { $0.id == preferred }
         VStack(alignment: .leading, spacing: 10) {
@@ -339,14 +344,14 @@ struct RecommendedModels: View {
             if !fitsStarter && gpu > 0 {
                 let picks = Self.smaller.drop(while: { $0.need > budget }).prefix(2)
                 if picks.isEmpty, let smallest = Self.smaller.last {
-                    Text("No curated model fits this budget. The smallest needs about \(Self.memory(smallest.need)).")
+                    Text("No curated model fits this budget. The smallest needs about \(SizeText.gib(smallest.need)).")
                         .font(.callout)
                 }
                 ForEach(picks) { pick in
                     VStack(alignment: .leading, spacing: 4) {
                         Text(pick.id == picks.first?.id ? "Best default for this Mac" : "Smaller alternative").font(.caption).foregroundStyle(.secondary)
                         Text(pick.name).font(.headline)
-                        Text("\(Self.memory(Double(pick.bytes) / ModelFootprint.gib)) download · about \(Self.memory(pick.need)) to run")
+                        Text("\(SizeText.gib(Double(pick.bytes) / ModelFootprint.gib)) download · about \(SizeText.gib(pick.need)) to run")
                             .font(.caption).foregroundStyle(.secondary)
                         Button("Browse Q4_K_M") { browse(pick.id, pick.file) }
                             .controlSize(.small).accessibilityLabel("Browse Q4_K_M for \(pick.name)")
@@ -390,8 +395,8 @@ struct RecommendedModels: View {
                 }
                 if knownLimit {
                     Label(fits
-                          ? "About \(Self.memory(footprint)) to run · \(Self.memory(budget - footprint)) left in budget"
-                          : "Not a fit: needs about \(Self.memory(footprint)), over this Mac’s model budget.",
+                          ? "About \(SizeText.gib(footprint)) to run · \(SizeText.gib(budget - footprint)) left in budget"
+                          : "Not a fit: needs about \(SizeText.gib(footprint)), over this Mac’s model budget.",
                           systemImage: fits ? "memorychip" : "exclamationmark.triangle")
                         .font(.caption).foregroundStyle(.secondary)
                 }

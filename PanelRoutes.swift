@@ -210,9 +210,12 @@ struct ModelPanel: View {
                     }
                     ActivityLogView()
                 case .workspace: if let workspace { NativeChatView(chat: workspace) }
-                case .catalog: CatalogBrowser(model: catalog, recommendations: RecommendedModels(setup: guide.setup, settings: guide.settings) { repo, file in
-                    catalog.select(repo); catalog.filter = file
-                }).disabled(!ToolInventory.shared.healthy || ToolInventory.shared.checking)
+                case .catalog:
+                    let recommendations = RecommendedModels(setup: guide.setup, settings: guide.settings) { repo, file in
+                        catalog.select(repo); catalog.filter = file
+                    }
+                    CatalogBrowser(model: catalog, budget: { recommendations.budgetGiB }, recommendations: recommendations)
+                        .disabled(!ToolInventory.shared.healthy || ToolInventory.shared.checking)
                 case .chat(let id, _, _):
                     if let localChat { NativeChatView(chat: localChat) }
                     else {

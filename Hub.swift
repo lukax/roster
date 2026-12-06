@@ -582,6 +582,7 @@ enum Hub {
     private static func isModelName(_ basename: String) -> Bool {
         let name = basename.lowercased()
         return name.hasSuffix(".gguf") && !name.contains("mmproj")
+            && !name.hasSuffix("-lora.gguf") && name != "adapter_model.gguf" && name != "imatrix.gguf"
             && !name.hasPrefix("mtp-") && !name.hasPrefix("ggml-vocab-")
     }
 

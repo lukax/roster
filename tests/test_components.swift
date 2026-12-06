@@ -48,6 +48,7 @@ import Foundation
 
     @MainActor private static func checkCatalogSelection() async {
         let metadata = [".gitignore", ".gitattributes", "README.md", "config.json", "mmproj-f16.gguf",
+                        "Qwen4-Uncensored-LoRA.gguf", "adapter_model.gguf", "imatrix.gguf",
                         "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", "ggml-vocab-llama.gguf"].map { HubFile(path: $0, bytes: 12) }
         let first = "split/model-00001-of-00002.gguf"
         let second = "split/model-00002-of-00002.gguf"

@@ -19,6 +19,9 @@ enum SizeText {
     static func bytes(_ bytes: Int64) -> String {
         bytes < 0 ? "Unknown size" : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
+    static func gib(_ value: Double) -> String {
+        value.formatted(.number.precision(.fractionLength(0...1))) + " GiB"
+    }
 }
 
 /// Canonical tinted icon tile: symbol over the tint at 0.12 in a rounded rect.

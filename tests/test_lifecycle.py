@@ -24,9 +24,9 @@ def executable(path, program):
     path.chmod(0o700)
 
 
-def compile_admission(output):
+def compile_admission(output, *flags):
     subprocess.run(['/usr/bin/xcrun', 'swiftc', 'packaging/admission.swift', 'GGUFReader.swift',
-                    'ModelFootprint.swift', 'CoderModel.swift', '-o', output], cwd=SCRIPT.parent.parent, check=True)
+                    'ModelFootprint.swift', 'CoderModel.swift', *flags, '-o', output], cwd=SCRIPT.parent.parent, check=True)
 
 
 class Lifecycle(unittest.TestCase):
@@ -632,6 +632,63 @@ esac''')
         self.assert_command('start', solo, code=1)
         self.assertFalse(self.job(solo).exists())
         self.assertEqual(managed_weights(), original_weights)
+
+
+class AdmissionContext(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory(dir=Path.home())
+        cls.addClassCleanup(tmp.cleanup)
+        cls.directory = Path(tmp.name).resolve()
+        cls.helper = cls.directory / 'admission'
+        compile_admission(cls.helper, '-DADMISSION_TEST')
+
+    def profile(self, *, mask=None, kv=2, interval=None):
+        def string(value):
+            encoded = value.encode()
+            return struct.pack('<Q', len(encoded)) + encoded
+
+        def uint(value):
+            return struct.pack('<II', 4, value)
+
+        def array(kind, values):
+            return struct.pack('<IIQ', 9, kind, len(values)) + values
+
+        fields = {
+            'general.architecture': struct.pack('<I', 8) + string('qwen4exp'),
+            'qwen4exp.block_count': uint(41),
+            'qwen4exp.context_length': uint(65536),
+            'qwen4exp.attention.head_count': uint(16),
+            'qwen4exp.attention.head_count_kv': uint(kv) if isinstance(kv, int) else array(0, kv),
+            'qwen4exp.attention.key_length': uint(256),
+            'qwen4exp.attention.value_length': uint(256),
+        }
+        if mask is not None:
+            fields['qwen4exp.attention.recurrent_layers'] = array(*mask)
+        if interval is not None:
+            fields['qwen4exp.full_attention_interval'] = uint(interval)
+        path = self.directory / 'hybrid.gguf'
+        path.write_bytes(struct.pack('<4sIQQ', b'GGUF', 3, 0, len(fields)) +
+                         b''.join(string(key) + payload for key, payload in fields.items()))
+        tokens, extra = subprocess.check_output([self.helper, '--context', path], text=True, timeout=3).split()
+        return int(tokens), float(extra)
+
+    def test_recurrent_mask_charges_only_full_attention_heads(self):
+        mask = (7, bytes([1, 1, 1, 0] * 10 + [1]))
+        # Each head adds 56K tokens * (256 K + 256 V) * 2 bytes above the base estimate.
+        self.assertEqual(self.profile(mask=mask, interval=2), (65536, 1.09375))  # 10 * 2 heads
+        kv = bytes([1, 2, 3, 4] * 10 + [1])
+        self.assertEqual(self.profile(mask=mask, kv=kv), (65536, 2.1875))  # 10 * 4 heads
+
+    def test_no_mask_preserves_legacy_cache_accounting(self):
+        self.assertEqual(self.profile(), (65536, 4.484375))  # all 41 blocks
+        self.assertEqual(self.profile(interval=4), (65536, 1.09375))
+        self.assertEqual(self.profile(kv=bytes([0, 0, 0, 3] * 10 + [0])), (65536, 1.640625))
+
+    def test_invalid_recurrent_mask_keeps_base_context(self):
+        for mask in [(7, bytes(40)), (7, bytes(40) + b'\x02'), (0, bytes(41))]:
+            with self.subTest(mask=mask):
+                self.assertEqual(self.profile(mask=mask), (8192, 0))
 
 
 class InstalledFilePreflight(unittest.TestCase):

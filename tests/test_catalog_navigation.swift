@@ -8,8 +8,9 @@ import SwiftUI
         Task { @MainActor in
             checkLinks()
             await checkNavigation()
+            await checkCatalogFit()
             await checkNativeInput()
-            print("Verified catalog link parsing, search navigation, and native library typing and paste.")
+            print("Verified catalog link parsing, search navigation, pre-download fit, and native library typing and paste.")
             exit(0)
         }
         app.run()
@@ -32,6 +33,81 @@ import SwiftUI
                      "other.example/model", "Qwen/..", "Qwen/bad--name", "Qwen/trailing.", "Qwen/name.git"] {
             precondition(Hub.repositoryID(from: link, allowBareID: true) == nil, "Accepted invalid link or ID: \(link)")
         }
+    }
+
+    private static func checkCatalogFit() async {
+        let gib: Int64 = 1 << 30
+        let firstShard = "a-00001-of-00002.gguf"
+        let files = [
+            HubFile(path: "z.gguf", bytes: 6 * gib),
+            HubFile(path: "small.gguf", bytes: 3 * gib),
+            HubFile(path: "a-00002-of-00002.gguf", bytes: 4 * gib),
+            HubFile(path: firstShard, bytes: 2 * gib),
+            HubFile(path: "large.gguf", bytes: 7 * gib),
+            HubFile(path: "mmproj.gguf", bytes: 8 * gib),
+            HubFile(path: "incomplete-00001-of-00002.gguf", bytes: 8 * gib),
+            HubFile(path: "unknown.gguf", bytes: 0)
+        ]
+        let model = CatalogModel(loadRevision: { id in
+            HubRevision(repo: id, sha: String(repeating: "a", count: 40),
+                        files: id == "org/ladder" ? files : [HubFile(path: "other.gguf", bytes: gib)])
+        }, onInstall: {}, requestScanFolder: {})
+        model.openRepository("org/ladder")
+        await until("Quant ladder did not load") { !model.loading }
+        func winners(_ budget: Double?) -> [String] {
+            model.modelFiles.compactMap { file in
+                model.badges(for: file.path, budget: budget).contains(.largest) ? file.path : nil
+            }
+        }
+        precondition(winners(11) == [firstShard], "A split family must win an exact-fit tie by path, not revision order")
+        precondition(winners(13) == ["large.gguf"], "Auxiliary files and incomplete shards cannot win")
+        precondition(model.rankedVisibleFiles(budget: 13).map(\.path) ==
+                     ["large.gguf"] + model.visibleFiles.map(\.path).filter { $0 != "large.gguf" })
+        precondition(winners(nil).isEmpty && winners(7).isEmpty && model.chosen.isEmpty,
+                     "Missing budget or no fit should not recommend a file, and advice must not select anything")
+        model.filter = "small"
+        precondition(model.visibleFiles.map(\.path) == ["small.gguf"] && winners(11) == [firstShard],
+                     "Filtering must not promote a smaller file when the best fit is hidden")
+        precondition(model.rankedVisibleFiles(budget: 11).map(\.path) == ["small.gguf"])
+
+        let split = model.modelFiles.first { $0.path == firstShard }!
+        let fit = CatalogFit(bytes: split.bytes, budget: 11)
+        precondition(fit.caption().contains("needs about \(SizeText.gib(11)) · fits") &&
+                     fit.caption(showHeadroom: true).contains("\(SizeText.gib(0)) left in budget"),
+                     "Base estimate and headroom must use the bytes of every shard")
+        let smaller = model.visibleFiles[0]
+        precondition(CatalogFit(bytes: smaller.bytes, budget: 11).caption(showHeadroom: true)
+            .contains("\(SizeText.gib(3)) left in budget"), "Review should show the unused base budget")
+        let large = model.modelFiles.first { $0.path == "large.gguf" }!
+        model.set(large, selected: true)
+        model.set(split, selected: true)
+        precondition(model.chosen == [large.path, split.path], "Fit advice must not prevent an over-budget selection")
+        let over = CatalogFit(bytes: large.bytes, budget: 11)
+        precondition(over.caption().contains("needs about \(SizeText.gib(12)) · over budget") &&
+                     over.caption(showHeadroom: true).contains("\(SizeText.gib(1)) over budget"))
+        let unknown = CatalogFit(bytes: split.bytes, budget: nil)
+        precondition(unknown.caption().contains("needs about \(SizeText.gib(11)) · budget unknown") &&
+                     unknown.caption(showHeadroom: true) == unknown.caption())
+        precondition(CatalogFit(bytes: 0, budget: 11).caption().contains("estimate unavailable"))
+        model.select("org/next")
+        await until("Second ladder did not load") { !model.loading }
+        precondition(winners(11) == ["other.gguf"], "A new revision must discard the previous best-fit pick")
+
+        let names = ["other-Q4_K_M.gguf", "model-AD-Q5_K_M.gguf", "model-AD-Q6_K.gguf", "model-Q8_0.gguf", "model-AD-Q4_K_M.gguf"]
+        let ladder = CatalogModel(loadRevision: { id in
+            HubRevision(repo: id, sha: String(repeating: "b", count: 40), files:
+                zip(names, [9, 5, 7, 10, 4]).map { HubFile(path: $0.0, bytes: Int64($0.1) * gib) })
+        }, onInstall: {}, requestScanFolder: {})
+        ladder.select("org/quants")
+        await until("Quant scenarios did not load") { !ladder.loading }
+        precondition(ladder.rankedVisibleFiles(budget: 16).prefix(3).map(\.path) == [names[3], names[2], names[4]])
+        precondition(ladder.badges(for: names[2], budget: 16) == [.smaller])
+        precondition(ladder.badges(for: names[0], budget: 16).isEmpty)
+        precondition(ladder.badges(for: names[1], budget: 10) == [.largest])
+        precondition(ladder.badges(for: names[4], budget: 10) == [.smaller, .speed])
+        precondition(ladder.badges(for: names[4], budget: 9) == [.largest, .speed])
+        precondition(ladder.badges(for: names[4], budget: 8).isEmpty)
+        precondition(ladder.rankedVisibleFiles(budget: 9).map(\.path).filter { $0 == names[4] }.count == 1)
     }
 
     private static func until(_ reason: String, _ condition: () -> Bool) async {

@@ -8,8 +8,8 @@ private struct Unavailable: Error { let reason: String; init(_ reason: String) {
 // Inputs and results are in GiB. Active jobs may be queued, only partly loaded, or
 // fully resident. Without evidence of residency never credit them against live demand.
 private func plan(physical: Double, metal: Double, live: Double, candidate: Double, active: Double, allowsTrial: Bool = false, compactHeadroom: Bool = false) -> String {
-    let reserve = max(2, physical * 0.08)
-    let budget = min(metal, physical - reserve)
+    let reserve = ModelFootprint.reserveGiB(physical: physical)
+    let budget = ModelFootprint.budgetGiB(physical: physical, metal: metal)
     // Live free/inactive memory already excludes the resident OS. Only a lone,
     // bounded CPU launch under normal pressure may use the smaller live margin.
     let margin = compactHeadroom && active == 0 ? 1.0 : reserve
@@ -189,9 +189,11 @@ private func context(_ url: URL, device: dev_t? = nil, allowLinkedDirectories: B
 // Reads a bounded GGUF header and metadata prefix; never tensor data. Metadata
 // larger than the prefix fails to parse and keeps the base context.
 private struct GGUFMetadata {
+    private static let recurrentLayers = ".attention.recurrent_layers"
     private static let wanted = [".block_count", ".context_length", ".embedding_length", ".attention.head_count",
-                                 ".attention.head_count_kv", ".attention.key_length", ".attention.value_length", ".full_attention_interval"]
+                                 ".attention.head_count_kv", ".attention.key_length", ".attention.value_length", ".full_attention_interval", recurrentLayers]
     private var architecture = "", numbers: [String: [Int]] = [:]
+    private var recurrentMasks: [String: Data] = [:]
 
     init?(_ url: URL, device: dev_t?, allowLinkedDirectories: Bool) {
         let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY | (allowLinkedDirectories ? O_NOFOLLOW : O_NOFOLLOW_ANY))
@@ -246,7 +248,15 @@ private struct GGUFMetadata {
                 architecture = String(decoding: data[value], as: UTF8.self)
                 continue
             }
-            var kept: [Int]? = Self.wanted.contains(where: key.hasSuffix) ? [] : nil
+            let field = Self.wanted.first(where: key.hasSuffix)
+            if field == Self.recurrentLayers {
+                // GGUF ARRAY<BOOL>: one byte per block, not a bitset or an integer array.
+                guard type == 9, le(UInt32.self) == 7, let count = le(UInt64.self), count <= 1 << 24,
+                      let at = take(count) else { return nil }
+                recurrentMasks[key] = data[at..<(at + count)]
+                continue
+            }
+            var kept: [Int]? = field == nil ? nil : []
             guard read(type, into: &kept) else { return nil }
             if let kept { numbers[key] = kept }
         }
@@ -259,16 +269,29 @@ private struct GGUFMetadata {
     var isLlama: Bool { architecture == "llama" }
     var trainedContext: Int? { one(".context_length").flatMap { $0 > 0 ? $0 : nil } }
 
-    // F16 K and V per token. Per-layer head counts or a full-attention interval mean
-    // recurrent layers keep no per-token cache; otherwise every block has attention.
+    // F16 K and V per token. An explicit mask identifies full-attention layers
+    // directly; older files encode their distribution with head counts or an interval.
     var kvBytesPerToken: Double? {
         guard let blocks = one(".block_count"), blocks > 0, let heads = list(".attention.head_count")?.max(), heads > 0,
               let kv = list(".attention.head_count_kv") ?? list(".attention.head_count") else { return nil }
-        let interval = one(".full_attention_interval") ?? 1
+        let mask = recurrentMasks[architecture + Self.recurrentLayers]
         let kvHeads: Double
-        if kv.count == blocks { kvHeads = kv.reduce(0.0) { $0 + Double($1) } }
-        else if kv.count == 1, interval > 0 { kvHeads = Double(kv[0]) * Double(blocks / interval) }
-        else { return nil }
+        if let mask {
+            guard mask.count == blocks, kv.count == blocks || kv.count == 1 else { return nil }
+            var total = 0.0
+            for (layer, recurrent) in mask.enumerated() {
+                let count = kv[kv.count == 1 ? 0 : layer]
+                guard recurrent <= 1, count >= 0 else { return nil }
+                if recurrent == 0 { total += Double(count) }
+            }
+            kvHeads = total
+        } else if kv.count == blocks {
+            kvHeads = kv.reduce(0.0) { $0 + Double($1) }
+        } else if kv.count == 1 {
+            let interval = one(".full_attention_interval") ?? 1
+            guard interval > 0 else { return nil }
+            kvHeads = Double(kv[0]) * Double(blocks / interval)
+        } else { return nil }
         let width = one(".embedding_length").map { $0 / heads }
         guard let key = one(".attention.key_length") ?? width, let value = one(".attention.value_length") ?? width,
               kvHeads > 0, key > 0, value > 0 else { return nil }
@@ -281,6 +304,11 @@ struct AdmissionMain {
     static func main() {
         let args = Array(CommandLine.arguments.dropFirst())
         #if ADMISSION_TEST
+        if args.count == 2, args[0] == "--context" {
+            let profile = context(URL(fileURLWithPath: args[1]))
+            print(profile.tokens, profile.extraGiB)
+            return
+        }
         // Pure policy harness: physical, Metal, live, candidate footprint, registered footprint (GiB).
         let fixture = args.compactMap(Double.init)
         guard args.count == 5, fixture.count == 5, fixture.allSatisfy({ $0.isFinite && $0 >= 0 }) else { exit(2) }
