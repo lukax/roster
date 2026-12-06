@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 @MainActor
 final class CatalogModel: ObservableObject {
@@ -219,8 +220,28 @@ final class CatalogModel: ObservableObject {
 
     func cancelPendingSearch() { pendingSearch?.cancel(); pendingSearch = nil }
 
+    @discardableResult
+    func openDropped(_ url: URL) -> Bool {
+        guard let repo = Hub.repositoryID(from: url) else { return false }
+        openRepository(repo)
+        return true
+    }
+
+    func openRepository(_ repo: String) {
+        cancelPendingSearch()
+        searchTask?.cancel()
+        showingLocalImport = false
+        query = repo
+        submitted = repo
+        repos = [repo]
+        searching = false
+        searchError = nil
+        select(repo)
+    }
+
     func search(openExactMatch: Bool = true) {
         cancelPendingSearch()
+        if let repo = Hub.repositoryID(from: query) { query = repo }
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty else { return }
         searchTask?.cancel()
@@ -329,9 +350,14 @@ final class CatalogModel: ObservableObject {
     }
 }
 
+private final class CatalogDrop: ObservableObject {
+    @Published var targeted = false
+}
+
 @MainActor
 struct CatalogBrowser: View {
     @ObservedObject var model: CatalogModel
+    @StateObject private var drop = CatalogDrop()
     @FocusState private var searchingField: Bool
 
     let recommendations: RecommendedModels
@@ -347,6 +373,34 @@ struct CatalogBrowser: View {
             else if let repo = model.repo { repository(repo) }
             else { search }
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onDrop(of: [.url, .plainText], isTargeted: $drop.targeted) { providers in
+            guard let provider = providers.first,
+                  provider.hasItemConformingToTypeIdentifier(UTType.url.identifier)
+                    || provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier)
+            else { return false }
+            Task { @MainActor in
+                if let url = await provider.droppedWebLink() { _ = model.openDropped(url) }
+            }
+            return true
+        }
+        .overlay(alignment: .top) {
+            if drop.targeted {
+                Label("Drop to open this Hugging Face model", systemImage: "link")
+                    .font(.callout.weight(.medium))
+                    .padding(.horizontal, 12).padding(.vertical, 7)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay { Capsule().strokeBorder(Color.accentColor, lineWidth: 1) }
+                    .padding(10)
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay {
+            if drop.targeted {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.accentColor, lineWidth: 2)
+                    .allowsHitTesting(false)
+            }
+        }
     }
 
     private var localImport: some View {
@@ -428,7 +482,8 @@ struct CatalogBrowser: View {
             }.listStyle(.plain)
             }
         }.padding(14).dropDestination(for: URL.self) { urls, _ in
-            guard !model.localBusy, urls.count == 1, let url = urls.first, url.isFileURL else { return false }
+            guard !model.localBusy, urls.count == 1, let url = urls.first else { return false }
+            if !url.isFileURL { return model.openDropped(url) }
             model.localPath = url.path
             model.scanLocal()
             return true

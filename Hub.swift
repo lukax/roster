@@ -212,6 +212,32 @@ enum Hub {
         return try await metadata(["api", "models"], parameters, as: [Hit].self).map(\.id)
     }
 
+    private static let nonRepositoryPaths: Set<String> = [
+        "api", "blog", "collections", "datasets", "docs", "join", "learn", "login",
+        "models", "new", "organizations", "papers", "pricing", "search", "settings",
+        "spaces", "tasks"
+    ]
+
+    // Only model pages map to a repository: owner/repository, optionally followed
+    // by tree/blob/resolve paths. Everything else stays an ordinary search term.
+    static func repositoryID(from url: URL) -> String? {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              host == "huggingface.co" || host == "www.huggingface.co" || host == "hf.co",
+              url.port == nil || url.port == 443 else { return nil }
+        let parts = url.path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard parts.count >= 2, !nonRepositoryPaths.contains(parts[0].lowercased()) else { return nil }
+        let repo = parts[0] + "/" + parts[1]
+        return (try? repoParts(repo)) != nil ? repo : nil
+    }
+
+    static func repositoryID(from text: String) -> String? {
+        let term = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty, !term.contains(where: \.isWhitespace) else { return nil }
+        if let url = URL(string: term), url.scheme != nil { return repositoryID(from: url) }
+        return URL(string: "https://" + term).flatMap(repositoryID(from:))
+    }
+
     static func files(_ repo: String) async throws -> HubRevision {
         struct Info: Decodable {
             struct Sibling: Decodable { let rfilename: String; let size: Int64 }

@@ -98,6 +98,7 @@ Installed models, native chat, Workspace and the loopback web chat can run witho
 - Settings → Model settings lists running models first and filters by model name or stable ID. Chat → … → Model settings opens the same model directly. Chat tool access describes the originating chat; Advanced API overrides do not change its permissions.
 - The panel status bar shows the latest activity or error alongside live system-wide CPU and available RAM. GPU sampling is reserved for the full Activity view.
 - Library rows start a stopped model or open a serving chat. A stopped row shows its admission decision before a click; server Stop and Restart live in Model settings.
+- Add model sits first in the library and accepts a dropped Hugging Face model link; dropping one anywhere on the Add model page also opens that repository. Links from other hosts are rejected with a notice.
 - Model settings → Port delegates preferences and collision handling to the lifecycle controller. Port changes on a registered model require explicit restart confirmation; UI clients use only the inspected, verified endpoint.
 - Settings → Sleep idle models configures llama.cpp at launch. The server unloads weights after inactivity and wakes on inference; explicit Stop in chat ends the server instead.
 - Activity displays live system-wide CPU, GPU and available memory without writing samples into the event history.

@@ -240,6 +240,16 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         showPanel(); return true
     }
     @objc private func browse() { navigate(.catalog) }
+    private func browse(_ url: URL) {
+        guard let repo = Hub.repositoryID(from: url) else {
+            ModelActivity.shared.record("Dropped link is not a Hugging Face model page.", error: true)
+            notice = PanelNotice(title: "Unsupported link", detail: "Drop a link to a Hugging Face model page, for example https://huggingface.co/owner/repository.")
+            render()
+            return
+        }
+        catalog.openRepository(repo)
+        navigate(.catalog)
+    }
     private func inventoryChecked() {
         let inventory = ToolInventory.shared
         let failed = inventory.hasChecked && !inventory.healthy
@@ -575,7 +585,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func perform(_ action: PanelAction) {
         switch action {
-        case .start, .confirmStart, .restart, .stop, .setPort, .selectChat, .chat, .workspace, .copy, .explain, .addModel:
+        case .start, .confirmStart, .restart, .stop, .setPort, .selectChat, .chat, .workspace, .copy, .explain, .addModel, .addModelURL:
             guard canRunModelControls() else { return }
         case .revokeFolder, .log, .settings, .modelSettings: break
         }
@@ -647,6 +657,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             else if states[i] == "stopped" { mutate(models[i], verb: "set-port", openChat: false, argument: mode) }
         case .log(let i): showLog(i)
         case .addModel: browse()
+        case .addModelURL(let url): browse(url)
         case .modelSettings(let id): navigate(.modelSettings(id))
         case .settings: navigate(.settings)
         }

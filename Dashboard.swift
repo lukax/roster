@@ -1,6 +1,7 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
-enum PanelAction { case chat(Int), selectChat(String), workspace(Int), revokeFolder(String), copy(Int), start(String), confirmStart(String), stop(String), restart(String), setPort(String, Int?), log(Int), explain(Int), modelSettings(String), addModel, settings }
+enum PanelAction { case chat(Int), selectChat(String), workspace(Int), revokeFolder(String), copy(Int), start(String), confirmStart(String), stop(String), restart(String), setPort(String, Int?), log(Int), explain(Int), modelSettings(String), addModel, addModelURL(URL), settings }
 
 struct PanelModel: Identifiable {
     let id: String, name: String, state: String, port: Int
@@ -87,6 +88,7 @@ struct SettingsStatus: Equatable {
 private final class LibraryInteraction: ObservableObject {
     @Published var modelID: String?
     @Published var adding = false
+    @Published var dropping = false
     @Published var search = ""
 }
 
@@ -133,6 +135,43 @@ struct Dashboard: View {
                         if let error = downloads.storageError {
                             Label(error, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.red)
                         }
+                        Button { act(.addModel) } label: {
+                            HStack(spacing: 9) {
+                                IconTile(symbol: "plus", color: .secondary, size: 32)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("Add model").font(.headline)
+                                    Text(hover.dropping
+                                        ? "Drop to open this Hugging Face model in the catalog."
+                                        : "Scan a folder, import a GGUF, or drop a Hugging Face link.")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 6)
+                                rowChevron
+                            }.padding(10).rowSurface().contentShape(Rectangle())
+                        }.buttonStyle(.plain).keyboardShortcut("b", modifiers: .command)
+                        .help("Drop a Hugging Face model link to open it in the catalog.")
+                        .accessibilityHint("Drop a Hugging Face model link to open it in the catalog.")
+                        .onDrop(of: [.url, .plainText], isTargeted: $hover.dropping) { providers in
+                            guard let provider = providers.first,
+                                  provider.hasItemConformingToTypeIdentifier(UTType.url.identifier)
+                                    || provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier)
+                            else { return false }
+                            Task { @MainActor in
+                                if let url = await provider.droppedWebLink() { act(.addModelURL(url)) }
+                            }
+                            return true
+                        }
+                        .overlay {
+                            let outline = RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            outline.fill(Color.accentColor.opacity(hover.dropping ? 0.2 : hover.adding ? 0.12 : 0))
+                                .overlay {
+                                    outline.strokeBorder(Color.accentColor.opacity(hover.dropping ? 1 : hover.adding ? 0.65 : 0),
+                                                         lineWidth: hover.dropping ? 2 : 1)
+                                }
+                                .allowsHitTesting(false)
+                        }
+                        .onHover { hover.adding = $0 }
+                        .onDisappear { hover.adding = false; hover.dropping = false }
                         if !term.isEmpty && visible.isEmpty {
                             Text("No matching models").font(.callout).foregroundStyle(.secondary)
                         }
@@ -167,26 +206,6 @@ struct Dashboard: View {
                         ForEach(pending) { job in
                             secondaryCard { DownloadActivity.nativeRow(job) }
                         }
-                        Button { act(.addModel) } label: {
-                            HStack(spacing: 9) {
-                                IconTile(symbol: "plus", color: .secondary, size: 32)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text("Add model").font(.headline)
-                                    Text("Scan a folder, import a GGUF, or search the catalog.")
-                                        .font(.caption).foregroundStyle(.secondary)
-                                }
-                                Spacer(minLength: 6)
-                                rowChevron
-                            }.padding(10).rowSurface().contentShape(Rectangle())
-                        }.buttonStyle(.plain).keyboardShortcut("b", modifiers: .command)
-                        .overlay {
-                            let outline = RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            outline.fill(Color.accentColor.opacity(hover.adding ? 0.12 : 0))
-                                .overlay { outline.strokeBorder(Color.accentColor.opacity(hover.adding ? 0.65 : 0)) }
-                                .allowsHitTesting(false)
-                        }
-                        .onHover { hover.adding = $0 }
-                        .onDisappear { hover.adding = false }
                     }.frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, inset).padding(.bottom, 16)
                 }
@@ -302,6 +321,37 @@ struct Dashboard: View {
     }
 }
 
+
+extension NSItemProvider {
+    // Browser link drags arrive as public.url; text drags can carry the same link.
+    func droppedWebLink() async -> URL? {
+        func web(_ url: URL?) -> URL? {
+            guard let url, ["https", "http"].contains(url.scheme?.lowercased() ?? "") else { return nil }
+            return url
+        }
+        if hasItemConformingToTypeIdentifier(UTType.url.identifier),
+           let url = web(await loadDroppedURL(self)) { return url }
+        if hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
+           let text = await loadDroppedText(self) {
+            let term = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let url = web(URL(string: term)) { return url }
+            if let repo = Hub.repositoryID(from: term) { return URL(string: "https://huggingface.co/" + repo) }
+        }
+        return nil
+    }
+}
+
+private func loadDroppedURL(_ provider: NSItemProvider) async -> URL? {
+    await withCheckedContinuation { continuation in
+        _ = provider.loadObject(ofClass: URL.self) { url, _ in continuation.resume(returning: url) }
+    }
+}
+
+private func loadDroppedText(_ provider: NSItemProvider) async -> String? {
+    await withCheckedContinuation { continuation in
+        _ = provider.loadObject(ofClass: String.self) { text, _ in continuation.resume(returning: text) }
+    }
+}
 
 // The plan line is a contract with model-admission/models.sh: "<decision> <detail>".
 enum PlanContract {
