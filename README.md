@@ -1,73 +1,66 @@
+<img src="AppIcon.svg" width="88" height="88" alt="Roster rooster">
+
 # Roster
 
-**Add local LLMs to your roster.** Roster is a macOS menu bar app for running GGUF language models on your Mac. It bundles llama.cpp for native chat and a loopback API. Model weights are not included.
+**Local language models, one Mac menu bar.** Roster manages GGUF weights and runs them with a bundled llama.cpp server. Chat in the native panel, open a browser chat, or copy the model’s OpenAI-compatible base URL into a coding tool. Inference stays on your Mac; no account or separate server installation is required.
 
-[Install the app](#install-from-a-release) · [Build from source](#install-from-source) · [Contribute](CONTRIBUTING.md)
+[Download for Apple Silicon](https://github.com/lukax/roster/releases/latest) · [Build from source](#install-from-source) · [Contribute](#contributing)
+
+## What Roster is for
+
+Downloading a model is easy. Knowing which quantization fits, whether the server is ready, and what the model can access takes more work. Roster’s goal is to make those decisions visible before you commit memory, download weights, or grant access to files.
+
+| In the current source build | What you can decide |
+| --- | --- |
+| **Model library** | Browse Hugging Face, import a GGUF, or index weights on an external drive without copying them. Complete split models appear once, at their combined size. |
+| **Hardware recommendations** | **Largest that fits** uses the Mac’s base memory budget. **More memory headroom** suggests the next smaller quant of the same model. **Speed candidate** flags a fitting Q4_K_M to try, not a measured winner. Compare live decode rates on your own workload. |
+| **Serving** | Start a model after a live memory check. Copy its verified loopback endpoint, choose a fixed port for a client, or let an idle model sleep and reload on the next request. |
+| **Workspace** | Give one model read access to a document folder. If you enable file creation, review the destination and full text before approving a single new `.txt` or `.md` file. General chat has no folder access. |
 
 ## Install from a release
 
-Download the Apple Silicon DMG from [Releases](https://github.com/lukax/roster/releases), open it, and copy **Roster.app** to `~/Applications` (create the folder if needed). Eject the image and launch the installed copy. Quit the app and stop running models before replacing an existing installation.
+**Requires an Apple Silicon Mac (M1 or later) running macOS 14 Sonoma or newer.** Model weights are a separate download.
 
-Maintainers: push a `vX.Y.Z` tag to build and publish its DMG, or run **macOS release** manually with an existing tag to rebuild it. The workflow uses the portable app build, not this Mac’s installed runtime. By default the app is ad-hoc signed, not notarized. For Developer ID signing set `APPLE_CERTIFICATE_P12` (base64) and `APPLE_CERTIFICATE_PASSWORD`; for notarization also set `APPLE_API_KEY_P8` (PEM text), `APPLE_API_KEY_ID`, and `APPLE_API_ISSUER` as Actions secrets. The DMG opens a Finder window with an Applications shortcut for drag-and-drop installation.
-
-To release from a Mac instead, store notarization credentials once with `xcrun notarytool store-credentials roster-notary --key AuthKey_KEYID.p8 --key-id KEYID --issuer ISSUER_ID`, then run `APP_VERSION=X.Y.Z CODESIGN_IDENTITY='Developer ID Application: …' ./install.sh --package-only` followed by `CODESIGN_IDENTITY=… NOTARY_PROFILE=roster-notary bash packaging/release-dmg.sh X.Y.Z`. The script fails unless Apple accepts both the app and the DMG, then staples the tickets.
-
-## Install from source
-
-Use an **Apple Silicon Mac (M1 or later) running macOS 14 Sonoma or newer**. Intel Macs are not supported. The source build needs current Xcode Command Line Tools (or Xcode), including `xcrun`, Swift, Clang, the macOS SDK and `/usr/bin/python3`. If the tools are missing, run `xcode-select --install` and finish the installation before continuing.
-
-Download and extract a trusted copy of this repository, or clone it. In Terminal, open the directory containing [install.sh](install.sh) and run:
-
-```sh
-./install.sh
-```
-
-On a clean Mac, leave the internet connected: the installer fetches a pinned llama.cpp runtime or its build inputs. Node.js with `npm` is needed **only to build the patched runtime**, which supports per-model capability overrides. If that build is unavailable, the installer falls back to a checksum-verified upstream binary without those overrides. You do not need Homebrew or a separate llama.cpp installation.
-
-The installer builds and verifies `~/Applications/Roster.app` and opens it. Click the rooster in the menu bar. Use `./install.sh --no-open` to install without launching. When replacing an installation, stop running models and quit the app first.
+1. Download the `macOS-arm64.dmg` from [Roster Releases](https://github.com/lukax/roster/releases/latest). See the release notes for what shipped in that build.
+2. Open the disk image and copy **Roster.app** to `~/Applications`. Create the folder if needed. For an upgrade, stop managed models and quit the old app first.
+3. Eject the image, launch the installed copy, and click the rooster in the menu bar.
 
 ## Run your first model
 
-1. Open **Add model** from the menu-bar panel. Choose a recommendation, search by name, or paste a Hugging Face model link or `owner/repository` into search. If the repository has no GGUF weights, use **Find similar GGUF models** and choose the conversion you want. Suggestions don’t start a download. Review the selected weights and the total size before confirming.
-2. Already have weights? In **Add model → Scan folder…**, choose a folder in the macOS access dialog. The app indexes complete GGUFs in that folder and its subfolders without copying weights. Keep the folder mounted and all parts of a split model together. Remove the folder in **Add from Mac** to stop indexing it; this does not delete files. To copy one model instead, drop its GGUF in **Add from Mac** and choose **Copy to library**.
-3. In the library, check the start estimate and click a stopped model to start it. Click a serving model to chat. **Settings → Model settings** lists each model’s server controls and Workspace folder. **Chat → … → Model settings** shows tool access for that chat; Back returns to your draft. General chat can fetch public HTTPS URLs but cannot read or create Workspace files. Workspace can read its approved folder and, after opt-in, request a new `.txt` or `.md` file for your approval. **Advanced → API capabilities** changes what the server advertises, not those permissions. Local chat and inference work offline.
+1. Open **Add model**. Paste a Hugging Face model link, or choose **Scan folder…** if the weights are already on disk.
+2. For a download, choose a quantization and select **Review Install…**. Check the download size and estimated memory headroom. A recommendation does not select or install anything.
+3. Click the model in the library to start it. The catalog estimate is not a launch guarantee: Roster also checks context memory, running models, and current capacity. Once the model is ready, click it again to chat or copy its API URL from the chat header.
 
-**Model settings → Port** defaults to Automatic. Each launch tries loopback port 8091, then 8092 and up, skipping occupied and reserved ports. No administrator privileges are needed. Choose Custom (1024–65535) for clients that need a fixed URL. A collision never stops the other listener; choose **Use available port** to return to Automatic. Applying a port change to a registered model requires restart confirmation. Copy the API URL once the model is serving.
+## Install from source
 
-**Settings → Sleep idle models** unloads a managed model after 15 minutes without requests by default. Choose a different timeout or Never; changes apply on the next model start. Sleep keeps the local endpoint available so sending a message loads the model again. Stop ends the server instead.
+Use this path for changes on `main` that are not yet in a release. Install current Xcode Command Line Tools (`xcode-select --install`) or Xcode, then run:
 
-The status bar shows CPU utilization and available unified memory in whole GiB. Hover over MEM for estimated GPU headroom.
+```sh
+git clone https://github.com/lukax/roster.git
+cd roster
+./install.sh
+```
 
-Managed downloads and imports live under `~/Models`. A **model folder** supplies weights; a **shared folder** gives one model’s Workspace read-only access to documents. Configure or revoke access in that model’s **Workspace folder** settings. The default Workspace folder is `~/Models/shared`; general chat does not inherit that access.
+The installer builds, verifies, and opens `~/Applications/Roster.app`. Use `--no-open` to install without launching or `--package-only` to build without replacing your installed copy. A clean build needs internet access. Node.js and npm are needed only to build the patched runtime for capability overrides; a checksum-verified upstream runtime is the fallback. Source builds are ad-hoc signed by default: signature verification checks integrity, not publisher identity.
 
-## Offline install and recovery
+## What leaves your Mac
 
-If a required check fails, open **Settings → Local services**. Expand the affected component to see the cause, copy the report or run the check again. Model controls stay blocked while required checks fail; the settings panel and offline recovery remain accessible.
+Installed models, native chat, and the loopback API work offline. Catalog searches and downloads contact Hugging Face. Web fetches and `/research` contact public HTTPS sources. The optional hosted repair assistant sends a diagnostic only after you connect a provider, review the contents, and choose to send. It cannot execute commands.
 
-**Reinstall without building:** A successful installation saves a recovery kit. Stop the models, quit Roster, then run:
+## Recovery
+
+If a model won’t start, open **Settings → Local services** for the failed check. To reinstall offline, stop managed models, quit Roster, and run the saved recovery kit:
 
 ```sh
 "$HOME/Library/Application Support/Local Models/Recovery/restore.command"
 ```
 
-The kit reinstalls the verified app and bundled runtime without the source checkout, compiler or internet. To install on a compatible Mac from a trusted portable ZIP instead, run the following from the source checkout (no compiler required):
+The kit restores the app and runtime, **not your models**. Back up `~/Models` for managed weights, library records, and chat history. Back up any folders indexed in place separately.
 
-```sh
-./install.sh --restore "/path/to/Local Models-macOS-arm64.zip"
-```
+## Contributing
 
-Back up the recovery kit **and** `~/Models` separately. The ZIP does not contain your weights or library registry. For offline recovery, restore the entire `~/Models` tree, including `LocalModels/installed` and all GGUF shards; separately back up any model folders indexed in place.
+For a bug report, include your Mac chip, macOS and Roster versions, reproduction steps, and expected versus actual behavior. Leave out prompts, personal paths, credentials, and model weights.
 
-**Build without downloading:** `./install.sh --offline` still compiles the app. It requires the build tools and an already populated `~/Library/Caches/LocalModels-build` containing the patched runtime or the pinned upstream archive specified in [bundle-runtime.sh](packaging/bundle-runtime.sh). An empty cache is not enough. `./install.sh --reuse-installed-runtime` instead reuses a verified installed app’s runtime; it is not a first-install option and produces a host-specific package targeting this Mac’s macOS version.
+For a pull request, branch from `main`, run the checks for the behavior you changed, and report the result. The [contributor guide](CONTRIBUTING.md) covers builds, panel tests, and commit conventions. The [architecture map](governance/PROGRESS.md) explains ownership; the [task pool](governance/TASKPOOL.md) tracks open work.
 
-## Packaging and trust
-
-Run `./install.sh --package-only` to create `dist/Local Models-macOS-arm64.zip` without installing or opening the app. With `--reuse-installed-runtime`, the output is `dist/Local Models-this-Mac.zip`, not the portable distribution. The installer signs ad hoc by default and verifies the extracted ZIP. That checks integrity, **not publisher identity**: restore only archives from sources you trust. `CODESIGN_IDENTITY` can select a signing identity, but the script does not notarize or staple packages. A downloaded build may be blocked by Gatekeeper.
-
-## Privacy and licenses
-
-Inference runs locally. Catalog searches, model downloads and optional web research use the network. **Settings → Local services → Repair assistant** starts **Not connected**. Select the row to sign in with OpenRouter or enter an Anthropic or OpenAI developer API key. **Ready** means a credential is available, not that a request has been sent. Review the exact diagnostic before sending: chat history, logs and files are not automatically attached. Advice cannot run commands; you approve any local action. You do not need this service to install, restore or chat.
-
-See [LICENSE.md](LICENSE.md) for the project license. llama.cpp and bundled dependencies retain their own licenses; see the [runtime notices](packaging/Runtime-Notices.txt) and `Contents/Resources/Licenses/` inside the app. Downloaded model weights have separate licenses—check the model card before use or redistribution.
-
-Before publishing a binary release, verify the notices for the exact runtime and bundled Web UI dependencies in that build. Keep `Local Models-this-Mac.zip`, recovery backups and model weights out of source releases.
+Roster is [MIT licensed](LICENSE.md). The [bundled runtime](packaging/Runtime-Notices.txt) and downloaded model weights retain their own licenses.
