@@ -213,8 +213,8 @@ import WebKit
         Task { @MainActor in
             let ui = PanelControls(view: host.view)
             if host.rootView.route != .dashboard { host.rootView.back() }
-            await ui.expect("unified memory status") { $0.joined().contains("RAM/GPU") }
-            print("Verified combined RAM/GPU status in the library"); exit(0)
+            await ui.expect("unified memory status") { $0.joined().contains("MEM") }
+            print("Verified MEM status in the library"); exit(0)
         }
         return
     }
@@ -493,12 +493,8 @@ import WebKit
             guard let editor = host.view.window?.firstResponder as? NSTextView, editor.isFieldEditor, editor.isEditable else {
                 print("Add model search did not receive keyboard focus"); exit(1)
             }
-            ui.scrollToLastRow()
-            await ui.expect("collapsed system info") { rows in
-                rows.contains { $0.contains("System info") } && !rows.contains { $0.contains("Model budget") }
-            }
             let foldersBefore = host.rootView.catalog.modelFolders
-            await ui.press("Scan for local models")
+            await ui.press("Scan folder")
             var picker: NSOpenPanel?
             for _ in 0..<30 {
                 picker = NSApp.windows.compactMap { $0 as? NSOpenPanel }.first(where: \.isVisible)
@@ -509,7 +505,7 @@ import WebKit
                 print("Scan did not present the macOS folder access dialog"); exit(1)
             }
             picker.cancel(nil)
-            await ui.expect("catalog after cancelling folder access") { $0.contains { $0.contains("Scan for local models") } }
+            await ui.expect("catalog after cancelling folder access") { $0.contains { $0.contains("Scan folder") } }
             guard panel.isShown, host.rootView.catalog.modelFolders == foldersBefore,
                   !host.rootView.catalog.showingLocalImport else { print("Cancelling scan changed the library or left Add model"); exit(1) }
             print("Verified chat menu settings and draft restoration, Settings, Activity, catalog and cancellation of the native folder scan picker.")
@@ -684,7 +680,7 @@ import WebKit
                 for _ in 0..<100 where catalog.revision == nil && catalog.fileError == nil {
                     try await Task.sleep(for: .milliseconds(100))
                 }
-                guard let file = catalog.revision?.files.first(where: { $0.path == "tinyllamas/stories260K.gguf" }) else {
+                guard let file = catalog.modelFiles.first(where: { $0.path == "tinyllamas/stories260K.gguf" }) else {
                     require(false, "Catalog review could not load the fixture: \(catalog.fileError ?? "no file")"); return
                 }
                 catalog.set(file, selected: true); try capture(".files.png"); catalog.confirming = true
@@ -807,8 +803,8 @@ import WebKit
             dashboard.act(.settings); verify(.settings); try capture(".settings.png"); host.rootView.back(); dashboard.act(.addModel); verify(.catalog)
             let catalog = host.rootView.catalog; catalog.query = "ggml-org/models-moved"; catalog.search()
             for _ in 0..<160 where catalog.revision == nil && catalog.fileError == nil { try await Task.sleep(for: .milliseconds(50)) }
-            require(catalog.revision?.files.contains { $0.path == "tinyllamas/stories260K.gguf" } == true, "embedded catalog lookup failed")
-            if let file = catalog.revision?.files.first(where: { $0.path == "tinyllamas/stories260K.gguf" }) {
+            require(catalog.modelFiles.contains { $0.path == "tinyllamas/stories260K.gguf" }, "embedded catalog lookup failed")
+            if let file = catalog.modelFiles.first(where: { $0.path == "tinyllamas/stories260K.gguf" }) {
                 catalog.set(file, selected: true); catalog.confirming = true
                 host.rootView.back(); require(!catalog.confirming && catalog.chosen.contains(file.path), "Back discarded the installation selection")
             }

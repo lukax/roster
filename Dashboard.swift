@@ -11,6 +11,7 @@ struct PanelModel: Identifiable {
     static func aliasKey(_ id: String) -> String { "ModelDisplayAlias." + id }
     func matchesFilter(_ term: String) -> Bool {
         name.localizedCaseInsensitiveContains(term) || id.localizedCaseInsensitiveContains(term) || originalName?.localizedCaseInsensitiveContains(term) == true
+            || Hub.closeModelName(term, in: name, id, originalName)
     }
     var needsSetup = false
     var plan = ""
@@ -90,12 +91,12 @@ private final class LibraryInteraction: ObservableObject {
     @Published var adding = false
     @Published var dropping = false
     @Published var search = ""
+    @Published var searchFocusRequest = 0
 }
 
 struct Dashboard: View {
     @ObservedObject private var downloads = Downloads.shared
     @StateObject private var hover = LibraryInteraction()
-    @FocusState private var searchFocused: Bool
     let models: [PanelModel], busy: Bool
     let act: (PanelAction) -> Void
     private func transferRows() -> (matched: [String: Downloads.Item], pending: [Downloads.Item]) {
@@ -121,8 +122,13 @@ struct Dashboard: View {
             let inset: CGFloat = geometry.size.width >= 650 ? 24 : 16
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 10) {
-                    PanelSearchField(text: $hover.search)
-                        .focused($searchFocused).onAppear { searchFocused = true }
+                    PanelSearchField(text: $hover.search) {
+                        RepositorySearchInput(text: $hover.search, openRepository: { repo in
+                            if let url = URL(string: "https://huggingface.co/" + repo) { act(.addModelURL(url)) }
+                        }, focusRequest: hover.searchFocusRequest)
+                    }
+                    .onAppear { hover.searchFocusRequest += 1 }
+                    .help("Filter local models or paste a Hugging Face model link to open Add model.")
                     Button { act(.settings) } label: {
                         Label("Settings", systemImage: "gearshape")
                     }

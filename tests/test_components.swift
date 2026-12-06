@@ -1,7 +1,7 @@
 import Foundation
 
 @main enum ComponentChecks {
-    static func main() {
+    @MainActor static func main() async {
         func model(_ state: String, port: Int = 8089, needsSetup: Bool = false) -> PanelModel {
             PanelModel(id: "test", name: "Test", state: state, port: port, needsSetup: needsSetup)
         }
@@ -43,5 +43,51 @@ import Foundation
         precondition(!stopped.endpointVerified && stopped.chatReadiness == "Stopped")
         precondition(!model("queued/loading (see server.log)").endpointVerified)
         print("Verified \(cases.count) component states: installing weights or opening the UI never implies an API is serving.")
+        await checkCatalogSelection()
+    }
+
+    @MainActor private static func checkCatalogSelection() async {
+        let metadata = [".gitignore", ".gitattributes", "README.md", "config.json", "mmproj-f16.gguf",
+                        "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", "ggml-vocab-llama.gguf"].map { HubFile(path: $0, bytes: 12) }
+        let first = "split/model-00001-of-00002.gguf"
+        let second = "split/model-00002-of-00002.gguf"
+        let broken = [
+            HubFile(path: "docs/metadata.json", bytes: -1),
+            HubFile(path: "empty.gguf", bytes: 0),
+            HubFile(path: "bad-00000-of-00003.gguf", bytes: 100),
+            HubFile(path: "mixed-01-of-02.gguf", bytes: 200),
+            HubFile(path: "mixed-2-of-02.gguf", bytes: 100),
+            HubFile(path: "missing-size-01-of-02.gguf", bytes: 300),
+            HubFile(path: "missing-size-02-of-02.gguf", bytes: -1),
+            HubFile(path: "ambiguous.gguf", bytes: 50), HubFile(path: "ambiguous.gguf", bytes: 60)
+        ]
+        let weights = broken + [
+            HubFile(path: second, bytes: 300), HubFile(path: "small.gguf", bytes: 200),
+            HubFile(path: "incomplete-00001-of-00002.gguf", bytes: 400), HubFile(path: first, bytes: 500)
+        ]
+        let catalog = CatalogModel(loadRevision: { id in
+            HubRevision(repo: id, sha: String(repeating: "a", count: 40),
+                        files: id == "org/weights" ? metadata + weights : metadata)
+        }, onInstall: {}, requestScanFolder: {})
+        catalog.select("org/weights")
+        while catalog.loading { await Task.yield() }
+        precondition(catalog.modelFiles.map(\.path) == ["small.gguf", first])
+        precondition(catalog.modelFiles.last?.bytes == 800, "The choice should show the whole split model's size")
+        precondition(catalog.revision?.files.contains { $0.path == second && $0.bytes == 300 } == true)
+        if let revision = catalog.revision {
+            precondition(Hub.selectedEntryIDs(revision, paths: [first]).count == 1)
+            for invalid in ["bad-00000-of-00003.gguf", "mixed-01-of-02.gguf", "missing-size-01-of-02.gguf", "ambiguous.gguf"] {
+                precondition(Hub.selectedEntryIDs(revision, paths: [invalid]).isEmpty)
+            }
+        }
+        catalog.filter = "small"
+        precondition(catalog.visibleFiles.map(\.path) == ["small.gguf"])
+        catalog.selectAll()
+        precondition(catalog.chosen == Set(["small.gguf", first]), "Select All included repository housekeeping or lost a filtered model")
+        catalog.select("org/docs")
+        while catalog.loading { await Task.yield() }
+        catalog.selectAll()
+        precondition(catalog.modelFiles.isEmpty && catalog.visibleFiles.isEmpty && catalog.chosen.isEmpty)
+        print("Verified model-only catalog selection and repositories without weights.")
     }
 }

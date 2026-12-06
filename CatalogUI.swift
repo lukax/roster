@@ -131,23 +131,33 @@ final class CatalogModel: ObservableObject {
     @Published private(set) var repos: [String] = []
     @Published private(set) var repo: String?
     @Published private(set) var revision: HubRevision? {
-        didSet { updateVisibleFiles() }
+        didSet {
+            modelFiles = revision.map(Hub.modelFiles) ?? []
+            updateVisibleFiles()
+        }
     }
+    private(set) var modelFiles: [HubFile] = []
     private(set) var visibleFiles: [HubFile] = []
     @Published private(set) var searching = false
     @Published private(set) var loading = false
-    @Published private(set) var searchError: String?
+    enum SearchIssue { case unsupportedLink, request(String) }
+    @Published private(set) var searchError: SearchIssue?
     @Published private(set) var fileError: String?
     @Published private(set) var chosen: Set<String> = []
     @Published private var totalBytes: Int64 = 0
-    @Published private var unknownSizes = 0
     @Published private(set) var destination: URL?
     private var searchTask: Task<Void, Never>?
     private var fileTask: Task<Void, Never>?
     private let onInstall: () -> Void
+    private let searchRepositories: (String) async throws -> [String]
+    private let loadRevision: (String) async throws -> HubRevision
 
     let requestScanFolder: () -> Void
-    init(onInstall: @escaping () -> Void, requestScanFolder: @escaping () -> Void) {
+    init(searchRepositories: @escaping (String) async throws -> [String] = Hub.search,
+         loadRevision: @escaping (String) async throws -> HubRevision = Hub.files,
+         onInstall: @escaping () -> Void, requestScanFolder: @escaping () -> Void) {
+        self.searchRepositories = searchRepositories
+        self.loadRevision = loadRevision
         self.onInstall = onInstall
         self.requestScanFolder = requestScanFolder
     }
@@ -214,11 +224,13 @@ final class CatalogModel: ObservableObject {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         pendingSearch = Task {
             do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            guard !Task.isCancelled else { return }
+            pendingSearch = nil
             search(openExactMatch: false)
         }
     }
 
-    func cancelPendingSearch() { pendingSearch?.cancel(); pendingSearch = nil }
+    private func cancelPendingSearch() { pendingSearch?.cancel(); pendingSearch = nil }
 
     @discardableResult
     func openDropped(_ url: URL) -> Bool {
@@ -239,32 +251,45 @@ final class CatalogModel: ObservableObject {
         select(repo)
     }
 
+    func findGGUFs(for repo: String) {
+        guard let name = repo.split(separator: "/").last else { return }
+        query = name.lowercased().hasSuffix("-gguf") ? String(name) : "\(name)-GGUF"
+        search()
+    }
+
     func search(openExactMatch: Bool = true) {
         cancelPendingSearch()
-        if let repo = Hub.repositoryID(from: query) { query = repo }
+        let direct = Hub.repositoryID(from: query, allowBareID: true)
+        if openExactMatch, let direct { openRepository(direct); return }
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty else { return }
         searchTask?.cancel()
-        select(nil)
-        submitted = term
+        // Live results belong to the search list behind any repository selected in the meantime.
+        if openExactMatch { select(nil) }
+        submitted = direct ?? term
         searchError = nil
         repos = []
         // Direct lookup must also work for repositories absent from ranked search results.
-        if term.components(separatedBy: "/").count == 2 && !term.contains(where: \.isWhitespace) {
+        if let direct {
             searching = false
-            repos = [term]
-            if openExactMatch { select(term) }
+            repos = [direct]
+            return
+        }
+        if Hub.looksLikeLink(term) {
+            searching = false
+            searchError = .unsupportedLink
             return
         }
         searching = true
         searchTask = Task {
+            guard !Task.isCancelled else { return }
             do {
-                let matches = try await Hub.search(term)
+                let matches = try await searchRepositories(term)
                 guard !Task.isCancelled else { return }
                 repos = matches
             } catch {
                 guard !Task.isCancelled else { return }
-                searchError = error.localizedDescription
+                searchError = .request(error.localizedDescription)
                 ModelActivity.shared.record("Catalog search failed.", error: true)
             }
             searching = false
@@ -284,8 +309,9 @@ final class CatalogModel: ObservableObject {
         loading = id != nil
         guard let id else { return }
         fileTask = Task {
+            guard !Task.isCancelled else { return }
             do {
-                let result = try await Hub.files(id)
+                let result = try await loadRevision(id)
                 guard !Task.isCancelled else { return }
                 revision = result
             } catch {
@@ -298,49 +324,44 @@ final class CatalogModel: ObservableObject {
     }
 
     private func updateVisibleFiles() {
-        let files = revision?.files ?? []
-        visibleFiles = filter.isEmpty ? files : files.filter { $0.path.localizedCaseInsensitiveContains(filter) }
+        visibleFiles = filter.isEmpty ? modelFiles : modelFiles.filter { $0.path.localizedCaseInsensitiveContains(filter) }
     }
 
     func set(_ file: HubFile, selected: Bool) {
+        guard let file = modelFiles.first(where: { $0.path == file.path }) else { return }
         if selected {
             guard chosen.insert(file.path).inserted else { return }
         } else {
             guard chosen.remove(file.path) != nil else { return }
         }
-        if file.bytes < 0 { unknownSizes += selected ? 1 : -1 }
-        else { totalBytes += selected ? file.bytes : -file.bytes }
+        totalBytes += selected ? file.bytes : -file.bytes
     }
 
     func clearSelection() {
         chosen.removeAll()
         totalBytes = 0
-        unknownSizes = 0
     }
 
     func selectAll() {
-        guard let files = revision?.files else { return }
-        var paths = Set<String>(minimumCapacity: files.count)
-        var bytes: Int64 = 0, unknown = 0
-        for file in files {
+        var paths = Set<String>(minimumCapacity: modelFiles.count)
+        var bytes: Int64 = 0
+        for file in modelFiles {
             paths.insert(file.path)
-            if file.bytes < 0 { unknown += 1 } else { bytes += file.bytes }
+            bytes += file.bytes
         }
         chosen = paths
         totalBytes = bytes
-        unknownSizes = unknown
     }
 
     var summary: String {
         let count = chosen.count
-        let size = unknownSizes == 0 ? SizeText.bytes(totalBytes) : totalBytes == 0 ? "Size unknown" : "At least \(SizeText.bytes(totalBytes))"
-        return "\(count) \(count == 1 ? "file" : "files") · \(size)"
+        return "\(count) \(count == 1 ? "file" : "files") · \(SizeText.bytes(totalBytes))"
     }
 
     func install() {
         guard let revision, !chosen.isEmpty else { return }
         confirming = false
-        let paths = revision.files.compactMap { chosen.contains($0.path) ? $0.path : nil }
+        let paths = modelFiles.compactMap { chosen.contains($0.path) ? $0.path : nil }
         destination = nil
         inspectedDownload = Downloads.shared.start(.catalog(revision, paths)) { [weak self] url in
             if self?.revision?.sha == revision.sha && self?.revision?.repo == revision.repo { self?.destination = url }
@@ -350,15 +371,111 @@ final class CatalogModel: ObservableObject {
     }
 }
 
-private final class CatalogDrop: ObservableObject {
+private final class CatalogInteraction: ObservableObject {
     @Published var targeted = false
+    @Published var searchFocusRequest = 0
+}
+
+// A field editor receives actual paste commands (keyboard and contextual menu).
+// Ordinary edits, including IME input and undo, stay on AppKit's normal path.
+private final class CatalogSearchEditor: NSTextView {
+    var openRepository: ((String) -> Void)?
+
+    private func openLink(on board: NSPasteboard) -> Bool {
+        guard let openRepository, let items = board.pasteboardItems, items.count == 1,
+              let item = items.first, !item.types.contains(.fileURL) else { return false }
+        // A link's destination is authoritative; don't follow a different repository in its label.
+        let hasURL = item.types.contains(.URL)
+        guard let text = item.string(forType: hasURL ? .URL : .string),
+              let repo = Hub.repositoryID(from: text, allowBareID: !hasURL) else { return false }
+        openRepository(repo)
+        return true
+    }
+
+    override func paste(_ sender: Any?) {
+        if !openLink(on: .general) { super.paste(sender) }
+    }
+
+    override func pasteAsPlainText(_ sender: Any?) {
+        if !openLink(on: .general) { super.pasteAsPlainText(sender) }
+    }
+
+    override func readSelection(from pboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+        if openLink(on: pboard) { return true }
+        return super.readSelection(from: pboard, type: type)
+    }
+}
+
+private final class CatalogSearchCell: NSTextFieldCell {
+    let editor = CatalogSearchEditor()
+    override func fieldEditor(for controlView: NSView) -> NSTextView? { editor }
+}
+
+struct RepositorySearchInput: NSViewRepresentable {
+    @Binding var text: String
+    let openRepository: (String) -> Void
+    var submit: (() -> Void)? = nil
+    let focusRequest: Int
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var input: RepositorySearchInput
+        var focusRequest = 0
+        init(_ input: RepositorySearchInput) { self.input = input }
+
+        func controlTextDidChange(_ note: Notification) {
+            if let field = note.object as? NSTextField { input.text = field.stringValue }
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+            guard selector == #selector(NSResponder.insertNewline(_:)), !textView.hasMarkedText() else { return false }
+            if let submit = input.submit { submit(); return true }
+            guard let repo = Hub.repositoryID(from: textView.string, allowBareID: true) else { return false }
+            input.openRepository(repo)
+            return true
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField()
+        let cell = CatalogSearchCell(textCell: "")
+        cell.editor.isFieldEditor = true
+        cell.editor.isRichText = false
+        cell.editor.allowsUndo = true
+        field.cell = cell
+        field.isEditable = true
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.usesSingleLineMode = true
+        cell.isScrollable = true
+        field.font = .systemFont(ofSize: NSFont.systemFontSize)
+        field.placeholderString = "Search…"
+        field.setAccessibilityLabel("Search")
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.delegate = context.coordinator
+        return field
+    }
+
+    func updateNSView(_ field: NSTextField, context: Context) {
+        context.coordinator.input = self
+        (field.cell as? CatalogSearchCell)?.editor.openRepository = openRepository
+        if field.stringValue != text { field.stringValue = text }
+        if context.coordinator.focusRequest != focusRequest {
+            context.coordinator.focusRequest = focusRequest
+            Task { @MainActor [weak field] in
+                if let field { field.window?.makeFirstResponder(field) }
+            }
+        }
+    }
 }
 
 @MainActor
 struct CatalogBrowser: View {
     @ObservedObject var model: CatalogModel
-    @StateObject private var drop = CatalogDrop()
-    @FocusState private var searchingField: Bool
+    @StateObject private var interaction = CatalogInteraction()
 
     let recommendations: RecommendedModels
     init(model: CatalogModel, recommendations: RecommendedModels) {
@@ -373,7 +490,7 @@ struct CatalogBrowser: View {
             else if let repo = model.repo { repository(repo) }
             else { search }
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .onDrop(of: [.url, .plainText], isTargeted: $drop.targeted) { providers in
+        .onDrop(of: [.url, .plainText], isTargeted: $interaction.targeted) { providers in
             guard let provider = providers.first,
                   provider.hasItemConformingToTypeIdentifier(UTType.url.identifier)
                     || provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier)
@@ -384,7 +501,7 @@ struct CatalogBrowser: View {
             return true
         }
         .overlay(alignment: .top) {
-            if drop.targeted {
+            if interaction.targeted {
                 Label("Drop to open this Hugging Face model", systemImage: "link")
                     .font(.callout.weight(.medium))
                     .padding(.horizontal, 12).padding(.vertical, 7)
@@ -395,7 +512,7 @@ struct CatalogBrowser: View {
             }
         }
         .overlay {
-            if drop.targeted {
+            if interaction.targeted {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(Color.accentColor, lineWidth: 2)
                     .allowsHitTesting(false)
@@ -492,32 +609,39 @@ struct CatalogBrowser: View {
 
     private var search: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                PanelSearchField(text: Binding(get: { model.query }, set: { model.updateQuery($0) }))
-                    .focused($searchingField).onSubmit { model.search() }
-                    .help("Search by model name or Hugging Face repository ID. Return searches immediately.")
-                    .onDisappear { model.cancelPendingSearch() }
-                    .onAppear { searchingField = true }
-                Button { model.showingLocalImport = true } label: {
-                    Image(systemName: "folder.badge.plus")
-                }.buttonStyle(.bordered).help("Add from Mac: import a GGUF file or scan a folder")
-                    .accessibilityLabel("Add from Mac")
-            }.padding(.horizontal, 14).padding(.vertical, 10)
-            Button(action: model.requestScanFolder) {
-                Label("Scan for local models…", systemImage: "doc.text.magnifyingglass")
-                    .labelStyle(.titleAndIcon)
+            let query = Binding(get: { model.query }, set: { model.updateQuery($0) })
+            PanelSearchField(text: query) {
+                RepositorySearchInput(text: query, openRepository: model.openRepository,
+                                      submit: { model.search() }, focusRequest: interaction.searchFocusRequest)
             }
-            .disabled(model.scanningFolders)
-            .help("Choose a local folder to index its GGUF models in place. No files are copied.")
-            .padding(.horizontal, 14).padding(.bottom, 10)
+            .help("Search by name, or paste a Hugging Face model link or owner/repository ID to open it.")
+            .onAppear { interaction.searchFocusRequest += 1 }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            HStack(spacing: 8) {
+                Button { model.showingLocalImport = true } label: {
+                    Label("Add from Mac…", systemImage: "folder.badge.plus")
+                }.help("Import a GGUF file or manage your model folders.")
+                Button(action: model.requestScanFolder) {
+                    Label("Scan folder…", systemImage: "doc.text.magnifyingglass")
+                }.disabled(model.scanningFolders)
+                    .help("Find GGUF models in a folder without copying them.")
+            }.buttonStyle(.bordered).controlSize(.small)
+                .padding(.horizontal, 14).padding(.bottom, 10)
             Divider()
             if model.searching {
                 loading("Searching for “\(model.submitted)”…").padding()
             } else if let error = model.searchError {
                 ScrollView {
-                    message("exclamationmark.triangle", "Search unavailable", error) {
-                        Button("Retry Search") { model.query = model.submitted; model.search() }
-                    }.padding()
+                    switch error {
+                    case .unsupportedLink:
+                        message("link", "Unsupported model link", "Use an HTTPS Hugging Face model link or search by model name.") {
+                            Button("Edit Search") { interaction.searchFocusRequest += 1 }
+                        }.padding()
+                    case .request(let detail):
+                        message("exclamationmark.triangle", "Search unavailable", detail) {
+                            Button("Retry Search") { model.search() }
+                        }.padding()
+                    }
                 }
             } else if !model.repos.isEmpty {
                 HStack {
@@ -527,9 +651,11 @@ struct CatalogBrowser: View {
                     Text("\(model.repos.count)").monospacedDigit().foregroundStyle(.secondary)
                         .accessibilityLabel("\(model.repos.count) results")
                 }.padding(.horizontal, 14).padding(.top, 10)
-                List(model.repos, id: \.self) { id in
-                    CatalogResultRow(id: id, open: { model.select($0) })
-                }.listStyle(.inset)
+                catalogRows {
+                    ForEach(model.repos, id: \.self) { id in
+                        CatalogResultRow(id: id, open: model.select)
+                    }
+                }
             } else if model.submitted.isEmpty {
                 ScrollView {
                     recommendations.padding()
@@ -538,10 +664,17 @@ struct CatalogBrowser: View {
                 ScrollView {
                     message("magnifyingglass", "No matching repositories",
                             "No results for “\(model.submitted)”. Try a shorter name or an exact owner/repository ID.") {
-                        Button("Edit Search") { searchingField = true }
+                        Button("Edit Search") { interaction.searchFocusRequest += 1 }
                     }.padding()
                 }
             }
+        }
+    }
+
+    private func catalogRows<Rows: View>(@ViewBuilder _ rows: () -> Rows) -> some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 8, content: rows)
+                .padding(.horizontal, 14).padding(.vertical, 10)
         }
     }
 
@@ -549,22 +682,25 @@ struct CatalogBrowser: View {
         VStack(alignment: .leading, spacing: 0) {
             // The header can contain a queue error or several download controls.
             // Let it scroll with the files, leaving Review reachable at any panel height.
-            List {
+            catalogRows {
                 CatalogRepoHeader(repo: model.revision?.repo ?? repo, sha: model.revision?.sha,
                                   destination: model.destination, inspected: $model.inspectedDownload)
                     .padding(.vertical, 4)
                 if model.loading {
-                    loading("Loading repository files…")
+                    loading("Looking for GGUF models…")
                 } else if let error = model.fileError {
                     message("exclamationmark.triangle", "Couldn’t open repository", error) {
                         Button("Retry Loading Files") { model.select(repo) }
+                        Button("Find similar GGUF models") { model.findGGUFs(for: repo) }
                     }
-                } else if let revision = model.revision {
-                    if revision.files.isEmpty {
-                        message("doc", "No downloadable files",
-                                "This revision is empty. Go back to browse another repository.") { EmptyView() }
+                } else if model.revision != nil {
+                    if model.modelFiles.isEmpty {
+                        message("shippingbox", "No GGUF models",
+                                "Look for GGUF conversions with a similar model name.") {
+                            Button("Find similar GGUF models") { model.findGGUFs(for: repo) }
+                        }
                     } else {
-                        fileControls(revision.files.count)
+                        fileControls(model.modelFiles.count)
                         if model.visibleFiles.isEmpty {
                             message("line.3.horizontal.decrease.circle", "No matching files",
                                     "No paths match this filter. Filtering doesn’t change your selection.") {
@@ -579,11 +715,11 @@ struct CatalogBrowser: View {
                         }
                     }
                 }
-            }.listStyle(.inset).buttonStyle(.bordered)
-            if let revision = model.revision, !revision.files.isEmpty {
+            }.buttonStyle(.bordered)
+            if !model.modelFiles.isEmpty {
                 Divider()
                 HStack {
-                    Text(model.chosen.isEmpty ? "Choose files to install" : model.summary)
+                    Text(model.chosen.isEmpty ? "Choose a GGUF model to install" : model.summary)
                         .font(.callout).foregroundStyle(.secondary)
                     Spacer(minLength: 6)
                     Button("Review Install…") { model.confirming = true }
@@ -596,15 +732,15 @@ struct CatalogBrowser: View {
     private func fileControls(_ count: Int) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Text("Files").font(.headline)
+                Text("GGUF models").font(.headline)
                 Spacer(minLength: 2)
                 Button("Select All \(count)") { model.selectAll() }
-                    .help("Select the entire repository, including files hidden by the filter")
-                    .accessibilityHint("Includes files hidden by the filter")
+                    .help("Select all model choices, including ones hidden by the filter")
+                    .accessibilityHint("Includes models hidden by the filter")
                     .disabled(model.chosen.count == count)
                 Button("Deselect All") { model.clearSelection() }.disabled(model.chosen.isEmpty)
             }.controlSize(.small)
-            PanelSearchField(text: $model.filter).help("Filter repository files by path")
+            PanelSearchField(text: $model.filter).help("Filter GGUF models by path")
             if !model.filter.isEmpty {
                 Text("Showing \(model.visibleFiles.count) of \(count) files · Select All includes hidden files.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -618,7 +754,7 @@ struct CatalogBrowser: View {
                 LazyVStack(alignment: .leading, spacing: 8) {
                     Text("Review installation").font(.title3.weight(.semibold))
                     Text(revision.repo).font(.headline).textSelection(.enabled)
-                    Text("Files download to your Mac. Nothing is run. Related shards may increase the download size.")
+                    Text("Files download to your Mac. Nothing is run. Download sizes include all required shards.")
                         .font(.callout).foregroundStyle(.secondary)
                     VStack(alignment: .leading, spacing: 3) {
                         Label("Save to", systemImage: "folder").font(.caption.weight(.semibold))
@@ -627,7 +763,7 @@ struct CatalogBrowser: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(9).rowSurface()
                     Text("Selected files").font(.headline).padding(.top, 2)
-                    ForEach(revision.files.filter { model.chosen.contains($0.path) }, id: \.path) { file in
+                    ForEach(model.modelFiles.filter { model.chosen.contains($0.path) }, id: \.path) { file in
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
                             Text(verbatim: file.path).font(.callout).textSelection(.enabled)
                             Spacer(minLength: 0)
@@ -711,8 +847,8 @@ private final class RowHover: ObservableObject {
                 }
                 Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
                     .accessibilityHidden(true)
-            }.padding(.horizontal, 4).padding(.vertical, 3).contentShape(Rectangle())
-                .background(hover.over ? Color.accentColor.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 6))
+            }.padding(9).rowSurface().contentShape(Rectangle())
+                .background(hover.over ? Color.accentColor.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 10))
         }.buttonStyle(.plain).help(id).accessibilityHint("Browse repository files")
             .onHover { hover.over = $0 }
     }
@@ -730,7 +866,7 @@ private final class RowHover: ObservableObject {
                 Text(SizeText.bytes(file.bytes)).font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary).fixedSize()
             }.padding(.vertical, 2).contentShape(Rectangle())
-        }.toggleStyle(.checkbox).help(file.path)
+        }.toggleStyle(.checkbox).padding(9).rowSurface().help(file.path)
             .accessibilityLabel("\(file.path), \(SizeText.bytes(file.bytes))")
     }
 }

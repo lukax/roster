@@ -28,15 +28,15 @@ The installer builds and verifies `~/Applications/Roster.app` and opens it. Clic
 
 ## Run your first model
 
-1. Click the menu bar icon and open **Add model**. Choose a recommended model that fits your Mac’s memory budget, or search the Hugging Face catalog. Review the GGUF file and download size before confirming; leave enough free disk space for all shards. Public models do not require a hosted AI account.
-2. Already have weights? In **Add model → Scan for local models…**, choose a folder in the macOS access dialog. The app indexes complete GGUFs in that folder and its subfolders without copying weights. Keep the folder mounted and all parts of a split model together. Remove the folder in **Add from Mac** to stop indexing it; this does not delete files. To copy one model instead, drop its GGUF in **Add from Mac** and choose **Copy to library**.
+1. Open **Add model** from the menu-bar panel. Choose a recommendation, search by name, or paste a Hugging Face model link or `owner/repository` into search. If the repository has no GGUF weights, use **Find similar GGUF models** and choose the conversion you want. Suggestions don’t start a download. Review the selected weights and the total size before confirming.
+2. Already have weights? In **Add model → Scan folder…**, choose a folder in the macOS access dialog. The app indexes complete GGUFs in that folder and its subfolders without copying weights. Keep the folder mounted and all parts of a split model together. Remove the folder in **Add from Mac** to stop indexing it; this does not delete files. To copy one model instead, drop its GGUF in **Add from Mac** and choose **Copy to library**.
 3. In the library, check the start estimate and click a stopped model to start it. Click a serving model to chat. **Settings → Model settings** lists each model’s server controls and Workspace folder. **Chat → … → Model settings** shows tool access for that chat; Back returns to your draft. General chat can fetch public HTTPS URLs but cannot read or create Workspace files. Workspace can read its approved folder and, after opt-in, request a new `.txt` or `.md` file for your approval. **Advanced → API capabilities** changes what the server advertises, not those permissions. Local chat and inference work offline.
 
 **Model settings → Port** defaults to Automatic. Each launch tries loopback port 8091, then 8092 and up, skipping occupied and reserved ports. No administrator privileges are needed. Choose Custom (1024–65535) for clients that need a fixed URL. A collision never stops the other listener; choose **Use available port** to return to Automatic. Applying a port change to a registered model requires restart confirmation. Copy the API URL once the model is serving.
 
 **Settings → Sleep idle models** unloads a managed model after 15 minutes without requests by default. Choose a different timeout or Never; changes apply on the next model start. Sleep keeps the local endpoint available so sending a message loads the model again. Stop ends the server instead.
 
-The status bar combines available RAM and estimated GPU headroom. When the rounded values match it shows one value; otherwise it shows RAM first and GPU second. They share physical memory, but the GPU also has a working-set limit.
+The status bar shows CPU utilization and available unified memory in whole GiB. Hover over MEM for estimated GPU headroom.
 
 Managed downloads and imports live under `~/Models`. A **model folder** supplies weights; a **shared folder** gives one model’s Workspace read-only access to documents. Configure or revoke access in that model’s **Workspace folder** settings. The default Workspace folder is `~/Models/shared`; general chat does not inherit that access.
 

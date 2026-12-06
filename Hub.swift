@@ -205,48 +205,192 @@ enum Hub {
     }
 
     static func search(_ query: String) async throws -> [String] {
-        struct Hit: Decodable { let id: String }
-        var parameters = [URLQueryItem(name: "sort", value: "downloads"), URLQueryItem(name: "direction", value: "-1"), URLQueryItem(name: "limit", value: "60")]
+        try await search(query) { fragment, ggufOnly in
+            struct Hit: Decodable { let id: String }
+            var parameters = [URLQueryItem(name: "sort", value: "downloads"), URLQueryItem(name: "direction", value: "-1"), URLQueryItem(name: "limit", value: "60")]
+            if !fragment.isEmpty { parameters.append(.init(name: "search", value: fragment)) }
+            if ggufOnly { parameters.append(.init(name: "filter", value: "gguf")) }
+            return try await metadata(["api", "models"], parameters, as: [Hit].self).map(\.id)
+        }
+    }
+
+    static func search(_ query: String, lookup: (String, Bool) async throws -> [String]) async throws -> [String] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !term.isEmpty { parameters.append(URLQueryItem(name: "search", value: term)) }
-        return try await metadata(["api", "models"], parameters, as: [Hit].self).map(\.id)
+        try Task.checkCancellation()
+        let exact = try await lookup(term, false)
+        try Task.checkCancellation()
+        // Preserve the Hub's normal search (including owner searches and popular models).
+        let valid = exact.filter { (try? repoParts($0, allowAlias: true)) != nil }
+        guard valid.isEmpty else { return valid }
+        guard term.count <= 133 else { return [] }
+        let lower = term.lowercased()
+        let base = ggufBase(lower)
+        let gguf = base != nil
+        let name = base ?? lower[...]
+        guard let key = modelQueryKey(name) else { return [] }
+
+        // The API searches literal substrings. Keep the specific end fragments,
+        // but also try a word from each end so different separators can be found.
+        let width = max(2, (name.count - 1) / 2)
+        let left = name.prefix(width), right = name.suffix(width)
+        let keyWidth = max(2, (key.count - 1) / 2)
+        func word(_ part: Substring, or compact: ArraySlice<Character>) -> String {
+            let longest = part.split(whereSeparator: isModelSeparator).max { $0.count < $1.count }
+            if let longest, longest.count >= 2 { return String(longest) }
+            return String(compact)
+        }
+        var probes = [String(left), String(right) + (gguf ? "-gguf" : ""),
+                      word(left, or: key.prefix(keyWidth)), word(right, or: key.suffix(keyWidth))]
+        // Broad fragments may fill a whole page with unrelated popular models.
+        // Probe the likely full spelling too (spaces aren't legal in Hub IDs).
+        if gguf || name.contains(where: { $0.isWhitespace || $0 == "_" }) {
+            probes.append(name.split { $0.isWhitespace || $0 == "_" }.joined(separator: "-"))
+        }
+        if key.count == 4 {
+            // A middle transposition in a four-letter name spoils both bigrams.
+            probes.append(String([key[0], key[2], key[1], key[3]]))
+        }
+        var queried: Set<String> = [lower], seen = Set<String>()
+        var matches: [(id: String, edits: Int, gap: Int)] = []
+        var failure: Error?
+        for fragment in probes where !fragment.contains(where: \.isWhitespace) && queried.insert(fragment).inserted {
+            try Task.checkCancellation()
+            let hits: [String]
+            do { hits = try await lookup(fragment, gguf) }
+            catch {
+                try Task.checkCancellation()
+                if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
+                failure = error
+                continue
+            }
+            try Task.checkCancellation()
+            for id in hits where seen.insert(id).inserted {
+                guard let parts = try? repoParts(id, allowAlias: true), let basename = parts.last else { continue }
+                let candidate = modelKey(gguf ? ggufBase(basename) ?? basename[...] : basename[...])
+                if let edits = modelEdits(key, in: candidate) {
+                    matches.append((id, edits, abs(candidate.count - key.count)))
+                }
+            }
+        }
+        if matches.isEmpty, let failure { throw failure }
+        // For ties, retain the original downloads order of each page.
+        return matches.sorted { ($0.edits, $0.gap) < ($1.edits, $1.gap) }.map(\.id)
+    }
+
+    private static func isModelSeparator(_ c: Character) -> Bool {
+        c.isWhitespace || c == "-" || c == "_" || c == "."
+    }
+
+    private static func ggufBase(_ name: String) -> Substring? {
+        guard name.suffix(4).lowercased() == "gguf", let separator = name.dropLast(4).last,
+              isModelSeparator(separator) else { return nil }
+        return name.dropLast(5)
+    }
+
+    private static func modelKey(_ name: some StringProtocol) -> [Character] {
+        name.lowercased().compactMap { isModelSeparator($0) ? nil : $0 }
+    }
+
+    private static func modelQueryKey(_ term: some StringProtocol) -> [Character]? {
+        guard (4...128).contains(term.count),
+              term.allSatisfy({ $0.isLetter || $0.isNumber || isModelSeparator($0) }) else { return nil }
+        let key = modelKey(term)
+        return key.count >= 4 ? key : nil
+    }
+
+    static func closeModelName(_ query: String, in candidates: String?...) -> Bool {
+        guard let key = modelQueryKey(query) else { return false }
+        return candidates.contains { candidate in
+            guard let candidate else { return false }
+            return modelEdits(key, in: modelKey(candidate)) != nil
+        }
+    }
+
+    // Zero or one edit to a substring; prefer an exact match anywhere in the name.
+    private static func modelEdits(_ q: [Character], in c: [Character]) -> Int? {
+        var best: Int?
+        for start in c.indices where c.count - start >= q.count - 1 {
+            var i = 0
+            while i < q.count && start+i < c.count && q[i] == c[start+i] { i += 1 }
+            if i == q.count { return 0 }
+            if best != nil { continue }
+            func tail(_ a: Int, _ b: Int) -> Bool {
+                b <= c.count && c[b...].starts(with: q[a...])
+            }
+            let j = start+i
+            if tail(i+1, j) || tail(i, j+1) || tail(i+1, j+1)
+                || (i+1 < q.count && j+1 < c.count && q[i] == c[j+1] && q[i+1] == c[j] && tail(i+2, j+2)) { best = 1 }
+        }
+        return best
     }
 
     private static let nonRepositoryPaths: Set<String> = [
-        "api", "blog", "collections", "datasets", "docs", "join", "learn", "login",
-        "models", "new", "organizations", "papers", "pricing", "search", "settings",
-        "spaces", "tasks"
+        "api", "blog", "chat", "collections", "datasets", "docs", "join", "learn", "login",
+        "models", "new", "oauth", "organizations", "orgs", "papers", "posts", "pricing",
+        "search", "settings", "spaces", "tasks", "users"
     ]
 
-    // Only model pages map to a repository: owner/repository, optionally followed
-    // by tree/blob/resolve paths. Everything else stays an ordinary search term.
-    static func repositoryID(from url: URL) -> String? {
-        guard url.scheme?.lowercased() == "https",
-              let host = url.host?.lowercased(),
-              host == "huggingface.co" || host == "www.huggingface.co" || host == "hf.co",
-              url.port == nil || url.port == 443 else { return nil }
-        let parts = url.path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
-        guard parts.count >= 2, !nonRepositoryPaths.contains(parts[0].lowercased()) else { return nil }
-        let repo = parts[0] + "/" + parts[1]
-        return (try? repoParts(repo)) != nil ? repo : nil
+    private static func modelRepository(_ id: String, bare: Bool = false) -> String? {
+        guard let parts = try? repoParts(id), !nonRepositoryPaths.contains(parts[0].lowercased()),
+              !bare || !parts[0].contains("."), parts[1].utf8.count <= 96,
+              !id.contains("--"), !id.contains(".."), !id.hasSuffix(".git"),
+              parts.allSatisfy({ !$0.hasPrefix("-") && !$0.hasSuffix("-") && !$0.hasPrefix(".") && !$0.hasSuffix(".") })
+        else { return nil }
+        return id
     }
 
-    static func repositoryID(from text: String) -> String? {
+    // Open model pages and tree/blob/resolve links, never an unrelated Hub route.
+    static func repositoryID(from url: URL) -> String? {
+        guard url.scheme?.lowercased() == "https",
+              url.user == nil, url.password == nil, let host = url.host(percentEncoded: true)?.lowercased(),
+              host == "huggingface.co" || host == "www.huggingface.co" || host == "hf.co",
+              url.port == nil || url.port == 443 else { return nil }
+        var path = url.path(percentEncoded: true)[...]
+        guard path.first == "/" else { return nil }
+        path.removeFirst()
+        if path.last == "/" { path.removeLast() }
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count >= 2, let owner = parts[0].removingPercentEncoding,
+              let name = parts[1].removingPercentEncoding else { return nil }
+        if parts.count > 2 {
+            guard (parts[2] == "tree" && parts.count >= 4) ||
+                  ((parts[2] == "blob" || parts[2] == "resolve") && parts.count >= 5),
+                  parts.dropFirst(3).allSatisfy({ part in
+                      guard let decoded = part.removingPercentEncoding, !decoded.contains("\\"),
+                            decoded.rangeOfCharacter(from: .controlCharacters) == nil else { return false }
+                      // A revision can contain encoded slashes, but none may hide a dot segment.
+                      return decoded.split(separator: "/", omittingEmptySubsequences: false)
+                          .allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
+                  }) else { return nil }
+        }
+        return modelRepository(owner + "/" + name)
+    }
+
+    static func repositoryID(from text: String, allowBareID: Bool = false) -> String? {
         let term = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty, !term.contains(where: \.isWhitespace) else { return nil }
-        if let url = URL(string: term), url.scheme != nil { return repositoryID(from: url) }
-        return URL(string: "https://" + term).flatMap(repositoryID(from:))
+        if allowBareID, let id = modelRepository(term, bare: true) { return id }
+        let address = term.lowercased().hasPrefix("https://") ? term : "https://" + term
+        return URL(string: address, encodingInvalidCharacters: false).flatMap(repositoryID(from:))
+    }
+
+    // Unsupported links must not become remote search queries (they can contain credentials).
+    static func looksLikeLink(_ term: String) -> Bool {
+        if term.contains("://") || term.hasPrefix("/") || URLComponents(string: term)?.scheme != nil { return true }
+        if term.contains("?") && (term.contains("/") || term.contains("=")) { return true }
+        let authority = term.prefix { !"/?#".contains($0) }
+        return authority.endIndex != term.endIndex && (authority.contains(".") || authority.contains("@") || authority.contains(":"))
     }
 
     static func files(_ repo: String) async throws -> HubRevision {
         struct Info: Decodable {
-            struct Sibling: Decodable { let rfilename: String; let size: Int64 }
+            struct Sibling: Decodable { let rfilename: String; let size: Int64? }
             let id: String; let sha: String; let siblings: [Sibling]
         }
         let info = try await metadata(["api", "models"] + repoParts(repo, allowAlias: true), [.init(name: "blobs", value: "true")], as: Info.self)
         _ = try repoParts(info.id)
         try checkSHA(info.sha)
-        return HubRevision(repo: info.id, sha: info.sha, files: info.siblings.map { HubFile(path: $0.rfilename, bytes: $0.size) })
+        return HubRevision(repo: info.id, sha: info.sha, files: info.siblings.map { HubFile(path: $0.rfilename, bytes: $0.size ?? -1) })
     }
 
     private static func checkSHA(_ sha: String) throws {
@@ -402,25 +546,89 @@ enum Hub {
         let entries: [(file: HubFile, sizes: [Int64])]
     }
 
+    private struct RevisionIndex {
+        var names = Set<String>()
+        var unusable = Set<String>()
+        var shards = [String: Shard]()
+        var families = [String: [HubFile]]()
+
+        init(_ revision: HubRevision) {
+            for file in revision.files {
+                guard names.insert(file.path).inserted, file.bytes >= 0 else {
+                    unusable.insert(file.path)
+                    continue
+                }
+                do {
+                    if let piece = try Hub.shard(file.path) {
+                        shards[file.path] = piece
+                        families[piece.family, default: []].append(file)
+                    }
+                } catch { unusable.insert(file.path) }
+            }
+        }
+
+        func members(_ family: String) throws -> [HubFile] {
+            let ordered = families[family, default: []].sorted { shards[$0.path]!.index < shards[$1.path]!.index }
+            guard let first = ordered.first, let piece = shards[first.path], piece.width <= 8, piece.total <= 65535,
+                  ordered.count == piece.total, ordered.enumerated().allSatisfy({ offset, file in
+                      !unusable.contains(file.path) && file.bytes > 0 && file.path == piece.member(offset + 1, width: piece.width)
+                  }) else {
+                throw HubError("The revision does not contain a complete GGUF shard set: \(family)")
+            }
+            return ordered
+        }
+    }
+
+    private static func isModelName(_ basename: String) -> Bool {
+        let name = basename.lowercased()
+        return name.hasSuffix(".gguf") && !name.contains("mmproj")
+            && !name.hasPrefix("mtp-") && !name.hasPrefix("ggml-vocab-")
+    }
+
+    // Each choice is an entrypoint path with the size of its whole download. Only
+    // the original revision carries per-file metadata for admission and transfer.
+    static func modelFiles(_ revision: HubRevision) -> [HubFile] {
+        let index = RevisionIndex(revision)
+        var familySizes = [String: Int64]()
+        for family in index.families.keys {
+            guard let members = try? index.members(family), let first = members.first else { continue }
+            var size: Int64 = 0
+            for (offset, file) in members.enumerated() {
+                let (sum, overflow) = size.addingReportingOverflow(file.bytes)
+                guard !overflow else { break }
+                size = sum
+                if offset + 1 == members.count { familySizes[first.path] = size }
+            }
+        }
+        var choices = [HubFile](), total: Int64 = 0
+        for file in revision.files {
+            guard !index.unusable.contains(file.path), file.bytes > 0,
+                  let components = try? validate(file.path), let name = components.last, isModelName(name),
+                  components[0].caseInsensitiveCompare(stageName) != .orderedSame else { continue }
+            let choice: HubFile
+            if index.shards[file.path] != nil {
+                guard let bytes = familySizes[file.path] else { continue }
+                choice = HubFile(path: file.path, bytes: bytes)
+            } else { choice = file }
+            let (sum, overflow) = total.addingReportingOverflow(choice.bytes)
+            guard !overflow else { return [] }
+            total = sum
+            choices.append(choice)
+        }
+        return choices
+    }
+
     private static func selection(_ revision: HubRevision, paths: [String]) throws -> Selection {
         let repo = try repoParts(revision.repo)
         try checkSHA(revision.sha)
-        var wanted = Set(paths), families = [String: [HubFile]](), shards = [String: Shard]()
-        var names = Set<String>()
-        for file in revision.files {
-            guard names.insert(file.path).inserted, file.bytes >= 0 else { throw HubError("Invalid file metadata: \(file.path)") }
-            if let piece = try shard(file.path) { shards[file.path] = piece; families[piece.family, default: []].append(file) }
-        }
-        if wanted.isEmpty { wanted = names }
-        guard wanted.isSubset(of: names), !wanted.isEmpty else { throw HubError("No matching files at the selected revision.") }
+        let index = RevisionIndex(revision)
+        var wanted = paths.isEmpty ? index.names : Set(paths)
+        guard wanted.isSubset(of: index.names), !wanted.isEmpty else { throw HubError("No matching files at the selected revision.") }
+        guard wanted.isDisjoint(with: index.unusable) else { throw HubError("Invalid metadata for a selected file.") }
         var sizes = [String: [Int64]]()
-        for family in Set(wanted.compactMap { shards[$0]?.family }) {
-            let members = families[family, default: []].sorted { shards[$0.path]!.index < shards[$1.path]!.index }
-            guard let first = members.first, let piece = shards[first.path], members.count == piece.total,
-                  members.enumerated().allSatisfy({ shards[$0.element.path]?.index == $0.offset + 1 }) else {
-                throw HubError("The revision does not contain a complete GGUF shard set: \(family)")
-            }
-            sizes[first.path] = members.map(\.bytes)
+        for family in Set(wanted.compactMap { index.shards[$0]?.family }) {
+            let members = try index.members(family)
+            sizes[members[0].path] = members.map(\.bytes)
             wanted.formUnion(members.map(\.path))
         }
         let root = (["Hub"] + repo + [revision.sha]).reduce(models) { $0.appendingPathComponent($1, isDirectory: true) }
@@ -429,8 +637,8 @@ enum Hub {
         for file in files {
             let components = try validate(file.path)
             guard components[0].caseInsensitiveCompare(stageName) != .orderedSame else { throw HubError("Reserved installation path: \(file.path)") }
-            guard let name = components.last?.lowercased(), name.hasSuffix(".gguf"), !name.contains("mmproj") else { continue }
-            if let piece = shards[file.path], piece.index != 1 { continue }
+            guard let name = components.last, isModelName(name) else { continue }
+            if let piece = index.shards[file.path], piece.index != 1 { continue }
             entries.append((file, sizes[file.path] ?? [file.bytes]))
         }
         return Selection(repo: repo, root: root, files: files, entries: entries)
@@ -682,11 +890,9 @@ enum Hub {
               plan.files.allSatisfy({ (try? existingSize(plan.root.appendingPathComponent($0.path))) == $0.bytes }) else { return false }
         for (file, sizes) in plan.entries {
             let url = plan.root.appendingPathComponent(file.path)
-            let receipt = recordURL(for: url)
-            if let record = registryEntry(at: receipt) {
-                guard record.path == url.path, record.sizes == nil || record.sizes == sizes,
-                      installedEntry(record.path, sizes: sizes) else { return false }
-            } else if FileManager.default.fileExists(atPath: receipt.path) || GGUF.isEntrypoint(url, parts: sizes.count) { return false }
+            guard let record = registryEntry(at: recordURL(for: url)),
+                  record.path == url.path, record.sizes == nil || record.sizes == sizes,
+                  installedEntry(record.path, sizes: sizes) else { return false }
         }
         return true
     }
@@ -705,7 +911,7 @@ enum Hub {
                 if FileManager.default.fileExists(atPath: recordURL(for: url).path) {
                     throw HubError("The registered model at \(url.path) is damaged. Restore it from backup or move it aside before retrying.")
                 }
-                continue // An auxiliary GGUF is a downloadable file, not a server.
+                throw HubError("\(file.path) is not a runnable GGUF model. Choose model weights rather than an adapter or other auxiliary file.")
             }
             guard installedEntry(url.path, sizes: sizes) else { throw HubError("Invalid or incomplete GGUF shard set: \(url.path)") }
             try register(url, name: "\(revision.repo) · \(file.path) (\(revision.sha.prefix(8)))", sizes: sizes)

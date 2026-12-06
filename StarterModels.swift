@@ -332,7 +332,6 @@ struct RecommendedModels: View {
     var body: some View {
         let wired = Double(settings().wiredMB ?? 0) / 1024
         let gpu = wired > 0 ? wired : Double(Self.device?.recommendedMaxWorkingSetSize ?? 0) / ModelFootprint.gib
-        let reserve = max(2, Self.physicalGiB * 0.08)
         let (budget, preferred) = Self.bestDefault(physicalGiB: Self.physicalGiB, gpuGiB: gpu)
         let fitsStarter = StarterModel.defaults.contains { $0.id == preferred }
         VStack(alignment: .leading, spacing: 10) {
@@ -362,17 +361,6 @@ struct RecommendedModels: View {
             }
             if let error = downloads.storageError { Text(error).font(.caption).foregroundStyle(.red) }
             if !setup.status.isEmpty { Text(setup.status).font(.callout).textSelection(.enabled) }
-            ServiceRow("System info", status: Self.device?.name ?? "This Mac", icon: "cpu") {
-                LabeledContent("Unified memory", value: Self.memory(Self.physicalGiB))
-                if gpu > 0 {
-                    LabeledContent("GPU limit", value: Self.memory(gpu))
-                    LabeledContent("Reserved for macOS", value: Self.memory(reserve))
-                    LabeledContent("Model budget", value: Self.memory(budget))
-                } else {
-                    Text("GPU limit unavailable. Model fit can’t be estimated.")
-                }
-                Text("Launch also checks current memory pressure.")
-            }.padding(.horizontal, 12).rowSurface()
         }
     }
 

@@ -106,6 +106,15 @@ private final class QueueTransport: URLProtocol {
               QueueTransport.log.requests.count == 2 else { throw Failure(message: "Did not recover missing registration offline") }
 
         let folder = file.deletingLastPathComponent()
+        // A same-size payload with a GGUF filename is not an installed model.
+        let badPath = "models/not-weights.gguf"
+        let badRevision = HubRevision(repo: repo, sha: rev.sha, files: [HubFile(path: badPath, bytes: bytes)])
+        try Data(repeating: 0, count: fixture.count).write(to: folder.appendingPathComponent("not-weights.gguf"))
+        guard !Hub.alreadyInstalled(badRevision, paths: [badPath]) else { throw Failure(message: "Invalid weights discarded the installation intent") }
+        do {
+            _ = try await Hub.install(badRevision, paths: [badPath], configuration: QueueTransport.configuration()) { _ in }
+            throw Failure(message: "Invalid weights reported as installed")
+        } catch where error.localizedDescription.contains("not a runnable GGUF model") {}
         let shard1 = folder.appendingPathComponent("split-00001-of-00002.gguf"), shard2 = folder.appendingPathComponent("split-00002-of-00002.gguf")
         var metadataShard = fixture
         metadataShard.replaceSubrange(8..<16, with: repeatElement(UInt8(0), count: 8))

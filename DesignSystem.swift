@@ -40,17 +40,24 @@ struct IconTile: View {
     }
 }
 
-struct PanelSearchField: View {
+struct PanelSearchField<Field: View>: View {
     @Binding var text: String
+    @ViewBuilder var field: () -> Field
     var body: some View {
         HStack {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-            TextField("Search…", text: $text).textFieldStyle(.plain)
+            field().textFieldStyle(.plain)
             if !text.isEmpty {
                 Button { text = "" } label: { Image(systemName: "xmark.circle.fill") }
                     .buttonStyle(.plain).accessibilityLabel("Clear search")
             }
         }.padding(8).rowSurface()
+    }
+}
+
+extension PanelSearchField where Field == TextField<Text> {
+    init(text: Binding<String>) {
+        self.init(text: text) { TextField("Search…", text: text) }
     }
 }
 

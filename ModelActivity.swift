@@ -201,13 +201,12 @@ private actor ActivityFile {
             Button(action: open) { Label("Activity", systemImage: "clock.arrow.circlepath") }
                 .help("Open model activity history")
             Button(action: open) {
-                VStack(alignment: .leading, spacing: 1) {
-                    if latest != failure || failure == nil {
-                        Text(verbatim: latest ?? "No activity yet").foregroundStyle(.secondary)
-                    }
+                Group {
                     if let failure {
                         Label { Text(verbatim: failure) } icon: { Image(systemName: "exclamationmark.triangle.fill") }
                             .foregroundStyle(.orange).fontWeight(.semibold)
+                    } else {
+                        Text(verbatim: latest ?? "No activity yet").foregroundStyle(.secondary)
                     }
                 }.lineLimit(1).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }.help(failure ?? latest ?? "Open model activity history")
@@ -354,10 +353,12 @@ private struct ResourceReadout: View {
         Group {
             if compact {
                 HStack(spacing: 8) {
-                    Text("CPU \(cpu)")
-                    let gpu = reading.gpuAvailableGiB.map { $0.formatted(.number.precision(.fractionLength(1))) + " GiB" } ?? "—"
-                    Text(gpu == available ? "RAM/GPU \(available)" : "RAM/GPU \(available) / \(gpu)")
-                        .help("Estimated GPU headroom: wired limit (or Metal recommendation) minus GPU memory in use, capped by available unified RAM.")
+                    let percent = reading.cpu.map { String(format: "%02d%%", $0) } ?? "––%"
+                    let memory = reading.availableGiB.map { String(format: "%02d GiB", Int($0.rounded())) } ?? "–– GiB"
+                    Text(verbatim: "CPU 100%").hidden().overlay(alignment: .trailing) { Text(verbatim: "CPU \(percent)") }
+                        .accessibilityElement(children: .ignore).accessibilityLabel("CPU \(percent)")
+                    Text(verbatim: "MEM \(memory)")
+                        .help(reading.gpuAvailableGiB.map { "Estimated GPU headroom: \(Int($0.rounded())) GiB" } ?? "Available unified memory")
                 }.font(.caption).monospacedDigit().accessibilityElement(children: .combine)
             } else {
                 HStack(spacing: 8) {

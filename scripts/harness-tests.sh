@@ -10,7 +10,7 @@ app_srcs=$(. ./scripts/sources.sh; app_sources | grep -v '^main.swift$' | tr '\n
 out=$(mktemp -d "$HOME/harness-build.XXXXXXXX")
 qhome=$(mktemp -d "$HOME/queue-test.XXXXXXXX")
 trap 'rm -rf "$out" "$qhome"' EXIT
-for t in test_queue test_local_import test_chat_stream test_ranges test_external test_markdown test_components test_fetch_gate test_activity; do
+for t in test_queue test_local_import test_chat_stream test_ranges test_external test_markdown test_components test_catalog_search test_catalog_navigation test_fetch_gate test_activity; do
     echo "compiling ${t}…"
     xcrun swiftc -o "$out/$t" $app_srcs "tests/$t.swift"
 done
@@ -21,6 +21,9 @@ python3 tests/test_recovery_repair.py
 "$out/test_activity"
 "$out/test_markdown"
 "$out/test_components"
+"$out/test_catalog_search"
+mkdir "$out/catalog-home"
+HOME="$out/catalog-home" CFFIXED_USER_HOME="$out/catalog-home" "$out/test_catalog_navigation"
 "$out/test_ranges"
 "$out/test_external"
 # Download resume/restore writes an isolated home that must not sit under /var.
