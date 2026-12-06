@@ -1,66 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#575757"/>
-      <stop offset="0.55" stop-color="#343434"/>
-      <stop offset="1" stop-color="#202020"/>
-    </linearGradient>
-    <linearGradient id="baseShadow" x1="0" y1="0.6" x2="0" y2="1">
-      <stop offset="0" stop-color="#000" stop-opacity="0"/>
-      <stop offset="1" stop-color="#000" stop-opacity="0.16"/>
-    </linearGradient>
-    <linearGradient id="gloss" x1="0" y1="0" x2="0" y2="0.42">
-      <stop offset="0" stop-color="#FFF" stop-opacity="0.34"/>
-      <stop offset="1" stop-color="#FFF" stop-opacity="0"/>
-    </linearGradient>
-  </defs>
-
-  <!-- squircle backdrop -->
-  <rect x="0" y="0" width="1024" height="1024" rx="185" fill="url(#bg)"/>
-  <rect x="0" y="0" width="1024" height="1024" rx="185" fill="url(#baseShadow)"/>
-
-  <!-- llama: ears -->
-  <g fill="#FFFFFF" stroke="#FFFFFF" stroke-width="26" stroke-linejoin="round" stroke-linecap="round">
-    <path d="M 396 300 L 414 180 L 456 292"/>
-    <path d="M 568 292 L 610 180 L 628 300"/>
-  </g>
-  <!-- ear inners -->
-  <g fill="#DADADA">
-    <polygon points="404,292 419,208 443,288"/>
-    <polygon points="581,288 605,208 620,292"/>
-  </g>
-
-  <!-- head + muzzle -->
-  <g fill="#FFFFFF">
-    <rect x="312" y="300" width="400" height="380" rx="88"/>
-    <rect x="350" y="640" width="324" height="170" rx="86"/>
-  </g>
-
-  <!-- eyes -->
-  <g fill="#242424">
-    <rect x="374" y="392" width="110" height="96" rx="48"/>
-    <rect x="540" y="392" width="110" height="96" rx="48"/>
-  </g>
-  <circle cx="400" cy="418" r="20" fill="#FFF"/>
-  <circle cx="624" cy="418" r="20" fill="#FFF"/>
-
-  <!-- blush -->
-  <g fill="#BBBBBB" opacity="0.65">
-    <rect x="348" y="520" width="74" height="34" rx="17"/>
-    <rect x="602" y="520" width="74" height="34" rx="17"/>
-  </g>
-
-  <!-- nostrils + mouth -->
-  <g fill="#242424">
-    <rect x="448" y="678" width="36" height="24" rx="12"/>
-    <rect x="540" y="678" width="36" height="24" rx="12"/>
-  </g>
-  <path d="M 440 752 Q 512 782 584 752" fill="none" stroke="#242424" stroke-width="14" stroke-linecap="round"/>
-
-  <!-- spark -->
-  <path d="M 788 112 Q 790 196 884 208 Q 790 220 788 304 Q 786 220 692 208 Q 786 196 788 112 Z"
-        fill="#FFFFFF"/>
-
-  <!-- top gloss -->
-  <rect x="0" y="0" width="1024" height="1024" rx="185" fill="url(#gloss)"/>
+  <rect x="88" y="88" width="848" height="848" rx="194" fill="#151618"/>
+  <rect x="496" y="244" width="36" height="74" fill="#f4f4f2"/>
+  <rect x="554" y="212" width="36" height="106" fill="#f4f4f2"/>
+  <rect x="612" y="244" width="36" height="74" fill="#f4f4f2"/>
+  <path fill="#f4f4f2" fill-rule="evenodd" d="M496 340h180v160H496z M532 376h108v88H532z"/>
+  <rect x="586" y="396" width="34" height="34" fill="#f4f4f2"/>
+  <polygon points="698,376 788,420 698,464" fill="#f4f4f2"/>
+  <rect x="236" y="440" width="228" height="60" fill="#f4f4f2"/>
+  <rect x="516" y="500" width="36" height="36" fill="#f4f4f2"/>
+  <rect x="284" y="536" width="392" height="64" fill="#f4f4f2"/>
+  <rect x="516" y="600" width="36" height="36" fill="#f4f4f2"/>
+  <rect x="348" y="636" width="288" height="64" fill="#f4f4f2"/>
+  <path fill="#f4f4f2" d="M416 700h36v48h32v32h-68z M516 700h36v48h32v32h-68z"/>
 </svg>
