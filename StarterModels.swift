@@ -258,17 +258,24 @@ struct StarterGuide: View {
     @ViewBuilder private func component(_ item: LocalComponent) -> some View {
         let check = inventory.result(for: item)
         let update = item == .server && check.state == .ready ? updates.availableBuild : nil
-        ServiceRow(item.title, status: inventory.checking ? "Checking…" : update.map { "Update available · b\($0)" } ?? check.state.rawValue,
-                   icon: item.icon, color: update == nil ? check.state.color : .orange) {
+        let status = inventory.checking ? "Checking…" : update.map { "Update available · b\($0)" } ?? check.state.rawValue
+        VStack(alignment: .leading, spacing: 0) {
             if item == .server {
-                ReleaseDetails(updates: updates, installedLabel: "Installed build", latestLabel: "Latest stable build", format: { "b\($0)" })
+                ServiceRow(item.title, status: status, icon: item.icon, color: update == nil ? check.state.color : .orange) {
+                    ReleaseDetails(updates: updates, installedLabel: "Installed build", latestLabel: "Latest stable build", format: { "b\($0)" })
+                }
+            } else {
+                ServiceLabel(title: item.title, status: status, icon: item.icon, color: check.state.color)
+                    .accessibilityElement(children: .combine)
             }
-            ComponentDetails(item: item, inventory: inventory)
+            if check.state == .failed {
+                Text(verbatim: check.detail)
+                    .font(.caption).foregroundStyle(.secondary).padding(.leading, 28).padding(.bottom, 8)
+            }
         }
-        if check.state == .failed {
-            Text(verbatim: String(check.detail.prefix(while: { !$0.isNewline })))
-                .font(.caption).foregroundStyle(.secondary).padding(.leading, 28).padding(.bottom, 8)
-        }
+        .contentShape(Rectangle())
+        .help(check.detail + "\nControl-click for component actions.")
+        .contextMenu { ComponentActions(item: item, inventory: inventory) }
     }
 
     private func heading(_ title: String) -> some View {
@@ -295,6 +302,24 @@ struct StarterGuide: View {
     }
 }
 
+private struct ServiceLabel: View {
+    let title: String, status: String, icon: String, color: Color?
+    var expanded: Bool? = nil
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon).frame(width: 20).foregroundStyle(.secondary).accessibilityHidden(true)
+            Text(title)
+            Spacer(minLength: 6)
+            if let color { Circle().fill(color).frame(width: 6, height: 6).accessibilityHidden(true) }
+            Text(status).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            if let expanded {
+                Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption).foregroundStyle(.secondary)
+            }
+        }.font(.callout).padding(.vertical, 8).contentShape(Rectangle())
+    }
+}
+
 struct ServiceRow<Detail: View>: View {
     private final class Expansion: ObservableObject { @Published var open = false }
     @StateObject private var expansion = Expansion()
@@ -308,14 +333,7 @@ struct ServiceRow<Detail: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button { expansion.open.toggle() } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: icon).frame(width: 20).foregroundStyle(.secondary)
-                    Text(title)
-                    Spacer(minLength: 6)
-                    if let color { Circle().fill(color).frame(width: 6, height: 6) }
-                    Text(status).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                    Image(systemName: expansion.open ? "chevron.up" : "chevron.down").font(.caption).foregroundStyle(.secondary)
-                }.font(.callout).padding(.vertical, 8).contentShape(Rectangle())
+                ServiceLabel(title: title, status: status, icon: icon, color: color, expanded: expansion.open)
             }.buttonStyle(.plain).accessibilityLabel("\(title): \(status)")
                 .accessibilityValue(expansion.open ? "Expanded" : "Collapsed")
             if expansion.open {

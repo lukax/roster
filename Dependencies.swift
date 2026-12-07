@@ -163,35 +163,19 @@ struct ComponentCheck {
     }
 }
 
-struct ComponentDetails: View {
+struct ComponentActions: View {
     let item: LocalComponent
     @ObservedObject var inventory: ToolInventory
     private static let restoreCommand = "\"$HOME/Library/Application Support/Local Models/Recovery/restore.command\""
 
     var body: some View {
-        let check = inventory.result(for: item)
-        Text(verbatim: check.detail).textSelection(.enabled)
-        if item == .recovery {
-            Text("The offline kit is for reinstalling the app. A missing kit does not prevent models from running.")
-            if inventory.hasKit {
-                Text("Stop your models and quit Roster, then run this command in Terminal. Your weights stay in place.")
-                Text(verbatim: Self.restoreCommand).font(.caption.monospaced()).textSelection(.enabled)
-                Button("Copy restore command") { copy(Self.restoreCommand) }
-            } else if inventory.hasChecked {
-                Text(ToolInventory.restoreAdvice)
-            }
-        } else if inventory.hasChecked && check.state != .ready {
-            Text(ToolInventory.restoreAdvice)
-            Text("If you saved the offline recovery kit, stop running models, quit the app and run its restore command in Terminal.")
+        Button("Check again", action: inventory.check).disabled(inventory.checking)
+        Button("Copy report") { copy(inventory.report) }.disabled(!inventory.hasChecked)
+        if item == .recovery && inventory.hasKit || item != .recovery && inventory.result(for: item).state == .failed {
+            Divider()
             Button("Copy offline restore command") { copy(Self.restoreCommand) }
-                .help("Copies the command for the default recovery kit. Nothing is run or downloaded.")
+                .help("Stop your models and quit Roster before running the command. Your weights stay in place.")
         }
-        HStack {
-            Button("Check again", action: inventory.check).disabled(inventory.checking)
-                .help("Verify the app and its tools locally. If they pass, restore missing offline kit files from the installed app.")
-            Button("Copy report") { copy(inventory.report) }.disabled(!inventory.hasChecked)
-                .help("Copy local component checks to the clipboard. Nothing is uploaded.")
-        }.controlSize(.small)
     }
 
     private func copy(_ text: String) {

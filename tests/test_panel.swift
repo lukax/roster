@@ -62,7 +62,7 @@ import WebKit
         }
     }
 
-    func press(_ title: String, excluding excluded: String? = nil) async {
+    func press(_ title: String, excluding excluded: String? = nil, right: Bool = false) async {
         var text: [String] = []
         for attempt in 0..<15 {
             let hits = lines()
@@ -71,7 +71,7 @@ import WebKit
                 guard let range = line.string.range(of: title, options: .caseInsensitive),
                       let box = try? line.boundingBox(for: range)?.boundingBox else { continue }
                 click(at: NSPoint(x: view.bounds.width * box.midX,
-                    y: view.bounds.height * (view.isFlipped ? 1 - box.midY : box.midY)))
+                    y: view.bounds.height * (view.isFlipped ? 1 - box.midY : box.midY)), right: right)
                 try? await Task.sleep(for: .milliseconds(150))
                 return
             }
@@ -82,7 +82,8 @@ import WebKit
         print("Could not click \(title). Panel contents: \(text)"); exit(1)
     }
 
-    @MainActor private final class ChatMenuSelection: NSObject {
+    @MainActor private final class MenuSelection: NSObject {
+        var action = "Model settings…"
         var requiredItem: String?
         @objc func began(_ notification: Notification) {
             guard let menu = notification.object as? NSMenu else { return }
@@ -94,8 +95,8 @@ import WebKit
             if let requiredItem, !menu.items.contains(where: { $0.title == requiredItem && $0.isEnabled }) {
                 print("Missing \(requiredItem) in row menu: \(menu.items.map(\.title))"); exit(1)
             }
-            guard let index = menu.items.firstIndex(where: { $0.title == "Model settings…" && $0.isEnabled }) else {
-                print("No enabled Model settings item in chat menu: \(menu.items.map(\.title))"); exit(1)
+            guard let index = menu.items.firstIndex(where: { $0.title == action && $0.isEnabled }) else {
+                print("Missing enabled \(action) in menu: \(menu.items.map(\.title))"); exit(1)
             }
             menu.cancelTrackingWithoutAnimation()
             menu.performActionForItem(at: index)
@@ -107,9 +108,9 @@ import WebKit
         // selection in its tracking loop; it may not return to the normal loop
         // until the menu is dismissed.
         let center = NotificationCenter.default
-        let observer = ChatMenuSelection()
+        let observer = MenuSelection()
         observer.requiredItem = requiredItem
-        center.addObserver(observer, selector: #selector(ChatMenuSelection.began(_:)),
+        center.addObserver(observer, selector: #selector(MenuSelection.began(_:)),
                            name: NSMenu.didBeginTrackingNotification, object: nil)
         defer { center.removeObserver(observer) }
         // The ellipsis sits immediately before Expand: 14pt trailing inset,
@@ -127,6 +128,19 @@ import WebKit
                               y: view.isFlipped ? view.bounds.minY + 20 : view.bounds.maxY - 20))
         }
         await expect("model settings opened from the chat menu") { $0.contains { $0.contains("Chat tool access") } }
+    }
+
+    func copyComponentReport(_ row: String) async {
+        let observer = MenuSelection(), center = NotificationCenter.default
+        observer.action = "Copy report"
+        observer.requiredItem = "Check again"
+        center.addObserver(observer, selector: #selector(MenuSelection.began(_:)), name: NSMenu.didBeginTrackingNotification, object: nil)
+        defer { center.removeObserver(observer) }
+        let board = NSPasteboard.general, previous = board.changeCount
+        await press(row, excluding: "needs attention", right: true)
+        guard board.changeCount != previous, board.string(forType: .string) == ToolInventory.shared.report else {
+            print("Component menu did not copy the local report"); exit(1)
+        }
     }
 
     private func scrollForward() {
@@ -461,7 +475,6 @@ import WebKit
                       host.rootView.route == .settings else {
                     print("Missing admission helper did not route to Settings: \(host.rootView.route), \(ToolInventory.shared.report)"); exit(1)
                 }
-                await ui.press("Memory admission helper", excluding: "needs attention")
                 await ui.expect("missing helper diagnosis", scrolling: true) { $0.joined(separator: " ").contains("model-admission is missing") }
             } else {
                 await ui.press("Model connections")
@@ -472,10 +485,8 @@ import WebKit
                 await ui.press("Set up omp plugin")
                 await ui.expect("plugin setup requires an installed copy", scrolling: true) { $0.joined().contains("Open Roster from") }
                 await ui.press("Model connections")
-                await ui.press("App signature")
-                await ui.expect("signature result", scrolling: true) { $0.joined(separator: " ").contains("passed verification") }
             }
-            await ui.expect("local component report", scrolling: true) { $0.joined(separator: " ").contains("Copy report") }
+            await ui.copyComponentReport(mode == "missing" ? "Memory admission helper" : "App signature")
             print("Verified Local services component status (\(mode))"); exit(0)
         }
         return
@@ -619,9 +630,7 @@ import WebKit
                 await ui.expect("scoped folder controls", scrolling: true) { $0.joined(separator: " ").contains("Use default") }
                 await ui.press("Back")
             }
-            await ui.press("App signature")
-            await ui.expect("copyable component report", scrolling: true) { $0.contains { $0.contains("Copy report") } }
-            await ui.press("App signature")
+            await ui.copyComponentReport("App signature")
             await ui.press("Repair assistant")
             await ui.expect("OpenRouter sign-in before diagnostic preview") { $0.contains { $0.contains("Sign in with OpenRouter") } }
             await ui.press("Preview diagnostic")
