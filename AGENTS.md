@@ -35,6 +35,7 @@ Never change `panel.contentSize` while the popover is shown from a background pa
 
 ## Engineering standards (enforced)
 
+- Use Conventional Commits 1.0.0 for every commit, including agent-authored commits. Follow the [commit message guidelines](CONTRIBUTING.md#commit-messages).
 - `governance/` holds PROGRESS.md (architecture map + rounds ledger), ADR-0001.md (decisions), and TASKPOOL.md (open/parked work). Read them before large changes; record new rounds there.
 - `scripts/check-architecture.sh` enforces: no raw `@State` (use `@StateObject`), no TODO/FIXME/HACK markers, every root Swift source declared in `scripts/sources.sh`, governance artifacts present. It runs as the final stage of `scripts/harness-tests.sh`.
 - `tests/test_name_contract.py` pins the cross-language model display-name rule (Swift `main.swift` ↔ shell `models.sh`); keep fixtures mirrored when the rule changes.
