@@ -231,7 +231,7 @@ final class ChatSession: ObservableObject {
     // Directory listings here are user navigation, never input to the model.
     func browse(_ url: URL) {
         guard mode == .workspace, !invalidated, WorkspaceFolder.accessEnabled else { return }
-        if browsing == nil { cancel() }
+        if browsing == nil { stopRequest(notice: "Request stopped to choose a Workspace folder.") }
         listing?.cancel(); browsing = url; directories = []; browseError = nil
         listing = Task {
             defer { if !Task.isCancelled { listing = nil } }
@@ -277,7 +277,7 @@ final class ChatSession: ObservableObject {
     func setFileCreation(_ enabled: Bool) {
         guard mode == .workspace, !invalidated, browsing == nil, folder != nil, allowsFileCreation != enabled else { return }
         allowsFileCreation = enabled
-        if !enabled { cancel() }
+        if !enabled { stopRequest(notice: "Request stopped because file creation was turned off.") }
     }
 
     func decideFile(id: UUID, allow: Bool) {
@@ -335,6 +335,10 @@ final class ChatSession: ObservableObject {
     }
 
     func cancel(announce: Bool = true) {
+        stopRequest(notice: announce ? "Request stopped." : nil)
+    }
+
+    private func stopRequest(notice: String?) {
         guard let task else { return }
         task.cancel()
         ModelActivity.shared.record("Model request cancelled.", model: modelName)
@@ -342,13 +346,13 @@ final class ChatSession: ObservableObject {
         self.task = nil
         discardProvisional()
         status = nil
-        if announce { append(.notice, "Request stopped.") }
+        if let notice { append(.notice, notice) }
     }
 
     func stopInteraction() {
         finishBrowsing(grant: false)
         allowsFileCreation = false
-        cancel()
+        stopRequest(notice: "Request stopped because Workspace closed.")
     }
 
     func invalidate() {

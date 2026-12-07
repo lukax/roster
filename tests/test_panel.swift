@@ -181,7 +181,6 @@ import WebKit
     inspecting = true
     Task { @MainActor in
         guard NSApp.activationPolicy() == .accessory else { print("Local Models is visible in the Dock and app switcher"); exit(1) }
-        panel.behavior = .applicationDefined
         if panel.isShown {
             panel.performClose(nil)
             try? await Task.sleep(for: .milliseconds(300))
@@ -208,6 +207,20 @@ import WebKit
     }
 }
 
+// A local request can queue behind another client before it starts generating.
+// Keep UI assertions fast; give actual inference its own bounded wait.
+@MainActor func waitForLiveTurn(_ chat: ChatSession, until ready: () -> Bool = { false }) async throws {
+    let end = ContinuousClock.now.advanced(by: .seconds(180))
+    while let status = chat.status, !ready() {
+        guard ContinuousClock.now < end else {
+            throw NSError(domain: "PanelCheck", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Live model timed out after 180s: \(status)"
+            ])
+        }
+        try await Task.sleep(for: .milliseconds(50))
+    }
+}
+
 // Default: inspect a ready model. Opt-in lifecycle mode starts only a stopped,
 // admitted model, sends a native chat turn, then stops it through the library.
 @MainActor func checkPanel(_ panel: NSPopover, _ label: String?, _ openPanel: () -> Void) {
@@ -219,8 +232,7 @@ import WebKit
     if !inspecting { print("Panel check:", content.route, "shown:", panel.isShown, "visible:", host.view.window?.isVisible == true, label); fflush(stdout) }
     if !inspecting && !openedForTest && !panel.isShown {
         openedForTest = true
-        // Automation is not a mouse click. Keep the popover open when the invoking terminal takes focus.
-        panel.behavior = .applicationDefined; openPanel(); return
+        openPanel(); return
     }
     if ProcessInfo.processInfo.environment["PANEL_TEST_WORKSPACE_ACCESS"] == "1" {
         guard !inspecting, panel.isShown, host.view.window?.isVisible == true,
@@ -954,8 +966,7 @@ import WebKit
             chat.browse(fixture); chat.finishBrowsing(grant: true)
             chat.draft = "List the shared folder, read the shipment record you find there, and tell me its carton count and exact receipt ID."
             chat.send()
-            let until = ContinuousClock.now.advanced(by: .seconds(20))
-            while chat.status != nil && ContinuousClock.now < until { try await Task.sleep(for: .milliseconds(50)) }
+            try await waitForLiveTurn(chat)
             let access = chat.entries.filter { $0.kind == .access }.map(\.text)
             guard chat.status == nil, let reply = chat.entries.last, reply.kind == .assistant,
                   reply.text.localizedCaseInsensitiveContains(receipt),
@@ -966,16 +977,14 @@ import WebKit
             chat.setFileCreation(true)
             chat.draft = "Use the create_text_file tool to create receipt.txt containing the exact receipt ID you just found. Do not just show the text in chat."
             chat.send()
-            let reviewDeadline = ContinuousClock.now.advanced(by: .seconds(18))
-            while chat.pendingFile == nil && chat.status != nil && ContinuousClock.now < reviewDeadline { try await Task.sleep(for: .milliseconds(50)) }
+            try await waitForLiveTurn(chat, until: { chat.pendingFile != nil })
             let outputFile = fixture.appendingPathComponent("receipt.txt")
             guard let proposed = chat.pendingFile, proposed.name == "receipt.txt", proposed.content.localizedCaseInsensitiveContains(receipt)
             else { require(false, "missing live file proposal: \(chat.entries.map(\.text))"); return }
             require(!FileManager.default.fileExists(atPath: outputFile.path), "file created before approval")
             try capture(".file-review.png")
             chat.decideFile(id: proposed.id, allow: true)
-            let saveDeadline = ContinuousClock.now.advanced(by: .seconds(12))
-            while chat.status != nil && ContinuousClock.now < saveDeadline { try await Task.sleep(for: .milliseconds(50)) }
+            try await waitForLiveTurn(chat)
             let bytes = try Data(contentsOf: outputFile)
             require(chat.status == nil && bytes == Data(proposed.content.utf8), "created file differs from the reviewed text")
             print("Live model proposed receipt.txt; no file before approval; approved bytes verified.")
@@ -1027,8 +1036,7 @@ import WebKit
             verify(.chat(id: expectedID, name: ready.name, port: expectedPort))
             let large = panel.contentSize
             require(large.width > compact.width && large.height >= compact.height, "chat viewport did not expand")
-            let deadline = ContinuousClock.now.advanced(by: .seconds(18))
-            while conversation.status != nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            try await waitForLiveTurn(conversation)
             guard conversation.status == nil, let answer = conversation.entries.last,
                   answer.kind == .assistant, !answer.text.isEmpty else { require(false, "native chat failed: \(conversation.entries.last?.text ?? "no response")"); return }
             host.view.layoutSubtreeIfNeeded(); try capture(".expanded-chat.png")

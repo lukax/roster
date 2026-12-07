@@ -16,5 +16,6 @@ if [ "${PANEL_TEST_TOOLS:-}" = missing ]; then rm "$app/Contents/Helpers/model-a
 /usr/bin/codesign -fs - "$app"
 PANEL_TEST_MODEL="$1" PANEL_TEST_PORT="$2" PANEL_TEST_OUTPUT="$3/dashboard.png" /usr/bin/python3 - "$app/Contents/MacOS/LocalModels" <<'PY'
 import os, subprocess, sys
-sys.exit(subprocess.run([sys.argv[1], '--panel'], timeout=320 if os.getenv('PANEL_TEST_LIFECYCLE') == '1' else 70).returncode)
+# Cap the whole run independently of the per-turn deadline in the live checks.
+sys.exit(subprocess.run([sys.argv[1], '--panel'], timeout=360).returncode)
 PY

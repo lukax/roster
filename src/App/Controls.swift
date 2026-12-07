@@ -141,7 +141,14 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         item.button?.imagePosition = .imageOnly
         item.button?.target = self; item.button?.action = #selector(showPanel)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        panel.delegate = self; panel.behavior = .transient; render(); refresh()
+        panel.delegate = self
+        #if PANEL_TEST
+        // --panel opens before the harness runs. Terminal focus must not dismiss its Workspace.
+        panel.behavior = .applicationDefined
+        #else
+        panel.behavior = .transient
+        #endif
+        render(); refresh()
         let timer = Timer(timeInterval: 8, target: self, selector: #selector(refresh), userInfo: nil, repeats: true); RunLoop.main.add(timer, forMode: .common)
         let first = !UserDefaults.standard.bool(forKey: "didCheckStarterModels")
         let arguments = CommandLine.arguments
