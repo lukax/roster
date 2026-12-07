@@ -43,6 +43,7 @@ struct StarterGuide: View {
     @ObservedObject private var updates = RuntimeUpdates.shared
     @AppStorage(AutoUpdates.key) private var autoUpdates = true
     @ObservedObject private var appUpdates = AppUpdates.shared
+    @ObservedObject private var installer = AutomaticAppInstaller.shared
     let restart: (String) -> Void
     let changed: () -> Void, openModel: (String) -> Void, repair: () -> Void
     private final class Search: ObservableObject { @Published var text = "" }
@@ -91,9 +92,10 @@ struct StarterGuide: View {
                     Divider()
                     Toggle(isOn: Binding(get: { autoUpdates }, set: {
                         AutoUpdates.set($0, in: .standard, runtime: updates, app: appUpdates)
+                        installer.consider($0 ? appUpdates.availableBuild : nil)
                     })) { preferenceLabel("Auto updates", icon: "arrow.triangle.2.circlepath") }
                         .toggleStyle(SettingsToggleStyle()).padding(.vertical, 8)
-                        .help("Check daily for new Roster and llama.cpp releases. Alerts only; nothing is installed automatically.")
+                        .help("Prepare verified Roster updates and install on quit when all managed models are stopped. llama.cpp updates are notifications only.")
                 }.font(.callout).padding(.horizontal, 12).rowSurface()
                 }
 
@@ -115,6 +117,7 @@ struct StarterGuide: View {
                     ServiceRow("Roster app", status: appUpdates.availableBuild.map { "Update available · \($0)" } ?? appUpdates.installed.map { "v\($0)" } ?? "Unknown version",
                                icon: "macwindow", color: appUpdates.availableBuild == nil ? nil : .orange) {
                         ReleaseDetails(updates: appUpdates, installedLabel: "Installed version", latestLabel: "Latest release", format: { $0.description })
+                        if let status = installer.status { Text(status).textSelection(.enabled) }
                         Button("Copy releases URL") {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString("https://github.com/lukax/roster/releases/latest", forType: .string)

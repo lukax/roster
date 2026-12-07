@@ -154,6 +154,15 @@ esac''')
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result.stdout.strip()
 
+    def test_update_requires_verified_idle_controller(self):
+        self.assert_command('update-idle')
+        self.assert_command('update-idle', BAD_LIST='1', code=1)
+        self.job(A).write_text('-')
+        self.assert_command('update-idle', code=1)
+        self.job(A).unlink()
+        self.drain.write_text('unverifiable\n')
+        self.assert_command('update-idle', code=1)
+
     def submitted_port(self, model):
         args = (self.home / 'job-argv' / (PREFIX + model)).read_text().splitlines()
         self.assertEqual(args.count('--port'), 1)

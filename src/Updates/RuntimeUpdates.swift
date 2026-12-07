@@ -134,6 +134,7 @@ private enum UpdateProduct {
     @Published private(set) var result: Result
     @Published private(set) var currentCheck: Task<Void, Never>?
     var onAvailable: ((Version) -> Void)?
+    var onVerified: ((Version?) -> Void)?
     private let defaults: UserDefaults
     private let now: () -> Date
     private let fetch: @MainActor () async throws -> Version
@@ -194,6 +195,7 @@ private enum UpdateProduct {
                 result.latest = try await fetch()
                 result.verified = now()
                 result.failure = nil
+                onVerified?(availableBuild)
                 if let build = availableBuild, result.alertedBuild != build, onAvailable != nil {
                     result.alertedBuild = build
                     announcement = build

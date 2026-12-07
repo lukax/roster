@@ -134,6 +134,13 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         AppUpdates.shared.onAvailable = { [weak self] version in
             self?.announceUpdate("Roster update available", "Roster \(version) is available on GitHub Releases. See Settings → Local services → Roster app.")
         }
+        #if !PANEL_TEST
+        let app = AppUpdates.shared
+        app.onVerified = { version in
+            AutomaticAppInstaller.shared.consider(app.automatic ? version : nil)
+        }
+        AutomaticAppInstaller.shared.consider(app.automatic ? app.availableBuild : nil)
+        #endif
         RuntimeUpdates.shared.scheduleAutomaticCheck()
         AppUpdates.shared.scheduleAutomaticCheck()
         ToolInventory.shared.didCheck = { [weak self] in self?.inventoryChecked() }
@@ -161,6 +168,8 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         ModelActivity.shared.record("Roster closed.")
         Task { @MainActor in
+            do { try await AutomaticAppInstaller.shared.finish(enabled: AppUpdates.shared.automatic) }
+            catch { ModelActivity.shared.record("App update deferred: \(error.localizedDescription)", error: true) }
             await ModelActivity.shared.flush()
             sender.reply(toApplicationShouldTerminate: true)
         }

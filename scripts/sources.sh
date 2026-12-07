@@ -16,6 +16,7 @@ app_library_sources() {
         src/Library/LocalModel.swift src/Panel/Dashboard.swift src/Panel/DesignSystem.swift src/Panel/PanelRoutes.swift \
         src/Settings/StarterGuide.swift src/Settings/PanelPreferences.swift src/Settings/Dependencies.swift \
         src/Updates/RuntimeUpdates.swift src/Updates/AppRelease.swift src/Activity/ModelActivity.swift \
+        src/Updates/AppUpdateInstall.swift src/Updates/AppUpdateDownload.swift src/Updates/AutomaticAppInstaller.swift \
         src/Repair/HostedRepair.swift src/Repair/RepairAssistant.swift \
         src/Integrations/OmpPluginSetup.swift src/Integrations/OmpPluginConnection.swift \
         src/Catalog/DownloadQueue.swift src/Catalog/Downloads.swift src/Catalog/ExternalTransfer.swift \
