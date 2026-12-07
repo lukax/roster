@@ -24,9 +24,14 @@ def executable(path, program):
     path.chmod(0o700)
 
 
+def source_list(target):
+    return subprocess.check_output(['/bin/sh', '-c', f'. ./scripts/sources.sh; {target}'],
+                                   cwd=SCRIPT.parent.parent, text=True).splitlines()
+
+
 def compile_admission(output, *flags):
-    subprocess.run(['/usr/bin/xcrun', 'swiftc', 'packaging/admission.swift', 'GGUFReader.swift',
-                    'ModelFootprint.swift', 'CoderModel.swift', *flags, '-o', output], cwd=SCRIPT.parent.parent, check=True)
+    subprocess.run(['/usr/bin/xcrun', 'swiftc', *source_list('admission_sources'), *flags, '-o', output],
+                   cwd=SCRIPT.parent.parent, check=True)
 
 
 class Lifecycle(unittest.TestCase):
@@ -518,10 +523,8 @@ esac''')
         helper = self.home / 'actual-admission'
         compile_admission(helper)
         repo = SCRIPT.parent.parent
-        sources = subprocess.check_output(['/bin/sh', '-c', '. scripts/sources.sh; app_sources'],
-                                          cwd=repo, text=True).splitlines()
         driver = self.home / 'folder-driver'
-        subprocess.run(['/usr/bin/xcrun', 'swiftc', *[f for f in sources if f != 'main.swift'],
+        subprocess.run(['/usr/bin/xcrun', 'swiftc', *source_list('app_library_sources'),
                         'tests/test_local_import.swift', '-o', driver], check=True, cwd=repo)
         self.env.update(CFFIXED_USER_HOME=str(self.home), FILE_ADMISSION=str(helper))
         (self.home / '.folder-test-home').touch()

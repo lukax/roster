@@ -2,27 +2,22 @@
 
 Status: converging. Every round is a closed loop: baseline → migrate → delete → verify → gate → record.
 
-## Architecture map (module → responsibility → depends on)
+## Source map
 
-| Module | Responsibility | Depends on |
-|---|---|---|
-| main.swift | App lifecycle, status item, popover, refresh/timer, launchd control (models.sh), navigation, notifications, auto-start, menu, clipboard, memory/login | all below |
-| Dashboard.swift | Model library view + `PanelModel`/`SettingsStatus` types | Downloads, StarterModels |
-| PanelRoutes.swift | Panel shell (header, route switch, log viewer, resize grip) | everything rendered |
-| PanelPreferences.swift | Memory budget + Open-at-login panels (admin commands) | — |
-| CatalogUI.swift | HF catalog (search/repo/files/install review) | Hub, Downloads |
-| Hub.swift | HF API client, downloads (partials/resume/atomic publish), GGUF header validator | — |
-| DownloadQueue.swift | Download state machine (pause/resume/dismiss/persist) | Hub, StarterModels |
-| Downloads.swift | Download activity rows + install row | DownloadQueue |
-| StarterModels.swift | Starter models, setup, API status guide, guide UI | Downloads, Hub, ExternalTransfer |
-| WorkspaceChat.swift | ChatSession (SSE stream, tools, transcript, history store, drop reader) + native chat UI | Hub, ChatMarkdown, WorkspaceFolder |
-| ChatMarkdown.swift | Markdown parse/render (shared data model) | — |
-| WorkspaceFolder.swift | Folder grants + sandboxed read/write/create | — |
-| SharedWebChat.swift / WebChatHTTP.swift | In-browser continuation of one general conversation | WorkspaceChat, ChatMarkdown |
-| ExternalTransfer.swift | External download detection | StarterModels |
-| DesignSystem.swift | Shared surface tokens (row, pill) | SwiftUI |
+| Directory | Responsibility |
+|---|---|
+| `src/App` | Process entry, AppKit lifecycle and navigation (`Controls`), controller subprocesses, notifications |
+| `src/Library` | Managed model identity and local discovery |
+| `src/Panel` | Dashboard, panel routes, reusable design tokens |
+| `src/Settings` | Preferences, service status and component diagnostics |
+| `src/Catalog` | Catalog and starter views, GGUF registration, downloads and transfer state |
+| `src/Inference` | GGUF reader and memory estimates shared with the admission executable |
+| `src/Chat` | `ChatSession` owns the conversation; `LocalChatAPI` handles loopback transport; `ChatView` renders native chat. Folder grants, public fetch policy and browser continuation remain distinct boundaries. |
+| `src/Updates`, `src/Repair`, `src/Activity` | Release checks, repair and activity reporting |
+| `src/Integrations`, `plugins/` | App-side omp setup and the separate omp extension |
+| `tests/` | Swift test executables, Python contracts and native panel harness |
 
-Dependency direction is acyclic; all Swift is one flat module (deliberate: ~5k LoC, single binary; framework split is a pending-major item).
+One app module, no framework or package dependency for the directory layout. `scripts/sources.sh` defines the app, non-entry sources for tests, and admission helper inputs.
 
 ## State ownership
 - `Controls` (main): panel path, models/states, busy/refresh, conversations, notices/banners, size state.
@@ -74,6 +69,7 @@ Dependency direction is acyclic; all Swift is one flat module (deliberate: ~5k L
 - Round 22: Bundle llama.cpp v1.1.1 (b12977) for Qwen4. Settings can check stable runtime releases without downloading executables or changing running models. The installed-library vocabulary smoke check uses real GGUF metadata without loading tensors.
 - Round 23: Opening Workspace opts that session into reading source files and proposing new text files for individual review. Settings can turn folder access off for all models without deleting their saved folders; ordinary chats never acquire folder tools.
 - Round 24: Roster and llama.cpp have independent daily release checks. Settings shows installed and latest versions, supports manual refresh, and alerts once per newer release without installing it or stopping a model.
+- Round 25: Moved application sources under `src/` and separated process entry, discovery, platform adapters, Settings, omp setup, conversation transport and chat presentation. Test drivers no longer strip the entry point by filename.
 - Chat and Workspace headers expose the running model’s advertised capabilities and its separate next-start overrides. The menu uses the same per-model store as Settings; selecting an override does not restart the server or grant tools.
 - Native file drops are pending, removable attachments until Send. PDF text and scanned-page OCR run locally. Images use the loaded server’s `/props` vision modality and OpenAI-compatible image parts; text-only servers get explicitly labeled OCR or an error. File contents stay out of saved history and unsent native files stay out of browser requests.
 - Offline recovery sweep: the library starts, stops and restarts by model ID. The controller serializes restart, and a missing record no longer makes a registered Hub server impossible to stop. A verified chat belongs to a particular worker as well as to a model and port. Downloads are not a prerequisite for opening a local chat.

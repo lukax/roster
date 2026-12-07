@@ -14,7 +14,7 @@ For popover changes, install with `./install.sh --no-open`, open Roster, and sta
 
 After changing the bundled llama.cpp version, run `python3 tests/test_packaging.py`. With a patched source build installed and a local Qwen4 GGUF, `sh tests/check-qwen4-runtime.sh /path/to/first-shard.gguf` loads the actual vocabulary with the installed library and round-trips text without allocating the model weights.
 
-Declare new root Swift files in `scripts/sources.sh`. Run `sh scripts/check-architecture.sh` for architecture changes. The [architecture map](governance/PROGRESS.md) explains module ownership.
+Keep application Swift in the owning feature directory under `src/` and tests in `tests/`. Declare new sources in `scripts/sources.sh`; use `app_library_sources` for tests that provide their own entry point. Run `sh scripts/check-architecture.sh` for architecture changes. The [architecture map](governance/PROGRESS.md) describes ownership.
 
 ## Commit messages
 

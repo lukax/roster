@@ -2,100 +2,8 @@
 import AppKit
 import SwiftUI
 import ServiceManagement
-import UserNotifications
 
 private let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Models")
-
-private struct LocalModel: Equatable {
-    let id: String, name: String
-    var source: (label: String, url: URL)? = nil
-    var weightsPath: String? = nil
-    var port = 0 // Only the lifecycle controller supplies an endpoint.
-    var portMode = "auto"
-    let logPath: String
-    var needsSetup = false
-    var workerPID = 0
-    var plan = ""
-    static func == (a: Self, b: Self) -> Bool {
-        a.id == b.id && a.name == b.name && a.port == b.port && a.portMode == b.portMode && a.workerPID == b.workerPID && a.needsSetup == b.needsSetup && a.plan == b.plan && a.source?.url == b.source?.url && a.weightsPath == b.weightsPath
-    }
-    // Hugging Face repository, revision and entry file for the source link under each alias.
-    static func reference(repo: String, revision: String, file: String) -> (label: String, url: URL)? {
-        URL(string: "https://huggingface.co/\(repo)/blob/\(revision)/\(file)").map { ("\(repo) · \((file as NSString).lastPathComponent)", $0) }
-    }
-    static func candidates(registeredHubIDs: [Substring]) -> [Self] {
-        var result = StarterModel.defaults.map { model in
-            Self(id: model.id, name: model.name, source: model.artifacts.first.flatMap { reference(repo: model.repo, revision: model.revision, file: $0.file) },
-                 weightsPath: model.artifacts.first.map { root.appendingPathComponent(model.folder).appendingPathComponent($0.file).path },
-                 logPath: "\(model.folder)/server.log", needsSetup: !model.installed(in: root))
-        }
-        result.append(Self(id: CoderModel.id, name: CoderModel.name,
-                           source: reference(repo: "ISTA-DASLab/\(CoderModel.name)-GGUF", revision: CoderModel.revision, file: CoderModel.firstShard),
-                           weightsPath: root.appendingPathComponent(CoderModel.directory).appendingPathComponent(CoderModel.firstShard).path,
-                           logPath: "\(CoderModel.directory)/server.log", needsSetup: !CoderModel.installed(in: root)))
-        let dir = root.appendingPathComponent("LocalModels/installed")
-        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
-        for file in files.filter({ $0.pathExtension == "json" }).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-            guard let entry = Hub.registryEntry(at: file) else { continue }
-            let key = file.deletingPathExtension().lastPathComponent
-            guard key.count >= 4, Int(key.prefix(4), radix: 16) != nil else { continue }
-            // Show the weights' file name; the repository and revision stay in the registry record.
-            let stem = URL(fileURLWithPath: entry.path).deletingPathExtension().lastPathComponent
-            // Drop shard numbering and the quantization tag (for example -UD-Q6_K, -IQ2_M, -BF16).
-            let name = stem.replacingOccurrences(of: #"-[0-9]+-of-[0-9]+$"#, with: "", options: .regularExpression)
-                .replacingOccurrences(of: #"(-UD)?-(I?Q[0-9][A-Z0-9_]*|B?F16|F32)$"#, with: "", options: [.regularExpression, .caseInsensitive])
-            // Registry paths are ~/Models/Hub/<owner>/<repo>/<revision>/<file>.
-            let parts = entry.path.components(separatedBy: "/")
-            let hub = parts.lastIndex(of: "Hub").flatMap { i in parts.count > i + 4 ? i : nil }
-            let source = entry.sourceRoot == nil ? hub.flatMap { reference(repo: parts[$0 + 1] + "/" + parts[$0 + 2], revision: parts[$0 + 3], file: parts[($0 + 4)...].joined(separator: "/")) } : nil
-            let id = "hub-" + key
-            result.append(Self(id: id, name: name, source: source, weightsPath: entry.path, logPath: "LocalModels/installed/local.roster.\(id).log",
-                               needsSetup: !Hub.installedEntry(entry.path, sizes: entry.sizes, sourceRoot: entry.sourceRoot)))
-        }
-        // A lost or unreadable registry record must not strand a launchd job.
-        let known = Set(result.map(\.id))
-        for raw in registeredHubIDs where !known.contains(String(raw)) {
-            let id = String(raw)
-            result.append(Self(id: id, name: "Model with missing record · \(id.prefix(12))",
-                               logPath: "LocalModels/installed/local.roster.\(id).log", needsSetup: true))
-        }
-        return result
-    }
-}
-private func control(_ verb: String, _ model: LocalModel? = nil, argument: String? = nil) -> (Bool, String) {
-    let task = Process(), pipe = Pipe()
-    task.executableURL = Bundle.main.resourceURL?.appendingPathComponent("scripts/models.sh")
-    task.arguments = (model.map { [verb, $0.id] } ?? [verb]) + (argument.map { [$0] } ?? [])
-    task.environment = ProcessInfo.processInfo.environment.merging(["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]) { _, new in new }
-    task.standardInput = FileHandle.nullDevice; task.standardOutput = pipe
-    // Only controller stdout is suitable for a shareable report. System tools can
-    // put private paths and environment-specific diagnostics on stderr.
-    task.standardError = FileHandle.standardError
-    do { try task.run() } catch { return (false, "Could not run the model controller (error \((error as NSError).code)).") }
-    let data = pipe.fileHandleForReading.readDataToEndOfFile(); task.waitUntilExit()
-    let ok = task.terminationStatus == 0
-    let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-    return (ok, !ok && text.isEmpty ? "Model controller exited with status \(task.terminationStatus)." : text)
-}
-
-private final class ModelNotifier {
-    private var authorized = false
-    func notify(_ title: String, _ body: String) {
-        let center = UNUserNotificationCenter.current()
-        if authorized { deliver(center, title, body); return }
-        center.requestAuthorization(options: [.alert, .sound]) { [weak self] _, _ in
-            self?.authorized = true
-            self?.deliver(center, title, body)
-        }
-    }
-    private func deliver(_ center: UNUserNotificationCenter, _ title: String, _ body: String) {
-        let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = body
-        let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
-        center.add(request)
-    }
-}
 
 @MainActor
 final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
@@ -848,7 +756,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let external = scanExternal ? control("external") : nil
             let observed = external.map { ok, text in ok ? (text.isEmpty ? "None detected" : text) : "Detection unavailable" }
             let (listed, registrations) = control("registered")
-            let snapshots = LocalModel.candidates(registeredHubIDs: listed ? registrations.split(separator: "\n") : []).compactMap { entry -> (LocalModel, String)? in
+            let snapshots = LocalModel.candidates(in: root, registeredHubIDs: listed ? registrations.split(separator: "\n") : []).compactMap { entry -> (LocalModel, String)? in
                 var m = entry
                 let (ok, output) = control("inspect-port", m)
                 let parts = output.split(separator: " ", maxSplits: 3)
@@ -994,33 +902,3 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 }
-let app = NSApplication.shared, controls = MainActor.assumeIsolated {
-    #if PANEL_TEST
-    Controls(pasteboard: panelTestPasteboard)
-    #else
-    Controls(pasteboard: .general)
-    #endif
-}
-app.delegate = controls; app.setActivationPolicy(.accessory)
-// This accessory app never shows a menu bar, but SwiftUI text fields only honor
-// the standard edit key equivalents (⌘Z ⌘X ⌘C ⌘V ⌘A) when the equivalent exists
-// in a real menu, so install an App + Edit menu bar for text entry.
-let mainMenu = NSMenu()
-let appItem = NSMenuItem()
-let appMenu = NSMenu(title: "Roster")
-appMenu.addItem(withTitle: "Quit Roster", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-appItem.submenu = appMenu
-mainMenu.addItem(appItem)
-let editItem = NSMenuItem()
-let editMenu = NSMenu(title: "Edit")
-editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
-editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
-editMenu.addItem(.separator())
-editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
-editItem.submenu = editMenu
-mainMenu.addItem(editItem)
-NSApp.mainMenu = mainMenu
-app.run()

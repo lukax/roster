@@ -1,5 +1,5 @@
 """Contract test: the model display-name/alias derivation is a cross-language
-contract with two implementations (Swift main.swift LocalModel.library and the
+contract with two implementations (Swift LocalModel and the
 shell alias derivation in scripts/models.sh). The rule is pinned here with
 fixtures, and both implementations must still carry the authoritative pattern.
 
@@ -10,7 +10,7 @@ import re
 
 root = pathlib.Path(__file__).resolve().parent.parent
 
-# Authoritative rule (Swift, main.swift): from a weights file name drop the
+# Authoritative rule (Swift, LocalModel): from a weights file name drop the
 # .gguf extension, shard numbering, and the trailing quantization tag.
 SHARD = re.compile(r"-[0-9]+-of-[0-9]+$")
 QUANT = re.compile(r"(-UD)?-(I?Q[0-9][A-Z0-9_]*|B?F16|F32)$", re.I)
@@ -37,7 +37,7 @@ for name, expected in CASES.items():
     assert got == expected, f"{name}: expected {expected!r}, got {got!r}"
 
 # Both implementations must still contain the authoritative pattern fragments.
-swift = (root / "main.swift").read_text(encoding="utf-8")
+swift = (root / "src/Library/LocalModel.swift").read_text(encoding="utf-8")
 shell = (root / "scripts/models.sh").read_text(encoding="utf-8")
 assert "[0-9]+-of-[0-9]+" in swift, "Swift shard rule drifted"
 assert "I?Q" in swift and "UD" in swift, "Swift quant rule drifted"

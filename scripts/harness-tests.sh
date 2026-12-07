@@ -6,7 +6,7 @@
 # Run from the repo root after ./install.sh --no-open. Needs only swiftc + python3.
 set -eu
 cd "$(dirname "$0")/.."
-app_srcs=$(. ./scripts/sources.sh; app_sources | grep -v '^main.swift$' | tr '\n' ' ')
+app_srcs=$(. ./scripts/sources.sh; app_library_sources)
 out=$(mktemp -d "$HOME/harness-build.XXXXXXXX")
 qhome=$(mktemp -d "$HOME/queue-test.XXXXXXXX")
 trap 'rm -rf "$out" "$qhome"' EXIT
@@ -14,10 +14,10 @@ for t in test_queue test_local_import test_chat_stream test_ranges test_external
     echo "compiling ${t}…"
     xcrun swiftc -o "$out/$t" $app_srcs "tests/$t.swift"
 done
-xcrun swiftc -o "$out/test-hosted-repair" HostedRepair.swift tests/test_hosted_repair.swift
-xcrun swiftc -o "$out/test-runtime-updates" RuntimeUpdates.swift AppRelease.swift tests/test_runtime_updates.swift
-xcrun swiftc -o "$out/test-app-release" RuntimeUpdates.swift AppRelease.swift tests/test_app_release.swift
-xcrun swiftc -o "$out/test-omp-setup" OmpPluginSetup.swift tests/test_omp_setup.swift
+xcrun swiftc -o "$out/test-hosted-repair" src/Repair/HostedRepair.swift tests/test_hosted_repair.swift
+xcrun swiftc -o "$out/test-runtime-updates" src/Updates/RuntimeUpdates.swift src/Updates/AppRelease.swift tests/test_runtime_updates.swift
+xcrun swiftc -o "$out/test-app-release" src/Updates/RuntimeUpdates.swift src/Updates/AppRelease.swift tests/test_app_release.swift
+xcrun swiftc -o "$out/test-omp-setup" src/Integrations/OmpPluginSetup.swift tests/test_omp_setup.swift
 echo "--- running ---"
 "$out/test-hosted-repair"
 "$out/test-runtime-updates"

@@ -25,7 +25,7 @@ Launch llama.cpp models with up to a 64K context so coding agents fit. Size the 
 Chat rendering checks on macOS:
 
 - After `./install.sh --no-open`, run `sh tests/check-panel.sh MODEL_ID PORT OUTPUT_DIRECTORY` with a ready model. The test sends a native chat message and checks the draft and reply survive Back and resizing.
-- For Workspace, run `xcrun swiftc $(. ./scripts/sources.sh; app_sources | grep -v '^main.swift$') tests/test_chat_stream.swift -o "$TMPDIR/test-chat-stream" && python3 tests/test_chat_stream.py "$TMPDIR/test-chat-stream"`. The loopback fixture withholds the end of a reply until its first text is visible.
+- For Workspace, run `xcrun swiftc $(. ./scripts/sources.sh; app_library_sources) tests/test_chat_stream.swift -o "$TMPDIR/test-chat-stream" && python3 tests/test_chat_stream.py "$TMPDIR/test-chat-stream"`. The loopback fixture withholds the end of a reply until its first text is visible.
 
 Header icons (gear, expand, New chat, History, Web chat) are aligned by putting a uniform 26x24 `frame` + `contentShape` on each control, not on its label. Panel size is user-owned: the corner grip persists width/height (`panelCustomWidth`/`panelCustomHeight`), Expand always goes to the large default, collapse returns to the grip size (never factory), and navigation never resizes the popover.
 
@@ -37,7 +37,7 @@ Never change `panel.contentSize` while the popover is shown from a background pa
 
 - Use Conventional Commits 1.0.0 for every commit, including agent-authored commits. Follow the [commit message guidelines](CONTRIBUTING.md#commit-messages).
 - `governance/` holds PROGRESS.md (architecture map + rounds ledger), ADR-0001.md (decisions), and TASKPOOL.md (open/parked work). Read them before large changes; record new rounds there.
-- `scripts/check-architecture.sh` enforces: no raw `@State` (use `@StateObject`), no TODO/FIXME/HACK markers, every root Swift source declared in `scripts/sources.sh`, governance artifacts present. It runs as the final stage of `scripts/harness-tests.sh`.
-- `tests/test_name_contract.py` pins the cross-language model display-name rule (Swift `main.swift` ↔ shell `models.sh`); keep fixtures mirrored when the rule changes.
+- `scripts/check-architecture.sh` enforces: no raw `@State` (use `@StateObject`), no TODO/FIXME/HACK markers, every Swift source under `src/` declared once in `scripts/sources.sh`, governance artifacts present. It runs as the final stage of `scripts/harness-tests.sh`.
+- `tests/test_name_contract.py` pins the cross-language model display-name rule (`src/Library/LocalModel.swift` ↔ `scripts/models.sh`); keep fixtures mirrored when the rule changes.
 - Design-system tokens live in `DesignSystem.swift` (rowSurface/pillSurface, SizeText, IconTile) — the single source for surfaces.
 - Full verify chain: `./install.sh --no-open` → `sh tests/check-panel.sh MODEL_ID PORT OUT` → `python3 -m unittest test_lifecycle test_status` (in tests/) → `sh scripts/harness-tests.sh`.
