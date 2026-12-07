@@ -60,6 +60,8 @@ jobs:
           else
             echo 'Not notarized; Gatekeeper may warn on first launch.' >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Build required capability-enabled runtime
+        run: sh packaging/build-llama-patched.sh online
       - name: Build portable app and verified DMG
         run: |
           test "$(uname -m)" = arm64

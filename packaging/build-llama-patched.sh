@@ -31,13 +31,13 @@ cmake="$work/cmake-3.31.6-macos-universal/CMake.app/Contents/bin/cmake"
 src="$work/llama.cpp-$release"
 /usr/bin/patch -F0 -p1 -d "$src" < "$(dirname "$0")/llama-capabilities.patch"
 
-# The tagged source doesn't contain the Web chat distribution. Build it from
-# its package-lock (no floating "latest" UI or silently empty embedded table).
-command -v npm >/dev/null || { echo 'Building the patched Web UI requires npm.' >&2; exit 1; }
-if [ "$mode" = offline ]; then
-  export npm_config_offline=true
-fi
-export npm_config_audit=false npm_config_fund=false
+# Use the matching upstream distribution: the source archive alone does not
+# contain the chat frontend. Never fetch a floating UI during the CMake build.
+ui_tar="llama-$release-ui.tar.gz"
+asset "$ui_tar" 5808e23802e2933cee37d8ac9a38acf1c6d1163620bb254b33df088af5956bf9 \
+    "https://github.com/ggml-org/llama.cpp/releases/download/$release/$ui_tar"
+mkdir -p "$src/ui/apps/chat/dist"
+/usr/bin/tar -xzf "$cache/$ui_tar" --strip-components 1 -C "$src/ui/apps/chat/dist"
 build_command() {
   if [ "$mode" = offline ]; then
     /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' "$@"
@@ -55,7 +55,7 @@ build_command "$cmake" -S "$src" -B "$work/build" -DCMAKE_BUILD_TYPE=Release \
 build_command "$cmake" --build "$work/build" --target llama-ui-assets
 ui_header="$work/build/ui/apps/chat/ui.h"
 [ -f "$ui_header" ] && grep -q '^#define LLAMA_UI_HAS_ASSETS 1' "$ui_header" || {
-  echo 'Cannot build complete embedded Web chat assets from the pinned npm lock and available packages.' >&2; exit 1;
+  echo 'The pinned Web chat distribution was not embedded in the runtime.' >&2; exit 1;
 }
 build_command "$cmake" --build "$work/build" --target llama-server --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-8}"
 mkdir "$work/output"

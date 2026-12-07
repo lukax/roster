@@ -21,6 +21,10 @@ ditto -x -k "$zip" "$work/volume"
 app="$work/volume/Roster.app"
 grep -q '^portable ' "$app/Contents/Resources/runtime-kind"
 codesign --verify --deep --strict "$app"
+. ./packaging/runtime.sh
+server_help "$app/Contents/Helpers" "$work/server-help"
+has_capabilities "$work/server-help" && [[ $(cat "$app/Contents/Resources/llama-capabilities") == "$release" ]] ||
+  fail 'Release DMGs require a capability-enabled llama-server and matching capability marker.'
 
 notarizing=
 if [[ -n ${NOTARY_PROFILE:-} ]]; then
