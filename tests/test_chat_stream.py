@@ -65,10 +65,10 @@ class Stream(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError): pass  # Cancel legitimately closes the socket.
         elif question == 'tool' and messages[-1]['role'] == 'user':
             event({'tool_calls': [{'index': 0, 'id': 'call1', 'type': 'function', 'function': {'name': 'read_file', 'arguments': '{"pa'}}]})
-            event({'tool_calls': [{'index': 0, 'function': {'arguments': 'th":"note.txt"}'}}]}); finish('tool_calls')
+            event({'tool_calls': [{'index': 0, 'function': {'arguments': 'th":"Example.swift"}'}}]}); finish('tool_calls')
         elif question == 'tool':
-            assert messages[-1]['role'] == 'tool' and messages[-1]['tool_call_id'] == 'call1' and 'fixture note' in messages[-1]['content']
-            event({'content': 'Read the note.'}); finish()
+            assert messages[-1]['role'] == 'tool' and messages[-1]['tool_call_id'] == 'call1' and messages[-1]['content'] == 'let greeting = "Café"'
+            event({'content': 'Read the Swift source.'}); finish()
         elif question.startswith('write-'):
             if messages[-1]['role'] == 'user':
                 args = json.dumps({'path': question + '.txt', 'content': 'Exact café text.\nSecond line.\n'})
@@ -77,11 +77,11 @@ class Stream(BaseHTTPRequestHandler):
             else:
                 event({'content': 'Reviewed.'}); finish()
         elif question == 'general-tool':
-            # Even complete, otherwise valid calls must not trigger access or a tool-result POST.
+            # Request an existing source file so absence cannot mask unauthorized access.
             if messages[-1]['role'] == 'user':
                 calls = [{'index': i, 'id': f'call{i}', 'type': 'function',
                           'function': {'name': name, 'arguments': json.dumps({'path': path})}}
-                         for i, (name, path) in enumerate([('list_directory', '.'), ('read_file', 'note.txt')])]
+                         for i, (name, path) in enumerate([('list_directory', '.'), ('read_file', 'Example.swift')])]
                 try: event({'tool_calls': calls}); finish('tool_calls')
                 except (BrokenPipeError, ConnectionResetError): pass  # Early protocol rejection is also valid.
             else:
@@ -96,7 +96,7 @@ class Stream(BaseHTTPRequestHandler):
         elif question == 'general-followup':
             event({'content': 'Still here.'}); finish()
         elif question == 'truncated':
-            event({'tool_calls': [{'index': 0, 'id': 'unfinished', 'type': 'function', 'function': {'name': 'read_file', 'arguments': '{"path":"note.txt"}'}}]})
+            event({'tool_calls': [{'index': 0, 'id': 'unfinished', 'type': 'function', 'function': {'name': 'read_file', 'arguments': '{"path":"Example.swift"}'}}]})
             # No finish_reason and no [DONE]. A syntactically complete argument is not authorization to run.
         else: raise AssertionError(question)
 
@@ -130,7 +130,7 @@ def check_requests(requests):
     for payload in workspace:
         q = next(m['content'] for m in reversed(payload['messages']) if m['role'] == 'user')
         tools = {'list_directory', 'read_file', 'fetch_url'}
-        if q in ('write-deny', 'write-approve', 'write-cancel', 'write-revoke'): tools.add('create_text_file')
+        if q.startswith('write-') and q != 'write-off': tools.add('create_text_file')
         assert {t['function']['name'] for t in payload['tools']} == tools
         assert not any(m.get('content', '').startswith('general-') for m in payload['messages'])
 
@@ -166,6 +166,6 @@ if __name__ == '__main__':
         server.requests = []
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            subprocess.run([sys.argv[1], str(server.server_port)], env=dict(os.environ, CFFIXED_USER_HOME=tmp), timeout=45, check=True)
+            subprocess.run([sys.argv[1], str(server.server_port)], env=dict(os.environ, HOME=tmp, CFFIXED_USER_HOME=tmp), timeout=45, check=True)
             check_requests(server.requests)
         finally: server.shutdown()

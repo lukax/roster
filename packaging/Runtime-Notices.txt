@@ -1,5 +1,5 @@
-Bundled inference runtime: llama.cpp b12785 (macOS arm64)
-https://github.com/ggml-org/llama.cpp/releases/tag/b12785
+Bundled inference runtime: llama.cpp b12977 (macOS arm64)
+https://github.com/ggml-org/llama.cpp/releases/tag/b12977
 
 The llama.cpp / ggml MIT license is provided in llama.cpp-LICENSE.txt.
 The Metal kernel sources additionally credit Jeffrey Quesnelle and Bowen Peng
@@ -9,7 +9,7 @@ domain alternatives; sheredom/subprocess.h is dedicated to the public domain.
 ------------------------------------------------------------
 
 nlohmann/json
-https://raw.githubusercontent.com/ggml-org/llama.cpp/55d482814bb3b985daa7bfa175c6d628fc27beac/licenses/LICENSE-jsonhpp
+https://raw.githubusercontent.com/ggml-org/llama.cpp/1579b02545274244eb159d204218d8dfab37baf0/licenses/LICENSE-jsonhpp
 
 MIT License
 
@@ -36,7 +36,7 @@ SOFTWARE.
 ------------------------------------------------------------
 
 cpp-httplib
-https://raw.githubusercontent.com/ggml-org/llama.cpp/55d482814bb3b985daa7bfa175c6d628fc27beac/vendor/cpp-httplib/LICENSE
+https://raw.githubusercontent.com/ggml-org/llama.cpp/1579b02545274244eb159d204218d8dfab37baf0/vendor/cpp-httplib/LICENSE
 
 The MIT License (MIT)
 
@@ -63,7 +63,7 @@ SOFTWARE.
 ------------------------------------------------------------
 
 rotate-bits
-https://raw.githubusercontent.com/ggml-org/llama.cpp/55d482814bb3b985daa7bfa175c6d628fc27beac/vendor/hash/rotate-bits/LICENSE.md
+https://raw.githubusercontent.com/ggml-org/llama.cpp/1579b02545274244eb159d204218d8dfab37baf0/vendor/hash/rotate-bits/LICENSE.md
 
 MIT License
 
@@ -90,14 +90,14 @@ SOFTWARE.
 ------------------------------------------------------------
 
 sha256
-https://raw.githubusercontent.com/ggml-org/llama.cpp/55d482814bb3b985daa7bfa175c6d628fc27beac/vendor/hash/sha256/LICENSE
+https://raw.githubusercontent.com/ggml-org/llama.cpp/1579b02545274244eb159d204218d8dfab37baf0/vendor/hash/sha256/LICENSE
 
 2010-06-11 : Igor Pavlov : Public domain
 
 ------------------------------------------------------------
 
 xxHash
-https://raw.githubusercontent.com/ggml-org/llama.cpp/55d482814bb3b985daa7bfa175c6d628fc27beac/vendor/hash/xxhash/LICENSE
+https://raw.githubusercontent.com/ggml-org/llama.cpp/1579b02545274244eb159d204218d8dfab37baf0/vendor/hash/xxhash/LICENSE
 
 xxHash Library
 Copyright (c) 2012-2021 Yann Collet
@@ -129,7 +129,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ------------------------------------------------------------
 
 Llama Chat, UI, Harness and Voice
-https://raw.githubusercontent.com/ggml-org/llama.cpp/55d482814bb3b985daa7bfa175c6d628fc27beac/ui/apps/chat/LICENSE
+https://raw.githubusercontent.com/ggml-org/llama.cpp/1579b02545274244eb159d204218d8dfab37baf0/ui/apps/chat/LICENSE
 
 MIT License
 
@@ -156,7 +156,7 @@ SOFTWARE.
 ------------------------------------------------------------
 
 big-integer
-https://raw.githubusercontent.com/ggml-org/llama.cpp/55d482814bb3b985daa7bfa175c6d628fc27beac/ui/apps/chat/src/lib/vendors/big-integer/LICENSE
+https://raw.githubusercontent.com/ggml-org/llama.cpp/1579b02545274244eb159d204218d8dfab37baf0/ui/apps/chat/src/lib/vendors/big-integer/LICENSE
 
 This is free and unencumbered software released into the public domain.
 
@@ -186,7 +186,7 @@ For more information, please refer to <http://unlicense.org>
 ------------------------------------------------------------
 
 nerdamer-prime
-https://raw.githubusercontent.com/ggml-org/llama.cpp/55d482814bb3b985daa7bfa175c6d628fc27beac/ui/apps/chat/src/lib/vendors/nerdamer-prime/LICENSE
+https://raw.githubusercontent.com/ggml-org/llama.cpp/1579b02545274244eb159d204218d8dfab37baf0/ui/apps/chat/src/lib/vendors/nerdamer-prime/LICENSE
 
 MIT License
 

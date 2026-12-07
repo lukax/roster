@@ -12,6 +12,8 @@ Run the checks that exercise the behavior you changed. For model start, stop, or
 
 For popover changes, install with `./install.sh --no-open`, open Roster, and start a model. From the checkout, run `sh tests/check-panel.sh MODEL_ID PORT OUTPUT_DIRECTORY`, substituting the running model’s ID, its loopback port, and a temporary directory for screenshots. The check sends a chat message.
 
+After changing the bundled llama.cpp version, run `python3 tests/test_packaging.py`. With a patched source build installed and a local Qwen4 GGUF, `sh tests/check-qwen4-runtime.sh /path/to/first-shard.gguf` loads the actual vocabulary with the installed library and round-trips text without allocating the model weights.
+
 Declare new root Swift files in `scripts/sources.sh`. Run `sh scripts/check-architecture.sh` for architecture changes. The [architecture map](governance/PROGRESS.md) explains module ownership.
 
 ## Commit messages

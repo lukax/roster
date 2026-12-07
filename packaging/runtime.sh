@@ -1,7 +1,7 @@
 # Shared by build-time staging and local restore. The optional RPC backend exists
 # in the upstream archive but not in our patched build; dependency checks still
 # require it whenever any shipped image links it.
-release=b12785
+release=b12977
 bundle_name=Roster.app
 installed_app="$HOME/Applications/$bundle_name"
 legacy_app="$HOME/Applications/Local Models.app"

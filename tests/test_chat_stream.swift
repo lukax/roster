@@ -6,9 +6,27 @@ import PDFKit
         let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"]!, isDirectory: true)
         let port = Int(CommandLine.arguments[1])!
         let shared = root.appendingPathComponent("Models/shared", isDirectory: true)
+        // macOS may retain command-line app preferences across isolated test homes.
+        let fixtureKeys = ["WorkspaceFolderGrant.model-a", "WorkspaceFolderGrant.model-b", "WorkspaceFolderAccessEnabled"]
+        for key in fixtureKeys { UserDefaults.standard.removeObject(forKey: key) }
+        defer { for key in fixtureKeys { UserDefaults.standard.removeObject(forKey: key) } }
         let generalFirst = ChatSession(port: port, modelID: "model-a", modelName: "Stream check", mode: .general)
-        precondition(generalFirst.folder == nil && WorkspaceFolder.configuredPath(modelID: "model-a") == shared.path)
+        let configured = WorkspaceFolder.configuredPath(modelID: "model-a")
+        precondition(generalFirst.folder == nil && configured == shared.path,
+                     "Expected \(shared.path), configured \(configured ?? "none"), access \(WorkspaceFolder.accessEnabled)")
         precondition(!FileManager.default.fileExists(atPath: shared.path))
+        WorkspaceFolder.accessEnabled = false
+        let disabled = ChatSession(port: port, modelID: "model-a", modelName: "Stream check", mode: .workspace)
+        disabled.setFileCreation(true)
+        disabled.chooseFolder()
+        precondition(disabled.folder == nil && disabled.browsing == nil && !disabled.allowsFileCreation)
+        precondition(!disabled.sendMessage("Read my files"))
+        precondition(WorkspaceFolder.configuredPath(modelID: "model-a") == nil)
+        do { _ = try WorkspaceFolder.grantDefault(modelID: "model-a"); fatalError("provisioned while disabled") } catch {}
+        do { try disabled.approveFolder(root); fatalError("granted while disabled") } catch {}
+        precondition(!FileManager.default.fileExists(atPath: shared.deletingLastPathComponent().path))
+        disabled.invalidate()
+        WorkspaceFolder.accessEnabled = true
         // A symlink in the default path must not create directories outside it.
         let repos = shared.deletingLastPathComponent()
         try FileManager.default.createSymbolicLink(at: repos, withDestinationURL: root)
@@ -18,7 +36,8 @@ import PDFKit
         let chat = ChatSession(port: port, modelID: "model-a", modelName: "Stream check", mode: .workspace)
         precondition(chat.folder?.path == shared.path && !chat.allowsFileCreation)
         try "for both models".write(to: shared.appendingPathComponent("shared.txt"), atomically: true, encoding: .utf8)
-        try "fixture note".write(to: root.appendingPathComponent("note.txt"), atomically: true, encoding: .utf8)
+        let source = "let greeting = \"Café\""
+        try source.write(to: root.appendingPathComponent("Example.swift"), atomically: true, encoding: .utf8)
         try chat.approveFolder(root)
         defer { chat.revoke() }
 
@@ -53,8 +72,8 @@ import PDFKit
         chat.cancel(); try release("cancel")
         send("tool", to: chat)
         try await waitFor("tool result", in: chat) { chat.status == nil }
-        precondition(chat.entries.last?.text == "Read the note." && chat.entries.filter { $0.kind == .access }.count == 1)
-        precondition(chat.entries.filter { $0.kind == .assistant }.map(\.text) == ["First second.", "Read the note."])
+        precondition(chat.entries.last?.text == "Read the Swift source." && chat.entries.filter { $0.kind == .access }.count == 1)
+        precondition(chat.entries.filter { $0.kind == .assistant }.map(\.text) == ["First second.", "Read the Swift source."])
 
         // The same persisted grant is available to a new workspace, never to a general session.
         let restored = ChatSession(port: port, modelID: "model-a", modelName: "Stream check", mode: .workspace)
@@ -67,11 +86,11 @@ import PDFKit
         precondition(other.folder?.path == shared.path && common == "for both models" && !other.allowsFileCreation)
         try other.approveFolder(otherRoot)
         guard let limited = other.folder else { fatalError("missing isolated grant") }
-        let outside = root.appendingPathComponent("note.txt")
+        let outside = root.appendingPathComponent("Example.swift")
         try FileManager.default.createSymbolicLink(at: otherRoot.appendingPathComponent("linked-file"), withDestinationURL: outside)
         try FileManager.default.createSymbolicLink(at: otherRoot.appendingPathComponent("linked-dir"), withDestinationURL: root)
         try FileManager.default.linkItem(at: outside, to: otherRoot.appendingPathComponent("hard-link"))
-        for path in ["../note.txt", outside.path, "linked-file", "linked-dir/note.txt", "hard-link"] {
+        for path in ["../Example.swift", outside.path, "linked-file", "linked-dir/Example.swift", "hard-link"] {
             precondition((try? limited.read(path)) == nil, "unexpected outside read: \(path)")
         }
         for path in ["..", root.path, "linked-dir"] {
@@ -85,7 +104,7 @@ import PDFKit
         try limited.createNewTextFile(name: "notes.md", content: "Original")
         do { try limited.createNewTextFile(name: "notes.md", content: "Overwrite"); fatalError("overwrote an existing file") } catch {}
         let original = try limited.read("notes.md"), untouched = try String(contentsOf: outside, encoding: .utf8)
-        precondition(original == "Original" && untouched == "fixture note")
+        precondition(original == "Original" && untouched == source)
         for content in [String(repeating: "é", count: 4097), "hidden\u{0000}byte", "unsafe\u{202e}preview"] {
             do { try limited.createNewTextFile(name: "invalid.txt", content: content); fatalError("invalid text accepted") } catch {}
         }
@@ -97,6 +116,19 @@ import PDFKit
                      && !FileManager.default.fileExists(atPath: otherRoot.appendingPathComponent("stale.txt").path))
         other.revoke()
         precondition(WorkspaceFolder.configuredPath(modelID: "model-b") == nil && WorkspaceFolder.configuredPath(modelID: "model-a") == root.path)
+        let saved = chat.folder!
+        WorkspaceFolder.accessEnabled = false
+        let paused = ChatSession(port: port, modelID: "model-a", modelName: "Stream check", mode: .workspace)
+        precondition(paused.folder == nil && chat.folder == nil && WorkspaceFolder.configuredPath(modelID: "model-a") == nil)
+        precondition((try? saved.read("Example.swift")) == nil && (try? saved.list(".")) == nil)
+        do { try saved.createNewTextFile(name: "blocked.md", content: "blocked"); fatalError("created while disabled") } catch {}
+        do { try paused.approveFolder(shared); fatalError("changed saved grant while disabled") } catch {}
+        paused.invalidate()
+        WorkspaceFolder.accessEnabled = true
+        let resumed = ChatSession(port: port, modelID: "model-a", modelName: "Stream check", mode: .workspace)
+        let resumedSource = try resumed.folder?.read("Example.swift")
+        precondition(resumed.folder?.path == root.path && !resumed.allowsFileCreation && resumedSource == source)
+        resumed.invalidate()
         let reopened = ChatSession(port: port, modelID: "model-b", modelName: "Stream check", mode: .workspace)
         precondition(reopened.folder == nil, "revocation must survive reopening Workspace")
         try reopened.approveFolder(shared)
@@ -126,11 +158,13 @@ import PDFKit
         send("general-cancel", to: general)
         try await waitFor("general partial before cancellation", in: general) { general.entries.last?.text == "First " }
         general.cancel(); try release("general-cancel")
+        WorkspaceFolder.accessEnabled = false
         send("general-tool", to: general)
         try await waitFor("unsolicited tool rejection", in: general) { general.status == nil }
         precondition(general.entries.last?.kind == .assistant && general.entries.last?.text == "Unexpected tool result.",
                      "expected rejected file tools in general chat: \(general.entries.last?.text ?? "none")")
         precondition(!general.entries.contains { $0.kind == .access })
+        WorkspaceFolder.accessEnabled = true
         send("general-followup", to: general)
         try await waitFor("general follow-up", in: general) { general.status == nil }
         precondition(general.entries.filter { $0.kind == .assistant }.map(\.text) == ["First second.", "Unexpected tool result.", "Still here."])
@@ -183,7 +217,7 @@ import PDFKit
         try await waitFor("truncated tool turn", in: chat) { chat.status == nil }
         precondition(chat.entries.last?.kind == .error && chat.entries.filter { $0.kind == .access }.count == 1)
         let expected = "Exact café text.\nSecond line.\n"
-        for action in ["off", "deny", "approve", "cancel", "revoke"] {
+        for action in ["off", "deny", "approve", "cancel", "disable", "revoke"] {
             let q = "write-" + action, target = root.appendingPathComponent(q + ".txt")
             if action != "off" { chat.setFileCreation(true) }
             send(q, to: chat)
@@ -195,11 +229,15 @@ import PDFKit
             precondition(chat.pendingFile?.id == file.id && !FileManager.default.fileExists(atPath: target.path))
             switch action {
             case "cancel": chat.stopInteraction()
+            case "disable":
+                WorkspaceFolder.accessEnabled = false
+                chat.decideFile(id: file.id, allow: true)
             case "revoke": chat.revoke()
             default: chat.decideFile(id: file.id, allow: action == "approve")
             }
             chat.decideFile(id: file.id, allow: true) // Cannot replay a decision, including after revocation.
             try await waitFor("settled " + q, in: chat) { chat.status == nil }
+            if action == "disable" { WorkspaceFolder.accessEnabled = true }
             if action == "approve" {
                 let bytes = try Data(contentsOf: target)
                 precondition(bytes == Data(expected.utf8))

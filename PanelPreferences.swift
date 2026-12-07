@@ -2,6 +2,31 @@ import AppKit
 import ServiceManagement
 import SwiftUI
 
+@MainActor struct ReleaseDetails<Version: Comparable & Codable>: View {
+    @ObservedObject var updates: ReleaseUpdates<Version>
+    let installedLabel: String, latestLabel: String, format: (Version) -> String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            LabeledContent("Automatic checks", value: updates.automatic ? "On · daily" : "Off")
+            LabeledContent(installedLabel) { Text(verbatim: updates.installed.map(format) ?? "Unknown") }
+            LabeledContent(updates.result.failure != nil && updates.result.latest != nil ? "Last known release" : latestLabel) {
+                Text(verbatim: updates.result.latest.map(format) ?? "Unknown")
+            }
+            HStack {
+                Text(updates.status).foregroundStyle(.secondary)
+                Spacer()
+                Button("Check Now") { updates.checkNow() }
+                    .controlSize(.small).disabled(updates.currentCheck != nil)
+            }
+            if let verified = updates.result.verified {
+                Text("Last verified: \(verified.formatted(date: .abbreviated, time: .shortened))")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }.font(.callout)
+    }
+}
+
 enum PreferenceKind { case memory, login, modelCaps }
 
 private enum PreferenceChange {
@@ -165,15 +190,15 @@ struct PanelPreferences: View {
     }
 
     @ViewBuilder private func login(_ status: SettingsStatus) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "person.crop.circle").frame(width: 20).foregroundStyle(.secondary).accessibilityHidden(true)
-            Text("Open at login")
-            Spacer()
-            Toggle("Open at login", isOn: Binding(get: { status.login == "On" }, set: { enable in
-                form.loginError = false
-                apply(.login(enable: enable))
-            })).labelsHidden().toggleStyle(.switch).controlSize(.small)
-        }
+        Toggle(isOn: Binding(get: { status.login == "On" }, set: { enable in
+            form.loginError = false
+            apply(.login(enable: enable))
+        })) {
+            HStack(spacing: 8) {
+                Image(systemName: "person.crop.circle").frame(width: 20).foregroundStyle(.secondary).accessibilityHidden(true)
+                Text("Open at login")
+            }
+        }.toggleStyle(SettingsToggleStyle())
         if form.loginError {
             Button("Open Login Items in System Settings") { SMAppService.openSystemSettingsLoginItems() }.buttonStyle(.link)
         }
@@ -284,7 +309,7 @@ struct PanelPreferences: View {
                         var next = savedTokens
                         if selected { next.insert(token) } else { next.remove(token) }
                         commit(id, tokens: next, directory: directory, keepExtraDraft: true)
-                    })).toggleStyle(.checkbox).font(.callout)
+                    })).toggleStyle(SettingsToggleStyle()).font(.callout)
                         .accessibilityLabel("\(token) override for \(model.name)")
                 }
             }

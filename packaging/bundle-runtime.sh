@@ -43,7 +43,7 @@ case "$mode" in
       src="$patched"
     else
       asset="llama-$release-bin-macos-arm64.tar.gz"
-      sha=4ff7518d0482f73d1568e3a527c26be0197c282836f9e2363b621febe7af34e2
+      sha=3eca6041c3a4e1a42c56136c34b88c55f5dc52028b8947f3e688548de1d7b1c9
       archive="$cache/$asset"
       verified() { printf '%s  %s\n' "$sha" "$1" | /usr/bin/shasum -a 256 -c - >/dev/null; }
       if [ ! -f "$archive" ] || ! verified "$archive"; then
@@ -58,15 +58,20 @@ case "$mode" in
       src="$work/llama-$release"
     fi
     cp "$src/LICENSE" "$licenses/llama.cpp-LICENSE.txt"
+    cp "$packaging/Runtime-Notices.txt" "$licenses/"
     ;;
   *) fail "Unknown runtime packaging mode: $mode";;
 esac
 require_images "$src"
-cp "$packaging/Runtime-Notices.txt" "$licenses/"
 /usr/bin/python3 "$packaging/stage-images.py" "$src" "$helpers" "$licenses" "$kind" $runtime_images
 server_help "$helpers" "$work/server-help"
 # Inventory the served assets before the enclosing app's signature seals the plist.
-/usr/bin/python3 "$packaging/probe-runtime.py" "$helpers/llama-server" "$resources/tool-versions.plist" "$work"
+/usr/bin/python3 "$packaging/probe-runtime.py" "$helpers/llama-server" "$resources/tool-versions.plist" "$work" "$release" || {
+  if [ "$kind" = host-only ]; then
+    echo 'To upgrade the installed runtime, run ./install.sh --no-open without --reuse-installed-runtime.' >&2
+  fi
+  exit 1
+}
 if has_capabilities "$work/server-help"; then
   printf '%s\n' "$release" >"$resources/llama-capabilities"
 elif [ "$src" = "$patched" ]; then

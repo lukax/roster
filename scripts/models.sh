@@ -301,7 +301,7 @@ $jobs
 EOF
   result=$("$helpers/model-admission" "$@") || { verdict='blocked Cannot estimate model memory.'; return; }
   case "$result" in
-    'start '?*|'blocked '?*) verdict=$result;;
+    'start '?*|'start-anyway '?*|'blocked '?*) verdict=$result;;
     'trial '?*) if [ "$id" = deepseek41-coder ] && [ -z "$first_active" ]; then verdict=$result; else verdict='blocked Invalid trial request.'; fi;;
     'switch '?*) if [ -n "$first_active" ]; then verdict=$result; else verdict='blocked Insufficient available memory.'; fi;;
     *) verdict='blocked Invalid response from memory admission helper.';;
@@ -407,13 +407,14 @@ mutate() (
     plan
     case "$verdict" in
       'blocked '*) echo "$verdict"; exit 1;;
+      'start-anyway '*) if [ "$action" != start-anyway ]; then echo "$verdict Use start-anyway to accept the risk of swapping for this launch."; exit 1; fi;;
       'trial '*) if [ "$action" != trial ]; then echo "$verdict Explicit confirmation required."; exit 1; fi;;
       'start '*) if [ -n "$existing" ] && [ "$existing" != - ]; then echo "$verdict"; exit 0; fi;;
       'switch '*) if [ "$action" != switch ]; then echo "$verdict Use Switch to stop other models."; exit 1; fi;;
     esac
     prepare_log || exit 1
     case "$verdict" in
-      'start '*|'trial '*)
+      'start '*|'start-anyway '*|'trial '*)
         if [ "$existing" = - ]; then stop_job "$label" || exit 1; continue; fi
         submit_job || exit $?
         # The kernel, not our advisory lifecycle lock, arbitrates with external
@@ -438,7 +439,7 @@ mutate() (
         exit 0;;
       # Re-read both live capacity and registrations after each removal. Never
       # stop another job once the candidate fits, even with switch consent.
-      *) stop_job "$first_active" || exit 1;;
+      'switch '*) stop_job "$first_active" || exit 1;;
     esac
   done
 )
@@ -533,7 +534,7 @@ if [ "$#" -gt 0 ]; then
     inspect-port) status; mode=$(read_port "$control/ports" auto) || mode=invalid; printf '%s %s %s %s\n' "$worker" "$actual" "$mode" "$state";;
     endpoint) status; printf '%s %s\n' "$actual" "$state";;
     plan) plan; printf '%s\n' "$verdict";;
-    start|restart|switch|stop) mutate "$1";;
+    start|start-anyway|restart|switch|stop) mutate "$1";;
     trial) [ "$id" = deepseek41-coder ] || exit 2; mutate trial;;
     *) exit 2;;
   esac
@@ -550,6 +551,9 @@ while :; do
        plan
        case "$verdict" in
          'start '*) mutate start;;
+         'start-anyway '*) printf '%s\nStarting may cause swapping. Start %s anyway this time? [y/N] ' "$verdict" "$id"
+            IFS= read -r answer || exit 0
+            case "$answer" in y|Y|yes|YES) mutate start-anyway;; *) echo 'No changes.';; esac;;
          'switch '*) printf '%s\nStop other managed models as needed to start %s? [y/N] ' "$verdict" "$id"
             IFS= read -r answer || exit 0
             case "$answer" in y|Y|yes|YES) mutate switch;; *) echo 'No changes.';; esac;;

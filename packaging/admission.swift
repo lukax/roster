@@ -24,7 +24,9 @@ private func plan(physical: Double, metal: Double, live: Double, candidate: Doub
     if allowsTrial && active == 0 && available > 0 {
         return String(format: "trial %.1f GiB available after OS reserve; starting may cause swapping; ", available) + need + facts
     }
-    return "blocked " + need + String(format: ", only %.1f GiB live after headroom", max(0, available)) + facts
+    let shortfall = need + String(format: ", only %.1f GiB live after headroom", max(0, available)) + facts
+    if candidate + active <= budget { return "start-anyway " + shortfall }
+    return "blocked " + shortfall
 }
 
 private func normalMemoryPressure() -> Bool {

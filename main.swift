@@ -210,8 +210,28 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
     private var settings = Controls.readSettings()
     private let queue = DispatchQueue(label: "local.models.control")
+    private func announceUpdate(_ title: String, _ detail: String) {
+        ModelActivity.shared.record(detail)
+        if panel.isShown { toast(title) }
+        #if !PANEL_TEST
+        notifier.notify(title, detail)
+        #endif
+    }
     @MainActor func applicationDidFinishLaunching(_ note: Notification) {
         ModelActivity.shared.record("Roster started.")
+        Task {
+            let outcome = await Task.detached(priority: .utility) { OmpPluginSetup.installIfNeeded() }.value
+            if outcome == .linked { ModelActivity.shared.record("Linked the Roster plugin for omp. Open a new omp session to use it.") }
+            if outcome == .failed { ModelActivity.shared.record("Could not link the omp plugin. Roster will try again at next launch.", error: true) }
+        }
+        RuntimeUpdates.shared.onAvailable = { [weak self] build in
+            self?.announceUpdate("Runtime update available", "llama.cpp b\(build) is available. See Settings → Local services → llama.cpp server.")
+        }
+        AppUpdates.shared.onAvailable = { [weak self] version in
+            self?.announceUpdate("Roster update available", "Roster \(version) is available on GitHub Releases. See Settings → Local services → Roster app.")
+        }
+        RuntimeUpdates.shared.scheduleAutomaticCheck()
+        AppUpdates.shared.scheduleAutomaticCheck()
         ToolInventory.shared.didCheck = { [weak self] in self?.inventoryChecked() }
         ToolInventory.shared.check()
         item.button?.imagePosition = .imageOnly
@@ -452,7 +472,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             models.indices.contains { models[$0].id == session.id && models[$0].workerPID == session.workerPID &&
                 models[$0].port == session.port && PanelModel.verifiedEndpointState(states[$0]) }
         }
-        if let workspace, !verified(workspace) { closeWorkspace() }
+        if let workspace, !WorkspaceFolder.accessEnabled || !verified(workspace) { closeWorkspace() }
         for (id, session) in conversations where !verified(session) {
             session.chat.invalidate(); conversations.removeValue(forKey: id)
         }
@@ -525,11 +545,12 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             ModelActivity.shared.record("Web chat could not be opened.", error: true)
             self?.notice = PanelNotice(title: "Couldn’t open Web chat", detail: message); self?.render()
         }, shareFolder: { [weak self] id, path in
-            guard let self, let model = self.models.first(where: { $0.id == id }) else { return }
+            guard WorkspaceFolder.accessEnabled, let self, let model = self.models.first(where: { $0.id == id }) else { return }
             let path = (path as NSString).expandingTildeInPath
             guard path.hasPrefix("/") else { self.notice = PanelNotice(title: "Choose an absolute folder path", detail: "Use / or ~/ at the start of the path."); self.render(); return }
             let url = URL(fileURLWithPath: path, isDirectory: true)
-            self.notice = PanelNotice(title: "Share folder with \(model.name)?", detail: "\(url.path)\n\nWorkspace can read files here. New files still require separate approval. Changing folders closes this model’s current Workspace.", button: "Share folder", action: { [weak self] in
+            self.notice = PanelNotice(title: "Share folder with \(model.name)?", detail: "\(url.path)\n\nWorkspace can read files here. Changing folders closes this model’s current Workspace. When you open a new Workspace, you can review requests for new .txt or .md files.", button: "Share folder", action: { [weak self] in
+                guard WorkspaceFolder.accessEnabled else { return }
                 do {
                     if url.path == WorkspaceFolder.sharedURL.path { _ = try WorkspaceFolder.grantDefault(modelID: id) }
                     else { _ = try WorkspaceFolder.grant(url, modelID: id) }
@@ -612,15 +633,16 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             if PanelModel.verifiedEndpointState(states[i]) { perform(.chat(i)) }
             else if states[i] == "stopped" {
                 if models[i].needsSetup { browse() }
-                else if ["start", "switch", "trial"].contains(PlanContract.decision(models[i].plan) ?? "") { start(i, openChat: true) }
-                else { showStartRestriction(models[i], attempted: true) }
+                else { start(i, openChat: true) }
             }
         case .workspace(let i):
-            guard models.indices.contains(i), PanelModel.verifiedEndpointState(states[i]) else { return }
+            guard WorkspaceFolder.accessEnabled, models.indices.contains(i), PanelModel.verifiedEndpointState(states[i]) else { return }
             let model = models[i]
             if workspace?.id != model.id || workspace?.port != model.port {
                 closeWorkspace()
-                workspace = (model.id, model.port, model.workerPID, ChatSession(port: model.port, modelID: model.id, modelName: model.name, mode: .workspace))
+                let chat = ChatSession(port: model.port, modelID: model.id, modelName: model.name, mode: .workspace)
+                chat.setFileCreation(true)
+                workspace = (model.id, model.port, model.workerPID, chat)
             }
             navigate(.workspace)
         case .copy(let i): copyURL(i)
@@ -804,9 +826,9 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
     private func launchFailureNotice(_ model: LocalModel, reason: String, state: String?) -> PanelNotice {
         let detail = state.map { reason + "\nController status: " + $0 } ?? reason
-        return failureNotice("Could not start \(model.name)", detail: detail + "\n\nOpen the model log for the server’s own diagnostics. Raw logs are not included in the report.", button: "Show model log") { [weak self] in
-            self?.navigate(.log(name: model.name, url: root.appendingPathComponent(model.logPath)))
-        }
+        var failure = failureNotice("Could not start \(model.name)", detail: detail)
+        failure.logURL = root.appendingPathComponent(model.logPath)
+        return failure
     }
     private func canRunModelControls() -> Bool {
         let inventory = ToolInventory.shared
@@ -906,21 +928,33 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             return
         }
         let model = models[i], decision = PlanContract.decision(models[i].plan)
-        let running = models.indices.filter { $0 != i && PanelModel.registered(states[$0]) }
+        if decision == "start-anyway" {
+            notice = memoryWarning(model, plan: model.plan, openChat: openChat)
+            render(); return
+        }
         if decision == "trial" {
             mutate(model, verb: "trial", openChat: openChat)
             return
         }
         if decision == "switch" {
+            let running = models.indices.filter { $0 != i && PanelModel.registered(states[$0]) }
             notice = PanelNotice(title: "Switch to \(model.name)?", detail: "\(PlanContract.detail(model.plan))\n\nStop other models as needed? Their active requests will end.\n\nCurrently registered: \(running.map { models[$0].name }.joined(separator: ", ")).", button: "Switch", action: { [weak self] in self?.mutate(model, verb: "switch", openChat: openChat) })
             render(); return
         }
         if decision == "start" { mutate(model, verb: "start", openChat: openChat) }
         else { showStartRestriction(model, attempted: true) }
     }
+    private func memoryWarning(_ model: LocalModel, plan: String, openChat: Bool) -> PanelNotice {
+        let estimate = PlanContract.detail(plan).prefix { $0 != ";" }
+        return PanelNotice(title: "Low available memory", detail: "\(model.name) \(estimate). Starting it may slow down your Mac or fail.", button: "Start Anyway", action: { [weak self] in
+            guard let self, let i = self.models.firstIndex(where: { $0.id == model.id }),
+                  self.states[i] == "stopped", !self.models[i].needsSetup else { return }
+            self.mutate(self.models[i], verb: "start-anyway", openChat: openChat)
+        })
+    }
     private func mutate(_ model: LocalModel, verb: String, openChat: Bool, argument: String? = nil) {
         guard canRunModelControls() else { return }
-        let operation = verb == "set-port" ? "Port change" : verb == "restart-port" ? "Restart with new port" : verb.capitalized
+        let operation = verb == "start-anyway" ? "Start Anyway" : verb == "set-port" ? "Port change" : verb == "restart-port" ? "Restart with new port" : verb.capitalized
         guard !busy else {
             ModelActivity.shared.record("\(operation) blocked: another operation is in progress.", model: model.name, error: true)
             return
@@ -950,7 +984,10 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
                 if !ok {
                     self.landing = nil
-                    self.reportFailure(self.controlFailure("\(operation) failed for \(model.name)", detail: text, model: model), on: requestPage)
+                    let failure = PlanContract.decision(text) == "start-anyway"
+                        ? self.memoryWarning(model, plan: text, openChat: openChat)
+                        : self.controlFailure("\(operation) failed for \(model.name)", detail: text, model: model)
+                    self.reportFailure(failure, on: requestPage)
                 }
                 else if (verb == "start" || verb == "switch") && UserDefaults.standard.string(forKey: Self.autoStartKey) != nil {
                     // Follow the last accepted launch; readiness is checked separately.

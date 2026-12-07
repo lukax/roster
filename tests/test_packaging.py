@@ -13,6 +13,8 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 BUNDLE_ID = 'local.roster.model-controls'
+RELEASE = subprocess.check_output(
+    ['/bin/sh', '-c', '. ./packaging/runtime.sh; printf %s "$release"'], cwd=ROOT, text=True)
 
 
 class OfflinePackaging(unittest.TestCase):
@@ -34,7 +36,7 @@ class OfflinePackaging(unittest.TestCase):
         return self.shell('-x', 'packaging/bundle-runtime.sh', self.work / 'Roster.app', self.work, 'offline')
 
     def test_missing_and_corrupt_archive_never_fall_back_to_a_build_or_download(self):
-        archive = self.cache / 'llama-b12785-bin-macos-arm64.tar.gz'
+        archive = self.cache / f'llama-{RELEASE}-bin-macos-arm64.tar.gz'
         for corrupt in (False, True):
             with self.subTest(corrupt=corrupt):
                 if corrupt:
@@ -48,13 +50,25 @@ class OfflinePackaging(unittest.TestCase):
                     self.assertEqual(archive.read_bytes(), b'incomplete cached download')
 
     def test_partial_patched_cache_is_not_shipped(self):
-        patched = self.cache / 'llama-patched-b12785-portable-v1'; patched.mkdir()
+        patched = self.cache / f'llama-patched-{RELEASE}-portable-v1'; patched.mkdir()
         (patched / 'LICENSE').write_text('license')
         (patched / 'llama-server').write_bytes(b'partial build')
         result = self.bundle()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Incomplete llama.cpp runtime', result.stderr)
         self.assertFalse((self.work / 'Roster.app/Contents/Resources/runtime-kind').exists())
+
+    def test_inventory_rejects_old_runtime_before_launching_it(self):
+        server = self.work / 'llama-server'
+        server.write_text('#!/bin/sh\n[ "$1" = --version ] || exit 1\n'
+                          'echo "version: 1.1.0-dev (build 12785, commit unknown)"\n')
+        server.chmod(0o755)
+        inventory = self.work / 'tool-versions.plist'
+        result = self.shell('-c', 'exec /usr/bin/python3 packaging/probe-runtime.py "$@"',
+                            'probe', server, inventory, self.work, RELEASE)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f'Expected {RELEASE}, but the staged runtime reports b12785.', result.stderr)
+        self.assertFalse(inventory.exists())
 
     def test_host_only_reuse_verifies_legacy_bundle_before_copying(self):
         contents = self.home / 'Applications/Local Models.app/Contents'
@@ -84,7 +98,7 @@ class OfflinePackaging(unittest.TestCase):
         (kit / 'restore.command').write_text('previous launcher')
         archive = self.home / 'bad.zip'
         with zipfile.ZipFile(archive, 'w') as z:
-            z.writestr('Roster.app/Contents/Resources/runtime-kind', 'portable b12785\n')
+            z.writestr('Roster.app/Contents/Resources/runtime-kind', f'portable {RELEASE}\n')
             z.writestr('Roster.app/Contents/Info.plist', plistlib.dumps({
                 'CFBundleIdentifier': BUNDLE_ID, 'CFBundleExecutable': 'LocalModels',
                 'LSMinimumSystemVersion': '14.0', 'RosterRecoveryBundle': 'Roster.app'}))

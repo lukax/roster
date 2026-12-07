@@ -62,11 +62,12 @@ import WebKit
         }
     }
 
-    func press(_ title: String) async {
+    func press(_ title: String, excluding excluded: String? = nil) async {
         var text: [String] = []
         for attempt in 0..<15 {
             let hits = lines()
             for line in hits {
+                if let excluded, line.string.localizedCaseInsensitiveContains(excluded) { continue }
                 guard let range = line.string.range(of: title, options: .caseInsensitive),
                       let box = try? line.boundingBox(for: range)?.boundingBox else { continue }
                 click(at: NSPoint(x: view.bounds.width * box.midX,
@@ -207,6 +208,103 @@ import WebKit
         // Automation is not a mouse click. Keep the popover open when the invoking terminal takes focus.
         panel.behavior = .applicationDefined; openPanel(); return
     }
+    if ProcessInfo.processInfo.environment["PANEL_TEST_WORKSPACE_ACCESS"] == "1" {
+        guard !inspecting, panel.isShown, host.view.window?.isVisible == true,
+              let index = dashboard.models.firstIndex(where: { $0.id == expectedID && $0.endpointVerified }) else { return }
+        inspecting = true
+        Task { @MainActor in
+            dashboard.act(.workspace(index))
+            guard let session = host.rootView.workspace, session.allowsFileCreation,
+                  session.folder?.path == WorkspaceFolder.sharedURL.path else {
+                print("Opening Workspace did not offer reviewed files in the default shared folder"); exit(1)
+            }
+            session.setFileCreation(false)
+            host.rootView.back()
+            dashboard.act(.workspace(index))
+            guard host.rootView.workspace === session, !session.allowsFileCreation else {
+                print("Reopening the same Workspace lost its read-only choice"); exit(1)
+            }
+            dashboard.act(.settings)
+            let ui = PanelControls(view: host.view)
+            await ui.press("Workspace folder access")
+            guard !WorkspaceFolder.accessEnabled, session.invalidated, host.rootView.workspace == nil else {
+                print("Disabling Workspace access left a session open"); exit(1)
+            }
+            dashboard.act(.workspace(index))
+            guard host.rootView.workspace == nil else { print("Disabled Workspace reopened"); exit(1) }
+            if host.rootView.notice != nil { host.rootView.back() }
+            dashboard.act(.settings)
+            await ui.press("Workspace folder access")
+            dashboard.act(.workspace(index))
+            guard WorkspaceFolder.accessEnabled, host.rootView.workspace?.allowsFileCreation == true,
+                  host.rootView.workspace?.folder?.path == WorkspaceFolder.sharedURL.path else {
+                print("Re-enabled Workspace did not recover its shared folder"); exit(1)
+            }
+            print("Verified reviewed files on entry, session choice, Settings opt-out and re-enable."); exit(0)
+        }
+        return
+    }
+    if ProcessInfo.processInfo.environment["PANEL_TEST_RUNTIME_UPDATES"] == "1" {
+        guard !inspecting, panel.isShown, host.view.window?.isVisible == true else { return }
+        inspecting = true
+        dashboard.act(.settings)
+        Task { @MainActor in
+            let ui = PanelControls(view: host.view), updates = RuntimeUpdates.shared
+            guard let installed = updates.installed else { print("Missing bundled build marker"); exit(1) }
+            await ui.expect("runtime toggle below login", scrolling: true) { rows in
+                guard let login = rows.firstIndex(where: { $0.contains("Open at login") }),
+                      let runtime = rows.firstIndex(where: { $0.contains("Auto updates") }) else { return false }
+                return login < runtime
+            }
+            let initial = updates.automatic
+            await ui.press("Auto updates")
+            guard updates.automatic != initial && AppUpdates.shared.automatic != initial else {
+                print("Auto updates did not change both feeds"); exit(1)
+            }
+            await ui.press("Auto updates")
+            guard updates.automatic == initial && AppUpdates.shared.automatic == initial else {
+                print("Auto updates did not restore both feeds"); exit(1)
+            }
+            await ui.press("llama.cpp server")
+            if let pending = updates.currentCheck { await pending.value }
+            let previous = updates.result.verified
+            await ui.press("Check Now")
+            if let pending = updates.currentCheck { await pending.value }
+            guard updates.result.verified != previous, updates.result.failure == nil, let latest = updates.result.latest else {
+                print("Check Now did not verify a fresh upstream tag: \(updates.status)"); exit(1)
+            }
+            await ui.expect("installed and upstream builds", scrolling: true) { rows in
+                let text = rows.joined(separator: " ")
+                return ["Installed build", "Latest stable build", "b\(installed)", "b\(latest)"].allSatisfy { text.contains($0) }
+            }
+            ui.requireRow("Installed build", value: "b\(installed)")
+            ui.requireRow("Latest stable build", value: "b\(latest)")
+            await ui.expect("automatic check status", scrolling: true) { $0.joined().contains("Automatic checks") }
+            await ui.press("llama.cpp server")
+            await ui.press("Roster app")
+            await ui.expect("app version comparison", scrolling: true) { $0.joined().contains("Installed version") }
+            let app = AppUpdates.shared
+            if let pending = app.currentCheck { await pending.value }
+            let before = app.result.verified
+            await ui.press("Check Now")
+            if let pending = app.currentCheck { await pending.value }
+            guard app.result.verified != before, app.result.failure == nil, let version = app.result.latest else {
+                print("App release check failed: \(app.status)"); exit(1)
+            }
+            await ui.expect("official app release", scrolling: true) { rows in
+                rows.joined().contains("Latest release") && rows.joined().contains(version.description)
+            }
+            print("Roster GitHub Releases: \(version)")
+            guard let bitmap = host.view.bitmapImageRepForCachingDisplay(in: host.view.bounds) else { exit(1) }
+            host.view.cacheDisplay(in: host.view.bounds, to: bitmap)
+            guard let png = bitmap.representation(using: .png, properties: [:]) else { exit(1) }
+            do { try png.write(to: URL(fileURLWithPath: output + ".runtime.png")) }
+            catch { print("Runtime settings capture failed: \(error)"); exit(1) }
+            print("Check Now verified installed b\(installed) against latest stable b\(latest).")
+            exit(0)
+        }
+        return
+    }
     // Opt-in live catalog check. Reads the repository listing but never presses Install.
     if let repo = ProcessInfo.processInfo.environment["PANEL_TEST_QUANT_REPO"] {
         guard !inspecting, panel.isShown, host.view.window?.isVisible == true else { return }
@@ -250,6 +348,42 @@ import WebKit
         }
         return
     }
+    if let expectedLine = ProcessInfo.processInfo.environment["PANEL_TEST_FAILURE_LOG"] {
+        guard !inspecting, panel.isShown, host.view.window?.isVisible == true,
+              let index = dashboard.models.firstIndex(where: { $0.id == expectedID && $0.failed }) else { return }
+        inspecting = true
+        if host.rootView.notice == nil { dashboard.act(.explain(index)) }
+        Task { @MainActor in
+            let ui = PanelControls(view: host.view)
+            await ui.expect("server diagnostic directly in the failure panel") { rows in
+                rows.joined(separator: " ").localizedCaseInsensitiveContains(expectedLine)
+            }
+            await ui.press("Copy report")
+            guard let report = panelTestPasteboard.string(forType: .string),
+                  report.contains("Controller status:"), !report.localizedCaseInsensitiveContains(expectedLine) else {
+                print("Failure report lost the status or included raw log text"); exit(1)
+            }
+            print("Verified inline failure log and log-free copied report."); exit(0)
+        }
+        return
+    }
+    if ProcessInfo.processInfo.environment["PANEL_TEST_MEMORY_WARNING"] == "1" {
+        guard !inspecting, panel.isShown, host.view.window?.isVisible == true,
+              let model = dashboard.models.first(where: { $0.id == expectedID && $0.decision == "start-anyway" }) else { return }
+        inspecting = true
+        Task { @MainActor in
+            if host.rootView.route != .dashboard { host.rootView.back() }
+            let ui = PanelControls(view: host.view)
+            await ui.press(model.name)
+            await ui.expect("one-time memory warning") { rows in
+                ["slow down", "Cancel", "Start Anyway"].allSatisfy { rows.joined(separator: " ").contains($0) }
+            }
+            await ui.press("Cancel")
+            guard host.rootView.notice == nil, !host.rootView.dashboard.busy else { print("Cancel did not dismiss the warning"); exit(1) }
+            print("Verified low-memory warning, Start Anyway and Cancel in the library."); exit(0)
+        }
+        return
+    }
     if ProcessInfo.processInfo.environment["PANEL_TEST_MEMORY_STATUS"] == "1" {
         guard !inspecting, panel.isShown, host.view.window?.isVisible == true else { return }
         inspecting = true
@@ -264,7 +398,7 @@ import WebKit
     if ProcessInfo.processInfo.environment["PANEL_TEST_ROW_POWER"] == "1" {
         guard !inspecting, panel.isShown,
               let running = dashboard.models.first(where: { $0.id == expectedID && $0.endpointVerified }),
-              let stopped = dashboard.models.first(where: { $0.stopped && !$0.needsSetup && ["start", "switch", "trial"].contains($0.decision) }) else { return }
+              let stopped = dashboard.models.first(where: \.canRequestStart) else { return }
         inspecting = true
         Task { @MainActor in
             let ui = PanelControls(view: host.view)
@@ -327,13 +461,19 @@ import WebKit
                       host.rootView.route == .settings else {
                     print("Missing admission helper did not route to Settings: \(host.rootView.route), \(ToolInventory.shared.report)"); exit(1)
                 }
-                await ui.press("Memory admission helper")
-                await ui.expect("missing helper diagnosis") { $0.joined(separator: " ").contains("model-admission is missing") }
+                await ui.press("Memory admission helper", excluding: "needs attention")
+                await ui.expect("missing helper diagnosis", scrolling: true) { $0.joined(separator: " ").contains("model-admission is missing") }
             } else {
+                await ui.press("Model connections")
+                await ui.expect("verified loopback connection", scrolling: true) {
+                    let text = $0.joined(separator: " ")
+                    return text.contains("127.0.0.1:\(expectedPort)/v1") && text.contains("Open Web UI")
+                }
+                await ui.press("Model connections")
                 await ui.press("App signature")
-                await ui.expect("signature result") { $0.joined(separator: " ").contains("passed verification") }
+                await ui.expect("signature result", scrolling: true) { $0.joined(separator: " ").contains("passed verification") }
             }
-            await ui.expect("local component report") { $0.joined(separator: " ").contains("Copy report") }
+            await ui.expect("local component report", scrolling: true) { $0.joined(separator: " ").contains("Copy report") }
             print("Verified Local services component status (\(mode))"); exit(0)
         }
         return

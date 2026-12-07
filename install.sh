@@ -42,6 +42,8 @@ mkdir -p "$assets/packaging"
 cp install.sh packaging/restore.command "$assets/"
 cp packaging/runtime.sh "$assets/packaging/"
 cp -R scripts "$app/Contents/Resources/"
+mkdir -p "$app/Contents/Resources/omp-roster"
+cp plugins/omp-roster/package.json plugins/omp-roster/index.ts "$app/Contents/Resources/omp-roster/"
 cp WebChat.html "$app/Contents/Resources/"
 cp AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 cp packaging/MenuBarRooster.png "$app/Contents/Resources/MenuBarLlama.png" # Existing offline recovery kits verify this resource name.
@@ -73,8 +75,14 @@ p="$app/Contents/Info.plist"
 /usr/bin/plutil -insert CFBundlePackageType -string APPL "$p"
 /usr/bin/plutil -insert LSUIElement -bool YES "$p"
 /usr/bin/plutil -insert LSMinimumSystemVersion -string "$minimum" "$p"
-/usr/bin/plutil -insert CFBundleShortVersionString -string "${APP_VERSION:-1.0}" "$p"
-/usr/bin/plutil -insert CFBundleVersion -string "${APP_VERSION:-1}" "$p"
+# Source checkouts compare against their nearest shipped release rather than a fixed 1.0.
+version=${APP_VERSION:-}
+if [ -z "$version" ]; then
+  tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null) || tag=v1.0
+  version=${tag#v}
+fi
+/usr/bin/plutil -insert CFBundleShortVersionString -string "$version" "$p"
+/usr/bin/plutil -insert CFBundleVersion -string "$version" "$p"
 /usr/bin/plutil -insert CFBundleIconFile -string AppIcon "$p"
 for location in DesktopFolder DocumentsFolder DownloadsFolder RemovableVolumes; do
   /usr/bin/plutil -insert "NS${location}UsageDescription" -string 'Roster needs access to the location you selected for local files or model scanning.' "$p"

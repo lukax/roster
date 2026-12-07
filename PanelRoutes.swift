@@ -26,6 +26,7 @@ struct PanelNotice {
     var button: String? = nil
     var action: (() -> Void)? = nil
     var copyReport: (() -> Void)? = nil
+    var logURL: URL? = nil
 }
 struct ModelPanel: View {
     let route: PanelRoute, dashboard: Dashboard, guide: StarterGuide
@@ -130,10 +131,16 @@ struct ModelPanel: View {
                             Divider()
                             Button { dashboard.act(.copy(i)) } label: { Label("Copy API base URL", systemImage: "doc.on.doc") }
                             Button { dashboard.act(.workspace(i)) } label: {
-                                if let path = dashboard.models[i].sharedFolderPath {
-                                    Label("Workspace: \(URL(fileURLWithPath: path).lastPathComponent) (read-only)", systemImage: "folder")
-                                } else { Label("Share a folder in Workspace…", systemImage: "folder.badge.plus") }
-                            }
+                                if !WorkspaceFolder.accessEnabled {
+                                    Label("Workspace folder access is off in Settings", systemImage: "folder")
+                                } else if workspace?.modelID == id {
+                                    Label("Return to Workspace", systemImage: "folder")
+                                } else if let path = dashboard.models[i].sharedFolderPath {
+                                    Label("Open Workspace: Read \(URL(fileURLWithPath: path).lastPathComponent) and propose new files for review", systemImage: "folder")
+                                } else {
+                                    Label("Open Workspace: Choose a folder to read…", systemImage: "folder.badge.plus")
+                                }
+                            }.disabled(!WorkspaceFolder.accessEnabled)
                         }
                     } label: {
                         Text(verbatim: chatModel?.name ?? name).font(.headline).lineLimit(1).truncationMode(.middle)
@@ -173,11 +180,17 @@ struct ModelPanel: View {
             Divider()
             if let notice {
                 VStack(alignment: .leading, spacing: 0) {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text(notice.title).font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
-                            Text(notice.detail).textSelection(.enabled)
-                        }.frame(maxWidth: .infinity, alignment: .leading).padding(16)
+                    if let url = notice.logURL {
+                        Text(notice.title).font(.headline).accessibilityAddTraits(.isHeader)
+                            .padding(.horizontal, 12).padding(.top, 8)
+                        PanelLog(url: url).id(url)
+                    } else {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text(notice.title).font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                                Text(notice.detail).textSelection(.enabled)
+                            }.frame(maxWidth: .infinity, alignment: .leading).padding(16)
+                        }
                     }
                     Divider()
                     HStack {
@@ -293,7 +306,7 @@ struct ModelPanel: View {
                             dashboard.act(enable ? .confirmStart(model.id) : .stop(model.id))
                         }))
                         .labelsHidden().toggleStyle(.switch)
-                        .disabled(dashboard.busy || (!registered && (!model.stopped || model.needsSetup || !["start", "trial", "switch"].contains(model.decision))))
+                        .disabled(dashboard.busy || (!registered && !model.canRequestStart))
                     }.controlSize(.small).padding(.vertical, 8)
                     Divider()
                     ServiceRow("Display alias", status: model.name == model.originalName ? "Default" : model.name, icon: "pencil") {
@@ -318,7 +331,7 @@ struct ModelPanel: View {
                         }
                     }
                     Divider()
-                    ServiceRow("Workspace folder", status: model.sharedFolderPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Not configured", icon: "folder") {
+                    ServiceRow("Workspace folder", status: WorkspaceFolder.accessEnabled ? (model.sharedFolderPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Not configured") : "Off in Settings", icon: "folder") {
                         FolderSetting(model: model, save: { shareFolder(model.id, $0) }, revoke: { dashboard.act(.revokeFolder(model.id)) })
                     }
                     Divider()
@@ -341,7 +354,7 @@ struct ModelPanel: View {
 
     private func toolAccess(_ model: PanelModel) -> some View {
         let title: String, fetch: String, read: String, create: String
-        switch model.running ? settingsOrigin : nil {
+        switch model.endpointVerified ? settingsOrigin : nil {
         case .general:
             title = "General chat"
             fetch = "Public HTTPS only"
@@ -359,10 +372,10 @@ struct ModelPanel: View {
                 create = "Off"
             }
         case nil:
-            title = model.running ? "By chat type" : "When running"
+            title = model.endpointVerified ? "By chat type" : "When running"
             fetch = "Public HTTPS only"
             read = model.sharedFolderPath.map { "Workspace · " + URL(fileURLWithPath: $0).lastPathComponent } ?? "Workspace only"
-            create = "Workspace opt-in + approval"
+            create = model.sharedFolderPath == nil ? "Choose a Workspace folder first" : "Open Workspace · review each file"
         }
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
@@ -371,10 +384,10 @@ struct ModelPanel: View {
                 Text(title).font(.caption).foregroundStyle(.secondary)
             }
             LabeledContent("Fetch public URLs", value: fetch)
-            LabeledContent("Read Workspace files", value: read)
-            LabeledContent("Request a new file", value: create)
-            if !model.running || settingsOrigin != .general {
-                Text("Each new .txt or .md file needs your approval. Existing files can’t be overwritten.")
+            LabeledContent("Read Workspace files", value: WorkspaceFolder.accessEnabled ? read : "Off in Settings")
+            LabeledContent("Request a new file", value: WorkspaceFolder.accessEnabled ? create : "Off in Settings")
+            if WorkspaceFolder.accessEnabled && (!model.endpointVerified || settingsOrigin != .general) {
+                Text("Each new .txt or .md file needs your approval. Workspace can’t overwrite existing files or run commands.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }.font(.callout).padding(12).rowSurface()
@@ -513,7 +526,11 @@ private struct PanelLog: View {
                 while !Task.isCancelled {
                     tail.text = await Task.detached { [url] in
                         do {
-                            let file = try FileHandle(forReadingFrom: url); defer { try? file.close() }
+                            let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+                            guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                            let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true); defer { try? file.close() }
+                            var info = stat()
+                            guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return "The model log is not a regular file." }
                             let end = try file.seekToEnd(), length = min(end, 32_768)
                             try file.seek(toOffset: end - length)
                             return String(decoding: try file.read(upToCount: Int(length)) ?? Data(), as: UTF8.self)
@@ -618,10 +635,10 @@ private struct FolderSetting: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(verbatim: model.sharedFolderPath ?? "No shared folder").font(.caption).textSelection(.enabled)
-            TextField("Existing folder path", text: $draft.path)
+            TextField("Existing folder path", text: $draft.path).disabled(!WorkspaceFolder.accessEnabled)
             HStack {
-                Button("Share folder…") { save(draft.path) }.disabled(draft.path.isEmpty)
-                Button("Use default…") { save(WorkspaceFolder.sharedURL.path) }
+                Button("Share folder…") { save(draft.path) }.disabled(!WorkspaceFolder.accessEnabled || draft.path.isEmpty)
+                Button("Use default…") { save(WorkspaceFolder.sharedURL.path) }.disabled(!WorkspaceFolder.accessEnabled)
                 Button("Revoke…", action: revoke).disabled(model.sharedFolderPath == nil)
             }.controlSize(.small)
         }.frame(maxWidth: .infinity, alignment: .leading)

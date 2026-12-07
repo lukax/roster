@@ -175,7 +175,7 @@ def inspect_ui(http):
     return 'bootstrap SHA-256 ' + digest.hexdigest()
 
 
-def inventory(server, home):
+def inventory(server, home, release):
     # The probe reads versions only. Skipping Metal avoids a first-run GPU initialization
     # that exceeds the startup deadline on virtualized CI Macs without a real GPU.
     env = {'HOME': str(home), 'TMPDIR': str(home), 'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'GGML_METAL_DEVICES': '0'}
@@ -184,6 +184,13 @@ def inventory(server, home):
     version = re.search(r'^version: ([0-9][^\r\n]{0,159})$', output, re.M)
     if not version or not version[1].isprintable():
         raise ProbeError('staged llama-server did not report its version')
+    # Before semantic versions, llama-server printed "<build> (<commit>)".
+    build = re.search(r'\(build ([0-9]+), commit ', version[1]) or re.fullmatch(r'([0-9]+) \([^()]+\)', version[1])
+    if not build:
+        raise ProbeError('staged llama-server did not identify its build number')
+    actual = 'b' + build[1]
+    if actual != release:
+        raise ProbeError(f'Expected {release}, but the staged runtime reports {actual}.')
     models = home / 'models'
     models.mkdir()
     args = [server, '--offline', '--host', '127.0.0.1', '--port', '0', '--threads-http', '2',
@@ -214,10 +221,10 @@ def inventory(server, home):
 
 
 if __name__ == '__main__':
-    server, destination, work = map(Path, sys.argv[1:])
+    server, destination, work = map(Path, sys.argv[1:4])
     try:
         with tempfile.TemporaryDirectory(dir=work) as home:
-            result = inventory(server.resolve(), Path(home).resolve())
+            result = inventory(server.resolve(), Path(home).resolve(), sys.argv[4])
         destination.write_bytes(plistlib.dumps(result))
     except (ValueError, OSError, EOFError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         sys.exit(f'Cannot inventory the bundled llama.cpp and Llama Chat: {exc}')

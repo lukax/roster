@@ -15,7 +15,7 @@ Downloading a model is easy. Knowing which quantization fits, whether the server
 | **Model library** | Browse Hugging Face, import a GGUF, or index weights on an external drive without copying them. Complete split models appear once, at their combined size. |
 | **Hardware recommendations** | **Largest that fits** uses the Mac’s base memory budget. **More memory headroom** suggests the next smaller quant of the same model. **Speed candidate** flags a fitting Q4_K_M to try, not a measured winner. Compare live decode rates on your own workload. |
 | **Serving** | Start a model after a live memory check. Copy its verified loopback endpoint, choose a fixed port for a client, or let an idle model sleep and reload on the next request. |
-| **Workspace** | Give one model read access to a document folder. If you enable file creation, review the destination and full text before approving a single new `.txt` or `.md` file. General chat has no folder access. |
+| **Workspace** | Open a model’s Workspace to read source files, draft code changes, and fetch public HTTPS documentation. Models default to `~/Models/shared`; a model’s custom folder or removed access takes precedence. Each new `.txt` or `.md` file requires approval of its destination and exact contents. Workspace cannot overwrite files or run code. |
 
 ## Install from a release
 
@@ -31,6 +31,18 @@ Downloading a model is easy. Knowing which quantization fits, whether the server
 2. For a download, choose a quantization and select **Review Install…**. Check the download size and estimated memory headroom. A recommendation does not select or install anything.
 3. Click the model in the library to start it. The catalog estimate is not a launch guarantee: Roster also checks context memory, running models, and current capacity. Once the model is ready, click it again to chat or copy its API URL from the chat header.
 
+If the model fits the hardware budget but available memory is low, **Start Anyway** tries it once. Your Mac may slow down or the model may fail to load. Cancel leaves it stopped.
+
+Open Workspace from the model menu in native chat. Use **Access** there to turn off new file requests for the current session, or uncheck **Workspace folder access** in Settings to disable folder tools for all models. General chat and browser chat have no Workspace folder access.
+
+## Use a Roster model in omp
+
+When opened from `~/Applications/Roster.app`, Roster automatically links its bundled `omp-roster` plugin if omp is installed. No checkout or download is needed. If you install omp later, reopen Roster. Existing plugins are left alone, and removing the plugin with `omp plugin uninstall omp-roster` won't cause Roster to reinstall it on the next launch.
+
+Start a model in Roster, open a new omp session, and select it under **roster** in `/model`. Use `/roster` to refresh after changing servers. To link manually, run `omp plugin link "$HOME/Applications/Roster.app/Contents/Resources/omp-roster"`.
+
+The plugin sends the selected model’s chat requests to Roster on loopback. It does not start models, copy weights, or need an API key. Coding tools and file permissions belong to **omp**, not Roster Workspace. Selecting a local chat model does not change omp’s other model roles or fallback settings.
+
 ## Install from source
 
 Use this path for changes on `main` that are not yet in a release. Install current Xcode Command Line Tools (`xcode-select --install`) or Xcode, then run:
@@ -43,9 +55,11 @@ cd roster
 
 The installer builds, verifies, and opens `~/Applications/Roster.app`. Use `--no-open` to install without launching or `--package-only` to build without replacing your installed copy. A clean build needs internet access. Node.js and npm are needed only to build the patched runtime for capability overrides; a checksum-verified upstream runtime is the fallback. Source builds are ad-hoc signed by default: signature verification checks integrity, not publisher identity.
 
+**Settings → Auto updates**, below **Open at login**, checks daily for stable releases of both Roster and its bundled llama.cpp runtime. It alerts once per newer release without installing anything or restarting models. Under **Local services**, open **llama.cpp server** or **Roster app** to compare versions or select **Check Now**, even when automatic checks are off. App versions come from [Roster Releases](https://github.com/lukax/roster/releases/latest).
+
 ## What leaves your Mac
 
-Installed models, native chat, and the loopback API work offline. Catalog searches and downloads contact Hugging Face. Web fetches and `/research` contact public HTTPS sources. The optional hosted repair assistant sends a diagnostic only after you connect a provider, review the contents, and choose to send. It cannot execute commands.
+Installed models, native chat, and the loopback API work offline. Optional runtime update checks request public release metadata from GitHub; they send no model names, prompts or logs. Catalog searches and downloads contact Hugging Face. Web fetches and `/research` contact public HTTPS sources. The optional hosted repair assistant sends a diagnostic only after you connect a provider, review the contents, and choose to send. It cannot execute commands.
 
 ## Recovery
 

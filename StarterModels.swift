@@ -96,6 +96,9 @@ struct StarterGuide: View {
     let models: [PanelModel]
     let settings: () -> SettingsStatus
     let externalServers: String, busy: Bool
+    @ObservedObject private var updates = RuntimeUpdates.shared
+    @AppStorage(AutoUpdates.key) private var autoUpdates = true
+    @ObservedObject private var appUpdates = AppUpdates.shared
     let restart: (String) -> Void
     let changed: () -> Void, openModel: (String) -> Void, repair: () -> Void
     private final class Search: ObservableObject { @Published var text = "" }
@@ -107,8 +110,9 @@ struct StarterGuide: View {
             let api = APISetup(models: models, runtime: runtime)
             let term = search.text.trimmingCharacters(in: .whitespacesAndNewlines)
             let matches: (String) -> Bool = { term.isEmpty || $0.localizedCaseInsensitiveContains(term) }
-            let prefs = matches("Preferences GPU memory budget Auto-start last model Sleep idle models Open at login")
-            let services = matches("Local services Repair assistant Model API Web UI server External llama.cpp servers") || LocalComponent.allCases.contains { matches($0.title) }
+            let runtimeMatch = matches("Auto updates llama.cpp runtime installed build latest stable check now automatic checks Roster app updates GitHub releases")
+            let prefs = runtimeMatch || matches("Preferences GPU memory budget Workspace folder access Auto-start last model Sleep idle models Open at login")
+            let services = runtimeMatch || matches("Local services Repair assistant Connections Model API Web UI server Component checks External llama.cpp servers") || LocalComponent.allCases.contains { matches($0.title) }
             let listed = models.filter { matches("Model settings") || $0.matchesFilter(term) }.sorted { $0.endpointVerified && !$1.endpointVerified }
             VStack(alignment: .leading, spacing: 12) {
                 PanelSearchField(text: $search.text)
@@ -118,13 +122,16 @@ struct StarterGuide: View {
                 VStack(alignment: .leading, spacing: 0) {
                     PanelPreferences(kind: .memory, current: settings, changed: changed)
                     Divider()
-                    HStack(spacing: 8) {
-                        Image(systemName: "power").frame(width: 20).foregroundStyle(.secondary).accessibilityHidden(true)
-                        Text("Auto-start last model").accessibilityHidden(true)
-                        Spacer()
-                        Toggle("Auto-start last model", isOn: Binding(get: { autoStartID != nil }, set: { autoStartID = $0 ? "last" : nil }))
-                            .labelsHidden().toggleStyle(.switch).controlSize(.small)
-                    }.padding(.vertical, 8).help("Start the last used model when the app opens.")
+                    Toggle(isOn: Binding(get: { WorkspaceFolder.accessEnabled }, set: {
+                        WorkspaceFolder.accessEnabled = $0
+                        changed()
+                    })) { preferenceLabel("Workspace folder access", icon: "folder.badge.gearshape") }
+                    .toggleStyle(SettingsToggleStyle()).padding(.vertical, 8)
+                    .help("Allow Workspace to read its shared folder and propose new files for your review. Turning this off closes the open Workspace without forgetting saved folders.")
+                    Divider()
+                    Toggle(isOn: Binding(get: { autoStartID != nil }, set: { autoStartID = $0 ? "last" : nil })) {
+                        preferenceLabel("Auto-start last model", icon: "play.circle")
+                    }.toggleStyle(SettingsToggleStyle()).padding(.vertical, 8).help("Start the last used model when the app opens.")
                     Divider()
                     HStack(spacing: 8) {
                         Image(systemName: "moon").frame(width: 20).foregroundStyle(.secondary).accessibilityHidden(true)
@@ -137,6 +144,12 @@ struct StarterGuide: View {
                     }.padding(.vertical, 8).help("Release model memory after inactivity. A message wakes the model. Changes apply on the next model start.")
                     Divider()
                     PanelPreferences(kind: .login, current: settings, changed: changed)
+                    Divider()
+                    Toggle(isOn: Binding(get: { autoUpdates }, set: {
+                        AutoUpdates.set($0, in: .standard, runtime: updates, app: appUpdates)
+                    })) { preferenceLabel("Auto updates", icon: "arrow.triangle.2.circlepath") }
+                        .toggleStyle(SettingsToggleStyle()).padding(.vertical, 8)
+                        .help("Check daily for new Roster and llama.cpp releases. Alerts only; nothing is installed automatically.")
                 }.font(.callout).padding(.horizontal, 12).rowSurface()
                 }
 
@@ -153,63 +166,80 @@ struct StarterGuide: View {
                     }
                 } else if !prefs && !services { Text("No matching settings").foregroundStyle(.secondary) }
                 if services {
-                heading("Local services")
+                heading("Local services").id("local-services")
                 VStack(alignment: .leading, spacing: 0) {
-                    setting("Repair assistant", value: repairSession.ready ? "Ready" : "Not connected", icon: "stethoscope", action: repair)
-                        .font(.callout)
-                    Divider()
-                    ForEach(LocalComponent.allCases, id: \.self) { item in
-                        let check = inventory.result(for: item)
-                        ServiceRow(item.title, status: inventory.checking ? "Checking…" : check.state.rawValue, icon: item.icon, color: check.state.color) {
-                            ComponentDetails(item: item, inventory: inventory)
-                        }.id(item == .signature ? "local-services" : item.rawValue)
-                        if check.state == .failed {
-                            Text(verbatim: String(check.detail.prefix(while: { !$0.isNewline })))
-                                .font(.caption).foregroundStyle(.secondary).padding(.leading, 28).padding(.bottom, 8)
+                    ServiceRow("Roster app", status: appUpdates.availableBuild.map { "Update available · \($0)" } ?? appUpdates.installed.map { "v\($0)" } ?? "Unknown version",
+                               icon: "macwindow", color: appUpdates.availableBuild == nil ? nil : .orange) {
+                        ReleaseDetails(updates: appUpdates, installedLabel: "Installed version", latestLabel: "Latest release", format: { $0.description })
+                        Button("Copy releases URL") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString("https://github.com/lukax/roster/releases/latest", forType: .string)
                         }
-                        Divider()
-                    }
-                    ServiceRow("Model API", status: api.rawValue, icon: "server.rack", color: api == .serving ? .green : api == .failed || api == .missingRuntime ? .red : .secondary) {
-                    Text("\(runtime ? "Runtime bundled" : "Runtime missing") · \(api.detail)")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Text("Local chat and the API work without internet. To recover offline, restore ~/Models from backup, including every shard and the LocalModels/installed registry. Catalog search, downloads and web research need a connection.")
-                        .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                    ForEach(models.filter(\.endpointVerified)) { model in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(model.name).fontWeight(.medium)
-                            Text(verbatim: "http://127.0.0.1:\(model.port)/v1").font(.caption.monospaced()).textSelection(.enabled)
-                        }.font(.caption).accessibilityElement(children: .combine)
-                    }
                     }
                     Divider()
-                    ServiceRow("Web UI server", status: api.rawValue, icon: "globe", color: api == .serving ? .green : .secondary) {
-                    Text("A browser tab can be reopened without restarting the model. If the server crashes, restart it manually.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    ForEach(models.filter { PanelModel.registered($0.state) }) { model in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(model.name + " · " + model.caption).font(.caption)
-                            HStack {
-                                if model.endpointVerified,
-                                   let url = URL(string: "http://127.0.0.1:\(model.port)/") {
-                                    Link("Open Web UI", destination: url)
+                    component(.server)
+                    Divider()
+                    ServiceRow("Model connections", status: api.rawValue, icon: "cable.connector", color: api == .serving ? .green : api == .failed || api == .missingRuntime ? .red : .secondary) {
+                        Text(api.detail)
+                        ForEach(models.filter { PanelModel.registered($0.state) }) { model in
+                            let url = model.endpointVerified ? URL(string: "http://127.0.0.1:\(model.port)/") : nil
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(model.name + " · " + model.caption).fontWeight(.medium)
+                                if let url {
+                                    Text(verbatim: url.appendingPathComponent("v1").absoluteString)
+                                        .font(.caption.monospaced()).textSelection(.enabled)
                                 }
-                                Button("Restart server…") { restart(model.id) }
-                                    .disabled(busy || model.needsSetup)
-                            }.controlSize(.small)
+                                HStack {
+                                    if let url { Link("Open Web UI", destination: url) }
+                                    Button("Restart server…") { restart(model.id) }
+                                        .disabled(busy || model.needsSetup)
+                                }.controlSize(.small)
+                            }
                         }
-                    }
                     }
                     Divider()
                     ServiceRow("External llama.cpp servers", status: externalSummary, icon: "network", color: .secondary) {
                         Text(verbatim: externalServers).font(.caption.monospaced()).textSelection(.enabled)
                         Text("Servers under your account, managed outside this app. Roster won’t stop or restart them.")
                     }
+                    Divider()
+                    ForEach(LocalComponent.allCases, id: \.self) { item in
+                        if item != .server {
+                            component(item)
+                            Divider()
+                        }
+                    }
+                    setting("Repair assistant", value: repairSession.ready ? "Ready" : "Not connected", icon: "stethoscope", action: repair)
+                        .font(.callout)
                 }.padding(.horizontal, 12).rowSurface()
                 }
 
             }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
+    private func preferenceLabel(_ title: String, icon: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon).frame(width: 20).foregroundStyle(.secondary).accessibilityHidden(true)
+            Text(title)
+        }
+    }
+
+    @ViewBuilder private func component(_ item: LocalComponent) -> some View {
+        let check = inventory.result(for: item)
+        let update = item == .server && check.state == .ready ? updates.availableBuild : nil
+        ServiceRow(item.title, status: inventory.checking ? "Checking…" : update.map { "Update available · b\($0)" } ?? check.state.rawValue,
+                   icon: item.icon, color: update == nil ? check.state.color : .orange) {
+            if item == .server {
+                ReleaseDetails(updates: updates, installedLabel: "Installed build", latestLabel: "Latest stable build", format: { "b\($0)" })
+            }
+            ComponentDetails(item: item, inventory: inventory)
+        }
+        if check.state == .failed {
+            Text(verbatim: String(check.detail.prefix(while: { !$0.isNewline })))
+                .font(.caption).foregroundStyle(.secondary).padding(.leading, 28).padding(.bottom, 8)
+        }
+    }
+
     private func heading(_ title: String) -> some View {
         Text(title).font(.headline).accessibilityAddTraits(.isHeader)
     }

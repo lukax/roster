@@ -1,0 +1,8 @@
+{
+  "name": "omp-roster",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Use models served by Roster in omp",
+  "omp": { "extensions": ["./index.ts"] }
+}

@@ -15,6 +15,12 @@ final class WorkspaceFolder: @unchecked Sendable {
     private let device: dev_t
     private let inode: ino_t
 
+    private static let accessKey = "WorkspaceFolderAccessEnabled"
+    static var accessEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: accessKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: accessKey) }
+    }
+
     // The old unsuffixed key had no owner. Never restore it for any model.
     private static func bookmarkKey(_ modelID: String) -> String { "WorkspaceFolderGrant.\(modelID)" }
     private static let disabled = "disabled"
@@ -80,6 +86,7 @@ final class WorkspaceFolder: @unchecked Sendable {
     }
 
     static func restore(modelID: String) throws -> WorkspaceFolder? {
+        guard accessEnabled else { return nil }
         guard !modelID.isEmpty else { throw bookmarkError }
         guard let record = UserDefaults.standard.object(forKey: bookmarkKey(modelID)) else {
             return try grantDefault(modelID: modelID)
@@ -105,7 +112,7 @@ final class WorkspaceFolder: @unchecked Sendable {
 
     // Reporting the configured path never creates a directory or opens a grant.
     static func configuredPath(modelID: String) -> String? {
-        guard !modelID.isEmpty else { return nil }
+        guard !modelID.isEmpty, accessEnabled else { return nil }
         guard let record = UserDefaults.standard.object(forKey: bookmarkKey(modelID)) else { return sharedURL.path }
         guard let path = (record as? [String: Any])?["path"] as? String, allowedPath(path) else { return nil }
         return path
@@ -136,6 +143,7 @@ final class WorkspaceFolder: @unchecked Sendable {
     // Do not let reading an evicted file implicitly download it, even if its state
     // changes between the metadata check and read. This scope never suspends.
     private static func localAccess<T>(_ body: () throws -> T) throws -> T {
+        guard accessEnabled else { throw WorkspaceAccessError("Workspace folder access is turned off in Settings.") }
         let kind = IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, scope = IOPOL_SCOPE_THREAD
         let old = getiopolicy_np(kind, scope)
         guard old >= 0, setiopolicy_np(kind, scope, IOPOL_MATERIALIZE_DATALESS_FILES_OFF) == 0 else { throw denied }

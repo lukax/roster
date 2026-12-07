@@ -43,6 +43,21 @@ struct IconTile: View {
     }
 }
 
+/// Settings labels remain clickable; the switch is the single keyboard and VoiceOver control.
+struct SettingsToggleStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 8) {
+            configuration.label
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture { configuration.isOn.toggle() }
+                .accessibilityHidden(true)
+            Toggle(isOn: configuration.$isOn) { configuration.label }
+                .labelsHidden().toggleStyle(.switch).controlSize(.small)
+        }
+    }
+}
+
 struct PanelSearchField<Field: View>: View {
     @Binding var text: String
     @ViewBuilder var field: () -> Field

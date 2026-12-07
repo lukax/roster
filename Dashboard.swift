@@ -19,6 +19,9 @@ struct PanelModel: Identifiable {
     var source: (label: String, url: URL)? = nil
     var weightsPath: String? = nil
     var decision: String { String(plan.prefix { !$0.isWhitespace }) }
+    var canRequestStart: Bool {
+        stopped && !needsSetup && ["start", "switch", "trial", "start-anyway"].contains(decision)
+    }
     var running: Bool { state == "ready" }
     // The controller verifies listener ownership and HTTP health separately
     // from weight residency. A sleeping endpoint can accept the next request.
@@ -64,6 +67,7 @@ struct PanelModel: Identifiable {
             case "start": label = "Ready to start"
             case "switch": return "Other models may need to stop to free memory."
             case "trial": label = "Low-memory trial"
+            case "start-anyway": label = "Low available memory"
             case "blocked": label = "Can’t start"
             default: return "Start check unavailable"
             }
@@ -196,7 +200,7 @@ struct Dashboard: View {
                                         Button("Stop model…") { act(.stop(m.id)) }.disabled(busy)
                                     } else {
                                         Button("Start model…") { act(.confirmStart(m.id)) }
-                                            .disabled(!canStart(m))
+                                            .disabled(busy || !m.canRequestStart)
                                     }
                                     Divider()
                                     Button("Model settings…") { act(.modelSettings(m.id)) }
@@ -219,11 +223,8 @@ struct Dashboard: View {
             }.background(.thinMaterial)
         }
     }
-    private func canStart(_ m: PanelModel) -> Bool {
-        m.stopped && !m.needsSetup && !busy && ["start", "trial", "switch"].contains(m.decision)
-    }
     @ViewBuilder private func modelRow(_ i: Int, _ m: PanelModel) -> some View {
-        let canStart = canStart(m)
+        let canStart = !busy && m.canRequestStart
         let showReport = m.stopped && !m.needsSetup && m.decision == "blocked"
         let row = HStack(spacing: 9) {
             statusTile(m, i)
@@ -274,7 +275,7 @@ struct Dashboard: View {
 
 
     @ViewBuilder private func statusTile(_ m: PanelModel, _ i: Int) -> some View {
-        let lowMemory = m.stopped && m.decision == "trial"
+        let lowMemory = m.stopped && (m.decision == "trial" || m.decision == "start-anyway")
         let symbol = lowMemory ? "exclamationmark" : m.state == "sleeping" ? "moon.fill" : m.running ? "play.fill" : m.stopped ? "stop.fill" : m.failed ? "exclamationmark" : m.unavailable ? "questionmark" : "clock"
         let badgeColor: Color = lowMemory ? .orange : m.tint
         let tile = IconTile(symbol: m.icon, color: m.tint, size: 32)
@@ -305,12 +306,12 @@ struct Dashboard: View {
                 Image(systemName: "folder.fill").accessibilityHidden(true)
                 Text(verbatim: name.isEmpty ? path : name).lineLimit(1).truncationMode(.middle)
                     .accessibilityLabel("Workspace folder: \(path)")
-                Text("· Read-only").fixedSize()
-            }.font(.caption).foregroundStyle(.secondary).help("Read-only Workspace folder: \(path)")
+                Text(WorkspaceFolder.accessEnabled ? "· Workspace" : "· Access off").fixedSize()
+            }.font(.caption).foregroundStyle(.secondary).help("Configured Workspace folder: \(path)")
         }
         if m.failed {
-            Button("Launch failed · Show report") { act(.explain(i)) }.buttonStyle(.link).font(.caption)
-                .help(m.state).accessibilityLabel("\(m.state). Show failure report for \(m.name)")
+            Button("Launch failed · Show log") { act(.explain(i)) }.buttonStyle(.link).font(.caption)
+                .help(m.state).accessibilityLabel("\(m.state). Show log for \(m.name)")
         }
     }
 

@@ -22,7 +22,7 @@ import Foundation
         let plans = [
             ("start needs about 0.7 GiB; model budget 4.0 GiB", "Ready to start · needs about 0.7 GiB"),
             ("blocked needs about 5.1 GiB, budget is 4.0 GiB; registered 0.0 GiB", "Can’t start · needs about 5.1 GiB, budget is 4.0 GiB"),
-            ("blocked needs about 3.0 GiB, only 1.0 GiB live after headroom; registered 0.0 GiB", "Can’t start · needs about 3.0 GiB, only 1.0 GiB live after headroom"),
+            ("start-anyway needs about 69.3 GiB, only 48.6 GiB live after headroom; registered 0.0 GiB", "Low available memory · needs about 69.3 GiB, only 48.6 GiB live after headroom"),
             ("switch stopping other models may make room; needs about 3.0 GiB", "Other models may need to stop to free memory."),
             ("trial 2.0 GiB available after OS reserve; starting may cause swapping", "Low-memory trial · 2.0 GiB available after OS reserve"),
             ("blocked Missing or incomplete installed GGUF files.", "Can’t start · Missing or incomplete installed GGUF files."),

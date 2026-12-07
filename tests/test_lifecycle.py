@@ -187,6 +187,35 @@ esac''')
         self.assert_command('stop', loser)
         self.assertEqual(list(self.jobs.iterdir()), [])
 
+    def test_start_anyway_consent_is_one_launch_only(self):
+        self.job(B).write_text(str(os.getpid()))
+        warning = 'start-anyway needs more live memory'
+        self.assertEqual(self.assert_command('plan', A, DECISION=warning), warning)
+        for verb in ('start', 'switch'):
+            self.assertIn(warning, self.assert_command(verb, A, code=1, DECISION=warning))
+        self.assertFalse(self.job(A).exists())
+        self.assert_command('start-anyway', A, DECISION=warning)
+        self.assertTrue(self.job(A).exists())
+        self.assert_command('stop', A)
+        self.assertIn(warning, self.assert_command('start', A, code=1, DECISION=warning))
+        self.assertFalse(self.job(A).exists())
+        self.assertEqual(self.job(B).read_text(), str(os.getpid()))
+        self.assertNotIn('remove ' + PREFIX + B, self.events.read_text())
+
+    def test_start_anyway_rechecks_and_never_converts_to_switch_or_trial(self):
+        self.job(B).write_text(str(os.getpid()))
+        self.assertTrue(self.assert_command('plan', A, DECISION='start-anyway low live memory').startswith('start-anyway '))
+        for decision in ('blocked exceeds budget', 'switch stop other models'):
+            with self.subTest(decision=decision):
+                self.assertIn(decision, self.assert_command('start-anyway', A, code=1, DECISION=decision))
+        self.assertEqual(list(self.jobs.iterdir()), [self.job(B)])
+        self.assertNotIn('remove ', self.events.read_text())
+        self.assertNotIn('submit ', self.events.read_text())
+        self.job(B).unlink()
+        coder = 'deepseek41-coder'
+        self.assertIn('trial ', self.assert_command('start-anyway', coder, code=1, DECISION='trial separate consent'))
+        self.assertFalse(self.job(coder).exists())
+
     def test_restart_serializes_with_start(self):
         self.job(A).write_text('-')
         with ThreadPoolExecutor(2) as pool:
@@ -672,6 +701,25 @@ class AdmissionContext(unittest.TestCase):
                          b''.join(string(key) + payload for key, payload in fields.items()))
         tokens, extra = subprocess.check_output([self.helper, '--context', path], text=True, timeout=3).split()
         return int(tokens), float(extra)
+
+    def test_live_shortfall_respects_combined_budget_and_switch_precedence(self):
+        def plan(live, candidate, active):
+            return subprocess.check_output([self.helper, '128', '96', str(live), str(candidate), str(active)],
+                                           text=True, timeout=3).strip()
+
+        warning = plan(58.84, 69.3, 0)  # 48.6 GiB after the 10.24 GiB reserve.
+        self.assertEqual(warning.split()[0], 'start-anyway')
+        for estimate in ('69.3 GiB', '48.6 GiB', '96.0 GiB'):
+            self.assertIn(estimate, warning)
+        for live, candidate, active, verdict in [
+            (100, 69.3, 0, 'start'),
+            (58.84, 80, 16, 'start-anyway'),  # Exactly at the combined budget.
+            (58.84, 80, 17, 'blocked'),
+            (128, 97, 0, 'blocked'),
+            (58.84, 60, 16, 'switch'),  # Both fit the budget, but release may help.
+        ]:
+            with self.subTest(live=live, candidate=candidate, active=active):
+                self.assertEqual(plan(live, candidate, active).split()[0], verdict)
 
     def test_recurrent_mask_charges_only_full_attention_heads(self):
         mask = (7, bytes([1, 1, 1, 0] * 10 + [1]))

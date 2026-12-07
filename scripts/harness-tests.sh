@@ -15,8 +15,14 @@ for t in test_queue test_local_import test_chat_stream test_ranges test_external
     xcrun swiftc -o "$out/$t" $app_srcs "tests/$t.swift"
 done
 xcrun swiftc -o "$out/test-hosted-repair" HostedRepair.swift tests/test_hosted_repair.swift
+xcrun swiftc -o "$out/test-runtime-updates" RuntimeUpdates.swift AppRelease.swift tests/test_runtime_updates.swift
+xcrun swiftc -o "$out/test-app-release" RuntimeUpdates.swift AppRelease.swift tests/test_app_release.swift
+xcrun swiftc -o "$out/test-omp-setup" OmpPluginSetup.swift tests/test_omp_setup.swift
 echo "--- running ---"
 "$out/test-hosted-repair"
+"$out/test-runtime-updates"
+"$out/test-app-release"
+"$out/test-omp-setup"
 python3 tests/test_recovery_repair.py
 "$out/test_activity"
 "$out/test_markdown"
