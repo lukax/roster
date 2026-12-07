@@ -87,9 +87,34 @@ enum APISetup: String {
     }
 }
 
+@MainActor final class OmpPluginConnection: ObservableObject {
+    static let shared = OmpPluginConnection()
+    @Published private(set) var busy = false
+    @Published private(set) var message = ""
+
+    func setUp(manual: Bool) {
+        guard !busy else { return }
+        busy = true
+        Task {
+            let result = await Task.detached(priority: .utility) { OmpPluginSetup.installIfNeeded(manual: manual) }.value
+            switch result {
+            case .skipped: message = ""
+            case .notInstalledHere: message = manual ? "Open Roster from ~/Applications/Roster.app to set up the plugin." : ""
+            case .missingCLI: message = "omp not found. Install omp, then try again here."
+            case .existing: message = "The plugin is already installed. Its omp settings were left unchanged."
+            case .linked: message = "Plugin linked. Open a new omp session and choose a Roster model in /model."
+            case .failed: message = "Setup failed. Check that omp plugin list works in Terminal, then try again."
+            }
+            busy = false
+            if result == .linked || result == .failed { ModelActivity.shared.record(message, error: result == .failed) }
+        }
+    }
+}
+
 struct StarterGuide: View {
     @ObservedObject var setup: StarterSetup
     @ObservedObject private var inventory = ToolInventory.shared
+    @ObservedObject private var ompConnection = OmpPluginConnection.shared
     @AppStorage("autoStartModel") private var autoStartID: String?
     @AppStorage("modelIdleMinutes") private var idleMinutes = 15
     @ObservedObject private var repairSession = RepairSession.shared
@@ -112,7 +137,7 @@ struct StarterGuide: View {
             let matches: (String) -> Bool = { term.isEmpty || $0.localizedCaseInsensitiveContains(term) }
             let runtimeMatch = matches("Auto updates llama.cpp runtime installed build latest stable check now automatic checks Roster app updates GitHub releases")
             let prefs = runtimeMatch || matches("Preferences GPU memory budget Workspace folder access Auto-start last model Sleep idle models Open at login")
-            let services = runtimeMatch || matches("Local services Repair assistant Connections Model API Web UI server Component checks External llama.cpp servers") || LocalComponent.allCases.contains { matches($0.title) }
+            let services = runtimeMatch || matches("Local services Repair assistant Model connections omp plugin Model API Web UI server Component checks External llama.cpp servers") || LocalComponent.allCases.contains { matches($0.title) }
             let listed = models.filter { matches("Model settings") || $0.matchesFilter(term) }.sorted { $0.endpointVerified && !$1.endpointVerified }
             VStack(alignment: .leading, spacing: 12) {
                 PanelSearchField(text: $search.text)
@@ -195,6 +220,12 @@ struct StarterGuide: View {
                                         .disabled(busy || model.needsSetup)
                                 }.controlSize(.small)
                             }
+                        }
+                        Divider()
+                        Button(ompConnection.busy ? "Checking omp…" : "Set up omp plugin") { ompConnection.setUp(manual: true) }
+                            .controlSize(.small).disabled(ompConnection.busy)
+                        if !ompConnection.busy && !ompConnection.message.isEmpty {
+                            Text(ompConnection.message).textSelection(.enabled)
                         }
                     }
                     Divider()

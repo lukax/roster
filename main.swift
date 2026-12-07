@@ -219,11 +219,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
     @MainActor func applicationDidFinishLaunching(_ note: Notification) {
         ModelActivity.shared.record("Roster started.")
-        Task {
-            let outcome = await Task.detached(priority: .utility) { OmpPluginSetup.installIfNeeded() }.value
-            if outcome == .linked { ModelActivity.shared.record("Linked the Roster plugin for omp. Open a new omp session to use it.") }
-            if outcome == .failed { ModelActivity.shared.record("Could not link the omp plugin. Roster will try again at next launch.", error: true) }
-        }
+        OmpPluginConnection.shared.setUp(manual: false)
         RuntimeUpdates.shared.onAvailable = { [weak self] build in
             self?.announceUpdate("Runtime update available", "llama.cpp b\(build) is available. See Settings → Local services → llama.cpp server.")
         }

@@ -469,6 +469,8 @@ import WebKit
                     let text = $0.joined(separator: " ")
                     return text.contains("127.0.0.1:\(expectedPort)/v1") && text.contains("Open Web UI")
                 }
+                await ui.press("Set up omp plugin")
+                await ui.expect("plugin setup requires an installed copy", scrolling: true) { $0.joined().contains("Open Roster from") }
                 await ui.press("Model connections")
                 await ui.press("App signature")
                 await ui.expect("signature result", scrolling: true) { $0.joined(separator: " ").contains("passed verification") }
