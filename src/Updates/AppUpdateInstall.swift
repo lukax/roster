@@ -197,9 +197,25 @@ enum AppUpdateInstall {
                 fstatat(parentFD, name, &atName, AT_SYMLINK_NOFOLLOW) == 0 && held.st_dev == atName.st_dev && held.st_ino == atName.st_ino
         }
 
+        // Walk relative to held directory descriptors; never descend through links.
+        private func removeTree(_ parent: Int32, _ name: String) {
+            if unlinkat(parent, name, 0) == 0 { return }
+            let fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { return }
+            guard let directory = fdopendir(fd) else { close(fd); return }
+            defer { closedir(directory) }
+            while let entry = readdir(directory) {
+                let child = withUnsafeBytes(of: &entry.pointee.d_name) {
+                    String(cString: $0.bindMemory(to: CChar.self).baseAddress!)
+                }
+                if child != "." && child != ".." { removeTree(fd, child) }
+            }
+            unlinkat(parent, name, AT_REMOVEDIR)
+        }
+
         func clean() {
             guard located() else { return }
-            _ = removefileat(stageFD, bundleName, nil, UInt32(REMOVEFILE_RECURSIVE))
+            removeTree(stageFD, bundleName)
             if located() { unlinkat(parentFD, name, AT_REMOVEDIR) }
         }
     }
