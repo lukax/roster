@@ -91,12 +91,12 @@ private enum CapabilityStore {
         Set(list.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
     }
 
-    @MainActor static func save(_ id: String, tokens: Set<String>, directory: URL) throws {
+    @MainActor static func save(_ id: String, modelName: String, tokens: Set<String>, directory: URL) throws {
         do {
             try write(id, tokens: tokens, directory: directory)
-            ModelActivity.shared.record("Saved capability settings for next start.", model: id)
+            ModelActivity.shared.record("Saved capability settings for next start.", model: modelName)
         } catch {
-            ModelActivity.shared.record("Could not save capability settings.", model: id, error: true)
+            ModelActivity.shared.record("Could not save capability settings.", model: modelName, error: true)
             throw error
         }
     }
@@ -302,9 +302,9 @@ struct PanelPreferences: View {
         }
     }
 
-    private func commit(_ id: String, tokens: Set<String>, directory: URL, keepExtraDraft: Bool = false) {
+    private func commit(_ id: String, modelName: String, tokens: Set<String>, directory: URL, keepExtraDraft: Bool = false) {
         do {
-            try CapabilityStore.save(id, tokens: tokens, directory: directory)
+            try CapabilityStore.save(id, modelName: modelName, tokens: tokens, directory: directory)
             if !keepExtraDraft { form.extraDrafts[id] = nil }
             form.capabilityFeedback[id] = tokens.isEmpty ? "Runtime defaults restored for next start." : "Saved for next start."
         } catch {
@@ -340,7 +340,7 @@ struct PanelPreferences: View {
                     Toggle(token, isOn: Binding(get: { savedTokens.contains(token) }, set: { selected in
                         var next = savedTokens
                         if selected { next.insert(token) } else { next.remove(token) }
-                        commit(id, tokens: next, directory: directory, keepExtraDraft: true)
+                        commit(id, modelName: model.name, tokens: next, directory: directory, keepExtraDraft: true)
                     })).toggleStyle(SettingsToggleStyle()).font(.callout)
                         .accessibilityLabel("\(token) override for \(model.name)")
                 }
@@ -351,13 +351,13 @@ struct PanelPreferences: View {
                 form.capabilityFeedback[id] = nil
             })).textFieldStyle(.roundedBorder)
                 .accessibilityLabel("Additional capabilities for \(model.name)")
-                .onSubmit { if dirty { commit(id, tokens: proposed, directory: directory) } }
+                .onSubmit { if dirty { commit(id, modelName: model.name, tokens: proposed, directory: directory) } }
             if dirty {
                 HStack {
                     Text("Unsaved").font(.caption).foregroundStyle(.secondary)
                     Spacer()
                     Button("Undo") { form.extraDrafts[id] = nil }
-                    Button("Save tokens") { commit(id, tokens: proposed, directory: directory) }
+                    Button("Save tokens") { commit(id, modelName: model.name, tokens: proposed, directory: directory) }
                         .buttonStyle(.borderedProminent)
                 }.controlSize(.small)
             }
@@ -370,7 +370,7 @@ struct PanelPreferences: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             HStack {
-                Button("Restore defaults") { commit(id, tokens: [], directory: directory) }
+                Button("Restore defaults") { commit(id, modelName: model.name, tokens: [], directory: directory) }
                     .disabled(savedTokens.isEmpty && !dirty)
                     .help("Remove this model’s overrides and use the runtime defaults on its next start.")
                 Spacer(minLength: 4)

@@ -120,3 +120,55 @@ struct ModelTelemetryRow: View {
         .background { VisibleSlotPoller(port: port) { snapshot.slots = $0; snapshot.sampled = true } }
     }
 }
+
+@MainActor
+struct CompactContextMeter: View {
+    private final class Snapshot: ObservableObject {
+        @Published var slots: [SlotTelemetry]?
+    }
+    @StateObject private var snapshot = Snapshot()
+    let port: Int
+
+    private static func formatPast(_ tokens: Int) -> String {
+        tokens >= 1024 ? String(format: "%.1fK", Double(tokens) / 1024) : "\(tokens)"
+    }
+
+    private var activeSlot: SlotTelemetry? {
+        guard let slots = snapshot.slots?.filter({ $0.nCtx > 0 }), !slots.isEmpty else { return nil }
+        return slots.first(where: \.isProcessing) ?? slots.max(by: { $0.nPast < $1.nPast }) ?? slots.first
+    }
+
+    var body: some View {
+        Group {
+            if let slot = activeSlot {
+                let fraction = slot.fillFraction
+                let warning = fraction > 0.80
+                let barColor: Color = fraction > 0.95 ? .red : warning ? .orange : .accentColor
+                let pct = Int((fraction * 100).rounded())
+                HStack(spacing: 5) {
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.primary.opacity(0.12))
+                        Capsule().fill(barColor).frame(width: max(2, 24 * fraction))
+                    }.frame(width: 24, height: 4).accessibilityHidden(true)
+                    Text("\(Self.formatPast(slot.nPast)) / \(ContextPreference.formatTokens(slot.nCtx))")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(warning ? Color.orange : Color.secondary)
+                }
+                .padding(.horizontal, 7).padding(.vertical, 2.5)
+                .background {
+                    if warning { Capsule().fill(Color.orange.opacity(0.13)) }
+                    else { Capsule().fill(.quaternary.opacity(0.55)) }
+                }
+                .overlay {
+                    Capsule()
+                        .strokeBorder(warning ? Color.orange.opacity(0.30) : Color(nsColor: .separatorColor).opacity(0.35), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
+                .help("Context window: \(slot.nPast) / \(slot.nCtx) tokens (\(pct)% full)\(warning ? " · approaching context limit" : "")")
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("Context window \(pct) percent full, \(slot.nPast) of \(slot.nCtx) tokens")
+            }
+        }
+        .background { VisibleSlotPoller(port: port) { snapshot.slots = $0 } }
+    }
+}

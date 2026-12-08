@@ -2,10 +2,32 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+@MainActor private func exportChatMarkdown(_ chat: ChatSession, presentFilePanel: PresentFilePanel) {
+    let picker = NSSavePanel()
+    picker.title = "Export completed turns as Markdown"
+    picker.nameFieldStringValue = "\(chat.modelName)-chat.md"
+    let generation = chat.conversationID
+    presentFilePanel(picker) {
+        guard generation == chat.conversationID, chat.hasHistoryScope, let url = picker.url else { return }
+        let text = chat.exportMarkdown()
+        Task { @MainActor in
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try Data(text.utf8).write(to: url, options: .atomic) }
+            }.value
+            guard chat.conversationID == generation else { return }
+            switch result {
+            case .success: chat.setHistoryFeedback("Exported Markdown to \(url.lastPathComponent).")
+            case .failure(let error): chat.setHistoryFeedback("Couldn’t export Markdown: " + error.localizedDescription)
+            }
+        }
+    }
+}
+
 struct ConversationHistoryActions: View {
     @ObservedObject var chat: ChatSession
     let review: (PanelNotice) -> Void
     let presentFilePanel: PresentFilePanel
+    let openHistory: () -> Void
 
     private func confirm(_ title: String, _ detail: String, button: String, action: @escaping () -> Void) {
         let generation = chat.conversationID
@@ -23,61 +45,144 @@ struct ConversationHistoryActions: View {
         }
     }
 
-    private func restore(_ id: UUID?, title: String) {
-        confirm("Restore \(title)?", "Replace the open transcript with these completed turns and disconnect any browser continuation. Your unsent draft and attachments stay in the composer.", button: "Restore") {
-            perform(.restore(id))
-        }
-    }
-    private var cannotRestore: Bool { chat.status != nil || chat.importingAttachments || chat.browsing != nil || !chat.hasHistoryScope }
-
     var body: some View {
-        Button("New chat…") {
+        Button {
             confirm("Start a new conversation?", "This clears the open chat and its draft, stops any reply, and disconnects browser access. Saved history is kept.", button: "New chat") { chat.clear() }
-        }
-        Menu("History") {
-            Button("Restore recent turns…") { restore(nil, title: "recent turns") }.disabled(cannotRestore)
-            Button("Save conversation snapshot") { perform(.save) }
-                .disabled(!chat.hasCompletedTurns || !chat.hasHistoryScope)
-            Menu("Saved snapshots") {
-                ForEach(chat.savedSessions) { snapshot in
-                    Menu {
-                        Button("Restore…") { restore(snapshot.id, title: "“\(snapshot.title)”") }.disabled(cannotRestore)
-                        Button("Delete…", role: .destructive) {
-                            confirm("Delete this snapshot?", "“\(snapshot.title)” · \(snapshot.turnCount) completed turns. The open chat and recent turns are kept.", button: "Delete snapshot") { perform(.delete(snapshot.id)) }
-                        }
-                    } label: {
-                        Text(verbatim: "\(snapshot.title) · \(snapshot.updatedAt.formatted(date: .abbreviated, time: .shortened))")
-                    }
-                }
-            }.disabled(chat.savedSessions.isEmpty || !chat.hasHistoryScope)
-            Button("Export Markdown…", action: export).disabled(!chat.hasCompletedTurns || !chat.hasHistoryScope)
-            Divider()
-            Button("Clear all saved history…", role: .destructive) {
-                confirm("Clear all saved history for \(chat.modelName)?", "Delete recent turns and all snapshots for this model, including every Workspace and older unscoped history. Open chats and drafts are kept.", button: "Clear history") { perform(.clear) }
-            }
-        }.disabled(chat.managingHistory)
+        } label: { Label("New chat…", systemImage: "square.and.pencil") }
+        Button(action: openHistory) { Label("Chat history…", systemImage: "clock.arrow.circlepath") }
+            .disabled(chat.managingHistory)
+        Button { perform(.save) } label: { Label("Save snapshot", systemImage: "bookmark") }
+            .disabled(!chat.hasCompletedTurns || !chat.hasHistoryScope || chat.managingHistory)
+        Button { exportChatMarkdown(chat, presentFilePanel: presentFilePanel) } label: { Label("Export Markdown…", systemImage: "square.and.arrow.up") }
+            .disabled(!chat.hasCompletedTurns || !chat.hasHistoryScope || chat.managingHistory)
         Divider()
     }
+}
 
-    private func export() {
-        let picker = NSSavePanel()
-        picker.title = "Export completed turns as Markdown"
-        picker.nameFieldStringValue = "\(chat.modelName)-chat.md"
+struct ChatHistoryView: View {
+    private final class Filter: ObservableObject { @Published var text = "" }
+    @StateObject private var filter = Filter()
+    @ObservedObject var chat: ChatSession
+    let review: (PanelNotice) -> Void
+    let presentFilePanel: PresentFilePanel
+    let onRestored: () -> Void
+
+    private var cannotRestore: Bool { chat.status != nil || chat.importingAttachments || chat.browsing != nil || !chat.hasHistoryScope }
+
+    private func confirm(_ title: String, _ detail: String, button: String, action: @escaping () -> Void) {
         let generation = chat.conversationID
-        presentFilePanel(picker) {
-            guard generation == chat.conversationID, chat.hasHistoryScope, let url = picker.url else { return }
-            let text = chat.exportMarkdown()
-            Task { @MainActor in
-                let result = await Task.detached(priority: .userInitiated) {
-                    Result { try Data(text.utf8).write(to: url, options: .atomic) }
-                }.value
-                guard chat.conversationID == generation else { return }
-                switch result {
-                case .success: chat.setHistoryFeedback("Exported Markdown to \(url.lastPathComponent).")
-                case .failure(let error): chat.setHistoryFeedback("Couldn’t export Markdown: " + error.localizedDescription)
+        review(PanelNotice(title: title, detail: detail, button: button, action: {
+            guard !chat.invalidated, chat.conversationID == generation else { return }
+            action()
+        }))
+    }
+
+    private func perform(_ action: ChatSession.HistoryAction, returnToChat: Bool = false) {
+        let generation = chat.conversationID
+        Task { @MainActor in
+            guard chat.conversationID == generation else { return }
+            await chat.manageHistory(action)
+            if returnToChat && chat.conversationID == generation { onRestored() }
+        }
+    }
+
+    private func restore(_ id: UUID?, title: String) {
+        confirm("Restore \(title)?", "Replace the open transcript with these completed turns and disconnect any browser continuation. Your unsent draft and attachments stay in the composer.", button: "Restore") {
+            perform(.restore(id), returnToChat: true)
+        }
+    }
+
+    var body: some View {
+        let term = filter.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let visible = term.isEmpty ? chat.savedSessions : chat.savedSessions.filter {
+            $0.title.localizedCaseInsensitiveContains(term)
+        }
+        VStack(alignment: .leading, spacing: 10) {
+            PanelSearchField(text: $filter.text)
+            HStack(spacing: 6) {
+                Button { perform(.save) } label: { Label("Save snapshot", systemImage: "bookmark") }
+                    .disabled(!chat.hasCompletedTurns || !chat.hasHistoryScope || chat.managingHistory)
+                Button { restore(nil, title: "recent turns") } label: { Label("Restore recent…", systemImage: "arrow.uturn.backward") }
+                    .disabled(cannotRestore || chat.managingHistory)
+                Button { exportChatMarkdown(chat, presentFilePanel: presentFilePanel) } label: { Label("Export…", systemImage: "square.and.arrow.up") }
+                    .disabled(!chat.hasCompletedTurns || !chat.hasHistoryScope || chat.managingHistory)
+                Spacer(minLength: 4)
+                Button(role: .destructive) {
+                    confirm("Clear all saved history for \(chat.modelName)?", "Delete recent turns and all snapshots for this model, including every Workspace and older unscoped history. Open chats and drafts are kept.", button: "Clear history") {
+                        perform(.clear)
+                    }
+                } label: { Text("Clear all…") }
+                    .disabled(chat.managingHistory)
+            }.buttonStyle(.bordered).controlSize(.small)
+
+            if let feedback = chat.historyFeedback {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(verbatim: feedback).font(.caption).textSelection(.enabled)
+                    Spacer(minLength: 4)
+                    Button { chat.setHistoryFeedback(nil) } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.borderless).accessibilityLabel("Dismiss history message")
+                }.padding(.horizontal, 10).padding(.vertical, 6).rowSurface()
+            }
+
+            if chat.savedSessions.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "clock.arrow.circlepath").font(.title3).foregroundStyle(.secondary).accessibilityHidden(true)
+                    Text("No saved snapshots").font(.callout.weight(.medium))
+                    Text("Save a snapshot of your conversation to revisit or branch from it later.")
+                        .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    if chat.hasCompletedTurns && chat.hasHistoryScope {
+                        Button("Save current chat") { perform(.save) }
+                            .buttonStyle(.bordered).controlSize(.small).disabled(chat.managingHistory)
+                    }
+                }
+                .frame(maxWidth: .infinity).padding(.vertical, 24).padding(.horizontal, 16).rowSurface()
+                Spacer(minLength: 0)
+            } else if visible.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").font(.title3).foregroundStyle(.secondary).accessibilityHidden(true)
+                    Text("No matching snapshots").font(.callout.weight(.medium))
+                    Button("Clear search") { filter.text = "" }.buttonStyle(.bordered).controlSize(.small)
+                }
+                .frame(maxWidth: .infinity).padding(.vertical, 20).rowSurface()
+                Spacer(minLength: 0)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(visible) { snapshot in
+                            HStack(spacing: 10) {
+                                IconTile(symbol: "bubble.left.and.text.bubble.right", color: .accentColor, size: 30, corner: 7)
+                                    .accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(verbatim: snapshot.title).font(.callout.weight(.medium)).lineLimit(2)
+                                    Text("\(snapshot.turnCount) \(snapshot.turnCount == 1 ? "turn" : "turns") · \(snapshot.updatedAt.formatted(date: .abbreviated, time: .shortened))")
+                                        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 6)
+                                Button("Restore") { restore(snapshot.id, title: "“\(snapshot.title)”") }
+                                    .buttonStyle(.bordered).controlSize(.small)
+                                    .disabled(cannotRestore || chat.managingHistory)
+                                Button(role: .destructive) {
+                                    confirm("Delete this snapshot?", "“\(snapshot.title)” · \(snapshot.turnCount) completed turns. The open chat and recent turns are kept.", button: "Delete snapshot") {
+                                        perform(.delete(snapshot.id))
+                                    }
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 24, height: 24).contentShape(Rectangle())
+                                }
+                                .buttonStyle(.borderless).hoverSurface(cornerRadius: 6)
+                                .disabled(chat.managingHistory)
+                                .help("Delete snapshot")
+                                .accessibilityLabel("Delete \(snapshot.title)")
+                            }
+                            .padding(10).rowSurface().hoverSurface(cornerRadius: 10)
+                        }
+                    }
                 }
             }
         }
+        .padding(14).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .task(id: chat.conversationID) { await chat.refreshSavedSessions() }
     }
 }
 
@@ -385,6 +490,28 @@ struct NativeChatView: View {
         return commands.filter { $0.name.hasPrefix(token) && $0.name != token }
     }
 
+    private func commandCompletionsView(_ completions: [(name: String, hint: String)]) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(completions, id: \.name) { command in
+                Button {
+                    chat.draft = command.name
+                    composing = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(command.name).font(.callout.monospaced().weight(.semibold)).foregroundStyle(Color.accentColor)
+                        Text(command.hint).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        Spacer(minLength: 4)
+                    }
+                    .padding(.horizontal, 9).padding(.vertical, 5)
+                    .contentShape(Rectangle())
+                    .hoverSurface(cornerRadius: 6)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Complete command \(command.name): \(command.hint)")
+            }
+        }.padding(4).rowSurface()
+    }
+
     private var composer: some View {
         VStack(alignment: .leading, spacing: 9) {
             if let feedback = chat.historyFeedback {
@@ -397,25 +524,7 @@ struct NativeChatView: View {
             }
             let completions = Self.commandCompletions(for: chat.draft)
             if !completions.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(completions, id: \.name) { command in
-                        Button {
-                            chat.draft = command.name
-                            composing = true
-                        } label: {
-                            HStack(spacing: 8) {
-                                Text(command.name).font(.callout.monospaced().weight(.semibold)).foregroundStyle(Color.accentColor)
-                                Text(command.hint).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                Spacer(minLength: 4)
-                            }
-                            .padding(.horizontal, 9).padding(.vertical, 5)
-                            .contentShape(Rectangle())
-                            .hoverSurface(cornerRadius: 6)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Complete command \(command.name): \(command.hint)")
-                    }
-                }.padding(4).rowSurface()
+                commandCompletionsView(completions)
             }
             if !chat.attachments.isEmpty {
                 ScrollView(.horizontal) {
@@ -449,6 +558,7 @@ struct NativeChatView: View {
                     Text(verbatim: status).font(.caption).monospacedDigit().foregroundStyle(.secondary)
                         .lineLimit(2).truncationMode(.middle).help(status)
                     Spacer(minLength: 0)
+                    CompactContextMeter(port: chat.port)
                     Button { chat.cancel(); composing = true } label: { Label("Stop", systemImage: "stop.fill") }
                         .buttonStyle(.bordered).fixedSize().accessibilityLabel("Stop response")
                 } else if needsFolder {
@@ -469,6 +579,7 @@ struct NativeChatView: View {
                         Text(dropTarget.over ? "Drop to add to draft" : "/ for commands")
                     }.font(.caption).foregroundStyle(dropTarget.over ? Color.accentColor : Color.secondary)
                     Spacer(minLength: 0)
+                    CompactContextMeter(port: chat.port)
                     Button(action: send) { Label("Send", systemImage: "arrow.up") }
                         .buttonStyle(.borderedProminent).keyboardShortcut(.return, modifiers: .command).fixedSize()
                         .disabled(!canSend)

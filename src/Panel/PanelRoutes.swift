@@ -3,7 +3,7 @@ import ServiceManagement
 
 // App-owned destinations belong here, not in new windows or browser tabs.
 enum PanelRoute: Equatable {
-    case dashboard, settings, workspace, catalog, repair, activity
+    case dashboard, settings, workspace, catalog, repair, activity, history
     case modelSettings(String)
     case chat(id: String, name: String, port: Int)
     case log(name: String, url: URL)
@@ -16,6 +16,7 @@ enum PanelRoute: Equatable {
         case .catalog: return "Add model"
         case .repair: return "Repair assistant"
         case .activity: return "Model activity"
+        case .history: return "Chat history"
         case .chat(_, let name, _): return name
         case .log(let name, _): return "Log · " + name
         }
@@ -31,11 +32,12 @@ struct PanelNotice {
 typealias PresentFilePanel = (NSSavePanel, @escaping () -> Void) -> Void
 
 struct ModelPanel: View {
+    private static let appIcon: NSImage? = Bundle.main.url(forResource: "AppIcon", withExtension: "icns").flatMap(NSImage.init(contentsOf:)) ?? NSApp.applicationIconImage
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     let route: PanelRoute, dashboard: Dashboard, guide: StarterGuide
     @ObservedObject private var inventory = ToolInventory.shared
     let focusLocalServices: Bool
-    let catalog: CatalogModel, workspace: ChatSession?, localChat: ChatSession?
+    let catalog: CatalogModel, workspace: ChatSession?, localChat: ChatSession?, historyChat: ChatSession?
     let settingsOrigin: ChatSession.Mode?
     let settings: () -> SettingsStatus, changed: () -> Void
     let notice: PanelNotice?, banner: String?, back: () -> Void, confirm: () -> Void
@@ -47,6 +49,7 @@ struct ModelPanel: View {
     let webLocation: (ChatSession) async throws -> URL, webFailure: (String) -> Void
     let shareFolder: (String, String) -> Void
     let openActivity: () -> Void
+    let openHistory: () -> Void
     let lastControlFailure: PanelNotice?
     let review: (PanelNotice) -> Void
     @ViewBuilder private var setupAttention: some View {
@@ -115,14 +118,19 @@ struct ModelPanel: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
+                if let icon = Self.appIcon {
+                    Image(nsImage: icon)
+                        .resizable().interpolation(.high)
+                        .frame(width: 22, height: 22)
+                        .accessibilityHidden(route != .dashboard || notice != nil)
+                        .accessibilityLabel("Roster")
+                }
                 if notice != nil || route != .dashboard {
                     Button(action: back) { Label("Back", systemImage: "chevron.backward") }
                         .buttonStyle(.bordered).keyboardShortcut("[", modifiers: .command)
                 }
                 if route == .dashboard {
                     let serving = dashboard.models.filter(\.running).count
-                    Label(route.title, systemImage: "square.grid.2x2.fill").font(.headline)
-                        .foregroundStyle(.primary)
                     HStack(spacing: 5) {
                         if serving > 0 { StatusDot(color: .green, size: 6) }
                         Text("\(dashboard.models.count) in library · \(serving) serving")
@@ -176,7 +184,7 @@ struct ModelPanel: View {
                 Spacer()
                 if notice == nil, let chat = headerChat {
                     Menu {
-                        ConversationHistoryActions(chat: chat, review: review, presentFilePanel: presentFilePanel)
+                        ConversationHistoryActions(chat: chat, review: review, presentFilePanel: presentFilePanel, openHistory: openHistory)
                         if case .chat(_, _, let port) = route { conversationActions(chat, port: port) }
                         Button { dashboard.act(.modelSettings(chat.modelID)) } label: {
                             Label("Model settings…", systemImage: "gearshape")
@@ -248,6 +256,13 @@ struct ModelPanel: View {
                             .frame(maxWidth: .infinity, alignment: .trailing).padding(8)
                     }
                     ActivityLogView(runningModels: dashboard.models.filter(\.running).map { (id: $0.id, name: $0.name, port: $0.port) })
+                case .history:
+                    if let historyChat {
+                        ChatHistoryView(chat: historyChat, review: review, presentFilePanel: presentFilePanel, onRestored: back)
+                    } else {
+                        Text("Chat history is unavailable.").foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
                 case .workspace: if let workspace { NativeChatView(chat: workspace, presentFilePanel: presentFilePanel) }
                 case .catalog:
                     let recommendations = RecommendedModels(setup: guide.setup, settings: guide.settings) { repo, file in
@@ -269,12 +284,29 @@ struct ModelPanel: View {
                 case .log(_, let url): PanelLog(url: url)
                 }
             }
-            if route != .activity && headerChat == nil {
+            if route != .activity && route != .history && headerChat == nil {
                 Divider()
                 ActivityStatusView(open: openActivity)
             }
         }.frame(width: width, height: height, alignment: .top)
         .background { if reduceTransparency { Color(nsColor: .windowBackgroundColor) } }
+        .background {
+            if notice == nil, let chat = headerChat {
+                Group {
+                    Button("") {
+                        let generation = chat.conversationID
+                        review(PanelNotice(title: "Start a new conversation?",
+                                           detail: "This clears the open chat and its draft, stops any reply, and disconnects browser access. Saved history is kept.",
+                                           button: "New chat", action: {
+                            guard !chat.invalidated, chat.conversationID == generation else { return }
+                            chat.clear()
+                        }))
+                    }.keyboardShortcut("n", modifiers: .command)
+                    Button("") { openHistory() }
+                        .keyboardShortcut("h", modifiers: [.command, .shift])
+                }.hidden()
+            }
+        }
         // Transient status (a copied URL) floats over the content; it never
         // replaces the transcript or a confirmation panel.
         .overlay(alignment: .bottom) {
@@ -312,6 +344,14 @@ struct ModelPanel: View {
                             StatusDot(color: model.tint, size: 7)
                             Text(model.running ? "Serving" : model.caption)
                             ModelSizeBadge(model: model)
+                            if model.hasVision {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "eye")
+                                    Text("Vision")
+                                }
+                                .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+                                .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface()
+                            }
                         }.font(.callout).foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 4)

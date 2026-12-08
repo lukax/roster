@@ -23,6 +23,7 @@ struct PanelModel: Identifiable {
     var healthWarning: String? = nil
     var benchmark: ModelBenchmarkResult? = nil
     var contextTokens: Int? = nil
+    var hasVision = false
     var decision: String { String(plan.prefix { !$0.isWhitespace }) }
     var canRequestStart: Bool {
         stopped && !needsSetup && ["start", "switch", "trial", "start-anyway"].contains(decision)
@@ -235,6 +236,19 @@ struct Dashboard: View {
                 }
             }
             .onDisappear { hover.dropping = false }
+            .background {
+                Group {
+                    Button("") { hover.searchFocusRequest += 1 }
+                        .keyboardShortcut("k", modifiers: .command)
+                    ForEach(Array(visible.prefix(9).enumerated()), id: \.offset) { offset, idx in
+                        let model = models[idx]
+                        Button("") {
+                            if model.endpointVerified { act(.chat(idx)) }
+                            else if !busy && model.canRequestStart { act(.start(model.id)) }
+                        }.keyboardShortcut(KeyEquivalent(Character("\(offset + 1)")), modifiers: .command)
+                    }
+                }.hidden()
+            }
         }
     }
 
@@ -291,7 +305,19 @@ struct Dashboard: View {
         let rowContent = HStack(spacing: 10) {
             statusTile(m, i)
             VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: m.name).font(.headline).lineLimit(1).truncationMode(.middle).help(m.name)
+                HStack(spacing: 6) {
+                    Text(verbatim: m.name).font(.headline).lineLimit(1).truncationMode(.middle).help(m.name)
+                    if m.hasVision {
+                        HStack(spacing: 3) {
+                            Image(systemName: "eye")
+                            Text("Vision")
+                        }
+                        .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+                        .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface()
+                        .fixedSize()
+                        .help("Vision projector (mmproj) detected — supports dropped images")
+                    }
+                }
                 if m.endpointVerified {
                     HStack(spacing: 5) {
                         StatusDot(color: m.tint, size: 6)
@@ -476,9 +502,64 @@ private func loadDroppedText(_ provider: NSItemProvider) async -> String? {
 
 // The plan line is a contract with model-admission/models.sh: "<decision> <detail>".
 enum PlanContract {
+    private static let servicePattern = try! NSRegularExpression(pattern: #"(?:local\.(?:roster|models)\.)?(deepseek-flash|deepseek41-coder|qwen|hub-[0-9a-fA-F]{4,})"#)
+
     static func decision(_ plan: String) -> String? { plan.split(separator: " ").first.map(String.init) }
     static func detail(_ plan: String) -> String {
         String(plan.drop(while: \.isWhitespace).drop(while: { !$0.isWhitespace }).dropFirst())
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func serviceModelID(_ token: String) -> String? {
+        var stripped = token
+        if stripped.hasPrefix("local.roster.") { stripped.removeFirst("local.roster.".count) }
+        else if stripped.hasPrefix("local.models.") { stripped.removeFirst("local.models.".count) }
+        if stripped == "deepseek-flash" { return "deepseek" }
+        if stripped == "qwen" || stripped == "deepseek" || stripped == "deepseek41-coder" || stripped.hasPrefix("hub-") {
+            return stripped
+        }
+        return nil
+    }
+
+    static func referencedModelID(in text: String) -> String? {
+        let range = NSRange(text.startIndex..., in: text)
+        guard let match = servicePattern.firstMatch(in: text, range: range),
+              let tokenRange = Range(match.range, in: text) else { return nil }
+        return serviceModelID(String(text[tokenRange]))
+    }
+
+    static func humanize(_ text: String, resolve: (String) -> String?) -> String {
+        let range = NSRange(text.startIndex..., in: text)
+        let matches = servicePattern.matches(in: text, range: range)
+        var resolved = text
+        for match in matches.reversed() {
+            guard let tokenRange = Range(match.range, in: resolved) else { continue }
+            let token = String(resolved[tokenRange])
+            let name = serviceModelID(token).flatMap(resolve) ?? "another running model"
+            resolved.replaceSubrange(tokenRange, with: name)
+        }
+        if resolved.hasPrefix("Cannot verify the memory reserved by "),
+           let dot = resolved.range(of: ". Stop that model before starting another.") {
+            let name = String(resolved["Cannot verify the memory reserved by ".endIndex..<dot.lowerBound])
+            return "Stop \(name) first; it was started without memory tracking, so Roster can’t verify its memory usage."
+        }
+        if resolved.hasPrefix("Cannot verify the endpoint for "), resolved.hasSuffix(".") {
+            let name = String(resolved.dropFirst("Cannot verify the endpoint for ".count).dropLast())
+            return "Could not check the port used by \(name). Stop or restart \(name), then try again."
+        }
+        switch resolved {
+        case "Cannot verify the registered endpoint.":
+            return "Could not check this model’s running server. Stop or restart it, then try again."
+        case "Already registered; no change needed.":
+            return "Already running."
+        case "Cannot inspect managed jobs.":
+            return "Could not check running models."
+        case "The model launch profile changed during the operation. Review the new settings and retry.":
+            return "Model settings changed while starting. Review settings and try again."
+        case "Invalid response from launch profile helper.", "Invalid response from memory admission helper.":
+            return "Could not check memory requirements. Try again."
+        default:
+            return resolved
+        }
     }
 }

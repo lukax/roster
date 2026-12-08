@@ -725,6 +725,11 @@ struct CatalogBrowser: View {
             }
             .help("Search by name, or paste a Hugging Face model link or owner/repository ID to open it.")
             .onAppear { interaction.searchFocusRequest += 1 }
+            .background {
+                Button("") { interaction.searchFocusRequest += 1 }
+                    .keyboardShortcut("k", modifiers: .command)
+                    .hidden()
+            }
             .padding(.horizontal, 14).padding(.vertical, 10)
             HStack(spacing: 8) {
                 Button { model.showingLocalImport = true } label: {

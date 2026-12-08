@@ -442,11 +442,11 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         item.button?.toolTip = label; item.button?.setAccessibilityLabel("Roster: " + label)
         let controlRoot = root.appendingPathComponent("LocalModels")
         let rows = zip(models, states).map { model, state in
-            PanelModel(id: model.id, name: UserDefaults.standard.string(forKey: PanelModel.aliasKey(model.id)) ?? model.name,
+            PanelModel(id: model.id, name: displayName(for: model),
                        state: state, port: model.port, workerPID: model.workerPID, originalName: model.name, logURL: root.appendingPathComponent(model.logPath),
-                       portMode: model.portMode, needsSetup: model.needsSetup, plan: model.plan,
+                       portMode: model.portMode, needsSetup: model.needsSetup, plan: humanizePlan(model.plan),
                        sharedFolderPath: WorkspaceFolder.configuredPath(modelID: model.id), source: model.source, weightsPath: model.weightsPath, sourceRoot: model.sourceRoot, healthWarning: model.healthWarning,
-                       benchmark: model.benchmark, contextTokens: LocalModelRouter.shared.context(for: .init(id: model.id, port: model.port, pid: model.workerPID)))
+                       benchmark: model.benchmark, contextTokens: LocalModelRouter.shared.context(for: .init(id: model.id, port: model.port, pid: model.workerPID)), hasVision: model.hasVision)
         }
         let routerRoutes = rows.filter { $0.endpointVerified && $0.workerPID > 0 }.map { m in
             LocalModelRouter.Route(worker: .init(id: m.id, port: m.port, pid: m.workerPID),
@@ -473,7 +473,15 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             // Never substitute another active model (or its port) for a stopped chat.
             localChat = conversations[id].flatMap { $0.port == port ? $0.chat : nil }
         } else { localChat = index.flatMap { conversations[models[$0].id]?.chat } }
-        let content = ModelPanel(route: route, dashboard: dashboard, guide: guide, focusLocalServices: focusLocalServices, catalog: catalog, workspace: workspace?.chat, localChat: localChat, settingsOrigin: settingsOrigin, settings: Self.readSettings, changed: changed, notice: notice, banner: banner, back: { [weak self] in self?.back() }, confirm: { [weak self] in
+        let historyChat: ChatSession?
+        if route == .history {
+            switch path.dropLast().last {
+            case .workspace: historyChat = workspace?.chat
+            case .chat(let id, _, let port): historyChat = conversations[id].flatMap { $0.port == port ? $0.chat : nil }
+            default: historyChat = nil
+            }
+        } else { historyChat = nil }
+        let content = ModelPanel(route: route, dashboard: dashboard, guide: guide, focusLocalServices: focusLocalServices, catalog: catalog, workspace: workspace?.chat, localChat: localChat, historyChat: historyChat, settingsOrigin: settingsOrigin, settings: Self.readSettings, changed: changed, notice: notice, banner: banner, back: { [weak self] in self?.back() }, confirm: { [weak self] in
             let action = self?.notice?.action; self?.notice = nil; action?(); self?.render()
         }, expanded: expanded, size: size, capsDirectory: root.appendingPathComponent("LocalModels/caps"), capsRestart: { [weak self] id in self?.restartModel(id) }, toggleSize: { [weak self] in
             guard let self else { return }
@@ -514,7 +522,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
             })
             self.render()
-        }, openActivity: { [weak self] in self?.navigate(.activity) }, lastControlFailure: lastControlFailure, review: { [weak self] notice in self?.notice = notice; self?.render() })
+        }, openActivity: { [weak self] in self?.navigate(.activity) }, openHistory: { [weak self] in self?.navigate(.history) }, lastControlFailure: lastControlFailure, review: { [weak self] notice in self?.notice = notice; self?.render() })
         if let host { host.rootView = content }
         else { let controller = NSHostingController(rootView: content); host = controller; panel.contentViewController = controller }
         // Popover size is applied when closed (next open) or by the explicit expand/resize
@@ -529,10 +537,28 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         #endif
     }
+    private func displayName(for model: LocalModel) -> String {
+        UserDefaults.standard.string(forKey: PanelModel.aliasKey(model.id)) ?? model.name
+    }
+    private func displayName(forID id: String) -> String? {
+        if let model = models.first(where: { $0.id == id }) { return displayName(for: model) }
+        if let starter = StarterModel.defaults.first(where: { $0.id == id }) { return starter.name }
+        if id == CoderModel.id { return CoderModel.name }
+        return nil
+    }
+    private func humanizeText(_ text: String) -> String {
+        PlanContract.humanize(text, resolve: displayName(forID:))
+    }
+    private func humanizePlan(_ plan: String) -> String {
+        guard let decision = PlanContract.decision(plan) else { return plan }
+        let detail = PlanContract.detail(plan)
+        guard !detail.isEmpty else { return plan }
+        return "\(decision) \(humanizeText(detail))"
+    }
     private func restartModel(_ id: String, portMode: String? = nil) {
         guard canRunModelControls() else { return }
         guard let i = models.firstIndex(where: { $0.id == id }), PanelModel.registered(states[i]), !busy else {
-            ModelActivity.shared.record(busy ? "Restart blocked: another operation is in progress." : "Restart blocked: no registered server.", model: id, error: true)
+            ModelActivity.shared.record(busy ? "Restart blocked: another operation is in progress." : "Restart blocked: no running server.", model: displayName(forID: id), error: true)
             return
         }
         let model = models[i]
@@ -573,7 +599,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         case .explain(let i):
             guard models.indices.contains(i) else { return }
             if states[i].hasPrefix("not running") {
-                notice = launchFailureNotice(models[i], reason: "The registered server is not running.", state: states[i])
+                notice = launchFailureNotice(models[i], reason: "The model stopped unexpectedly.", state: states[i])
                 render(); return
             }
             showStartRestriction(models[i], attempted: false)
@@ -608,7 +634,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             render()
         case .start(let id):
             if let i = models.firstIndex(where: { $0.id == id }) { start(i, openChat: activeIndex == nil) }
-            else { ModelActivity.shared.record("Start blocked: model is no longer available.", model: id, error: true) }
+            else { ModelActivity.shared.record("Start blocked: model is no longer available.", model: displayName(forID: id), error: true) }
         case .stop(let id):
             if let i = models.firstIndex(where: { $0.id == id }), PanelModel.registered(states[i]) {
                 let model = models[i]
@@ -622,7 +648,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     self.mutate(self.models[current], verb: "stop", openChat: false)
                 })
                 render()
-            } else { ModelActivity.shared.record("Stop blocked: no registered server.", model: id, error: true) }
+            } else { ModelActivity.shared.record("Stop blocked: no running server.", model: displayName(forID: id), error: true) }
         case .restart(let id): restartModel(id)
         case let .setPort(id, port):
             guard !busy, let i = models.firstIndex(where: { $0.id == id }) else { return }
@@ -688,7 +714,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                         "\(SizeText.bytes(plan.totalBytes)) across \(plan.weightCount) weight \(plan.weightCount == 1 ? "file" : "files") in \(plan.location)."
                     let stop = worker.pid > 0
                     let detail = "\(sizeLine)\n\nThe reviewed weights, settings, cache files and log will be moved together to the macOS Trash." +
-                        (stop ? "\n\nThe registered server (PID \(worker.pid), port \(worker.port)) will be stopped first." : "")
+                        (stop ? "\n\nThe running model (port \(worker.port)) will be stopped first." : "")
                     self.notice = PanelNotice(title: "Move \(model.name) to Trash?", detail: detail,
                         button: stop ? "Stop & Move to Trash" : "Move to Trash", action: { [weak self] in
                             self?.performDeleteModel(model, worker: token, plan: plan)
@@ -775,10 +801,10 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         workspace?.chat.invalidate(); workspace = nil; path.removeAll { $0 == .workspace }
     }
     private func showStartRestriction(_ model: LocalModel, attempted: Bool) {
-        let reason = Self.explainDetail(model.plan)
-        let explanation = controlFailure("Cannot start \(model.name)", detail: reason, model: model)
+        let reason = Self.explainDetail(humanizePlan(model.plan))
+        let explanation = controlFailure("Cannot start \(displayName(for: model))", detail: reason, model: model, rawText: model.plan)
         if attempted {
-            ModelActivity.shared.record("Start: " + Self.failureCategory(model.plan), model: model.name, error: true)
+            ModelActivity.shared.record("Start: " + Self.failureCategory(model.plan), model: displayName(for: model), error: true)
             reportFailure(explanation, on: route)
         } else { notice = explanation }
         render()
@@ -813,13 +839,23 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             self.toast(self.pasteboard.setString(report, forType: .string) ? "Copied report" : "Couldn’t copy report")
         })
     }
-    private func controlFailure(_ title: String, detail: String, model: LocalModel) -> PanelNotice {
-        if detail.contains("is already in use"), detail.contains("Port ") {
-            return failureNotice(title, detail: detail, button: "Use available port") { [weak self] in
+    private func controlFailure(_ title: String, detail: String, model: LocalModel, rawText: String? = nil) -> PanelNotice {
+        let source = rawText ?? detail
+        let friendly = humanizeText(detail)
+        if source.contains("is already in use"), source.contains("Port ") {
+            return failureNotice(title, detail: friendly, button: "Use available port") { [weak self] in
                 self?.perform(.setPort(model.id, nil))
             }
         }
-        return failureNotice(title, detail: detail)
+        if (source.contains("Cannot verify the memory reserved") || source.contains("Cannot verify the endpoint")),
+           let peerID = PlanContract.referencedModelID(in: source),
+           let peerIndex = models.indices.first(where: { models[$0].id == peerID && PanelModel.registered(states[$0]) }) {
+            let peerName = displayName(for: models[peerIndex])
+            return failureNotice(title, detail: friendly, button: "Stop \(peerName)") { [weak self] in
+                self?.perform(.stop(peerID))
+            }
+        }
+        return failureNotice(title, detail: friendly)
     }
 
     private func reportFailure(_ failure: PanelNotice, on requestPage: PanelRoute) {
@@ -869,7 +905,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 activity.record("Server reachable; checking model readiness.", model: model.name)
             case "stopped":
                 if afterSubmission {
-                    launchFailed(model, reason: "The server was unregistered before its endpoint became ready.", state: state, requestPage: requestPage)
+                    launchFailed(model, reason: "The model stopped before it finished loading.", state: state, requestPage: requestPage)
                 } else if old != nil {
                     activity.record("Server verified stopped.", model: model.name)
                 }
@@ -1033,7 +1069,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         if decision == "switch" {
             let running = models.indices.filter { $0 != i && PanelModel.registered(states[$0]) }
-            notice = PanelNotice(title: "Switch to \(model.name)?", detail: "\(PlanContract.detail(model.plan))\n\nStop other models as needed? Their active requests will end.\n\nCurrently registered: \(running.map { models[$0].name }.joined(separator: ", ")).", button: "Switch", action: { [weak self] in self?.mutate(model, verb: "switch", openChat: openChat) })
+            notice = PanelNotice(title: "Switch to \(displayName(for: model))?", detail: "\(humanizeText(PlanContract.detail(model.plan)))\n\nStop other models as needed? Their active requests will end.\n\nCurrently running: \(running.map { displayName(for: models[$0]) }.joined(separator: ", ")).", button: "Switch", action: { [weak self] in self?.mutate(model, verb: "switch", openChat: openChat) })
             render(); return
         }
         if decision == "start" { mutate(model, verb: "start", openChat: openChat) }
@@ -1081,7 +1117,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     self.landing = nil
                     let failure = PlanContract.decision(text) == "start-anyway"
                         ? self.memoryWarning(model, plan: text, openChat: openChat)
-                        : self.controlFailure("\(operation) failed for \(model.name)", detail: text, model: model)
+                        : self.controlFailure("\(operation) failed for \(self.displayName(for: model))", detail: self.humanizeText(text), model: model, rawText: text)
                     self.reportFailure(failure, on: requestPage)
                 }
                 else if (verb == "start" || verb == "switch") && UserDefaults.standard.string(forKey: Self.autoStartKey) != nil {

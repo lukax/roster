@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 enum APISetup: String {
-    case serving = "Serving", sleeping = "Sleeping", stopped = "Stopped", starting = "Starting"
+    case serving = "Ready", sleeping = "Sleeping", stopped = "Stopped", starting = "Starting"
     case missingRuntime = "Runtime missing", needsModel = "Needs a model", failed = "Launch failed", unknown = "Unverified"
 
     init(models: [PanelModel], runtime: Bool) {
@@ -188,6 +188,11 @@ struct StarterGuide: View {
                 }
 
             }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                .background {
+                    Button("") { filterFocused = true }
+                        .keyboardShortcut("k", modifiers: .command)
+                        .hidden()
+                }
     }
     private func preferenceLabel(_ title: String, icon: String) -> some View {
         HStack(spacing: 8) {

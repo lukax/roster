@@ -47,6 +47,7 @@ struct FileReview: Identifiable {
 final class ChatSession: ObservableObject {
     enum Mode { case general, workspace }
     let mode: Mode
+    let port: Int
     let modelID: String
     let modelName: String
     private(set) var conversationID = UUID()
@@ -136,6 +137,7 @@ final class ChatSession: ObservableObject {
     init(port: Int, modelID: String, modelName: String, mode: Mode, history: ChatHistory = .shared) {
         self.store = history
         self.mode = mode
+        self.port = port
         self.modelID = modelID
         self.modelName = modelName
         self.api = LocalChatAPI(port: port)
