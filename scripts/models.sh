@@ -45,11 +45,11 @@ lookup_pid() {
   # Empty: not registered. A dash: registered, not currently executing.
   printf '%s\n' "$jobs" | awk -v label="$1" '$2 == label {print $1}'
 }
-submitted_port() {
+submitted_value() {
   # A registration (even one without a PID) reserves its submitted argv, never
   # a prediction from a preference or from today's automatic selection rules.
   args=$(launchctl list "$1") || return 1
-  printf '%s\n' "$args" | LC_ALL=C awk -v service="$1" -v deepseek="${prefix}deepseek-flash" '
+  printf '%s\n' "$args" | LC_ALL=C awk -v field="$2" -v service="$1" -v deepseek="${prefix}deepseek-flash" '
     /^[[:space:]]*"ProgramArguments" = \($/ {if (opened++) bad=1; args=1; next}
     args && /^[[:space:]]*\);$/ {args=0; next}
     args {
@@ -58,6 +58,10 @@ submitted_port() {
     }
     END {
       if (bad || args || !opened) exit 1
+      if (field=="reservation") {
+        if (argv[1]!="/usr/bin/env" || argv[2] !~ /^ROSTER_RESERVATION_MIB=[1-9][0-9]*$/) exit 1
+        sub(/^ROSTER_RESERVATION_MIB=/,"",argv[2]); print argv[2]; exit
+      }
       for (i=1; i<=n; i++) if (argv[i]=="--port") {
         value=argv[i+1]
         if (++count>1 || value !~ /^[1-9][0-9]*$/ || value+0>65535) exit 1
@@ -70,6 +74,7 @@ submitted_port() {
       exit 1
     }'
 }
+submitted_port() { submitted_value "$1" port; }
 
 valid_port() {
   case "$1" in
@@ -255,51 +260,74 @@ drained() {
   return 1
 }
 
-runtime_and_entry() {
+runtime_available() {
   server="$helpers/llama-server"
   if [ "$bundled" = no ] && [ ! -x "$server" ]; then server=$(command -v llama-server) || server=; fi
   [ -f "$helpers/model-admission" ] && [ -x "$helpers/model-admission" ] && [ -f "$server" ] && [ -x "$server" ] || {
     verdict='blocked The inference runtime or admission helper is missing. Install the complete Roster app.'; return 1;
   }
-  # Validate the weights before any registration verdict, so a relaunch of a
-  # dead job cannot promise what a missing record or file would deny.
-  case "$id" in
-    qwen) [ -s "$weights" ] || { verdict='blocked Qwen weights are not installed.'; return 1; };;
-    deepseek) [ -f "$scripts/deepseek/run.sh" ] && [ -r "$scripts/deepseek/run.sh" ] || {
-      verdict='blocked The DeepSeek launcher is missing.'; return 1; };;
-    hub-*)
-      # The helper verifies the complete model under Hub or a still-approved
-      # model folder. Do not follow the receipt (or reopen its path) in shell.
-      weights=$("$helpers/model-admission" --entry "$id") || { verdict='blocked Cannot verify installed model record and weights.'; return 1; }
-      case "$weights" in /*.[gG][gG][uU][fF]) ;; *) verdict='blocked Invalid model location.'; return 1;; esac;;
-  esac
+  if [ "$id" = deepseek ] && [ ! -r "$scripts/deepseek/run.sh" ]; then verdict='blocked The DeepSeek launcher is missing.'; return 1; fi
+}
+
+capture_profile() {
+  [ "$#" != 0 ] || set -- --profile "$id"
+  profile=$("$helpers/model-admission" "$@") || {
+    case "$profile" in 'blocked '*) verdict=$profile;; *) verdict='blocked Cannot verify installed model record and weights.';; esac
+    return 1
+  }
+  # Only the first line is numeric/enumerated fields; each subsequent line
+  # is a whole path (spaces, quotes and glob characters stay literal).
+  verdict='blocked Invalid response from launch profile helper.'
+  {
+    read -r reservation mode_kind ctx slots cache_type draft_id extra && [ -z "$extra" ] &&
+      IFS= read -r weights && IFS= read -r draft_weights && IFS= read -r mmproj_file &&
+      ! IFS= read -r extra
+  } <<EOF || return 1
+$profile
+EOF
+  case "$reservation:$ctx" in *[!0-9:]*|0*|*:0*|:*|*:) return 1;; esac
+  case "$mode_kind:$slots:$cache_type" in metal:[124]:q8|metal:[124]:f16|cpu:1:f16) ;; *) return 1;; esac
+  case "$weights" in /*.[gG][gG][uU][fF]) ;; *) return 1;; esac
+  case "$draft_id:$draft_weights" in none:-|qwen:/*|hub-*:/*) ;; *) return 1;; esac
+  case "$mmproj_file" in -|/*) ;; *) return 1;; esac
   return 0
+}
+
+# Only the candidate comes from current settings. Keep the peer reservations
+# from launchd even if the workers are sleeping, queued or no longer on disk.
+memory_request() {
+  first_active=
+  while read -r pid service last_status; do
+    [ -n "$service" ] && [ "$service" != "$label" ] || continue
+    active=$(submitted_value "$service" reservation) || {
+      verdict="blocked Cannot verify the memory reserved by $service. Stop that model before starting another."; return 1;
+    }
+    set -- "$@" "$active"
+    [ -n "$first_active" ] || first_active=$service
+  done <<EOF
+$jobs
+EOF
+  if [ "$1" = --preflight ]; then capture_profile "$@"; return; fi
+  result=$("$helpers/model-admission" "$@") || { verdict='blocked Cannot estimate model memory.'; return 1; }
 }
 
 plan() {
   verdict='blocked Cannot inspect managed jobs.'
   snapshot || return
   drained || { verdict="blocked $drain_problem"; return; }
-  runtime_and_entry || return
+  runtime_available || return
   existing=$(lookup_pid "$label")
   # A dash means launchd still holds the job while its process is gone (crash, or a
   # respawn backoff gap). That must not read as "already running": Start has to relaunch it.
   if [ -n "$existing" ] && [ "$existing" != - ]; then verdict='start Already registered; no change needed.'; return; fi
+  capture_profile || return
+  if [ -n "${approved_profile:-}" ] && [ "$profile" != "$approved_profile" ]; then
+    verdict='blocked The model launch profile changed during the operation. Review the new settings and retry.'; return
+  fi
   mode=$(read_port "$control/ports" auto) || { verdict='blocked Cannot read the port preference. Set a valid port or choose Automatic.'; return; }
   choose_port "$mode" "$existing" || return
 
-  set -- "$id"
-  first_active=
-  while read -r pid service last_status; do
-    [ -n "$service" ] || continue
-    [ "$service" != "$label" ] || continue  # Do not count a dead candidate twice.
-    active=${service#"$prefix"}; [ "$active" != deepseek-flash ] || active=deepseek
-    set -- "$@" "$active"
-    [ -n "$first_active" ] || first_active=$service
-  done <<EOF
-$jobs
-EOF
-  result=$("$helpers/model-admission" "$@") || { verdict='blocked Cannot estimate model memory.'; return; }
+  memory_request --admit "$id" "$mode_kind" "$reservation" || return
   case "$result" in
     'start '?*|'start-anyway '?*|'blocked '?*) verdict=$result;;
     'trial '?*) if [ "$id" = deepseek41-coder ] && [ -z "$first_active" ]; then verdict=$result; else verdict='blocked Invalid trial request.'; fi;;
@@ -308,9 +336,27 @@ EOF
   esac
 }
 
+# A PID alone is not a registration generation: launchd can reuse the label
+# and the kernel can recycle a PID. A PID-less registration cannot be reviewed
+# for an implicit stop; the user can stop it explicitly before removing files.
+removal_identity() (
+  snapshot || exit 1
+  pid=$(lookup_pid "$1")
+  if [ -z "$pid" ]; then drained && echo stopped; exit $?; fi
+  [ "$pid" != - ] && born=$(process_birth "$pid") && [ "$born" != - ] &&
+    port=$(submitted_port "$1") && snapshot && [ "$(lookup_pid "$1")" = "$pid" ] &&
+    [ "$(process_birth "$pid")" = "$born" ] || exit 1
+  printf '%s:%s:%s\n' "$pid" "$port" "$born"
+)
+
 stop_job() {
   snapshot || { echo 'Cannot inspect managed jobs.'; return 1; }
   old_pid=$(lookup_pid "$1")
+  if [ "$#" = 2 ]; then
+    reviewed=$(removal_identity "$1") && [ "$reviewed" = "$2" ] && [ "${reviewed%%:*}" = "${old_pid:-stopped}" ] || {
+      echo 'The registered worker changed or cannot be verified. Review removal again.'; return 1
+    }
+  fi
   if ! drained; then
     # An interrupted remove can be retried, but only for its exact job and
     # process. If it was already unregistered, just continue waiting.
@@ -329,6 +375,10 @@ stop_job() {
         }
         fresh=yes
       fi
+    fi
+    # The reviewed process might exit or respawn while its birth is journaled.
+    if [ "$#" = 2 ]; then
+      reviewed=$(removal_identity "$1") && [ "$reviewed" = "$2" ] || { echo 'The registered worker changed. Review removal again.'; return 1; }
     fi
     if ! launchctl remove "$1" >&2; then
       # Roll back a rejected request only if this call created the journal and
@@ -355,7 +405,7 @@ prepare_log() {
 }
 
 mutate() (
-  action=$1; raced_ports=; attempts=0; staged=
+  action=$1; raced_ports=; attempts=0; staged=; approved_profile=
   trap '[ -z "$staged" ] || rm -f "$staged"' EXIT
   umask 077
   mkdir -p "$control" || exit 1
@@ -385,14 +435,12 @@ mutate() (
   if [ "$action" = restart ] || [ "$action" = restart-port ]; then
     # A broken install must not evict a working (possibly already mmap'd) model.
     # File preflight deliberately does not check live capacity until after drain.
-    runtime_and_entry || { echo "$verdict"; exit 1; }
+    runtime_available || { echo "$verdict"; exit 1; }
     /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin "$server" --help >/dev/null 2>&1 || {
       echo 'blocked The inference runtime could not load. Restore the complete Roster app.'; exit 1;
     }
-    checked=$("$helpers/model-admission" --check-files "$id") && [ "$checked" = ok ] || {
-      case "$checked" in 'blocked '*) echo "$checked";; *) echo 'blocked Cannot verify all installed model files.';; esac
-      exit 1
-    }
+    memory_request --preflight "$id" || { echo "$verdict"; exit 1; }
+    approved_profile=$profile
     prepare_log || exit 1
     # File validation may take time. Recheck availability and registration as
     # close to removal as possible, without mistaking our own PID for a conflict.
@@ -412,6 +460,7 @@ mutate() (
       'start '*) if [ -n "$existing" ] && [ "$existing" != - ]; then echo "$verdict"; exit 0; fi;;
       'switch '*) if [ "$action" != switch ]; then echo "$verdict Use Switch to stop other models."; exit 1; fi;;
     esac
+    approved_profile=$profile
     prepare_log || exit 1
     case "$verdict" in
       'start '*|'start-anyway '*|'trial '*)
@@ -459,17 +508,12 @@ submit_job() {
     if [ "$id" = deepseek41-coder ]; then
       set -- --ctx-size 4096 --parallel 1 --batch-size 512 --ubatch-size 128 --load-mode mmap --lazy-mode on --gpu-layers all
     else
-      case "$id" in
-        hub-*) profile=$("$helpers/model-admission" --launch-profile "$id" "$weights");;
-        *) profile=$("$helpers/model-admission" --launch-profile "$id");;
-      esac || { echo 'Cannot verify the model and choose a launch profile.'; exit 1; }
-      ctx=${profile#*:}
-      case "$ctx" in ''|0*|*[!0-9]*) echo 'Invalid context size from memory admission helper.'; exit 1;; esac
-      case "$profile" in
-        cpu:*) set -- --ctx-size "$ctx" --parallel 1 --gpu-layers 0 --batch-size 128 --ubatch-size 64;;
-        metal:*) set -- --ctx-size "$ctx" --parallel 1 --gpu-layers all;;
-        *) echo 'Unknown launch profile.'; exit 1;;
+      # The helper has already admitted this exact total pool, not a per-slot window.
+      case "$mode_kind" in
+        cpu) set -- --ctx-size "$ctx" --parallel "$slots" --gpu-layers 0 --batch-size 128 --ubatch-size 64;;
+        metal) set -- --ctx-size "$ctx" --parallel "$slots" --gpu-layers all;;
       esac
+      if [ "$cache_type" = q8 ]; then set -- "$@" --cache-type-k q8_0 --cache-type-v q8_0; fi
     fi
     set -- "$server" --model "$weights" --alias "$alias" --host 127.0.0.1 --port "$port" "$@"
   fi
@@ -482,6 +526,23 @@ submit_job() {
     *) [ "$minutes" -le 35791394 ] || minutes=15;;
   esac
   set -- "$@" --sleep-idle-seconds "$((minutes * 60))"
+  scfile="$control/slotcache/$id"
+  if [ "$server" = "$helpers/llama-server" ] && [ -f "$helpers/../Resources/llama-idle-cache" ] &&
+     [ ! -L "$control/slotcache" ] && [ -f "$scfile" ] && [ ! -L "$scfile" ] && [ "$(/usr/bin/head -n 1 "$scfile")" = on ]; then
+    set -- "$@" --warm-slots-on-sleep
+  fi
+  if [ "$draft_weights" != - ]; then set -- "$@" --spec-type draft-simple --model-draft "$draft_weights"; fi
+  if [ "$mmproj_file" != - ]; then set -- "$@" --mmproj "$mmproj_file"; fi
+  rfile="$control/reasoning/$id"
+  if [ -f "$rfile" ] && [ ! -L "$rfile" ] && [ -s "$rfile" ]; then
+    rbudget=$(/usr/bin/head -n 1 "$rfile" | /usr/bin/tr -d '[:space:]')
+    case "$rbudget" in
+      off) set -- "$@" --reasoning-budget 0;;
+      unlimited) set -- "$@" --reasoning-budget -1;;
+      ''|0*|*[!0-9]*|????????*) ;;
+      *) [ "$rbudget" -le 1048576 ] && set -- "$@" --reasoning-budget "$rbudget";;
+    esac
+  fi
   capfile="$control/caps/$id"
   if [ -f "$capfile" ] && [ ! -L "$capfile" ] && [ -s "$capfile" ]; then
     if [ "$server" = "$helpers/llama-server" ] && [ -f "$helpers/../Resources/llama-capabilities" ]; then
@@ -491,6 +552,9 @@ submit_job() {
       echo 'The installed runtime does not support capability overrides; using its defaults.'
     fi
   fi
+  # env execs in place: launchd still owns the actual worker PID. Its submitted
+  # arguments retain the admission decision even if files/preferences disappear.
+  set -- /usr/bin/env "ROSTER_RESERVATION_MIB=$reservation" "ROSTER_DRAFT_ID=$draft_id" "$@"
   launchctl submit -l "$label" -o "$log" -e "$log" -- "$@" >&2 || {
     code=$?; printf 'launchd could not submit the model server (exit status %s).\n' "$code"; exit "$code"
   }
@@ -515,6 +579,42 @@ if [ "$#" -eq 1 ] && [ "$1" = external ]; then
     /^n/ && llama && !(pid in managed) {print "PID " pid " · " substr($0,2)}' | sort -u
   exit 0
 fi
+if [ "$#" = 2 ] && [ "$1" = delete-identity ]; then
+  select_model "$2" && removal_identity "$label"; exit $?
+fi
+# The app passes the *same open file description* it holds locked through the
+# move to Trash. Never reopen the path for locking: that would deadlock against
+# the app. lockf on the inherited descriptor also makes direct CLI use safe.
+if [ "$#" = 3 ] && [ "$1" = delete-drain ]; then
+  select_model "$2" && [ ! -L "$root" ] && [ ! -L "$control" ] &&
+    [ ! -L "$control/lifecycle.lock" ] && [ -f "$control/lifecycle.lock" ] &&
+    /usr/bin/perl -e 'my @fd = stat(STDIN); my @path = lstat($ARGV[0]);
+      exit !(@fd && @path && -f _ && $fd[0] == $path[0] && $fd[1] == $path[1]);' "$control/lifecycle.lock" &&
+    /usr/bin/lockf -s -t 0 0 || {
+    echo 'Cannot verify the model removal lock.'; exit 1
+  }
+  snapshot || { echo 'Cannot inspect managed jobs.'; exit 1; }
+  # Another registered server may still need these weights for its draft.
+  while read -r peer_pid peer last_status; do
+    [ -n "$peer" ] && [ "$peer" != "$label" ] || continue
+    args=$(launchctl list "$peer") && printf '%s\n' "$args" | LC_ALL=C awk -v target="$id" '
+      /^[[:space:]]*"ProgramArguments" = \($/ {if (opened++) bad=1; args=1; next}
+      args && /^[[:space:]]*\);$/ {args=0; next}
+      args {
+        if ($0 !~ /^[[:space:]]*".*";$/) {bad=1; next}
+        sub(/^[[:space:]]*"/,""); sub(/";$/,""); argv[++n]=$0
+        if ($0=="--model-draft") draft=1
+      }
+      END {
+        if (bad || args || !opened || !n) exit 1
+        if (draft && (argv[1]!="/usr/bin/env" || argv[3] !~ /^ROSTER_DRAFT_ID=(qwen|deepseek|deepseek41-coder|hub-[a-zA-Z0-9_-]+)$/ ||
+                      argv[3]=="ROSTER_DRAFT_ID=" target)) exit 1
+      }' || { echo "Cannot rule out draft-model use by $peer. Stop it before removing this model."; exit 1; }
+  done <<EOF
+$jobs
+EOF
+  stop_job "$label" "$3"; exit $?
+fi
 # The updater holds lifecycle.lock through the final bundle exchange.
 if [ "$#" -eq 1 ] && [ "$1" = update-idle ]; then
   snapshot && [ -z "$jobs" ] && drained
@@ -538,6 +638,7 @@ if [ "$#" -gt 0 ]; then
     inspect) status; printf '%s %s %s\n' "$worker" "$actual" "$state";;
     inspect-port) status; mode=$(read_port "$control/ports" auto) || mode=invalid; printf '%s %s %s %s\n' "$worker" "$actual" "$mode" "$state";;
     endpoint) status; printf '%s %s\n' "$actual" "$state";;
+    context-info) runtime_available >/dev/null 2>&1 && "$helpers/model-admission" --context-info "$id";;
     plan) plan; printf '%s\n' "$verdict";;
     start|start-anyway|restart|switch|stop) mutate "$1";;
     trial) [ "$id" = deepseek41-coder ] || exit 2; mutate trial;;

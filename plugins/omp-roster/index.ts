@@ -42,11 +42,14 @@ export default async function roster(pi: ExtensionAPI) {
 		if (!routes.size) return 0;
 		pi.registerProvider(provider, {
 			baseUrl: routes.values().next().value!.url + "/v1", apiKey: "roster-local", api: "roster-chat",
-			models: Array.from(routes.values(), r => ({
-				id: r.id, name: r.wire, input: ["text"], reasoning: false,
-				contextWindow: r.context, maxTokens: Math.min(8192, Math.floor(r.context / 2)),
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			})),
+			models: Array.from(routes.values(), r => {
+				const safeContext = r.context >= 16384 ? Math.floor(r.context * 0.9) : r.context;
+				return {
+					id: r.id, name: r.wire, input: ["text"], reasoning: false,
+					contextWindow: safeContext, maxTokens: Math.min(32768, Math.floor(safeContext / 2)),
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				};
+			}),
 			streamSimple(model, context, options) {
 				const route = routes.get(model.id);
 				if (!route) throw new Error("Model no longer registered. Run /roster in omp.");
@@ -54,9 +57,17 @@ export default async function roster(pi: ExtensionAPI) {
 					compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: "max_tokens" } }, context, {
 					...options, apiKey: "roster-local",
 					async onPayload(payload, target) {
-						const final = await options?.onPayload?.(payload, target);
+						const final = (await options?.onPayload?.(payload, target)) ?? payload;
 						if (await endpoint(route.id) !== route.url) throw new Error("Roster model stopped or moved. Start it in Roster, then run /roster.");
-						return final ?? payload;
+						if (!model.reasoning && final && typeof final === "object" && !Array.isArray(final)) {
+							const body = final as Record<string, unknown>;
+							const kwargs = body.chat_template_kwargs && typeof body.chat_template_kwargs === "object"
+								? (body.chat_template_kwargs as Record<string, unknown>) : undefined;
+							if (body.enable_thinking === undefined && kwargs?.enable_thinking === undefined) {
+								return { ...body, enable_thinking: false, chat_template_kwargs: { ...(kwargs ?? {}), enable_thinking: false } };
+							}
+						}
+						return final;
 					},
 				});
 			},

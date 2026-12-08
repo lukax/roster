@@ -197,19 +197,21 @@ private actor ActivityFile {
 
     var body: some View {
         let latest = activity.entries.last?.summary, failure = activity.visibleError
-        HStack(spacing: 8) {
-            Button(action: open) { Label("Activity", systemImage: "clock.arrow.circlepath") }
-                .help("Open model activity history")
+        HStack(spacing: 6) {
             Button(action: open) {
-                Group {
+                HStack(spacing: 6) {
+                    Label("Activity", systemImage: "clock.arrow.circlepath").fixedSize()
+                    Text("·").foregroundStyle(.secondary)
                     if let failure {
                         Label { Text(verbatim: failure) } icon: { Image(systemName: "exclamationmark.triangle.fill") }
                             .foregroundStyle(.orange).fontWeight(.semibold)
                     } else {
                         Text(verbatim: latest ?? "No activity yet").foregroundStyle(.secondary)
                     }
-                }.lineLimit(1).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-            }.help(failure ?? latest ?? "Open model activity history")
+                }.lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 6).padding(.vertical, 4).contentShape(Rectangle())
+                    .hoverSurface(cornerRadius: 6)
+            }.padding(.leading, -6).help(failure ?? latest ?? "Open model activity history")
             if failure != nil {
                 Button(action: activity.acknowledgeVisibleError) { Image(systemName: "xmark.circle") }
                     .help("Acknowledge error; keep history").accessibilityLabel("Acknowledge error")
@@ -361,21 +363,26 @@ private struct ResourceReadout: View {
                         .help(reading.gpuAvailableGiB.map { "Estimated GPU headroom: \(Int($0.rounded())) GiB" } ?? "Available unified memory")
                 }.font(.caption).monospacedDigit().accessibilityElement(children: .combine)
             } else {
-                HStack(spacing: 8) {
-                    cell("CPU", cpu)
-                    cell("GPU", reading.gpu.map { "\($0)%" } ?? "—")
-                    cell("Available memory", available)
-                }.padding(8).rowSurface()
+                HStack(spacing: 12) {
+                    cell("CPU", cpu, symbol: "cpu")
+                    Divider().frame(height: 28)
+                    cell("GPU", reading.gpu.map { "\($0)%" } ?? "—", symbol: "sparkles")
+                    Divider().frame(height: 28)
+                    cell("Available memory", available, symbol: "memorychip")
+                }.padding(.horizontal, 12).padding(.vertical, 10).rowSurface()
             }
         }
         .help("System-wide utilization and available memory (free + inactive). A dash means no current reading.")
         .background { VisibleResourceMonitor(includeGPU: !compact) { snapshot.reading = $0 } }
     }
 
-    private func cell(_ label: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(verbatim: label).font(.caption).foregroundStyle(.secondary)
-            Text(verbatim: value).font(.callout.weight(.semibold)).monospacedDigit()
+    private func cell(_ label: String, _ value: String, symbol: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 4) {
+                Image(systemName: symbol).font(.caption2).foregroundStyle(.secondary).accessibilityHidden(true)
+                Text(verbatim: label).font(.caption).foregroundStyle(.secondary)
+            }
+            Text(verbatim: value).font(.title3.weight(.semibold)).monospacedDigit()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
@@ -384,10 +391,19 @@ private struct ResourceReadout: View {
 
 @MainActor struct ActivityLogView: View {
     @ObservedObject private var activity = ModelActivity.shared
+    var runningModels: [(id: String, name: String, port: Int)] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ResourceReadout()
+            if !runningModels.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Active models").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    ForEach(runningModels, id: \.id) { model in
+                        ModelTelemetryRow(name: model.name, port: model.port)
+                    }
+                }.padding(8).rowSurface()
+            }
             Text("Latest first · Up to \(ModelActivity.capacity) local events. Conversation content is not logged.")
                 .font(.caption).foregroundStyle(.secondary)
             if let issue = activity.storageIssue {
@@ -407,25 +423,34 @@ private struct ResourceReadout: View {
             }
             Divider()
             if activity.entries.isEmpty {
-                Text("No activity yet.").foregroundStyle(.secondary)
+                VStack(spacing: 8) {
+                    Image(systemName: "clock.arrow.circlepath").font(.title3).foregroundStyle(.secondary).accessibilityHidden(true)
+                    Text("No activity yet.").foregroundStyle(.secondary)
+                }.frame(maxWidth: .infinity).padding(.vertical, 24).rowSurface()
                 Spacer()
             } else {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 8) {
-                        ForEach(activity.entries.reversed()) { entry in
-                            VStack(alignment: .leading, spacing: 3) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        let reversed = Array(activity.entries.reversed())
+                        ForEach(reversed.indices, id: \.self) { i in
+                            let entry = reversed[i]
+                            VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 6) {
                                     Text(entry.timestamp.formatted(date: .abbreviated, time: .standard)).monospacedDigit()
-                                    if let model = entry.model { Text(verbatim: model).lineLimit(1).truncationMode(.middle) }
+                                    if let model = entry.model {
+                                        Text(verbatim: model).lineLimit(1).truncationMode(.middle)
+                                            .padding(.horizontal, 6).padding(.vertical, 1).pillSurface()
+                                    }
                                 }.font(.caption).foregroundStyle(.secondary)
                                 if entry.kind == .failure {
                                     Label { Text(verbatim: entry.message) } icon: { Image(systemName: "exclamationmark.triangle.fill") }
                                         .foregroundStyle(.orange)
                                 } else { Text(verbatim: entry.message) }
-                            }.frame(maxWidth: .infinity, alignment: .leading).accessibilityElement(children: .combine)
-                            Divider()
+                            }.padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
+                                .accessibilityElement(children: .combine)
+                            if i + 1 < reversed.count { Divider() }
                         }
-                    }.textSelection(.enabled)
+                    }.padding(.horizontal, 12).rowSurface().textSelection(.enabled)
                 }
             }
         }.padding(14).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

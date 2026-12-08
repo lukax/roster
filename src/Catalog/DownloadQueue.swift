@@ -106,6 +106,19 @@ import Combine
         cachedEntries[item.id] = entries
         return entries
     }
+
+    // Reserve before dispatching the off-main stop/Trash operation. A download
+    // may include this installed quant alongside other files not installed yet.
+    private var removing: String?
+    private func includes(_ item: Item, modelID: String) -> Bool {
+        item.source.matches(.starter(modelID)) || entryIDs(for: item).contains(modelID)
+    }
+    func hasDownload(for modelID: String) -> Bool { items.contains { includes($0, modelID: modelID) } }
+    func reserveRemoval(_ id: String) -> Bool {
+        guard removing == nil, !hasDownload(for: id) else { return false }
+        removing = id; return true
+    }
+    func finishRemoval() { removing = nil }
     @discardableResult func start(_ source: Source, installed: @escaping (URL) -> Void) -> UUID {
         let existing = items.first { $0.source.matches(source) }?.id
         let id = existing ?? UUID()
@@ -117,6 +130,11 @@ import Combine
     func resume(_ id: UUID) { begin(id, resumed: true) }
     private func begin(_ id: UUID, resumed: Bool) {
         guard tasks[id] == nil, let i = items.firstIndex(where: { $0.id == id }) else { return }
+        if let removing, includes(items[i], modelID: removing) {
+            items[i].state = .failed
+            items[i].error = "Model removal is in progress. Retry this download when removal finishes."
+            persist(userAction: true); return
+        }
         let source = items[i].source, generation = UUID()
         // Catalog IDs and saved rows can contain arbitrary input. Use a local queue
         // identifier, not a repository, selected filename, or network error.

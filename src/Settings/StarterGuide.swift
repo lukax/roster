@@ -36,6 +36,9 @@ struct StarterGuide: View {
     @ObservedObject private var ompConnection = OmpPluginConnection.shared
     @AppStorage("autoStartModel") private var autoStartID: String?
     @AppStorage("modelIdleMinutes") private var idleMinutes = 15
+    @AppStorage(LocalModelRouter.enabledKey) private var unifiedRouter = false
+    @ObservedObject private var hotkey = GlobalHotkey.shared
+    @ObservedObject private var router = LocalModelRouter.shared
     @ObservedObject private var repairSession = RepairSession.shared
     let models: [PanelModel]
     let settings: () -> SettingsStatus
@@ -50,20 +53,19 @@ struct StarterGuide: View {
     @StateObject private var search = Search()
     @FocusState private var filterFocused: Bool
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 3)) { _ in
             let runtime = StarterSetup.hasRuntime
             let api = APISetup(models: models, runtime: runtime)
             let term = search.text.trimmingCharacters(in: .whitespacesAndNewlines)
             let matches: (String) -> Bool = { term.isEmpty || $0.localizedCaseInsensitiveContains(term) }
             let runtimeMatch = matches("Auto updates llama.cpp runtime installed build latest stable check now automatic checks Roster app updates GitHub releases")
-            let prefs = runtimeMatch || matches("Preferences GPU memory budget Workspace folder access Auto-start last model Sleep idle models Open at login")
+            let prefs = matches("Preferences GPU memory budget Workspace folder access Auto-start last model Sleep idle models Open at login Global shortcut Unified API router")
             let services = runtimeMatch || matches("Local services Repair assistant Model connections omp plugin Model API Web UI server Component checks External llama.cpp servers") || LocalComponent.allCases.contains { matches($0.title) }
             let listed = models.filter { matches("Model settings") || $0.matchesFilter(term) }.sorted { $0.endpointVerified && !$1.endpointVerified }
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 16) {
                 PanelSearchField(text: $search.text)
                     .focused($filterFocused).onAppear { filterFocused = true }
                 if prefs {
-                heading("Preferences")
+                PanelSection("Preferences") {
                 VStack(alignment: .leading, spacing: 0) {
                     PanelPreferences(kind: .memory, current: settings, changed: changed)
                     Divider()
@@ -78,6 +80,8 @@ struct StarterGuide: View {
                         preferenceLabel("Auto-start last model", icon: "play.circle")
                     }.toggleStyle(SettingsToggleStyle()).padding(.vertical, 8).help("Start the last used model when the app opens.")
                     Divider()
+                    PanelPreferences(kind: .login, current: settings, changed: changed)
+                    Divider()
                     HStack(spacing: 8) {
                         Image(systemName: "moon").frame(width: 20).foregroundStyle(.secondary).accessibilityHidden(true)
                         Text("Sleep idle models")
@@ -88,40 +92,52 @@ struct StarterGuide: View {
                         }.labelsHidden().fixedSize()
                     }.padding(.vertical, 8).help("Release model memory after inactivity. A message wakes the model. Changes apply on the next model start.")
                     Divider()
-                    PanelPreferences(kind: .login, current: settings, changed: changed)
+                    HStack(spacing: 8) {
+                        Image(systemName: "command").frame(width: 20).foregroundStyle(.secondary).accessibilityHidden(true)
+                        Text("Global shortcut")
+                        Spacer()
+                        Picker("Global shortcut", selection: Binding(get: { hotkey.current }, set: hotkey.apply)) {
+                            ForEach(HotkeyPreset.allCases) { preset in
+                                Text(preset.label).tag(preset)
+                            }
+                        }.labelsHidden().fixedSize()
+                    }.padding(.vertical, 8).help("Toggle Roster from any app without Accessibility permissions.")
+                    if let failure = hotkey.failure { Text(failure).font(.caption).foregroundStyle(.orange) }
                     Divider()
-                    Toggle(isOn: Binding(get: { autoUpdates }, set: {
-                        AutoUpdates.set($0, in: .standard, runtime: updates, app: appUpdates)
-                        installer.consider($0 ? appUpdates.availableBuild : nil)
-                    })) { preferenceLabel("Auto updates", icon: "arrow.triangle.2.circlepath") }
-                        .toggleStyle(SettingsToggleStyle()).padding(.vertical, 8)
-                        .help("Prepare verified Roster updates and install on quit when all managed models are stopped. llama.cpp updates are notifications only.")
+                    UnifiedRouterRow(enabled: Binding(get: { unifiedRouter }, set: { enabled in
+                        unifiedRouter = enabled
+                        changed()
+                    }), router: router)
                 }.font(.callout).padding(.horizontal, 12).rowSurface()
+                }
                 }
 
                 if !listed.isEmpty || matches("Model settings") {
-                    heading("Model settings")
-                    if listed.isEmpty { Text("No models in the library.").foregroundStyle(.secondary) }
-                    else {
-                        VStack(spacing: 0) {
-                            ForEach(listed) { model in
-                                setting(model.name, value: model.endpointVerified ? model.chatReadiness : "", icon: model.icon) { openModel(model.id) }
-                                if model.id != listed.last?.id { Divider() }
-                            }
-                        }.font(.callout).padding(.horizontal, 12).rowSurface()
+                    PanelSection("Model settings") {
+                        if listed.isEmpty {
+                            Text("No models in the library.").font(.callout).foregroundStyle(.secondary)
+                                .padding(12).frame(maxWidth: .infinity, alignment: .leading).rowSurface()
+                        } else {
+                            VStack(spacing: 0) {
+                                ForEach(listed) { model in
+                                    setting(model.name, value: model.endpointVerified ? model.chatReadiness : "",
+                                            icon: model.icon, dot: model.endpointVerified ? model.tint : nil) { openModel(model.id) }
+                                    if model.id != listed.last?.id { Divider() }
+                                }
+                            }.font(.callout).padding(.horizontal, 12).rowSurface()
+                        }
                     }
                 } else if !prefs && !services { Text("No matching settings").foregroundStyle(.secondary) }
                 if services {
-                heading("Local services").id("local-services")
+                PanelSection("Local services") {
                 VStack(alignment: .leading, spacing: 0) {
-                    ServiceRow("Roster app", status: appUpdates.availableBuild.map { "Update available · \($0)" } ?? appUpdates.installed.map { "v\($0)" } ?? "Unknown version",
-                               icon: "macwindow", color: appUpdates.availableBuild == nil ? nil : .orange) {
-                        ReleaseDetails(updates: appUpdates, installedLabel: "Installed version", latestLabel: "Latest release", format: { $0.description })
-                        if let status = installer.status { Text(status).textSelection(.enabled) }
-                        Button("Copy releases URL") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString("https://github.com/lukax/roster/releases/latest", forType: .string)
-                        }
+                    ServiceRow("Roster app", status: rosterAppRow.status, icon: "macwindow", color: rosterAppRow.color) {
+                        RosterAppUpdateDetails(
+                            appUpdates: appUpdates,
+                            runtimeUpdates: updates,
+                            installer: installer,
+                            autoUpdates: $autoUpdates
+                        )
                     }
                     Divider()
                     component(.server)
@@ -144,8 +160,11 @@ struct StarterGuide: View {
                             }
                         }
                         Divider()
-                        Button(ompConnection.busy ? "Checking omp…" : "Set up omp plugin") { ompConnection.setUp(manual: true) }
-                            .controlSize(.small).disabled(ompConnection.busy)
+                        HStack(spacing: 8) {
+                            Button(ompConnection.busy ? "Checking omp…" : "Set up omp plugin") { ompConnection.setUp(manual: true) }
+                                .controlSize(.small).disabled(ompConnection.busy)
+                            Text("omp plugin: \(ompConnection.statusLabel)").font(.caption).foregroundStyle(.secondary)
+                        }
                         if !ompConnection.busy && !ompConnection.message.isEmpty {
                             Text(ompConnection.message).textSelection(.enabled)
                         }
@@ -165,10 +184,10 @@ struct StarterGuide: View {
                     setting("Repair assistant", value: repairSession.ready ? "Ready" : "Not connected", icon: "stethoscope", action: repair)
                         .font(.callout)
                 }.padding(.horizontal, 12).rowSurface()
+                }.id("local-services")
                 }
 
             }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
-        }
     }
     private func preferenceLabel(_ title: String, icon: String) -> some View {
         HStack(spacing: 8) {
@@ -200,9 +219,19 @@ struct StarterGuide: View {
         .contextMenu { ComponentActions(item: item, inventory: inventory) }
     }
 
-    private func heading(_ title: String) -> some View {
-        Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+    private var rosterAppRow: (status: String, color: Color) {
+        if let latest = appUpdates.availableBuild {
+            return ("Update available · \(latest)", .orange)
+        }
+        if let installed = appUpdates.installed {
+            if appUpdates.result.verified != nil && appUpdates.result.failure == nil {
+                return ("Up to date · v\(installed)", .green)
+            }
+            return ("v\(installed)", .secondary)
+        }
+        return ("Unknown version", .secondary)
     }
+
     private var externalSummary: String {
         switch externalServers {
         case "None detected": return "None"
@@ -211,16 +240,89 @@ struct StarterGuide: View {
         default: return "Detected"
         }
     }
-    private func setting(_ name: String, value: String, icon: String, action: @escaping () -> Void) -> some View {
+    private func setting(_ name: String, value: String, icon: String, dot: Color? = nil, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: icon).frame(width: 20).foregroundStyle(.secondary).accessibilityHidden(true)
                 Text(name)
                 Spacer(minLength: 6)
+                if let dot { StatusDot(color: dot, size: 6) }
                 Text(value).foregroundStyle(.secondary).monospacedDigit()
                 Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary).accessibilityHidden(true)
-            }.padding(.vertical, 8).frame(maxWidth: .infinity).contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityLabel("\(name): \(value)")
+            }.padding(.vertical, 8).padding(.horizontal, 4).frame(maxWidth: .infinity).contentShape(Rectangle())
+                .hoverSurface(cornerRadius: 6)
+        }.buttonStyle(.plain).padding(.horizontal, -4).accessibilityLabel("\(name): \(value)")
+    }
+}
+
+private struct UnifiedRouterRow: View {
+    private final class CopyState: ObservableObject { @Published var copied = false }
+    @StateObject private var copyState = CopyState()
+    @Binding var enabled: Bool
+    @ObservedObject var router: LocalModelRouter
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(isOn: $enabled) {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.triangle.branch").frame(width: 20).foregroundStyle(.secondary).accessibilityHidden(true)
+                    Text("Unified API router")
+                }
+            }.toggleStyle(SettingsToggleStyle())
+            if enabled {
+                HStack(spacing: 6) {
+                    StatusDot(color: router.running ? .green : .orange, size: 6)
+                    Text(verbatim: router.running ? router.baseURLString : (router.lastError ?? "Starting router…"))
+                        .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        .textSelection(.enabled)
+                    Spacer(minLength: 4)
+                    if router.running {
+                        Button(copyState.copied ? "Copied" : "Copy") {
+                            guard !copyState.copied else { return }
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(router.baseURLString, forType: .string)
+                            copyState.copied = true
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .seconds(1.5))
+                                copyState.copied = false
+                            }
+                        }.controlSize(.mini)
+                    }
+                }.padding(.leading, 28)
+            } else {
+                Text("Single stable endpoint across all running models (port \(LocalModelRouter.defaultPort)).")
+                    .font(.caption).foregroundStyle(.secondary).padding(.leading, 28)
+            }
+        }.padding(.vertical, 8)
+    }
+}
+
+private struct RosterAppUpdateDetails: View {
+    @ObservedObject var appUpdates: AppUpdates
+    @ObservedObject var runtimeUpdates: RuntimeUpdates
+    @ObservedObject var installer: AutomaticAppInstaller
+    @Binding var autoUpdates: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ReleaseDetails(updates: appUpdates, installedLabel: "Installed version", latestLabel: "Latest release",
+                           format: { $0.description }, showAutomaticStatus: false)
+            if let status = installer.status {
+                Label(status, systemImage: "arrow.down.circle")
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+            Divider()
+            VStack(alignment: .leading, spacing: 3) {
+                Toggle(isOn: Binding(get: { autoUpdates }, set: {
+                    AutoUpdates.set($0, in: .standard, runtime: runtimeUpdates, app: appUpdates)
+                    installer.consider($0 ? appUpdates.availableBuild : nil)
+                })) { Text("Auto updates").font(.callout).foregroundStyle(.primary) }
+                    .toggleStyle(SettingsToggleStyle())
+                    .help("Prepare verified Roster updates and install on quit when all managed models are stopped. llama.cpp updates are notifications only.")
+                Text("Checks daily and installs verified updates on quit when models are idle.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
     }
 }
 
@@ -256,12 +358,14 @@ struct ServiceRow<Detail: View>: View {
         VStack(alignment: .leading, spacing: 0) {
             Button { expansion.open.toggle() } label: {
                 ServiceLabel(title: title, status: status, icon: icon, color: color, expanded: expansion.open)
-            }.buttonStyle(.plain).accessibilityLabel("\(title): \(status)")
+                    .padding(.horizontal, 4)
+                    .hoverSurface(cornerRadius: 6)
+            }.buttonStyle(.plain).padding(.horizontal, -4).accessibilityLabel("\(title): \(status)")
                 .accessibilityValue(expansion.open ? "Expanded" : "Collapsed")
             if expansion.open {
                 VStack(alignment: .leading, spacing: 6, content: detail)
-                    .font(.caption).foregroundStyle(.secondary).padding(.leading, 28).padding(.bottom, 10)
+                    .font(.caption).foregroundStyle(.secondary).padding(.leading, 28).padding(.top, 4).padding(.bottom, 10)
             }
-        }
+        }.animation(.easeOut(duration: 0.15), value: expansion.open)
     }
 }

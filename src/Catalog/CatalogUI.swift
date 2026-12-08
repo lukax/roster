@@ -75,12 +75,12 @@ final class CatalogModel: ObservableObject {
         updateModelFolders(.add(folder))
     }
 
-    func removeModelFolder(_ folder: URL) {
-        updateModelFolders(.remove(folder))
+    func removeModelFolder(_ folder: URL, completion: ((String?) -> Void)? = nil) {
+        updateModelFolders(.remove(folder), completion: completion)
     }
 
-    private func updateModelFolders(_ action: FolderAction) {
-        guard !scanningFolders else { return }
+    private func updateModelFolders(_ action: FolderAction, completion: ((String?) -> Void)? = nil) {
+        guard !scanningFolders else { completion?("A folder scan is in progress. Wait for it to finish and retry."); return }
         scanningFolders = true
         Task {
             // Keep the native picker's URL grant alive for both registration and discovery.
@@ -89,10 +89,12 @@ final class CatalogModel: ObservableObject {
             else { selected = nil }
             defer { selected?.stopAccessingSecurityScopedResource() }
             let hadFolders = !modelFolders.isEmpty
+            var issue: String?
             defer {
                 lastScan = .now
                 scanningFolders = false
                 if hadFolders || !modelFolders.isEmpty { onInstall() }
+                completion?(issue)
             }
             var failure = "Model folder scan failed."
             var manual = true
@@ -128,6 +130,7 @@ final class CatalogModel: ObservableObject {
                 let message = denied ? "\(detail) Choose the model folder again to grant read access. If access is still blocked, check System Settings → Privacy & Security → Files & Folders." : detail
                 if manual || folderIssue != message { ModelActivity.shared.record(failure, error: true) }
                 folderIssue = message
+                issue = message
             }
         }
     }
@@ -610,7 +613,7 @@ struct CatalogBrowser: View {
 
     private var localImport: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label("Roster", systemImage: "folder").font(.headline)
+            Label("Add from Mac", systemImage: "folder").font(.headline)
             Text("Add a model folder to use its GGUFs in place. It is scanned at launch and about once a minute. To copy an individual model instead, drop its file or paste a path.")
                 .font(.callout).foregroundStyle(.secondary)
             if let directory = model.directory {
@@ -621,18 +624,33 @@ struct CatalogBrowser: View {
                         .buttonStyle(.borderedProminent).disabled(model.scanningFolders)
                     Button("Detect files") { model.localPath = directory.path; model.scanLocal() }
                 }.disabled(model.localBusy)
-                List(model.children, id: \.self) { url in
-                    Button {
-                        if url.hasDirectoryPath { model.choose(in: url) }
-                        else { model.localPath = url.path; model.scanLocal() }
-                    } label: {
-                        Label(url.lastPathComponent, systemImage: url.hasDirectoryPath ? "folder" : "doc")
-                    }.buttonStyle(.plain)
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        ForEach(model.children, id: \.self) { url in
+                            Button {
+                                if url.hasDirectoryPath { model.choose(in: url) }
+                                else { model.localPath = url.path; model.scanLocal() }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: url.hasDirectoryPath ? "folder" : "doc")
+                                        .foregroundStyle(url.hasDirectoryPath ? Color.accentColor : Color.secondary)
+                                        .accessibilityHidden(true)
+                                    Text(verbatim: url.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                                    Spacer(minLength: 4)
+                                    if url.hasDirectoryPath {
+                                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)
+                                    }
+                                }.padding(.horizontal, 10).padding(.vertical, 7).frame(maxWidth: .infinity, alignment: .leading)
+                                    .rowSurface().hoverSurface(cornerRadius: 10).contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                        }
+                    }
                 }
                 if let message = model.localMessage { Text(verbatim: message).font(.caption) }
             } else {
             HStack {
                 TextField("~/path/to/model or folder", text: $model.localPath)
+                    .textFieldStyle(.roundedBorder)
                     .disabled(model.localBusy).onSubmit { model.scanLocal() }
                 Button("Choose…") {
                     let models = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Models", isDirectory: true)
@@ -665,26 +683,29 @@ struct CatalogBrowser: View {
                     Button("Choose folder…", action: model.requestScanFolder).disabled(model.scanningFolders)
                 }
             }
-            List {
-                ForEach(model.modelFolders, id: \.self) { folder in
-                    HStack {
-                        Text(verbatim: folder.path).lineLimit(1).truncationMode(.middle).help(folder.path)
-                        Spacer()
-                        Button("Remove") { model.removeModelFolder(folder) }.disabled(model.scanningFolders)
-                            .help("Stop scanning this folder. Files are not deleted.")
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    ForEach(model.modelFolders, id: \.self) { folder in
+                        HStack(spacing: 8) {
+                            Image(systemName: "folder").foregroundStyle(.secondary).accessibilityHidden(true)
+                            Text(verbatim: folder.path).font(.callout).lineLimit(1).truncationMode(.middle).help(folder.path)
+                            Spacer()
+                            Button("Remove") { model.removeModelFolder(folder) }.controlSize(.small).disabled(model.scanningFolders)
+                                .help("Stop scanning this folder. Files are not deleted.")
+                        }.padding(.horizontal, 10).padding(.vertical, 8).rowSurface()
+                    }
+                    ForEach(model.localEntries, id: \.self) { entry in
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(verbatim: entry.lastPathComponent).font(.callout.weight(.medium))
+                                Text(verbatim: entry.deletingLastPathComponent().path).font(.caption).foregroundStyle(.secondary)
+                            }.lineLimit(1).truncationMode(.middle).help(entry.path)
+                            Spacer()
+                            Button("Copy to library", action: { model.addLocal(entry) }).controlSize(.small).disabled(model.localBusy)
+                        }.padding(.horizontal, 10).padding(.vertical, 8).rowSurface()
                     }
                 }
-                ForEach(model.localEntries, id: \.self) { entry in
-                HStack {
-                    VStack(alignment: .leading) {
-                        Text(verbatim: entry.lastPathComponent)
-                        Text(verbatim: entry.deletingLastPathComponent().path).font(.caption).foregroundStyle(.secondary)
-                    }.lineLimit(1).truncationMode(.middle).help(entry.path)
-                    Spacer()
-                    Button("Copy to library", action: { model.addLocal(entry) }).disabled(model.localBusy)
-                }
-                }
-            }.listStyle(.plain)
+            }
             }
         }.padding(14).dropDestination(for: URL.self) { urls, _ in
             guard !model.localBusy, urls.count == 1, let url = urls.first else { return false }
@@ -825,15 +846,13 @@ struct CatalogBrowser: View {
             HStack(spacing: 6) {
                 Text("GGUF models").font(.headline)
                 Spacer(minLength: 2)
-                Button("Select All \(count)") { model.selectAll() }
-                    .help("Select all model choices, including ones hidden by the filter")
-                    .accessibilityHint("Includes models hidden by the filter")
-                    .disabled(model.chosen.count == count)
-                Button("Deselect All") { model.clearSelection() }.disabled(model.chosen.isEmpty)
+                if !model.chosen.isEmpty {
+                    Button("Clear selection") { model.clearSelection() }
+                }
             }.controlSize(.small)
             PanelSearchField(text: $model.filter).help("Filter GGUF models by path")
             if !model.filter.isEmpty {
-                Text("Showing \(model.visibleFiles.count) of \(count) files · Select All includes hidden files.")
+                Text("Showing \(model.visibleFiles.count) of \(count) files.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }.padding(.vertical, 3)
@@ -854,19 +873,24 @@ struct CatalogBrowser: View {
                             .font(.caption.monospaced()).textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(9).rowSurface()
-                    Text("Selected files").font(.headline).padding(.top, 2)
-                    ForEach(model.modelFiles.filter { model.chosen.contains($0.path) }, id: \.path) { file in
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                Text(verbatim: file.path).font(.callout).textSelection(.enabled)
-                                Spacer(minLength: 0)
-                                Text(SizeText.bytes(file.bytes)).font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary).fixedSize()
-                            }
-                            Text(CatalogFit(bytes: file.bytes, budget: budget).caption(showHeadroom: true))
-                                .font(.caption).foregroundStyle(.secondary)
-                        }.accessibilityElement(children: .combine)
-                    }
+                    Text("Selected files").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary).padding(.top, 2).padding(.leading, 4)
+                    let selectedFiles = model.modelFiles.filter { model.chosen.contains($0.path) }
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(selectedFiles.indices, id: \.self) { i in
+                            let file = selectedFiles[i]
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                    Text(verbatim: file.path).font(.callout).textSelection(.enabled)
+                                    Spacer(minLength: 0)
+                                    Text(SizeText.bytes(file.bytes)).font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary).fixedSize()
+                                }
+                                Text(CatalogFit(bytes: file.bytes, budget: budget).caption(showHeadroom: true))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }.padding(.vertical, 8).accessibilityElement(children: .combine)
+                            if i + 1 < selectedFiles.count { Divider() }
+                        }
+                    }.padding(.horizontal, 12).rowSurface()
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(14)
             }
             Divider()
@@ -944,9 +968,8 @@ private final class RowHover: ObservableObject {
                 Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
                     .accessibilityHidden(true)
             }.padding(9).rowSurface().contentShape(Rectangle())
-                .background(hover.over ? Color.accentColor.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 10))
+                .hoverSurface(cornerRadius: 10, accent: true)
         }.buttonStyle(.plain).help(id).accessibilityHint("Browse repository files")
-            .onHover { hover.over = $0 }
     }
 }
 
@@ -956,25 +979,54 @@ private final class RowHover: ObservableObject {
     let badges: [CatalogPick]
     let selected: Bool
     let setSelected: (Bool) -> Void
+    @StateObject private var hover = RowHover()
+
+    private func badgeColor(_ pick: CatalogPick) -> Color {
+        switch pick {
+        case .largest: return .accentColor
+        case .smaller: return .blue
+        case .speed: return .purple
+        }
+    }
+
     var body: some View {
         let size = SizeText.bytes(file.bytes)
         let caption = fit.caption()
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         return Toggle(isOn: Binding(get: { selected }, set: { setSelected($0) })) {
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Text(verbatim: file.path).lineLimit(2).truncationMode(.middle)
                     Spacer(minLength: 0)
                     Text(size).font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
                 }
-                Text(caption).font(.caption).foregroundStyle(.secondary)
-                ForEach(badges, id: \.self) { badge in
-                    Text(badge.rawValue).font(.caption.weight(.semibold))
-                        .padding(.horizontal, 7).padding(.vertical, 2).pillSurface()
-                    Text(badge.reason)
-                        .font(.caption).foregroundStyle(.secondary)
+                Text(caption).font(.caption).foregroundStyle((fit.remaining ?? 0) < 0 ? Color.orange : Color.secondary)
+                if !badges.isEmpty {
+                    HStack(spacing: 6) {
+                        ForEach(badges, id: \.self) { badge in
+                            let tint = badgeColor(badge)
+                            Text(badge.rawValue).font(.caption2.weight(.semibold))
+                                .foregroundStyle(tint)
+                                .padding(.horizontal, 7).padding(.vertical, 2)
+                                .tintedPill(tint)
+                        }
+                    }
+                    ForEach(badges, id: \.self) { badge in
+                        Text(badge.reason).font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }.padding(.vertical, 2).contentShape(Rectangle())
-        }.toggleStyle(.checkbox).padding(9).rowSurface().help(file.path)
+        }.toggleStyle(.checkbox).padding(9).rowSurface()
+            .background(selected ? Color.accentColor.opacity(0.08) : hover.over ? Color.primary.opacity(0.04) : .clear, in: shape)
+            .overlay {
+                if selected {
+                    shape.strokeBorder(Color.accentColor.opacity(0.35), lineWidth: 1).allowsHitTesting(false)
+                }
+            }
+            .animation(.easeOut(duration: 0.12), value: selected)
+            .onHover { hover.over = $0 }
+            .onDisappear { hover.over = false }
+            .help(file.path)
             .accessibilityLabel("\(file.path), \(size), \(caption)\(badges.map { ", \($0.rawValue). \($0.reason)" }.joined())")
     }
 }

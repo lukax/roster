@@ -6,17 +6,29 @@ import PDFKit
         let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"]!, isDirectory: true)
         let port = Int(CommandLine.arguments[1])!
         let shared = root.appendingPathComponent("Models/shared", isDirectory: true)
+        let storeRoot = root.appendingPathComponent("history-fixture", isDirectory: true)
+        let store = ChatHistory(root: storeRoot)
+        func session(_ mode: ChatSession.Mode, id: String = "model-a") -> ChatSession {
+            ChatSession(port: port, modelID: id, modelName: "Stream check", mode: mode, history: store)
+        }
+        let legacy = storeRoot.appendingPathComponent("history")
+        let legacyJournal = legacy.appendingPathComponent("model-a.jsonl")
+        let legacySnapshots = legacy.appendingPathComponent("model-a")
+        try FileManager.default.createDirectory(at: legacySnapshots, withIntermediateDirectories: true)
+        try Data(#"{"question":"private legacy question","answer":"private Workspace reply"}"#.utf8).write(to: legacyJournal)
+        let legacySnapshot = #"{"id":"deadbeef","title":"private legacy snapshot","updatedAt":0,"entries":[{"question":"private","answer":"private"}]}"#
+        try Data(legacySnapshot.utf8).write(to: legacySnapshots.appendingPathComponent("deadbeef.json"))
         // macOS may retain command-line app preferences across isolated test homes.
         let fixtureKeys = ["WorkspaceFolderGrant.model-a", "WorkspaceFolderGrant.model-b", "WorkspaceFolderAccessEnabled"]
         for key in fixtureKeys { UserDefaults.standard.removeObject(forKey: key) }
         defer { for key in fixtureKeys { UserDefaults.standard.removeObject(forKey: key) } }
-        let generalFirst = ChatSession(port: port, modelID: "model-a", modelName: "Stream check", mode: .general)
+        let generalFirst = session(.general)
         let configured = WorkspaceFolder.configuredPath(modelID: "model-a")
         precondition(generalFirst.folder == nil && configured == shared.path,
                      "Expected \(shared.path), configured \(configured ?? "none"), access \(WorkspaceFolder.accessEnabled)")
         precondition(!FileManager.default.fileExists(atPath: shared.path))
         WorkspaceFolder.accessEnabled = false
-        let disabled = ChatSession(port: port, modelID: "model-a", modelName: "Stream check", mode: .workspace)
+        let disabled = session(.workspace)
         disabled.setFileCreation(true)
         disabled.chooseFolder()
         precondition(disabled.folder == nil && disabled.browsing == nil && !disabled.allowsFileCreation)
@@ -33,7 +45,7 @@ import PDFKit
         precondition((try? WorkspaceFolder.restore(modelID: "linked")) == nil)
         precondition(!FileManager.default.fileExists(atPath: root.appendingPathComponent("shared").path))
         try FileManager.default.removeItem(at: repos)
-        let chat = ChatSession(port: port, modelID: "model-a", modelName: "Stream check", mode: .workspace)
+        let chat = session(.workspace)
         precondition(chat.folder?.path == shared.path && !chat.allowsFileCreation)
         try "for both models".write(to: shared.appendingPathComponent("shared.txt"), atomically: true, encoding: .utf8)
         let source = "let greeting = \"Café\""
@@ -74,14 +86,22 @@ import PDFKit
         try await waitFor("tool result", in: chat) { chat.status == nil }
         precondition(chat.entries.last?.text == "Read the Swift source." && chat.entries.filter { $0.kind == .access }.count == 1)
         precondition(chat.entries.filter { $0.kind == .assistant }.map(\.text) == ["First second.", "Read the Swift source."])
+        await chat.manageHistory(.save)
+        guard let workspaceSnapshot = chat.savedSessions.first, workspaceSnapshot.turnCount == 2 else {
+            fatalError("Workspace snapshot included a canceled turn, or failed: \(chat.historyFeedback ?? "")")
+        }
 
         // The same persisted grant is available to a new workspace, never to a general session.
-        let restored = ChatSession(port: port, modelID: "model-a", modelName: "Stream check", mode: .workspace)
+        let restored = session(.workspace)
         precondition(restored.folder?.name == root.lastPathComponent)
+        await restored.refreshSavedSessions()
+        precondition(restored.savedSessions == [workspaceSnapshot])
+        await restored.manageHistory(.restore(workspaceSnapshot.id))
+        precondition(restored.entries.last?.text == "Read the Swift source." && restored.entries.last?.blocks != nil)
         restored.invalidate()
         let otherRoot = root.appendingPathComponent("other-scope")
         try FileManager.default.createDirectory(at: otherRoot, withIntermediateDirectories: false)
-        let other = ChatSession(port: port, modelID: "model-b", modelName: "Stream check", mode: .workspace)
+        let other = session(.workspace, id: "model-b")
         let common = try other.folder?.read("shared.txt")
         precondition(other.folder?.path == shared.path && common == "for both models" && !other.allowsFileCreation)
         try other.approveFolder(otherRoot)
@@ -118,23 +138,26 @@ import PDFKit
         precondition(WorkspaceFolder.configuredPath(modelID: "model-b") == nil && WorkspaceFolder.configuredPath(modelID: "model-a") == root.path)
         let saved = chat.folder!
         WorkspaceFolder.accessEnabled = false
-        let paused = ChatSession(port: port, modelID: "model-a", modelName: "Stream check", mode: .workspace)
+        let paused = session(.workspace)
         precondition(paused.folder == nil && chat.folder == nil && WorkspaceFolder.configuredPath(modelID: "model-a") == nil)
         precondition((try? saved.read("Example.swift")) == nil && (try? saved.list(".")) == nil)
         do { try saved.createNewTextFile(name: "blocked.md", content: "blocked"); fatalError("created while disabled") } catch {}
         do { try paused.approveFolder(shared); fatalError("changed saved grant while disabled") } catch {}
         paused.invalidate()
         WorkspaceFolder.accessEnabled = true
-        let resumed = ChatSession(port: port, modelID: "model-a", modelName: "Stream check", mode: .workspace)
+        let resumed = session(.workspace)
         let resumedSource = try resumed.folder?.read("Example.swift")
         precondition(resumed.folder?.path == root.path && !resumed.allowsFileCreation && resumedSource == source)
         resumed.invalidate()
-        let reopened = ChatSession(port: port, modelID: "model-b", modelName: "Stream check", mode: .workspace)
+        let reopened = session(.workspace, id: "model-b")
         precondition(reopened.folder == nil, "revocation must survive reopening Workspace")
         try reopened.approveFolder(shared)
         precondition(reopened.folder?.path == shared.path)
         print("Verified separate grants for models with the same name; parent paths, absolute paths, symlinks and hard links denied.")
-        let general = ChatSession(port: port, modelID: "model-a", modelName: "Stream check", mode: .general)
+        let general = session(.general)
+        await general.refreshSavedSessions()
+        await general.manageHistory(.restore(nil))
+        precondition(general.savedSessions.isEmpty && general.entries.isEmpty, "Unscoped or Workspace history leaked to general chat")
         precondition(general.folder == nil && general.entries.isEmpty)
         general.setFileCreation(true); precondition(!general.allowsFileCreation)
         general.chooseFolder()
@@ -181,7 +204,7 @@ import PDFKit
         precondition(general.entries.filter { $0.kind == .access }.isEmpty)
 
         // Import real files, then check what actually crosses the session's loopback API.
-        let media = ChatSession(port: port, modelID: "media", modelName: "Media fixture", mode: .general)
+        let media = session(.general, id: "media")
         let imageURL = root.appendingPathComponent("diagram.png")
         let picture = NSImage(size: NSSize(width: 500, height: 100), flipped: false) { bounds in
             NSColor.white.setFill(); NSBezierPath(rect: bounds).fill()
@@ -205,6 +228,11 @@ import PDFKit
         precondition(media.attachments.isEmpty && media.entries.last?.text == "Media fixture reply.", "\(media.entries.map(\.text))")
         send("attachments-followup", to: media)
         try await waitFor("visual follow-up", in: media) { media.status == nil }
+        await media.manageHistory(.save)
+        guard let mediaSnapshot = media.savedSessions.first else { fatalError("Missing attachment snapshot") }
+        await media.manageHistory(.restore(mediaSnapshot.id))
+        send("attachments-restored", to: media)
+        try await waitFor("restored attachment follow-up", in: media) { media.status == nil }
         media.clear()
         try release("text-only")
         await media.importAttachments([imageURL])
@@ -213,29 +241,100 @@ import PDFKit
         precondition(media.attachments.isEmpty && media.entries.contains { $0.kind == .notice && $0.text.contains("extracted text") })
         print("Verified scanned PDF import, image attachment, text-only OCR, follow-up and native draft isolation.")
 
+        general.clear()
+        for index in 0..<12 {
+            precondition(general.sendMessage("history-\(index)"))
+            try await waitFor("history turn \(index)", in: general) { general.status == nil }
+        }
+        general.draft = "unsent private note"
+        await general.importAttachments([outside])
+        let attachmentIDs = general.attachments.map(\.id)
+        precondition(!attachmentIDs.isEmpty && general.sendMessage("history-stream"))
+        try await waitFor("partial history turn", in: general) { general.entries.last?.text == "First " }
+        await general.manageHistory(.save)
+        guard let snapshot = general.savedSessions.first, snapshot.title == "history-0", snapshot.turnCount == 12 else {
+            fatalError("Snapshot lost completed turns or included a partial reply: \(general.historyFeedback ?? "")")
+        }
+        let markdown = general.exportMarkdown()
+        precondition(markdown.contains("history-0") && markdown.contains("**history-11**") && !markdown.contains("history-stream"))
+        precondition(!markdown.contains(general.draft) && !markdown.contains(outside.lastPathComponent))
+        let browser = SharedWebChat()
+        let oldURL = try await browser.url(for: general)
+        func browserState(_ url: URL) async throws -> (Int, String) {
+            var req = URLRequest(url: URL(string: "http://127.0.0.1:\(url.port!)/state")!)
+            req.setValue("Bearer " + url.fragment!, forHTTPHeaderField: "Authorization")
+            let (data, response) = try await URLSession.shared.data(for: req)
+            return ((response as! HTTPURLResponse).statusCode, String(decoding: data, as: UTF8.self))
+        }
+        let (code, visible) = try await browserState(oldURL)
+        precondition(code == 200 && visible.contains("history-11") && !visible.contains(general.historyFeedback!)
+                     && !visible.contains(general.draft) && !visible.contains(outside.lastPathComponent))
+        try release("history-stream")
+        try await waitFor("complete history stream", in: general) { general.status == nil }
+        precondition(general.entries.count == 26 && Set(general.entries.map(\.id)).count == 26)
+        await general.manageHistory(.restore(snapshot.id))
+        let (expired, _) = try await browserState(oldURL)
+        precondition(expired == 410 && general.entries.count == 24 && general.entries.first?.text == "history-0"
+                     && general.entries.last?.blocks != nil && general.attachments.map(\.id) == attachmentIDs
+                     && general.draft == "unsent private note")
+        await general.manageHistory(.delete(snapshot.id))
+        let savedGeneral = session(.general)
+        await savedGeneral.refreshSavedSessions()
+        await savedGeneral.manageHistory(.restore(nil))
+        precondition(savedGeneral.savedSessions.isEmpty && savedGeneral.entries.last?.text == "First second."
+                     && !savedGeneral.entries.contains { $0.text == "Read the Swift source." })
+        let replacedURL = try await browser.url(for: savedGeneral)
+        savedGeneral.invalidate()
+        await savedGeneral.manageHistory(.restore(nil))
+        let (replaced, _) = try await browserState(replacedURL)
+        precondition(replaced == 410 && savedGeneral.entries.isEmpty)
+        do { _ = try await browser.url(for: chat); fatalError("Shared Workspace with browser") } catch {}
+
+        // A non-directory parent makes saving fail without relying on chmod or the current user's privileges.
+        let failed = ChatSession(port: port, modelID: "failure", modelName: "Storage error", mode: .general,
+                                 history: ChatHistory(root: outside))
+        precondition(failed.sendMessage("history-failure"))
+        try await waitFor("unwritable history", in: failed) { failed.status == nil }
+        await failed.manageHistory(.save)
+        precondition(failed.historyFeedback?.contains("Couldn’t save snapshot") == true && failed.entries.count == 2)
+
         send("truncated", to: chat)
         try await waitFor("truncated tool turn", in: chat) { chat.status == nil }
         precondition(chat.entries.last?.kind == .error && chat.entries.filter { $0.kind == .access }.count == 1)
         let expected = "Exact café text.\nSecond line.\n"
         for action in ["off", "deny", "approve", "cancel", "disable", "revoke"] {
             let q = "write-" + action, target = root.appendingPathComponent(q + ".txt")
+            let notes = root.appendingPathComponent(q + ".md")
             if action != "off" { chat.setFileCreation(true) }
             send(q, to: chat)
-            try await waitFor(q, in: chat) { chat.pendingFile != nil || chat.status == nil }
-            precondition(!FileManager.default.fileExists(atPath: target.path))
-            if action == "off" { precondition(chat.pendingFile == nil); continue }
-            guard let file = chat.pendingFile, file.name == target.lastPathComponent, file.content == expected else { fatalError("wrong review") }
-            chat.decideFile(id: UUID(), allow: true)
-            precondition(chat.pendingFile?.id == file.id && !FileManager.default.fileExists(atPath: target.path))
+            try await waitFor(q, in: chat) { chat.pendingReview != nil || chat.status == nil }
+            precondition(!FileManager.default.fileExists(atPath: target.path) && !FileManager.default.fileExists(atPath: notes.path))
+            if action == "off" { precondition(chat.pendingReview == nil); continue }
+            guard let review = chat.pendingReview, review.files.map(\.name) == [target.lastPathComponent, notes.lastPathComponent],
+                  review.files.map(\.content) == [expected, "# Notes\n"] else { fatalError("wrong review") }
+            chat.decideFiles(id: UUID(), allow: true)
+            precondition(chat.pendingReview?.id == review.id && !FileManager.default.fileExists(atPath: target.path))
             switch action {
             case "cancel": chat.stopInteraction()
             case "disable":
                 WorkspaceFolder.accessEnabled = false
-                chat.decideFile(id: file.id, allow: true)
+                chat.decideFiles(id: review.id, allow: true)
             case "revoke": chat.revoke()
-            default: chat.decideFile(id: file.id, allow: action == "approve")
+            default: chat.decideFiles(id: review.id, allow: action == "approve")
             }
-            chat.decideFile(id: file.id, allow: true) // Cannot replay a decision, including after revocation.
+            chat.decideFiles(id: review.id, allow: true) // Cannot replay a decision, including after revocation.
+            if action == "approve" {
+                try await waitFor("changed batch", in: chat) { chat.pendingReview != nil || chat.status == nil }
+                let later = root.appendingPathComponent("later.md")
+                guard let next = chat.pendingReview, next.id != review.id,
+                      next.files.map(\.name) == [target.lastPathComponent, later.lastPathComponent],
+                      next.files.allSatisfy({ $0.content == "Changed proposal" }) else { fatalError("missing second review") }
+                chat.decideFiles(id: review.id, allow: true)
+                precondition(chat.pendingReview?.id == next.id && !FileManager.default.fileExists(atPath: later.path))
+                chat.decideFiles(id: next.id, allow: true)
+                let added = try Data(contentsOf: later), markdown = try Data(contentsOf: notes)
+                precondition(added == Data("Changed proposal".utf8) && markdown == Data("# Notes\n".utf8))
+            }
             try await waitFor("settled " + q, in: chat) { chat.status == nil }
             if action == "disable" { WorkspaceFolder.accessEnabled = true }
             if action == "approve" {
@@ -243,6 +342,29 @@ import PDFKit
                 precondition(bytes == Data(expected.utf8))
             } else { precondition(!FileManager.default.fileExists(atPath: target.path)) }
         }
+        // A new approval for the identical path is still a new permission. The old grant is not recoverable here.
+        try chat.approveFolder(root)
+        await chat.refreshSavedSessions()
+        await chat.manageHistory(.restore(nil))
+        precondition(chat.savedSessions.isEmpty && chat.entries.isEmpty)
+        await chat.manageHistory(.restore(workspaceSnapshot.id))
+        precondition(chat.entries.isEmpty && chat.historyFeedback?.contains("Couldn’t restore") == true)
+
+        await general.manageHistory(.save)
+        let oldScope = ChatHistory.Scope.workspace(saved.grantID)
+        let retainedWorkspace = try await store.sessions("model-a", oldScope)
+        precondition(!retainedWorkspace.isEmpty)
+        await general.manageHistory(.clear)
+        let oldTurns = try await store.recent("model-a", oldScope)
+        let oldSnapshots = try await store.sessions("model-a", oldScope)
+        let generalTurns = try await store.recent("model-a", .general)
+        let generalSnapshots = try await store.sessions("model-a", .general)
+        let otherModel = try await store.recent("media", .general)
+        precondition(oldTurns.isEmpty && oldSnapshots.isEmpty && generalTurns.isEmpty && generalSnapshots.isEmpty
+                     && !otherModel.isEmpty && !FileManager.default.fileExists(atPath: legacyJournal.path)
+                     && !FileManager.default.fileExists(atPath: legacySnapshots.path))
+        precondition(general.entries.count == 24 && general.draft == "unsent private note" && general.attachments.map(\.id) == attachmentIDs)
+        print("Verified scoped history, complete snapshots, Markdown export, browser expiry, deletion, and draft isolation.")
         print("Verified approved creation only, exact bytes, no overwrite, no link traversal, no replay after decline/cancel/revoke.")
         print("Verified streaming, cancellation, and tool handling in workspace and folder-free general sessions, plus research over denied sources.")
     }

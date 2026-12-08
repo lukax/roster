@@ -1,9 +1,14 @@
 import Combine
+import Foundation
 
 @MainActor final class OmpPluginConnection: ObservableObject {
     static let shared = OmpPluginConnection()
     @Published private(set) var busy = false
     @Published private(set) var message = ""
+    var statusLabel: String {
+        if busy { return "Checking…" }
+        return UserDefaults.standard.bool(forKey: "didSetUpOmpRosterPlugin") ? "Linked" : "Not set up"
+    }
 
     func setUp(manual: Bool) {
         guard !busy else { return }

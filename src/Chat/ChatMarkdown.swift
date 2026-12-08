@@ -272,7 +272,11 @@ struct ChatMarkdownView: View {
             var intent: InlinePresentationIntent = []
             if run.bold { intent.insert(.stronglyEmphasized) }
             if run.italic { intent.insert(.emphasized) }
-            if run.code { intent.insert(.code); part.font = .body.monospaced() }
+            if run.code {
+                intent.insert(.code)
+                part.font = .body.monospaced()
+                part.backgroundColor = Color.primary.opacity(0.07)
+            }
             part.inlinePresentationIntent = intent
             if let href = run.href { part.link = URL(string: href) }
             result.append(part)
@@ -285,6 +289,7 @@ struct ChatMarkdownView: View {
         case .paragraph: text(block.runs)
         case .heading:
             text(block.runs).font(block.level == 1 ? .title2.bold() : block.level == 2 ? .title3.bold() : .headline)
+                .padding(.top, 4)
                 .accessibilityAddTraits(.isHeader)
         case .bullet, .ordered:
             HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -292,24 +297,11 @@ struct ChatMarkdownView: View {
                 text(block.runs)
             }.accessibilityElement(children: .combine)
         case .quote:
-            text(block.runs).padding(.leading, 11)
-                .overlay(alignment: .leading) { Capsule().fill(.secondary).frame(width: 3) }
+            text(block.runs).foregroundStyle(.secondary).padding(.leading, 11)
+                .overlay(alignment: .leading) { Capsule().fill(Color.accentColor.opacity(0.45)).frame(width: 2.5) }
         case .rule: Divider()
         case .code:
-            let code = block.runs.first?.text ?? ""
-            VStack(alignment: .leading, spacing: 5) {
-                HStack {
-                    Text(verbatim: block.label ?? "Code").font(.caption.weight(.semibold)).foregroundStyle(.secondary).lineLimit(1)
-                    Spacer(minLength: 8)
-                    Button {
-                        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(code, forType: .string)
-                    } label: { Label("Copy code", systemImage: "doc.on.doc") }
-                    .labelStyle(.iconOnly).buttonStyle(.borderless).help("Copy code")
-                }
-                ScrollView(.horizontal) {
-                    Text(verbatim: code).font(.callout.monospaced()).fixedSize(horizontal: true, vertical: true)
-                }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-            }.padding(8).background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+            MarkdownCodeBlock(language: block.label, code: block.runs.first?.text ?? "")
         case .table:
             if let rows = block.rows {
                 ScrollView(.horizontal) {
@@ -326,7 +318,51 @@ struct ChatMarkdownView: View {
                         }
                     }.padding(.vertical, 2)
                 }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                    .padding(10).rowSurface()
             }
         }
+    }
+}
+
+private struct MarkdownCodeBlock: View {
+    private final class CopyState: ObservableObject { @Published var copied = false }
+    @StateObject private var copyState = CopyState()
+    let language: String?
+    let code: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Text(verbatim: language ?? "Code").font(.caption.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
+                Spacer(minLength: 8)
+                Button {
+                    guard !copyState.copied else { return }
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(code, forType: .string)
+                    copyState.copied = true
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.5))
+                        copyState.copied = false
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: copyState.copied ? "checkmark" : "doc.on.doc")
+                        Text(copyState.copied ? "Copied" : "Copy")
+                    }
+                    .font(.caption)
+                    .foregroundStyle(copyState.copied ? Color.accentColor : Color.secondary)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                }
+                .buttonStyle(.plain)
+                .hoverSurface(cornerRadius: 4)
+                .help(copyState.copied ? "Copied" : "Copy code")
+                .accessibilityLabel(copyState.copied ? "Copied code" : "Copy code")
+            }.padding(.horizontal, 10).padding(.vertical, 6)
+            Divider().opacity(0.6)
+            ScrollView(.horizontal) {
+                Text(verbatim: code).font(.callout.monospaced()).fixedSize(horizontal: true, vertical: true)
+                    .padding(10)
+            }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        }.codeWellSurface()
     }
 }

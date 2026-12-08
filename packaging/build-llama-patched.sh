@@ -5,7 +5,7 @@ mode=${1:-online}
 case "$mode" in offline|online) ;; *) exit 2;; esac
 . "$(dirname "$0")/runtime.sh"
 cache="$HOME/Library/Caches/LocalModels-build"
-out="$cache/llama-patched-$release-portable-v1"
+out="$cache/$patched_runtime"
 mkdir -p "$cache"
 [ ! -e "$out" ] || { printf '%s\n' "$out"; exit 0; }
 # Publish verified inputs and the complete output by rename, never into a live cache entry.
@@ -30,6 +30,7 @@ asset "$cmake_tar" 330b9514f5112e5ed4fb08b8b05803b776fd9b539a6ae12927d14dcc0ee2b
 cmake="$work/cmake-3.31.6-macos-universal/CMake.app/Contents/bin/cmake"
 src="$work/llama.cpp-$release"
 /usr/bin/patch -F0 -p1 -d "$src" < "$(dirname "$0")/llama-capabilities.patch"
+/usr/bin/patch -F0 -p1 -d "$src" < "$(dirname "$0")/llama-idle.patch"
 
 # Use the matching upstream distribution: the source archive alone does not
 # contain the chat frontend. Never fetch a floating UI during the CMake build.

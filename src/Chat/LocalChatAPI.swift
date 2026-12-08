@@ -209,26 +209,12 @@ final class ChatTextBuffer: @unchecked Sendable {
 }
 
 // Neither a model ID nor a tool argument ever participates in constructing a URL.
-private final class NoChatRedirects: NSObject, URLSessionTaskDelegate {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
-}
-
 final class LocalChatAPI {
     private let port: Int
     private let session: URLSession
     init(port: Int) {
         self.port = port
-        let config = URLSessionConfiguration.ephemeral
-        config.connectionProxyDictionary = [:]
-        config.httpShouldSetCookies = false
-        config.urlCredentialStorage = nil
-        config.urlCache = nil
-        config.timeoutIntervalForRequest = 180
-        config.timeoutIntervalForResource = 300
-        session = URLSession(configuration: config, delegate: NoChatRedirects(), delegateQueue: nil)
+        session = LoopbackHTTP.session(timeout: 180, resourceTimeout: 300)
     }
     deinit { session.invalidateAndCancel() }
 

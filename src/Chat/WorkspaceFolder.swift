@@ -11,6 +11,8 @@ private struct WorkspaceAccessError: LocalizedError {
 final class WorkspaceFolder: @unchecked Sendable {
     let path: String
     let name: String
+    // A new approval, even at the same path, must not inherit an earlier grant’s chat.
+    let grantID: UUID
     private let root: Int32
     private let device: dev_t
     private let inode: ino_t
@@ -39,7 +41,8 @@ final class WorkspaceFolder: @unchecked Sendable {
     private static let sensitiveNames: Set<String> = ["env", "shadow", "master.passwd", "passwd", "netrc", "auth.json", "authorized_keys", "known_hosts", "keychains", "kubeconfig", "application_default_credentials.json"]
     private static let sensitiveExtensions: Set<String> = ["env", "pem", "key", "p12", "pfx", "ppk", "jks", "keystore", "keychain", "keychain-db", "kdbx", "mobileprovision"]
 
-    init(url: URL) throws {
+    init(url: URL, grantID: UUID = UUID()) throws {
+        self.grantID = grantID
         let path = url.path
         guard url.isFileURL, url.host == nil || url.host == "" || url.host == "localhost",
               Self.allowedPath(path) else { throw Self.denied }
@@ -68,7 +71,7 @@ final class WorkspaceFolder: @unchecked Sendable {
         let data: Data
         do { data = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) }
         catch { throw bookmarkError }
-        UserDefaults.standard.set(["bookmark": data, "identity": folder.identity, "path": folder.path] as [String: Any],
+        UserDefaults.standard.set(["bookmark": data, "identity": folder.identity, "path": folder.path, "grantID": folder.grantID.uuidString] as [String: Any],
                                   forKey: bookmarkKey(modelID))
         return folder
     }
@@ -99,9 +102,15 @@ final class WorkspaceFolder: @unchecked Sendable {
         do { url = try URL(resolvingBookmarkData: data, options: [.withoutUI, .withoutMounting], relativeTo: nil, bookmarkDataIsStale: &stale) }
         catch { throw bookmarkError }
         guard !stale, url.path == path else { throw bookmarkError }
-        let folder = try WorkspaceFolder(url: url)
+        let grantID = (grant["grantID"] as? String).flatMap(UUID.init(uuidString:))
+        let folder = try WorkspaceFolder(url: url, grantID: grantID ?? UUID())
         // A bookmark may resolve by path after deletion. Never silently grant its replacement.
         guard folder.identity == identity else { throw bookmarkError }
+        if grantID == nil {
+            var upgraded = grant
+            upgraded["grantID"] = folder.grantID.uuidString
+            UserDefaults.standard.set(upgraded, forKey: bookmarkKey(modelID))
+        }
         return folder
     }
 

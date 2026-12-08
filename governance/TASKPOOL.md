@@ -3,15 +3,22 @@
 Priority order (value ÷ risk). Items requiring product decision or major change are parked at the bottom.
 
 ## Active
-- (none)
+- [ ] Catalog `mmproj` download pairing: add an `"Include vision projector (mmproj)"` toggle in `CatalogUI.swift` **Review installation** and download/record `mmprojPath` in `Hub.install` (with shared-projector safety on Trash deletion).
+- [ ] Unified Router custom port & integration test: add custom port input in `StarterGuide.swift` plus an end-to-end loopback HTTP test for `LocalModelRouter` (`/health`, `/v1/models`, streaming `/v1/chat/completions`).
+- [ ] Unify Catalog's overlapping `"Add from Mac…"` and `"Scan folder…"` buttons (`src/Catalog/CatalogUI.swift`).
+- [ ] Live panel verification & commit: run `sh tests/check-panel.sh MODEL_ID PORT OUT` against a serving model and commit Rounds 27–33 using Conventional Commits.
 
 ## Parked — pending confirmation
-- [ ] Model uninstall / Remove action (destructive; product decision).
 - [ ] Split workspaces/model-control/page into frameworks (major architecture; defer past ~10k LoC).
 - [ ] Client-side tok/s estimator to stabilize the check-panel metrics step for short generations (product/behavioral decision).
 - [ ] Overlay memory-budget and login panels as separate routes vs PresentationKit — no change unless a second entry point appears.
 
 ## Done
+- [x] Round 33: Full macOS UI/UX polish pass across DesignSystem, Header/Notices/Model Settings, Dashboard, Chat/Workspace/Markdown, Settings/Preferences, Catalog/Recommended Models, Activity, and Repair Assistant; wired live parallel-slot KV estimate, size-sorted draft candidates, and Unified Router Copy URL.
+- [x] Saved chat sessions UI: wired `savedSessions`, restore, save, delete, and Markdown export into the Chat **History** menu (`ChatView.swift`).
+- [x] Rounds 29–32: Unified loopback API router (`LocalModelRouter` + dynamic `max_tokens / 2` thinking-headroom clamp) + copyable client snippets (`ClientSnippets`); Apple Silicon inference controls (`--parallel`, `--model-draft`, `--slot-save-path`); live occlusion-aware `/slots` KV telemetry + 1-click llama.cpp timings/RSS benchmark; vision `mmproj` auto-attach (`--mmproj-path`), chat snapshot save + Markdown export, and Carbon `GlobalHotkey`.
+- [x] Round 28: Dashboard live health warning links, Model settings header disk-size badge, Settings `TimelineView` cleanup + `omp plugin` status label, and Chat composer file/image attach button.
+- [x] Round 27: Option A runtime resilience (admission-gated per-model `ctx/<id>` with optional Q8 KV cache, `reasoning/<id>` → `--reasoning-budget`, passive `/slots` + log health readout, `plugins/omp-roster/index.ts` headroom/maxTokens/`enable_thinking` fixes), safe Trash-based Model Delete / Remove (refuses external scanned folders), and UI/UX polish across Dashboard, Model settings, Chat, Catalog, and Activity footer.
 - [x] Round 20: pre-download catalog fit and per-model review headroom from revision sizes; largest fitting complete family highlighted without selecting it. Hybrid launch admission respects the recurrent-layer mask.
 - [x] Round 15: `/research` — model-planned public https sources fetched through `FetchGate` (never a tool call), cited synthesis, failed sources surfaced. Out of scope by design: libgen.li or any shadow-library download; the app reaches only public https pages through the audited gate.
 - [x] Round 13: truthful `/v1/models` capabilities (patched llama-server build, chat+tools advertised; user decision for a capability-gating client UI). Per-model selector in Preferences → Model capabilities (`--capabilities` flag + caps file); restart applies.

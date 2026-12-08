@@ -4,6 +4,9 @@ struct LocalModel: Equatable {
     let id: String, name: String
     var source: (label: String, url: URL)? = nil
     var weightsPath: String? = nil
+    var sourceRoot: String? = nil
+    var healthWarning: String? = nil
+    var benchmark: ModelBenchmarkResult? = nil
     var port = 0 // Only the lifecycle controller supplies an endpoint.
     var portMode = "auto"
     let logPath: String
@@ -11,7 +14,8 @@ struct LocalModel: Equatable {
     var workerPID = 0
     var plan = ""
     static func == (a: Self, b: Self) -> Bool {
-        a.id == b.id && a.name == b.name && a.port == b.port && a.portMode == b.portMode && a.workerPID == b.workerPID && a.needsSetup == b.needsSetup && a.plan == b.plan && a.source?.url == b.source?.url && a.weightsPath == b.weightsPath
+        guard a.benchmark == b.benchmark else { return false }
+        return a.id == b.id && a.name == b.name && a.port == b.port && a.portMode == b.portMode && a.workerPID == b.workerPID && a.needsSetup == b.needsSetup && a.plan == b.plan && a.source?.url == b.source?.url && a.weightsPath == b.weightsPath && a.sourceRoot == b.sourceRoot && a.healthWarning == b.healthWarning
     }
     // Hugging Face repository, revision and entry file for the source link under each alias.
     private static func reference(repo: String, revision: String, file: String) -> (label: String, url: URL)? {
@@ -43,7 +47,7 @@ struct LocalModel: Equatable {
             let hub = parts.lastIndex(of: "Hub").flatMap { i in parts.count > i + 4 ? i : nil }
             let source = entry.sourceRoot == nil ? hub.flatMap { reference(repo: parts[$0 + 1] + "/" + parts[$0 + 2], revision: parts[$0 + 3], file: parts[($0 + 4)...].joined(separator: "/")) } : nil
             let id = "hub-" + key
-            result.append(Self(id: id, name: name, source: source, weightsPath: entry.path, logPath: "LocalModels/installed/local.roster.\(id).log",
+            result.append(Self(id: id, name: name, source: source, weightsPath: entry.path, sourceRoot: entry.sourceRoot, logPath: "LocalModels/installed/local.roster.\(id).log",
                                needsSetup: !Hub.installedEntry(entry.path, sizes: entry.sizes, sourceRoot: entry.sourceRoot)))
         }
         // A lost or unreadable registry record must not strand a launchd job.

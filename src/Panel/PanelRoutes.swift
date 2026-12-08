@@ -28,7 +28,10 @@ struct PanelNotice {
     var copyReport: (() -> Void)? = nil
     var logURL: URL? = nil
 }
+typealias PresentFilePanel = (NSSavePanel, @escaping () -> Void) -> Void
+
 struct ModelPanel: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     let route: PanelRoute, dashboard: Dashboard, guide: StarterGuide
     @ObservedObject private var inventory = ToolInventory.shared
     let focusLocalServices: Bool
@@ -40,6 +43,7 @@ struct ModelPanel: View {
     let capsDirectory: URL
     let capsRestart: (String) -> Void
     let toggleSize: () -> Void, resize: (CGSize) -> Void, resizeCommit: () -> Void
+    let presentFilePanel: PresentFilePanel
     let webLocation: (ChatSession) async throws -> URL, webFailure: (String) -> Void
     let shareFolder: (String, String) -> Void
     let openActivity: () -> Void
@@ -77,12 +81,16 @@ struct ModelPanel: View {
     }
 
     private func attention(_ message: String, action: String, perform: @escaping () -> Void) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).accessibilityHidden(true)
-            Text(verbatim: message).font(.callout)
-            Spacer(minLength: 4)
-            Button(action, action: perform).controlSize(.small)
-        }.padding(.horizontal, 12).padding(.vertical, 6)
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).accessibilityHidden(true)
+                Text(verbatim: message).font(.callout)
+                Spacer(minLength: 4)
+                Button(action, action: perform).controlSize(.small)
+            }.padding(.horizontal, 14).padding(.vertical, 7)
+                .background(Color.orange.opacity(0.10))
+            Divider()
+        }
     }
     private var width: CGFloat { size.width }
     private var height: CGFloat { size.height }
@@ -112,10 +120,14 @@ struct ModelPanel: View {
                         .buttonStyle(.bordered).keyboardShortcut("[", modifiers: .command)
                 }
                 if route == .dashboard {
+                    let serving = dashboard.models.filter(\.running).count
                     Label(route.title, systemImage: "square.grid.2x2.fill").font(.headline)
                         .foregroundStyle(.primary)
-                    Text("\(dashboard.models.count) in library · \(dashboard.models.filter(\.running).count) serving")
-                        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                    HStack(spacing: 5) {
+                        if serving > 0 { StatusDot(color: .green, size: 6) }
+                        Text("\(dashboard.models.count) in library · \(serving) serving")
+                            .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                    }.padding(.horizontal, 8).padding(.vertical, 2.5).pillSurface()
                 }
                 else if notice == nil, case .chat(let id, let name, _) = route {
                     Menu {
@@ -150,14 +162,21 @@ struct ModelPanel: View {
                 }
                 else { Text(route.title).font(.headline).lineLimit(1).truncationMode(.middle) }
                 if notice == nil, let model = chatModel {
-                    Text(verbatim: model.chatReadiness).font(.caption.weight(.medium)).fixedSize()
-                        .foregroundStyle(model.tint)
-                        .accessibilityLabel("Chat status: \(model.chatReadiness)")
-                        .help(model.caption)
+                    HStack(spacing: 4) {
+                        StatusDot(color: model.tint, size: 6)
+                        Text(verbatim: model.chatReadiness).font(.caption.weight(.medium)).fixedSize()
+                    }
+                    .foregroundStyle(model.tint)
+                    .padding(.horizontal, 7).padding(.vertical, 2)
+                    .tintedPill(model.tint)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Chat status: \(model.chatReadiness)")
+                    .help(model.caption)
                 }
                 Spacer()
                 if notice == nil, let chat = headerChat {
                     Menu {
+                        ConversationHistoryActions(chat: chat, review: review, presentFilePanel: presentFilePanel)
                         if case .chat(_, _, let port) = route { conversationActions(chat, port: port) }
                         Button { dashboard.act(.modelSettings(chat.modelID)) } label: {
                             Label("Model settings…", systemImage: "gearshape")
@@ -169,11 +188,13 @@ struct ModelPanel: View {
                     } label: { Image(systemName: "ellipsis") }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden)
                     .frame(width: 26, height: 24).contentShape(Rectangle())
+                    .hoverSurface(cornerRadius: 6)
                     .help("More chat actions").accessibilityLabel("More chat actions")
                 }
                 Button(action: toggleSize) {
                     Image(systemName: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                 }.frame(width: 26, height: 24).contentShape(Rectangle())
+                    .hoverSurface(cornerRadius: 6)
                     .help(expanded ? "Restore compact size" : "Expand panel")
                     .accessibilityLabel(expanded ? "Restore compact size" : "Expand panel")
             }.buttonStyle(.borderless).padding(.horizontal, 14).padding(.vertical, 8)
@@ -188,7 +209,7 @@ struct ModelPanel: View {
                         ScrollView {
                             VStack(alignment: .leading, spacing: 10) {
                                 Text(notice.title).font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
-                                Text(notice.detail).textSelection(.enabled)
+                                Text(notice.detail).lineSpacing(2).textSelection(.enabled)
                             }.frame(maxWidth: .infinity, alignment: .leading).padding(16)
                         }
                     }
@@ -197,7 +218,12 @@ struct ModelPanel: View {
                         if let copy = notice.copyReport { Button("Copy report", action: copy) }
                         Spacer()
                         Button(notice.button == nil ? "Done" : "Cancel", action: back).keyboardShortcut(.cancelAction)
-                        if let button = notice.button { Button(button, action: confirm).buttonStyle(.borderedProminent) }
+                        if let button = notice.button {
+                            let destructive = ["Stop", "Move to Trash", "Remove access", "Delete snapshot", "Clear history", "Remove folder"].contains(button)
+                            Button(button, action: confirm)
+                                .buttonStyle(.borderedProminent)
+                                .tint(destructive ? .red : nil)
+                        }
                     }.padding(12)
                 }
             } else {
@@ -221,8 +247,8 @@ struct ModelPanel: View {
                         Button("Last failure report") { review(lastControlFailure) }
                             .frame(maxWidth: .infinity, alignment: .trailing).padding(8)
                     }
-                    ActivityLogView()
-                case .workspace: if let workspace { NativeChatView(chat: workspace) }
+                    ActivityLogView(runningModels: dashboard.models.filter(\.running).map { (id: $0.id, name: $0.name, port: $0.port) })
+                case .workspace: if let workspace { NativeChatView(chat: workspace, presentFilePanel: presentFilePanel) }
                 case .catalog:
                     let recommendations = RecommendedModels(setup: guide.setup, settings: guide.settings) { repo, file in
                         catalog.select(repo); catalog.filter = file
@@ -230,7 +256,7 @@ struct ModelPanel: View {
                     CatalogBrowser(model: catalog, budget: { recommendations.budgetGiB }, recommendations: recommendations)
                         .disabled(!ToolInventory.shared.healthy || ToolInventory.shared.checking)
                 case .chat(let id, _, _):
-                    if let localChat { NativeChatView(chat: localChat) }
+                    if let localChat { NativeChatView(chat: localChat, presentFilePanel: presentFilePanel) }
                     else {
                         VStack(spacing: 10) {
                             Text(chatModel?.stopped == true ? "The model is stopped." : "Chat is disconnected.")
@@ -248,15 +274,17 @@ struct ModelPanel: View {
                 ActivityStatusView(open: openActivity)
             }
         }.frame(width: width, height: height, alignment: .top)
+        .background { if reduceTransparency { Color(nsColor: .windowBackgroundColor) } }
         // Transient status (a copied URL) floats over the content; it never
         // replaces the transcript or a confirmation panel.
         .overlay(alignment: .bottom) {
             if let banner {
-                Text(verbatim: banner).font(.callout).lineLimit(1)
-                    .padding(.horizontal, 16).padding(.vertical, 9)
+                Text(verbatim: banner).font(.callout.weight(.medium)).lineLimit(1)
+                    .padding(.horizontal, 16).padding(.vertical, 8)
                     .background(.regularMaterial, in: Capsule())
-                    .overlay { Capsule().strokeBorder(Color.accentColor.opacity(0.35)) }
-                    .padding(.bottom, 12)
+                    .overlay { Capsule().strokeBorder(Color.accentColor.opacity(0.35), lineWidth: 0.75) }
+                    .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+                    .padding(.bottom, route != .activity && headerChat == nil ? 46 : 14)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                     .allowsHitTesting(false)
                     .accessibilityLabel(banner)
@@ -269,85 +297,155 @@ struct ModelPanel: View {
     private func serverAction(_ title: String, _ symbol: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol).frame(width: 26, height: 24).contentShape(Rectangle())
-        }.buttonStyle(.borderless).help(title).accessibilityLabel(title)
+        }.buttonStyle(.borderless).hoverSurface(cornerRadius: 6).help(title).accessibilityLabel(title)
     }
 
     private func modelSettings(_ model: PanelModel, index: Int) -> some View {
-        ScrollView {
+        let controlRoot = capsDirectory.deletingLastPathComponent()
+        return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(spacing: 12) {
-                    IconTile(symbol: model.icon, color: model.tint, size: 42)
+                    IconTile(symbol: model.icon, color: model.tint, size: 42, corner: 9)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(model.name).font(.title3.weight(.semibold)).textSelection(.enabled)
-                        Text(model.running ? "Serving" : model.caption).font(.callout).foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            StatusDot(color: model.tint, size: 7)
+                            Text(model.running ? "Serving" : model.caption)
+                            ModelSizeBadge(model: model)
+                        }.font(.callout).foregroundStyle(.secondary)
                     }
-                    Spacer(minLength: 0)
+                    Spacer(minLength: 4)
+                    if model.endpointVerified {
+                        Button { dashboard.act(.chat(index)) } label: {
+                            Label("Chat", systemImage: "bubble.left")
+                        }.buttonStyle(.bordered).controlSize(.small)
+                    }
+                }
+                PanelSection("Server & runtime") {
+                    VStack(alignment: .leading, spacing: 0) {
+                        let registered = PanelModel.registered(model.state)
+                        HStack(spacing: 8) {
+                            Image(systemName: "server.rack").frame(width: 20).foregroundStyle(.secondary)
+                            if model.endpointVerified {
+                                Button { dashboard.act(.copy(index)) } label: {
+                                    HStack(spacing: 5) {
+                                        Text(verbatim: "http://127.0.0.1:\(model.port)/v1")
+                                            .font(.callout.monospaced()).lineLimit(1)
+                                        Image(systemName: "doc.on.doc").font(.caption).foregroundStyle(.secondary)
+                                    }.padding(.horizontal, 4).padding(.vertical, 2).contentShape(Rectangle())
+                                }.buttonStyle(.plain).hoverSurface(cornerRadius: 5).help("Copy API URL")
+                            } else {
+                                Text("Server · \(model.chatReadiness)").font(.callout)
+                            }
+                            Spacer(minLength: 4)
+                            if model.stopped && model.decision == "blocked" {
+                                serverAction("Why can’t this model start?", "exclamationmark.triangle") { dashboard.act(.explain(index)) }
+                            } else if registered && !model.needsSetup {
+                                serverAction("Restart model…", "arrow.clockwise") { dashboard.act(.restart(model.id)) }.disabled(dashboard.busy)
+                            }
+                            Toggle("Run model", isOn: Binding(get: { registered }, set: { enable in
+                                dashboard.act(enable ? .confirmStart(model.id) : .stop(model.id))
+                            }))
+                            .labelsHidden().toggleStyle(.switch)
+                            .disabled(dashboard.busy || (!registered && !model.canRequestStart))
+                        }.controlSize(.small).padding(.vertical, 8)
+                        if model.running {
+                            Divider()
+                            ModelTelemetryRow(name: nil, port: model.port).padding(.vertical, 8)
+                            if let warning = model.healthWarning {
+                                Label(warning, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
+                                    .padding(.bottom, 6)
+                            }
+                            Divider()
+                            ModelBenchmarkRow(model: model, controlRoot: controlRoot)
+                                .id(model.workerPID)
+                        }
+                        if model.id == "qwen" || model.id.hasPrefix("hub-") {
+                            Divider()
+                            ModelRuntimeEditors(model: model, allModels: dashboard.models, controlRoot: controlRoot, restartModel: capsRestart)
+                                .id(model.id)
+                                .disabled(dashboard.busy || model.needsSetup)
+                        }
+                        Divider()
+                        ModelReasoningEditor(model: model, controlRoot: controlRoot, restartModel: capsRestart)
+                            .disabled(dashboard.busy || model.needsSetup)
+                        Divider()
+                        ModelPortEditor(model: model) { dashboard.act(.setPort(model.id, $0)) }
+                            .disabled(dashboard.busy || model.needsSetup || (!model.stopped && !PanelModel.registered(model.state)))
+                    }.padding(.horizontal, 12).padding(.vertical, 3).rowSurface()
                 }
                 toolAccess(model)
-                VStack(alignment: .leading, spacing: 0) {
-                    let registered = PanelModel.registered(model.state)
-                    HStack(spacing: 8) {
-                        Image(systemName: "server.rack").frame(width: 20).foregroundStyle(.secondary)
-                        if model.endpointVerified {
-                            Button { dashboard.act(.copy(index)) } label: {
-                                Text(verbatim: "http://127.0.0.1:\(model.port)/v1")
-                                    .font(.callout.monospaced()).lineLimit(1)
-                            }.buttonStyle(.plain).help("Copy API URL")
-                        } else {
-                            Text("Server · \(model.chatReadiness)").font(.callout)
+                PanelSection("Configuration") {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ServiceRow("Display alias", status: model.name == model.originalName ? "Default" : model.name, icon: "pencil") {
+                            ModelAliasEditor(model: model, changed: changed)
                         }
-                        Spacer(minLength: 4)
-                        if model.stopped && model.decision == "blocked" {
-                            serverAction("Why can’t this model start?", "exclamationmark.triangle") { dashboard.act(.explain(index)) }
-                        } else if registered && !model.needsSetup {
-                            serverAction("Restart model…", "arrow.clockwise") { dashboard.act(.restart(model.id)) }.disabled(dashboard.busy)
-                        }
-                        Toggle("Run model", isOn: Binding(get: { registered }, set: { enable in
-                            dashboard.act(enable ? .confirmStart(model.id) : .stop(model.id))
-                        }))
-                        .labelsHidden().toggleStyle(.switch)
-                        .disabled(dashboard.busy || (!registered && !model.canRequestStart))
-                    }.controlSize(.small).padding(.vertical, 8)
-                    Divider()
-                    ServiceRow("Display alias", status: model.name == model.originalName ? "Default" : model.name, icon: "pencil") {
-                        ModelAliasEditor(model: model, changed: changed)
-                    }
-                    Divider()
-                    ModelPortEditor(model: model) { dashboard.act(.setPort(model.id, $0)) }
-                        .disabled(dashboard.busy || model.needsSetup || (!model.stopped && !PanelModel.registered(model.state)))
-                    Divider()
-                    ServiceRow("GGUF file", status: model.weightsPath == nil ? "Unknown location" : "Location and source", icon: "doc") {
-                        if let path = model.weightsPath {
-                            Text(verbatim: path).font(.caption.monospaced()).textSelection(.enabled)
-                        } else {
-                            Text("No model file is recorded.").font(.caption)
-                        }
-                        if let source = model.source {
-                            Text(verbatim: source.label).font(.caption).textSelection(.enabled)
-                            Button("Copy source URL") {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(source.url.absoluteString, forType: .string)
+                        Divider()
+                        ServiceRow("GGUF file", status: model.weightsPath == nil ? "Unknown location" : "Location and source", icon: "doc") {
+                            if let path = model.weightsPath {
+                                Text(verbatim: path).font(.caption.monospaced()).textSelection(.enabled)
+                            } else {
+                                Text("No model file is recorded.").font(.caption)
+                            }
+                            if let source = model.source {
+                                Text(verbatim: source.label).font(.caption.monospaced()).textSelection(.enabled)
+                                Button("Copy source URL") {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(source.url.absoluteString, forType: .string)
+                                }
                             }
                         }
-                    }
-                    Divider()
-                    ServiceRow("Workspace folder", status: WorkspaceFolder.accessEnabled ? (model.sharedFolderPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Not configured") : "Off in Settings", icon: "folder") {
-                        FolderSetting(model: model, save: { shareFolder(model.id, $0) }, revoke: { dashboard.act(.revokeFolder(model.id)) })
-                    }
-                    Divider()
-                    ServiceRow("Advanced", status: "API capabilities", icon: "slider.horizontal.3") {
-                        Text("Overrides change what the server advertises to API clients. They do not grant chat access to files or the network.")
-                        if model.running { ReportedCapabilities(port: model.port) }
-                        PanelPreferences(kind: .modelCaps, current: settings, changed: changed, capsDirectory: capsDirectory,
-                                         model: model, restartModel: capsRestart)
-                    }
-                }.padding(.horizontal, 12).padding(.vertical, 3).rowSurface()
+                        Divider()
+                        ServiceRow("Workspace folder", status: WorkspaceFolder.accessEnabled ? (model.sharedFolderPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Not configured") : "Off in Settings", icon: "folder") {
+                            FolderSetting(model: model, save: { shareFolder(model.id, $0) }, revoke: { dashboard.act(.revokeFolder(model.id)) }, presentFilePanel: presentFilePanel)
+                        }
+                        Divider()
+                        ServiceRow("Connect clients", status: "omp, OpenCode, curl", icon: "terminal") {
+                            ClientSnippetView(model: model)
+                        }
+                        Divider()
+                        ServiceRow("Advanced", status: "API capabilities", icon: "slider.horizontal.3") {
+                            if model.running { ReportedCapabilities(port: model.port) }
+                            PanelPreferences(kind: .modelCaps, current: settings, changed: changed, capsDirectory: capsDirectory,
+                                             model: model, restartModel: capsRestart)
+                        }
+                    }.padding(.horizontal, 12).padding(.vertical, 3).rowSurface()
+                }
                 if let url = model.logURL {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Logs").font(.headline)
+                    PanelSection("Logs", trailing: {
+                        Button("Open full log") { dashboard.act(.log(index)) }
+                            .buttonStyle(.link).font(.caption)
+                    }) {
                         PanelLog(url: url).frame(height: 240).rowSurface()
                     }
                 }
+                VStack(alignment: .leading, spacing: 6) {
+                    if let folderRoot = model.sourceRoot {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Indexed from folder").font(.callout.weight(.medium))
+                                Text(verbatim: folderRoot).font(.caption.monospaced()).foregroundStyle(.secondary)
+                                    .lineLimit(1).truncationMode(.middle).help(folderRoot)
+                                Text("Stops scanning this folder. Files on disk are not deleted.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 8)
+                            Button("Remove folder source…") { dashboard.act(.removeFolderSource(model.id)) }
+                                .controlSize(.small).disabled(dashboard.busy)
+                        }
+                    } else {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Delete model").font(.callout.weight(.medium))
+                                Text("Moves weights to macOS Trash and removes Roster settings for this model.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 8)
+                            Button("Move to Trash…", role: .destructive) { dashboard.act(.deleteModel(model.id)) }
+                                .controlSize(.small).disabled(dashboard.busy)
+                        }
+                    }
+                }.padding(12).rowSurface()
             }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -394,23 +492,8 @@ struct ModelPanel: View {
     }
 
     @ViewBuilder private func conversationActions(_ chat: ChatSession, port: Int) -> some View {
-        Button("New chat…") {
-            review(PanelNotice(title: "Start a new conversation?", detail: "This clears the open chat and its draft, stops any reply, and disconnects browser access. Saved history is kept.", button: "New chat", action: { chat.clear() }))
-        }
-        Menu("History") {
-            Button("Resume saved conversation…") {
-                review(PanelNotice(title: "Resume saved conversation?", detail: "If saved turns are available, they will replace this chat and its draft.", button: "Resume", action: {
-                    Task { @MainActor in
-                        if await chat.resumeHistory() == 0 { chat.appendNotice("No saved conversation for this model.") }
-                    }
-                }))
-            }
-            Button("Clear saved conversation…", role: .destructive) {
-                review(PanelNotice(title: "Clear saved conversation?", detail: "This deletes saved turns for \(chat.modelName). The open chat is not cleared.", button: "Clear history", action: { chat.clearHistory() }))
-            }
-        }
-        Divider()
         Button("Open model’s Web chat") {
+            guard !chat.invalidated else { return }
             if let url = URL(string: "http://127.0.0.1:\(port)/"), NSWorkspace.shared.open(url) {
                 ModelActivity.shared.record("Opened the local Web UI.", model: chat.modelName)
             } else {
@@ -419,12 +502,16 @@ struct ModelPanel: View {
             }
         }
         Button("Continue this conversation in the browser") {
+            let generation = chat.conversationID
             Task { @MainActor in
+                guard !chat.invalidated, chat.conversationID == generation else { return }
                 do {
                     let url = try await webLocation(chat)
+                    guard !chat.invalidated, chat.conversationID == generation else { return }
                     guard NSWorkspace.shared.open(url) else { throw URLError(.cannotOpenFile) }
                     ModelActivity.shared.record("Opened browser continuation.", model: chat.modelName)
                 } catch {
+                    guard !chat.invalidated, chat.conversationID == generation else { return }
                     ModelActivity.shared.record("Could not open browser continuation.", model: chat.modelName, error: true)
                     webFailure(error.localizedDescription)
                 }
@@ -437,18 +524,31 @@ struct ModelPanel: View {
 // Tucked corner resize grip: drag to grow or shrink the panel. The size persists
 // across navigation; only the Expand/Restore toggle or the grip changes it.
 private struct ResizeGrip: View {
-    private final class GripStart: ObservableObject { @Published var value: CGSize? }
+    private final class GripStart: ObservableObject {
+        @Published var value: CGSize?
+        @Published var over = false
+    }
     let size: CGSize
     let onChange: (CGSize) -> Void
     let onEnded: () -> Void
     @StateObject private var start = GripStart()
 
     var body: some View {
-        Color.clear
+        Canvas { context, sz in
+            let stroke = Color.primary.opacity(start.over ? 0.35 : 0.14)
+            var path = Path()
+            path.move(to: CGPoint(x: sz.width - 4, y: sz.height - 9))
+            path.addLine(to: CGPoint(x: sz.width - 9, y: sz.height - 4))
+            path.move(to: CGPoint(x: sz.width - 4, y: sz.height - 5.5))
+            path.addLine(to: CGPoint(x: sz.width - 5.5, y: sz.height - 4))
+            context.stroke(path, with: .color(stroke), style: StrokeStyle(lineWidth: 1, lineCap: .round))
+        }
             .frame(width: 18, height: 18)
             .contentShape(Rectangle())
             .help("Drag to resize the panel")
             .accessibilityLabel("Resize panel")
+            .onHover { start.over = $0 }
+            .onDisappear { start.over = false }
             .gesture(DragGesture(minimumDistance: 1)
                 .onChanged { value in
                     if start.value == nil { start.value = size }
@@ -478,7 +578,7 @@ private struct PanelLog: View {
                 PanelSearchField(text: $tail.filter).help("Filter log lines")
                 Toggle("Follow", isOn: $tail.follow).toggleStyle(.button).controlSize(.small)
                     .help("Keep the newest matching log line visible. Turn off to read earlier lines.")
-                Button(tail.copied ? "Copied" : "Copy") {
+                Button {
                     guard !tail.copied, !tail.text.isEmpty else { return }
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(displayLog(), forType: .string)
@@ -487,6 +587,9 @@ private struct PanelLog: View {
                         try? await Task.sleep(for: .seconds(1.5))
                         tail.copied = false
                     }
+                } label: {
+                    if tail.copied { Label("Copied", systemImage: "checkmark") }
+                    else { Text("Copy") }
                 }.controlSize(.small).disabled(displayLog().isEmpty || tail.text == "Loading…")
                     .accessibilityLabel("Copy the shown log to the clipboard")
             }.padding(.horizontal, 12).padding(.vertical, 8)
@@ -499,9 +602,12 @@ private struct PanelLog: View {
                         Text("Waiting for the first log entry…").foregroundStyle(.secondary)
                     } else if tail.filter.isEmpty {
                         ForEach(lines.indices, id: \.self) { i in
+                            let isErr = Self.isErrorLine(lines[i])
                             Text(verbatim: String(lines[i])).font(.caption.monospaced())
-                                .foregroundStyle(Self.isErrorLine(lines[i]) ? Color.orange : Color.primary)
+                                .foregroundStyle(isErr ? Color.orange : Color.primary)
                                 .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 4).padding(.vertical, isErr ? 1 : 0)
+                                .background(isErr ? Color.orange.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                         }
                     } else {
                         let matches = lines.indices.filter { lines[$0].localizedCaseInsensitiveContains(tail.filter) }
@@ -509,14 +615,17 @@ private struct PanelLog: View {
                             Text("No matching lines").font(.caption).foregroundStyle(.secondary).padding(.vertical, 8)
                         } else {
                             ForEach(matches, id: \.self) { i in
+                                let isErr = Self.isErrorLine(lines[i])
                                 Text(verbatim: String(lines[i])).font(.caption.monospaced())
-                                    .foregroundStyle(Self.isErrorLine(lines[i]) ? Color.orange : Color.primary)
+                                    .foregroundStyle(isErr ? Color.orange : Color.primary)
                                     .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 4).padding(.vertical, isErr ? 1 : 0)
+                                    .background(isErr ? Color.orange.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                             }
                         }
                     }
                     Color.clear.frame(height: 1).id("log-bottom")
-                }.padding()
+                }.padding(10)
             }
             .onChange(of: tail.text, initial: true) { _, _ in if tail.follow { proxy.scrollTo("log-bottom", anchor: .bottom) } }
             .onChange(of: tail.filter) { _, _ in if tail.follow { proxy.scrollTo("log-bottom", anchor: .bottom) } }
@@ -580,6 +689,7 @@ private struct ModelPortEditor: View {
                 Spacer()
                 if !draft.automatic {
                     TextField("1024–65535", text: $draft.number)
+                        .textFieldStyle(.roundedBorder)
                         .frame(width: 88).accessibilityLabel("Custom port")
                 }
                 Toggle("Auto port", isOn: $draft.automatic).labelsHidden().toggleStyle(.switch)
@@ -620,7 +730,7 @@ private struct ModelAliasEditor: View {
     }
     var body: some View {
         HStack {
-            TextField(original, text: $draft.text).accessibilityLabel("Display alias").onSubmit(save)
+            TextField(original, text: $draft.text).textFieldStyle(.roundedBorder).accessibilityLabel("Display alias").onSubmit(save)
             Button("Save", action: save).disabled((alias.isEmpty ? original : alias) == model.name)
         }.help("Clear the alias to restore the original model name.")
             .onAppear { draft.text = model.name == original ? "" : model.name }
@@ -631,16 +741,484 @@ private struct FolderSetting: View {
     private final class Draft: ObservableObject { @Published var path = "" }
     @StateObject private var draft = Draft()
     let model: PanelModel, save: (String) -> Void, revoke: () -> Void
+    let presentFilePanel: PresentFilePanel
+
+    private func chooseFolder() {
+        let picker = NSOpenPanel()
+        picker.title = "Choose Workspace folder"
+        picker.canChooseFiles = false
+        picker.canChooseDirectories = true
+        picker.canCreateDirectories = true
+        if let current = model.sharedFolderPath {
+            picker.directoryURL = URL(fileURLWithPath: current, isDirectory: true)
+        }
+        presentFilePanel(picker) {
+            guard let url = picker.url else { return }
+            draft.path = url.path
+            save(url.path)
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(verbatim: model.sharedFolderPath ?? "No shared folder").font(.caption).textSelection(.enabled)
-            TextField("Existing folder path", text: $draft.path).disabled(!WorkspaceFolder.accessEnabled)
+            HStack(spacing: 6) {
+                TextField("Existing folder path", text: $draft.path).textFieldStyle(.roundedBorder).disabled(!WorkspaceFolder.accessEnabled)
+                Button("Choose…", action: chooseFolder).disabled(!WorkspaceFolder.accessEnabled)
+            }
             HStack {
                 Button("Share folder…") { save(draft.path) }.disabled(!WorkspaceFolder.accessEnabled || draft.path.isEmpty)
                 Button("Use default…") { save(WorkspaceFolder.sharedURL.path) }.disabled(!WorkspaceFolder.accessEnabled)
                 Button("Revoke…", action: revoke).disabled(model.sharedFolderPath == nil)
             }.controlSize(.small)
         }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct ModelSizeBadge: View {
+    private final class State: ObservableObject { @Published var label: String? }
+    @StateObject private var state = State()
+    let model: PanelModel
+
+    var body: some View {
+        Group {
+            if let label = state.label {
+                Text("· \(label)").monospacedDigit()
+            }
+        }.task(id: model.id) {
+            let id = model.id, path = model.weightsPath, root = model.sourceRoot
+            let bytes = await Task.detached(priority: .utility) {
+                Hub.diskSizeBytes(for: id, weightsPath: path, sourceRoot: root)
+            }.value
+            if !Task.isCancelled { state.label = bytes.map(SizeText.bytes) }
+        }
+    }
+}
+
+
+private struct ModelBenchmarkRow: View {
+    private final class State: ObservableObject {
+        @Published var result: ModelBenchmarkResult?
+        @Published var running = false
+        @Published var error = ""
+    }
+    @StateObject private var state = State()
+    let model: PanelModel
+    let controlRoot: URL
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Image(systemName: "gauge.with.dots.needle.67percent").frame(width: 20).foregroundStyle(.secondary)
+                if let result = state.result ?? model.benchmark {
+                    Text(verbatim: result.summary).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                } else {
+                    Text("Local benchmark").font(.callout)
+                }
+                Spacer(minLength: 4)
+                if state.running {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button(state.result == nil && model.benchmark == nil ? "Measure" : "Re-run") {
+                        state.running = true
+                        state.error = ""
+                    }.controlSize(.small)
+                }
+            }
+            if !state.error.isEmpty {
+                Text(verbatim: state.error).font(.caption).foregroundStyle(.orange).padding(.leading, 28)
+            }
+        }.padding(.vertical, 6)
+            .task(id: state.running) {
+                guard state.running else { return }
+                defer { state.running = false }
+                do {
+                    let result = try await ModelBenchmark.run(port: model.port, workerPID: model.workerPID)
+                    try Task.checkCancellation()
+                    state.result = result
+                    do {
+                        try ModelBenchmarkResult.save(result, id: model.id, controlRoot: controlRoot)
+                        ModelActivity.shared.record("Measured local speed: \(result.shortDecode).", model: model.name)
+                    } catch {
+                        state.error = "Measured, but could not save: \(error.localizedDescription)"
+                    }
+                } catch {
+                    if !Task.isCancelled { state.error = error.localizedDescription }
+                }
+            }
+    }
+}
+
+private struct ModelRuntimeEditors: View {
+    private final class Preview: ObservableObject {
+        @Published var info: ModelContextInfo?
+        @Published var activeParallel = 1
+        @Published var revision = 0
+        @Published var message = "Checking launch profile…"
+    }
+    @StateObject private var preview = Preview()
+    let model: PanelModel, allModels: [PanelModel], controlRoot: URL
+    let restartModel: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let info = preview.info {
+                ModelContextEditor(model: model, controlRoot: controlRoot, restartModel: restartModel,
+                                   info: info, parallel: preview.activeParallel)
+            } else { Text(verbatim: preview.message).font(.caption).padding(.vertical, 8) }
+            Divider()
+            ModelPerformanceEditor(model: model, allModels: allModels, controlRoot: controlRoot, restartModel: restartModel,
+                                   adjustable: preview.info?.allowsOverrides == true,
+                                   onParallelChange: { preview.activeParallel = $0 }) {
+                preview.info = nil
+                preview.message = "Checking launch profile…"
+                preview.revision += 1
+            }
+        }.task(id: preview.revision) {
+            let id = model.id
+            let (ok, text) = await Task.detached(priority: .utility) {
+                control("context-info", LocalModel(id: id, name: id, logPath: ""))
+            }.value
+            guard !Task.isCancelled else { return }
+            preview.activeParallel = ParallelSlotsPreference.read(id: id, controlRoot: controlRoot)
+            preview.info = ok ? ModelContextInfo.parse(text) : nil
+            preview.message = text.hasPrefix("blocked ") ? String(text.dropFirst(8)) : "Context estimate unavailable."
+        }
+    }
+}
+
+private struct ModelPerformanceEditor: View {
+    private final class Draft: ObservableObject {
+        @Published var savedParallel = 1
+        @Published var parallel = 1
+        @Published var savedSlotCache = false
+        @Published var slotCache = false
+        @Published var savedDraft = ""
+        @Published var draftID = ""
+        @Published var candidateSizes: [String: Int64] = [:]
+        @Published var feedback = ""
+    }
+    @StateObject private var draft = Draft()
+    let model: PanelModel
+    let allModels: [PanelModel]
+    let controlRoot: URL
+    let restartModel: (String) -> Void
+    let adjustable: Bool
+    let onParallelChange: (Int) -> Void
+    let saved: () -> Void
+
+    private var dirty: Bool {
+        draft.parallel != draft.savedParallel || draft.slotCache != draft.savedSlotCache || draft.draftID != draft.savedDraft
+    }
+
+    private var draftCandidates: [PanelModel] {
+        allModels
+            .filter { $0.id != model.id && !$0.needsSetup && ($0.id == "qwen" || $0.id.hasPrefix("hub-")) }
+            .sorted { a, b in
+                let sa = draft.candidateSizes[a.id] ?? Int64.max
+                let sb = draft.candidateSizes[b.id] ?? Int64.max
+                return sa != sb ? sa < sb : a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+            }
+    }
+
+    private func load() {
+        draft.savedParallel = ParallelSlotsPreference.read(id: model.id, controlRoot: controlRoot)
+        draft.parallel = draft.savedParallel
+        onParallelChange(draft.parallel)
+        draft.savedSlotCache = SlotCachePreference.read(id: model.id, controlRoot: controlRoot)
+        draft.slotCache = draft.savedSlotCache
+        draft.savedDraft = DraftModelPreference.read(id: model.id, controlRoot: controlRoot) ?? ""
+        draft.draftID = draft.savedDraft
+        draft.feedback = ""
+    }
+
+    private func save(andRestart: Bool) {
+        do {
+            try ParallelSlotsPreference.write(draft.parallel, id: model.id, controlRoot: controlRoot)
+            try SlotCachePreference.write(draft.slotCache, id: model.id, controlRoot: controlRoot)
+            try DraftModelPreference.write(draft.draftID.isEmpty ? nil : draft.draftID, id: model.id, controlRoot: controlRoot)
+            draft.savedParallel = draft.parallel
+            draft.savedSlotCache = draft.slotCache
+            draft.savedDraft = draft.draftID
+            draft.feedback = andRestart ? "" : "Saved for next start."
+            ModelActivity.shared.record("Saved performance settings.", model: model.name)
+            saved()
+            if andRestart { restartModel(model.id) }
+        } catch {
+            draft.feedback = error.localizedDescription
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "square.stack.3d.up").frame(width: 20).foregroundStyle(.secondary)
+                Text("Parallel slots").font(.callout)
+                Spacer()
+                if adjustable {
+                    Picker("Parallel slots", selection: $draft.parallel) {
+                        ForEach(ParallelSlotsPreference.options, id: \.self) { n in
+                            Text("\(n)").tag(n)
+                        }
+                    }.labelsHidden().fixedSize()
+                } else { Text("1 (fixed)").foregroundStyle(.secondary) }
+            }
+            Toggle(isOn: $draft.slotCache) {
+                HStack(spacing: 8) {
+                    Image(systemName: "memorychip.fill").frame(width: 20).foregroundStyle(.secondary)
+                    Text("Warm KV cache across sleep").font(.callout)
+                }
+            }.toggleStyle(SettingsToggleStyle())
+                .disabled(Bundle.main.url(forResource: "llama-idle-cache", withExtension: nil) == nil)
+                .help("With the patched runtime, cached prompts stay in private temporary files during idle sleep. Stopping the worker discards them.")
+            if !draftCandidates.isEmpty || !draft.savedDraft.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "hare").frame(width: 20).foregroundStyle(.secondary)
+                    Text("Draft model").font(.callout)
+                    Spacer()
+                    Picker("Draft model", selection: $draft.draftID) {
+                        Text("Off").tag("")
+                        if !draft.savedDraft.isEmpty && !draftCandidates.contains(where: { $0.id == draft.savedDraft }) {
+                            Text("Unavailable draft").tag(draft.savedDraft)
+                        }
+                        ForEach(draftCandidates) { candidate in
+                            let sizeSuffix = draft.candidateSizes[candidate.id].map { " · \(SizeText.bytes($0))" } ?? ""
+                            Text(verbatim: candidate.name + sizeSuffix).tag(candidate.id)
+                        }
+                    }.labelsHidden().fixedSize()
+                }
+            }
+            if dirty {
+                HStack {
+                    Spacer()
+                    Button("Cancel", action: load)
+                    if PanelModel.registered(model.state) {
+                        Button("Save") { save(andRestart: false) }
+                        Button("Restart to apply…") { save(andRestart: true) }.buttonStyle(.borderedProminent)
+                    } else {
+                        Button("Save") { save(andRestart: false) }.buttonStyle(.borderedProminent)
+                    }
+                }.controlSize(.small)
+            }
+            if !draft.feedback.isEmpty {
+                Text(draft.feedback).font(.caption).foregroundStyle(.secondary).padding(.leading, 28)
+            }
+        }.controlSize(.small).padding(.vertical, 8)
+            .onAppear(perform: load)
+            .onChange(of: model.id) { _, _ in load() }
+            .onChange(of: draft.parallel) { _, next in onParallelChange(next) }
+            .task(id: allModels.map(\.id)) {
+                let candidates = allModels.filter { $0.id != model.id && !$0.needsSetup && ($0.id == "qwen" || $0.id.hasPrefix("hub-")) }
+                    .map { ($0.id, $0.weightsPath, $0.sourceRoot) }
+                let sizes = await Task.detached(priority: .utility) {
+                    var map = [String: Int64]()
+                    for (id, path, root) in candidates {
+                        if let bytes = Hub.diskSizeBytes(for: id, weightsPath: path, sourceRoot: root) { map[id] = bytes }
+                    }
+                    return map
+                }.value
+                if !Task.isCancelled { draft.candidateSizes = sizes }
+            }
+    }
+}
+
+private struct ClientSnippetView: View {
+    private final class State: ObservableObject {
+        @Published var selected: ClientSnippet = .omp
+        @Published var copied = false
+    }
+    @StateObject private var state = State()
+    @ObservedObject private var router = LocalModelRouter.shared
+    let model: PanelModel
+
+    var body: some View {
+        let worker = LocalModelRouter.Worker(id: model.id, port: model.port, pid: model.workerPID)
+        let snippet = model.endpointVerified ? router.snippet(for: worker, client: state.selected) : nil
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Picker("Client", selection: $state.selected) {
+                    ForEach(ClientSnippet.allCases) { kind in Text(kind.rawValue).tag(kind) }
+                }.labelsHidden().pickerStyle(.segmented)
+                Button {
+                    guard let snippet, snippet == router.snippet(for: worker, client: state.selected) else { return }
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(snippet, forType: .string)
+                    state.copied = true
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.5))
+                        state.copied = false
+                    }
+                } label: {
+                    Label(state.copied ? "Copied" : "Copy", systemImage: state.copied ? "checkmark" : "doc.on.doc")
+                }.controlSize(.small).disabled(snippet == nil)
+            }
+            if let snippet {
+                Text(verbatim: snippet).font(.caption.monospaced()).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(8).codeWellSurface()
+            } else {
+                Text("Client configuration requires a verified running endpoint and its reported context size.").font(.caption)
+            }
+        }
+    }
+}
+
+private struct ModelContextEditor: View {
+    private final class Draft: ObservableObject {
+        @Published var saved: ContextPreference = .auto
+        @Published var selectedTokens: Int = 0 // 0 = auto
+        @Published var kvQ8 = false
+        @Published var feedback = ""
+    }
+    @StateObject private var draft = Draft()
+    let model: PanelModel
+    let controlRoot: URL
+    let restartModel: (String) -> Void
+    let info: ModelContextInfo, parallel: Int
+
+    private var proposed: ContextPreference {
+        draft.selectedTokens == 0 ? .auto : .fixed(tokens: draft.selectedTokens, kvQ8: draft.kvQ8)
+    }
+
+    private var options: [Int] {
+        ContextPreference.presets.filter { $0 <= info.trainedContext }
+    }
+
+    private func load() {
+        let current = ContextPreference.read(id: model.id, controlRoot: controlRoot)
+        draft.saved = current
+        switch current {
+        case .auto:
+            draft.selectedTokens = 0
+            draft.kvQ8 = false
+        case let .fixed(tokens, kvQ8):
+            draft.selectedTokens = tokens
+            draft.kvQ8 = kvQ8
+        }
+        draft.feedback = ""
+    }
+
+    private func save(andRestart: Bool) {
+        do {
+            try ContextPreference.write(proposed, id: model.id, controlRoot: controlRoot)
+            draft.saved = proposed
+            draft.feedback = andRestart ? "" : "Saved for next start."
+            ModelActivity.shared.record("Saved context window setting.", model: model.name)
+            if andRestart { restartModel(model.id) }
+        } catch {
+            draft.feedback = error.localizedDescription
+            ModelActivity.shared.record("Could not save context window setting.", model: model.name, error: true)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.left.and.right.text.vertical").frame(width: 20).foregroundStyle(.secondary)
+                Text("Context window").font(.callout)
+                Spacer()
+                if info.allowsOverrides {
+                    Picker("Context window", selection: $draft.selectedTokens) {
+                        Text("Auto (\(ContextPreference.formatTokens(info.defaultTokens)))").tag(0)
+                        ForEach(options, id: \.self) { tokens in
+                            Text(ContextPreference.formatTokens(tokens)).tag(tokens)
+                        }
+                    }.labelsHidden().fixedSize()
+                } else { Text("\(ContextPreference.formatTokens(info.defaultTokens)) (fixed)").foregroundStyle(.secondary) }
+            }
+            if info.allowsOverrides && draft.selectedTokens > 65_536 {
+                Toggle("Compact KV cache (Q8)", isOn: $draft.kvQ8)
+                    .toggleStyle(SettingsToggleStyle()).font(.caption).padding(.leading, 28)
+                    .help("Uses Q8_0 KV cache to roughly halve context memory usage.")
+            }
+            Group {
+                let est = info.estimate(for: proposed, parallel: parallel)
+                let note = String(format: "Needs ~%.1f GiB of %.1f GiB budget%@", est.totalGiB, info.budgetGiB,
+                                  est.kvDeltaGiB > 0.05 ? String(format: " (KV +%.1f GiB)", est.kvDeltaGiB) : "")
+                Text(note).font(.caption).foregroundStyle(est.fitsBudget ? Color.secondary : Color.orange).padding(.leading, 28)
+            }
+            if info.allowsOverrides && proposed != draft.saved {
+                HStack {
+                    Spacer()
+                    Button("Cancel", action: load)
+                    if PanelModel.registered(model.state) {
+                        Button("Save") { save(andRestart: false) }
+                        Button("Restart to apply…") { save(andRestart: true) }.buttonStyle(.borderedProminent)
+                    } else {
+                        Button("Save") { save(andRestart: false) }.buttonStyle(.borderedProminent)
+                    }
+                }.controlSize(.small)
+            }
+            if !draft.feedback.isEmpty {
+                Text(draft.feedback).font(.caption).foregroundStyle(.secondary).padding(.leading, 28)
+            }
+        }.controlSize(.small).padding(.vertical, 8)
+            .onAppear(perform: load)
+            .onChange(of: model.id) { _, _ in load() }
+    }
+}
+
+private struct ModelReasoningEditor: View {
+    private final class Draft: ObservableObject {
+        @Published var saved: ReasoningBudget = .runtimeDefault
+        @Published var selected: ReasoningBudget = .runtimeDefault
+        @Published var feedback = ""
+    }
+    @StateObject private var draft = Draft()
+    let model: PanelModel
+    let controlRoot: URL
+    let restartModel: (String) -> Void
+
+    private func load() {
+        let current = ReasoningBudget.read(id: model.id, controlRoot: controlRoot)
+        draft.saved = current
+        draft.selected = current
+        draft.feedback = ""
+    }
+
+    private func save(andRestart: Bool) {
+        do {
+            try ReasoningBudget.write(draft.selected, id: model.id, controlRoot: controlRoot)
+            draft.saved = draft.selected
+            draft.feedback = andRestart ? "" : "Saved for next start."
+            ModelActivity.shared.record("Saved thinking budget setting.", model: model.name)
+            if andRestart { restartModel(model.id) }
+        } catch {
+            draft.feedback = error.localizedDescription
+            ModelActivity.shared.record("Could not save thinking budget setting.", model: model.name, error: true)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "brain").frame(width: 20).foregroundStyle(.secondary)
+                Text("Thinking budget").font(.callout)
+                Spacer()
+                Picker("Thinking budget", selection: $draft.selected) {
+                    ForEach(ReasoningBudget.allOptions, id: \.self) { option in
+                        Text(option.label).tag(option)
+                    }
+                }.labelsHidden().fixedSize()
+            }
+            Text("Caps thinking tokens per reply so agents keep room for final answers and summaries.")
+                .font(.caption).foregroundStyle(.secondary).padding(.leading, 28)
+            if draft.selected != draft.saved {
+                HStack {
+                    Spacer()
+                    Button("Cancel", action: load)
+                    if PanelModel.registered(model.state) {
+                        Button("Save") { save(andRestart: false) }
+                        Button("Restart to apply…") { save(andRestart: true) }.buttonStyle(.borderedProminent)
+                    } else {
+                        Button("Save") { save(andRestart: false) }.buttonStyle(.borderedProminent)
+                    }
+                }.controlSize(.small)
+            }
+            if !draft.feedback.isEmpty {
+                Text(draft.feedback).font(.caption).foregroundStyle(.secondary).padding(.leading, 28)
+            }
+        }.controlSize(.small).padding(.vertical, 8)
+            .onAppear(perform: load)
+            .onChange(of: model.id) { _, _ in load() }
     }
 }

@@ -92,13 +92,14 @@ struct RepairAssistant: View {
     @ObservedObject private var session = RepairSession.shared
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
                 Text("Optional and online. The provider gets only the diagnostic you approve. It cannot run commands, read files, or change your Mac.")
                     .font(.caption).foregroundStyle(.secondary)
                 Picker("Provider", selection: Binding(get: { session.provider }, set: { session.disconnect(); session.provider = $0 })) {
                     ForEach(RepairProvider.allCases) { provider in Text(provider.title).tag(provider) }
                 }.disabled(session.working)
                 connection
+                Divider()
                 if session.preview == nil {
                     TextField("Describe the issue (no secrets or personal paths)", text: $session.issue)
                         .textFieldStyle(.roundedBorder).accessibilityLabel("Issue to include in the diagnostic")
@@ -113,6 +114,7 @@ struct RepairAssistant: View {
                 } else if let preview = session.preview {
                     Text("Exactly what will be sent").font(.headline)
                     Text(verbatim: preview).font(.caption.monospaced()).textSelection(.enabled)
+                        .padding(10).frame(maxWidth: .infinity, alignment: .leading).codeWellSurface()
                     HStack {
                         Button("Edit diagnostic") { session.preview = nil; session.error = "" }.disabled(session.working)
                         Button("Send to \(session.provider.title)") { session.send() }
@@ -120,7 +122,7 @@ struct RepairAssistant: View {
                     }
                 }
                 if session.working { ProgressView().controlSize(.small) }
-                if !session.error.isEmpty { Label(session.error, systemImage: "exclamationmark.triangle").textSelection(.enabled) }
+                if !session.error.isEmpty { Label(session.error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).textSelection(.enabled) }
                 if !session.advice.isEmpty {
                     Divider()
                     Text("Provider advice").font(.headline)
@@ -134,7 +136,7 @@ struct RepairAssistant: View {
                     }
                 }
                 if session.ready { Button("Disconnect", action: session.disconnect) }
-        }.padding(10).rowSurface()
+        }.padding(12).rowSurface()
     }
 
     @ViewBuilder private var connection: some View {
@@ -145,11 +147,12 @@ struct RepairAssistant: View {
                 if session.signIn != nil {
                     Text("Authorize in the sign-in window, copy the one-time code, then return here to connect.").font(.caption)
                     SecureField("One-time authorization code", text: $session.code)
+                        .textFieldStyle(.roundedBorder)
                     Button("Connect", action: session.connect).disabled(session.code.isEmpty || session.working)
                 }
             } else { Label("Connected to OpenRouter for this session", systemImage: "checkmark") }
         } else {
-            SecureField("Developer API key", text: $session.key).disabled(session.working)
+            SecureField("Developer API key", text: $session.key).textFieldStyle(.roundedBorder).disabled(session.working)
             Text("Developer API billing applies, not your chat subscription. The key stays in memory until you close the panel or disconnect.")
                 .font(.caption).foregroundStyle(.secondary)
         }

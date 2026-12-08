@@ -50,7 +50,8 @@ class OfflinePackaging(unittest.TestCase):
                     self.assertEqual(archive.read_bytes(), b'incomplete cached download')
 
     def test_partial_patched_cache_is_not_shipped(self):
-        patched = self.cache / f'llama-patched-{RELEASE}-portable-v1'; patched.mkdir()
+        name = subprocess.check_output(['/bin/sh', '-c', '. ./packaging/runtime.sh; printf %s "$patched_runtime"'], cwd=ROOT, text=True)
+        patched = self.cache / name; patched.mkdir()
         (patched / 'LICENSE').write_text('license')
         (patched / 'llama-server').write_bytes(b'partial build')
         result = self.bundle()

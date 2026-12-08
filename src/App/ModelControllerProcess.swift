@@ -1,11 +1,11 @@
 import Foundation
 
-func control(_ verb: String, _ model: LocalModel? = nil, argument: String? = nil) -> (Bool, String) {
+func control(_ verb: String, _ model: LocalModel? = nil, argument: String? = nil, input: FileHandle = .nullDevice) -> (Bool, String) {
     let task = Process(), pipe = Pipe()
     task.executableURL = Bundle.main.resourceURL?.appendingPathComponent("scripts/models.sh")
     task.arguments = (model.map { [verb, $0.id] } ?? [verb]) + (argument.map { [$0] } ?? [])
     task.environment = ProcessInfo.processInfo.environment.merging(["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]) { _, new in new }
-    task.standardInput = FileHandle.nullDevice; task.standardOutput = pipe
+    task.standardInput = input; task.standardOutput = pipe
     // Only controller stdout is suitable for a shareable report. System tools can
     // put private paths and environment-specific diagnostics on stderr.
     task.standardError = FileHandle.standardError

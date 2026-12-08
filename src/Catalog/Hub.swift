@@ -543,7 +543,7 @@ enum Hub {
 
     private struct Selection {
         let repo: [String], root: URL, files: [HubFile]
-        let entries: [(file: HubFile, sizes: [Int64])]
+        let entries: [(file: HubFile, sizes: [Int64], projector: HubFile?)]
     }
 
     private struct RevisionIndex {
@@ -551,12 +551,22 @@ enum Hub {
         var unusable = Set<String>()
         var shards = [String: Shard]()
         var families = [String: [HubFile]]()
+        var projectors = [String: [HubFile]]()
+
+        func projector(for path: String) -> HubFile? {
+            guard !projectors.isEmpty, let key = ModelProjector.family(path, projector: false),
+                  let matches = projectors[key], matches.count == 1, !unusable.contains(matches[0].path) else { return nil }
+            return matches[0]
+        }
 
         init(_ revision: HubRevision) {
             for file in revision.files {
                 guard names.insert(file.path).inserted, file.bytes >= 0 else {
                     unusable.insert(file.path)
                     continue
+                }
+                if file.bytes > 0, let key = ModelProjector.family(file.path, projector: true), (try? Hub.validate(file.path)) != nil {
+                    projectors[key, default: []].append(file)
                 }
                 do {
                     if let piece = try Hub.shard(file.path) {
@@ -606,11 +616,14 @@ enum Hub {
             guard !index.unusable.contains(file.path), file.bytes > 0,
                   let components = try? validate(file.path), let name = components.last, isModelName(name),
                   components[0].caseInsensitiveCompare(stageName) != .orderedSame else { continue }
-            let choice: HubFile
+            let weights: Int64
             if index.shards[file.path] != nil {
                 guard let bytes = familySizes[file.path] else { continue }
-                choice = HubFile(path: file.path, bytes: bytes)
-            } else { choice = file }
+                weights = bytes
+            } else { weights = file.bytes }
+            let (bytes, tooLarge) = weights.addingReportingOverflow(index.projector(for: file.path)?.bytes ?? 0)
+            guard !tooLarge else { continue }
+            let choice = HubFile(path: file.path, bytes: bytes)
             let (sum, overflow) = total.addingReportingOverflow(choice.bytes)
             guard !overflow else { return [] }
             total = sum
@@ -632,15 +645,18 @@ enum Hub {
             sizes[members[0].path] = members.map(\.bytes)
             wanted.formUnion(members.map(\.path))
         }
+        for path in wanted {
+            if let file = index.projector(for: path) { wanted.insert(file.path) }
+        }
         let root = (["Hub"] + repo + [revision.sha]).reduce(models) { $0.appendingPathComponent($1, isDirectory: true) }
         let files = revision.files.filter { wanted.contains($0.path) }
-        var entries = [(file: HubFile, sizes: [Int64])]()
+        var entries = [(file: HubFile, sizes: [Int64], projector: HubFile?)]()
         for file in files {
             let components = try validate(file.path)
             guard components[0].caseInsensitiveCompare(stageName) != .orderedSame else { throw HubError("Reserved installation path: \(file.path)") }
             guard let name = components.last, isModelName(name) else { continue }
             if let piece = index.shards[file.path], piece.index != 1 { continue }
-            entries.append((file, sizes[file.path] ?? [file.bytes]))
+            entries.append((file, sizes[file.path] ?? [file.bytes], index.projector(for: file.path)))
         }
         return Selection(repo: repo, root: root, files: files, entries: entries)
     }
@@ -722,7 +738,7 @@ enum Hub {
                 return [url.deletingLastPathComponent().appendingPathComponent(files[0].path, isDirectory: false)]
             }
             var found = [URL]()
-            try discover(in: url) { entry, _ in found.append(entry) }
+            try discover(in: url) { entry, _, _ in found.append(entry) }
             return found.sorted { $0.path < $1.path }
         }
     }
@@ -730,7 +746,7 @@ enum Hub {
     // Anchor every child open to the directory actually enumerated. A rename during
     // discovery cannot turn a validated folder into a path through a link or mount.
     fileprivate static func discover(in url: URL, grant: ModelFolderGrant? = nil, excluding: Set<String> = [],
-                                     visitEntry: (URL, [HubFile]) throws -> Void) throws {
+                                     visitEntry: (URL, [HubFile], HubFile?) throws -> Void) throws {
         let fd = Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY)
         guard fd >= 0 else {
             if grant != nil, [ENOENT, ENOTDIR, ELOOP, ESTALE].contains(errno) { return }
@@ -743,6 +759,7 @@ enum Hub {
         var remaining = 10_000
         func visit(_ folder: URL, _ dir: Int32, depth: Int) throws {
             guard depth <= 16 else { throw HubError("Folder is too deep to scan. Choose a more specific model folder.") }
+            var entries = [(URL, [HubFile])](), projectors = [String: [HubFile]]()
             try directoryNames(dir) { name in
                 try Task.checkCancellation()
                 remaining -= 1
@@ -764,10 +781,20 @@ enum Hub {
                     var live = stat()
                     guard fstat(next, &live) == 0, live.st_dev == child.st_dev, live.st_ino == child.st_ino else { return }
                     try visit(path, next, depth: depth + 1)
+                } else if grant != nil, ModelFolderGrant.matches(child, device: root.st_dev),
+                          let family = ModelProjector.family(name, projector: true) {
+                    projectors[family, default: []].append(HubFile(path: path.path, bytes: child.st_size))
                 } else if ModelFolderGrant.matches(child, device: root.st_dev), path.pathExtension.lowercased() == "gguf",
                           ((try? shard(name))?.index ?? 1) == 1, let files = try? localMembers(path, in: dir, device: root.st_dev) {
-                    try visitEntry(path, files)
+                    if grant == nil { try visitEntry(path, files, nil) }
+                    else { entries.append((path, files)) }
                 }
+            }
+            for (path, files) in entries {
+                let matches = projectors.isEmpty ? nil : ModelProjector.family(path.lastPathComponent, projector: false).flatMap { projectors[$0] }
+                let projector = matches?.count == 1 ? matches?.first : nil
+                let verified = projector.flatMap { ModelProjector.valid(URL(fileURLWithPath: $0.path), expectedBytes: $0.bytes, device: root.st_dev) ? $0 : nil }
+                try visitEntry(path, files, verified)
             }
         }
         try visit(url, fd, depth: 0)
@@ -889,10 +916,12 @@ enum Hub {
     static func alreadyInstalled(_ revision: HubRevision, paths: [String]) -> Bool {
         guard let plan = try? selection(revision, paths: paths),
               plan.files.allSatisfy({ (try? existingSize(plan.root.appendingPathComponent($0.path))) == $0.bytes }) else { return false }
-        for (file, sizes) in plan.entries {
+        for (file, sizes, projector) in plan.entries {
             let url = plan.root.appendingPathComponent(file.path)
             guard let record = registryEntry(at: recordURL(for: url)),
                   record.path == url.path, record.sizes == nil || record.sizes == sizes,
+                  record.mmprojPath == projector.map({ plan.root.appendingPathComponent($0.path).path }), record.mmprojBytes == projector?.bytes,
+                  projector.map({ ModelProjector.valid(plan.root.appendingPathComponent($0.path), expectedBytes: $0.bytes) }) ?? true,
                   installedEntry(record.path, sizes: sizes) else { return false }
         }
         return true
@@ -906,7 +935,7 @@ enum Hub {
         for component in ["Hub"] + plan.repo + [revision.sha] { root.appendPathComponent(component, isDirectory: true); try directory(root) }
         try await fetch(plan.files, repo: plan.repo, sha: revision.sha, root: root, namespace: revision.files,
                         configuration: configuration, progress: progress)
-        for (file, sizes) in plan.entries {
+        for (file, sizes, projector) in plan.entries {
             let url = root.appendingPathComponent(file.path)
             guard GGUF.isEntrypoint(url, parts: sizes.count) else {
                 if FileManager.default.fileExists(atPath: recordURL(for: url).path) {
@@ -915,7 +944,12 @@ enum Hub {
                 throw HubError("\(file.path) is not a runnable GGUF model. Choose model weights rather than an adapter or other auxiliary file.")
             }
             guard installedEntry(url.path, sizes: sizes) else { throw HubError("Invalid or incomplete GGUF shard set: \(url.path)") }
-            try register(url, name: "\(revision.repo) · \(file.path) (\(revision.sha.prefix(8)))", sizes: sizes)
+            let proj = projector.map { root.appendingPathComponent($0.path) }
+            if let proj, let projector, !ModelProjector.valid(proj, expectedBytes: projector.bytes) {
+                throw HubError("Invalid multimodal projector: \(projector.path)")
+            }
+            try register(url, name: "\(revision.repo) · \(file.path) (\(revision.sha.prefix(8)))", sizes: sizes,
+                         mmprojPath: proj?.path, mmprojBytes: projector?.bytes)
         }
         return root
     }
@@ -1013,9 +1047,12 @@ enum Hub {
         let name: String, path: String
         let sizes: [Int64]?
         let sourceRoot: String?
+        let mmprojPath: String?
+        let mmprojBytes: Int64?
 
-        init(name: String, path: String, sizes: [Int64]?, sourceRoot: String? = nil) {
-            self.name = name; self.path = path; self.sizes = sizes; self.sourceRoot = sourceRoot
+        init(name: String, path: String, sizes: [Int64]?, sourceRoot: String? = nil, mmprojPath: String? = nil, mmprojBytes: Int64? = nil) {
+            self.name = name; self.path = path; self.sizes = sizes; self.sourceRoot = sourceRoot; self.mmprojPath = mmprojPath
+            self.mmprojBytes = mmprojBytes
         }
     }
 
@@ -1038,11 +1075,231 @@ enum Hub {
         models.appendingPathComponent("LocalModels/installed/\(registryKey(for: entry)).json")
     }
 
-    private static func register(_ url: URL, name: String, sizes: [Int64], exclusive: Bool = false) throws {
+    struct RemovalFile: Equatable, Sendable {
+        let url: URL, group: String, name: String
+        let device: dev_t, inode: ino_t, birth: Int, birthNanos: Int
+        let bytes: Int64, modified: Int, modifiedNanos: Int
+
+        fileprivate init(_ url: URL, group: String, name: String, attrs: stat) throws {
+            guard attrs.st_mode & S_IFMT == S_IFREG, attrs.st_nlink == 1 else {
+                throw HubError("Refusing to remove a linked or non-regular file: \(url.path)")
+            }
+            self.url = url; self.group = group; self.name = name
+            device = attrs.st_dev; inode = attrs.st_ino
+            birth = attrs.st_birthtimespec.tv_sec; birthNanos = attrs.st_birthtimespec.tv_nsec
+            // A running worker can append a shutdown message to its reviewed log.
+            let log = group == "Settings" && name == "server.log"
+            bytes = log ? 0 : attrs.st_size
+            modified = log ? 0 : attrs.st_mtimespec.tv_sec
+            modifiedNanos = log ? 0 : attrs.st_mtimespec.tv_nsec
+        }
+    }
+
+    struct ModelRemovalPlan: Equatable, Sendable {
+        fileprivate let root: URL, id: String, weightsPath: String?
+        fileprivate let items: [RemovalFile]
+        let weightCount: Int, totalBytes: Int64, location: String
+    }
+
+    private static func weightFamily(_ entry: URL) throws -> [URL] {
+        guard entry.pathExtension.lowercased() == "gguf" else { throw HubError("Invalid model entry file.") }
+        guard let piece = try shard(entry.lastPathComponent) else { return [entry] }
+        guard piece.index == 1, piece.width <= 8, piece.total <= 65535 else { throw HubError("Invalid GGUF shard family.") }
+        let folder = entry.deletingLastPathComponent()
+        return (1...piece.total).map { folder.appendingPathComponent(piece.member($0, width: piece.width), isDirectory: false) }
+    }
+
+    private static func managedWeights(_ id: String, path: String?, root: URL) throws -> (files: [URL], folder: URL, receipt: URL?) {
+        let folder: URL, paths: [String]
+        if let starter = StarterModel.defaults.first(where: { $0.id == id }) {
+            folder = root.appendingPathComponent(starter.folder, isDirectory: true)
+            paths = starter.artifacts.map(\.file)
+        } else if id == CoderModel.id {
+            folder = root.appendingPathComponent(CoderModel.directory, isDirectory: true)
+            paths = CoderModel.shardPaths
+        } else {
+            let prefix = root.appendingPathComponent("Hub", isDirectory: true).path + "/"
+            guard let path, ModelFolderGrant.clean(path), path.utf8.starts(with: prefix.utf8),
+                  id == "hub-" + ModelFolderGrant.registryKey(for: path) else { throw HubError("Cannot verify the managed model path and installation record.") }
+            let entry = URL(fileURLWithPath: path, isDirectory: false)
+            let receipt = root.appendingPathComponent("LocalModels/installed/\(id.dropFirst(4)).json", isDirectory: false)
+            guard let record = decodedEntry(at: receipt), record.sourceRoot == nil,
+                  record.path.utf8.elementsEqual(path.utf8) else { throw HubError("The installation record changed or is unavailable.") }
+            let files = try weightFamily(entry)
+            guard record.sizes == nil || record.sizes?.count == files.count else { throw HubError("Invalid model shard record.") }
+            return (files, entry.deletingLastPathComponent(), receipt)
+        }
+        let files = paths.map { folder.appendingPathComponent($0, isDirectory: false) }
+        guard path == nil || files.first?.path == path else { throw HubError("The model path changed.") }
+        return (files, folder, nil)
+    }
+
+    private static func removalFile(_ url: URL, group: String, name: String) throws -> RemovalFile? {
+        // info() opens all parent components with O_NOFOLLOW_ANY and stats only
+        // the final directory entry, without following it (including dangling links).
+        do {
+            guard let attrs = try info(url) else { return nil }
+            return try RemovalFile(url, group: group, name: name, attrs: attrs)
+        } catch let error as POSIXError where error.code == .ENOENT { return nil }
+    }
+
+    static func removalPlan(for id: String, weightsPath: String?, sourceRoot: String?, root: URL = Hub.models) throws -> ModelRemovalPlan {
+        guard sourceRoot == nil else { throw HubError("Folder-indexed models are not deleted from disk. Remove the scanned folder instead.") }
+        let weights = try managedWeights(id, path: weightsPath, root: root)
+        var items: [RemovalFile] = [], total: Int64 = 0
+        for url in weights.files {
+            guard let file = try removalFile(url, group: "Weights", name: url.lastPathComponent) else { continue }
+            let (sum, overflow) = total.addingReportingOverflow(file.bytes)
+            guard !overflow else { throw HubError("Invalid model size.") }
+            total = sum; items.append(file)
+        }
+        let weightCount = items.count, control = root.appendingPathComponent("LocalModels", isDirectory: true)
+        func sidecar(_ url: URL, _ name: String) throws {
+            if let file = try removalFile(url, group: "Settings", name: name) { items.append(file) }
+        }
+        if let receipt = weights.receipt {
+            try sidecar(receipt, "receipt.json")
+            try sidecar(receipt.deletingLastPathComponent().appendingPathComponent("local.roster.\(id).log"), "server.log")
+        } else { try sidecar(weights.folder.appendingPathComponent("server.log"), "server.log") }
+        for setting in ["ports", "caps", "ctx", "reasoning", "parallel", "draft", "slotcache", "mmproj"] {
+            try sidecar(control.appendingPathComponent("\(setting)/\(id)", isDirectory: false), setting)
+        }
+        try sidecar(control.appendingPathComponent("benchmarks/\(id).json", isDirectory: false), "benchmark.json")
+        let slots = control.appendingPathComponent("slots/\(id)", isDirectory: true)
+        let cache: FileHandle?
+        do { cache = try openDirectory(slots) } catch let error as POSIXError where error.code == .ENOENT { cache = nil }
+        if let cache {
+            defer { try? cache.close() }
+            var names: [String] = []
+            try directoryNames(cache.fileDescriptor) { name in
+                guard let name, names.count < 65_535 else { throw HubError("Cannot verify this model’s slot cache.") }
+                names.append(name)
+            }
+            for name in names.sorted() {
+                let url = slots.appendingPathComponent(name, isDirectory: false)
+                guard let file = try removalFile(url, group: "Slot cache", name: name) else { throw HubError("The slot cache changed.") }
+                items.append(file)
+            }
+        }
+        guard !items.isEmpty else { throw HubError("No managed files were found to remove.") }
+        return .init(root: root, id: id, weightsPath: weightsPath, items: items, weightCount: weightCount, totalBytes: total, location: weights.folder.path)
+    }
+
+    static func trashManagedModel(_ plan: ModelRemovalPlan, drain: (FileHandle) throws -> Void,
+                                  moveToTrash: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }) throws {
+        let root = try openDirectory(plan.root)
+        defer { try? root.close() }
+        guard ModelFolderGrant.trustedRegistryDirectory(root.fileDescriptor) else { throw HubError("Unsafe model directory.") }
+        let control = plan.root.appendingPathComponent("LocalModels", isDirectory: true)
+        try directory(control)
+        let dir = try openDirectory(control)
+        defer { try? dir.close() }
+        guard ModelFolderGrant.trustedRegistryDirectory(dir.fileDescriptor) else { throw HubError("Unsafe model control directory.") }
+        let fd = openat(dir.fileDescriptor, "lifecycle.lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw posixError() }
+        let lock = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? lock.close() }
+        var attrs = stat()
+        guard fstat(fd, &attrs) == 0, attrs.st_mode & S_IFMT == S_IFREG, attrs.st_nlink == 1, attrs.st_uid == geteuid(),
+              flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw HubError("Another model operation is in progress, or the lifecycle lock is unsafe.") }
+        func verify() throws {
+            guard try removalPlan(for: plan.id, weightsPath: plan.weightsPath, sourceRoot: nil, root: plan.root) == plan else {
+                throw HubError("The reviewed files changed. Review model removal again.")
+            }
+        }
+        try verify()
+        try drain(lock)
+        try verify()
+        try trashGroup(plan, moveToTrash: moveToTrash)
+    }
+
+    // Move only the reviewed inodes through pinned directory descriptors, then
+    // trash ONE private directory. Failure on a later shard restores earlier
+    // members without overwriting anything created at their original names.
+    private static func trashGroup(_ plan: ModelRemovalPlan, moveToTrash: (URL) throws -> Void) throws {
+        let root = try openDirectory(plan.root)
+        defer { try? root.close() }
+        guard ModelFolderGrant.trustedRegistryDirectory(root.fileDescriptor) else { throw HubError("Unsafe model directory.") }
+        let name = "Roster removal \(plan.id) \(UUID().uuidString)"
+        let url = plan.root.appendingPathComponent(name, isDirectory: true)
+        guard mkdirat(root.fileDescriptor, name, 0o700) == 0 else { throw posixError() }
+        let fd = openat(root.fileDescriptor, name, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw posixError() }
+        defer { close(fd) }
+        var groups = [String: FileHandle](), sources = [URL: FileHandle]()
+        defer { withExtendedLifetime((groups, sources)) {} }
+        var moved = [(file: RemovalFile, source: Int32, stage: Int32)]()
+        do {
+            // The native Trash API takes a URL, not an fd. Pin the new directory's
+            // file reference and check it against the opened inode before handing it over.
+            guard let ref = CFURLCreateFileReferenceURL(nil, url as CFURL, nil)?.takeRetainedValue(),
+                  CFURLIsFileReferenceURL(ref) else { throw HubError("Cannot identify the staging directory.") }
+            for file in plan.items {
+                let parent = file.url.deletingLastPathComponent()
+                if sources[parent] == nil { sources[parent] = try openDirectory(parent) }
+                if groups[file.group] == nil {
+                    guard mkdirat(fd, file.group, 0o700) == 0 else { throw posixError() }
+                    let group = openat(fd, file.group, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+                    guard group >= 0 else { throw posixError() }
+                    groups[file.group] = FileHandle(fileDescriptor: group, closeOnDealloc: true)
+                }
+                let source = sources[parent]!.fileDescriptor, stage = groups[file.group]!.fileDescriptor
+                func verify(_ dir: Int32, _ name: String) throws {
+                    var attrs = stat()
+                    guard fstatat(dir, name, &attrs, AT_SYMLINK_NOFOLLOW) == 0,
+                          try RemovalFile(file.url, group: file.group, name: file.name, attrs: attrs) == file else {
+                        throw HubError("The reviewed file was replaced: \(file.url.path)")
+                    }
+                }
+                try verify(source, file.url.lastPathComponent)
+                guard renameatx_np(source, file.url.lastPathComponent, stage, file.name, UInt32(RENAME_EXCL)) == 0 else { throw posixError() }
+                moved.append((file, source, stage))
+                try verify(stage, file.name)
+            }
+            var opened = stat(), referenced = stat()
+            guard let resolved = CFURLCreateFilePathURL(nil, ref, nil)?.takeRetainedValue() as URL?,
+                  fstat(fd, &opened) == 0, lstat(resolved.path, &referenced) == 0,
+                  referenced.st_dev == opened.st_dev, referenced.st_ino == opened.st_ino else { throw HubError("The staging directory changed.") }
+            try moveToTrash(ref as URL)
+        } catch {
+            var restored = true
+            for (file, source, stage) in moved.reversed() {
+                if renameatx_np(stage, file.name, source, file.url.lastPathComponent, UInt32(RENAME_EXCL)) != 0 { restored = false }
+            }
+            for group in groups.keys { unlinkat(fd, group, AT_REMOVEDIR) }
+            unlinkat(root.fileDescriptor, name, AT_REMOVEDIR)
+            guard restored else { throw HubError("Removal was interrupted. Recover remaining files from \(url.path). No replacement was overwritten.") }
+            throw error
+        }
+    }
+
+    static func diskSizeBytes(for id: String, weightsPath: String?, sourceRoot: String?, root: URL = Hub.models) -> Int64? {
+        let files: [URL], device: dev_t?
+        if let sourceRoot {
+            guard let path = weightsPath, id == "hub-" + ModelFolderGrant.registryKey(for: path),
+                  let granted = ModelFolderGrant.device(for: path, sourceRoot: sourceRoot, in: root.appendingPathComponent("LocalModels")),
+                  let family = try? weightFamily(URL(fileURLWithPath: path)) else { return nil }
+            files = family; device = granted
+        } else {
+            guard let weights = try? managedWeights(id, path: weightsPath, root: root) else { return nil }
+            files = weights.files; device = nil
+        }
+        var total: Int64 = 0
+        for url in files {
+            guard let attrs = try? info(url), attrs.st_mode & S_IFMT == S_IFREG, attrs.st_nlink == 1,
+                  device == nil || attrs.st_dev == device else { return nil }
+            let (sum, overflow) = total.addingReportingOverflow(attrs.st_size)
+            guard !overflow else { return nil }; total = sum
+        }
+        return total > 0 ? total : nil
+    }
+
+    private static func register(_ url: URL, name: String, sizes: [Int64], exclusive: Bool = false,
+                                 mmprojPath: String? = nil, mmprojBytes: Int64? = nil) throws {
         let app = models.appendingPathComponent("LocalModels"), entries = app.appendingPathComponent("installed")
         try directory(app); try directory(entries)
         let dest = recordURL(for: url)
-        let data = try JSONEncoder().encode(RegistryEntry(name: name, path: url.path, sizes: sizes))
+        let data = try JSONEncoder().encode(RegistryEntry(name: name, path: url.path, sizes: sizes, mmprojPath: mmprojPath, mmprojBytes: mmprojBytes))
         if exclusive {
             let dir = try openDirectory(entries)
             defer { try? dir.close() }
@@ -1137,9 +1394,9 @@ enum ModelFolderIndex {
         }
     }
 
-    private static func entry(_ path: String, root: String, sizes: [Int64]) -> Hub.RegistryEntry {
+    private static func entry(_ path: String, root: String, sizes: [Int64], mmprojPath: String?, mmprojBytes: Int64?) -> Hub.RegistryEntry {
         let relative = String(decoding: path.utf8.dropFirst(root.utf8.count + 1), as: UTF8.self)
-        return .init(name: "Folder · \(relative)", path: path, sizes: sizes, sourceRoot: root)
+        return .init(name: "Folder · \(relative)", path: path, sizes: sizes, sourceRoot: root, mmprojPath: mmprojPath, mmprojBytes: mmprojBytes)
     }
 
     // Ignore unknown receipts, even at a colliding name. Only a folder receipt
@@ -1176,7 +1433,8 @@ enum ModelFolderIndex {
                 // live enclosing grant on the same volume.
                 if let sizes = old.sizes, let other = ordered.first(where: { $0.contains(old.path) &&
                     Hub.installedEntry(old.path, sizes: sizes, sourceRoot: $0.path) }) {
-                    try publish(JSONEncoder().encode(entry(old.path, root: other.path, sizes: sizes)), as: name, in: fd, replace: true)
+                    let replacement = entry(old.path, root: other.path, sizes: sizes, mmprojPath: old.mmprojPath, mmprojBytes: old.mmprojBytes)
+                    try publish(JSONEncoder().encode(replacement), as: name, in: fd, replace: true)
                 } else { try erase(name, in: fd) }
             }
         }
@@ -1193,9 +1451,9 @@ enum ModelFolderIndex {
                 guard !managed(folder) else { continue }
                 do {
                     try Hub.localAccess(folder) {
-                        try Hub.discover(in: folder, grant: grant, excluding: roots) { url, files in
+                        try Hub.discover(in: folder, grant: grant, excluding: roots) { url, files, projector in
                             let name = ModelFolderGrant.registryKey(for: url.path) + ".json"
-                            desired[name] = entry(url.path, root: grant.path, sizes: files.map(\.bytes))
+                            desired[name] = entry(url.path, root: grant.path, sizes: files.map(\.bytes), mmprojPath: projector?.path, mmprojBytes: projector?.bytes)
                         }
                     }
                 } catch is CancellationError { throw CancellationError() }

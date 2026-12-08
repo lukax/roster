@@ -142,8 +142,16 @@ struct RecommendedModels: View {
                         .font(.callout)
                 }
                 ForEach(picks) { pick in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(pick.id == picks.first?.id ? "Best default for this Mac" : "Smaller alternative").font(.caption).foregroundStyle(.secondary)
+                    let best = pick.id == picks.first?.id
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(best ? "Best default for this Mac" : "Smaller alternative")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(best ? Color.accentColor : Color.secondary)
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .background {
+                                if best { Capsule().fill(Color.accentColor.opacity(0.13)) }
+                                else { Capsule().fill(.quaternary.opacity(0.55)) }
+                            }
                         Text(pick.name).font(.headline)
                         Text("\(SizeText.gib(Double(pick.bytes) / ModelFootprint.gib)) download · about \(SizeText.gib(pick.need)) to run")
                             .font(.caption).foregroundStyle(.secondary)
@@ -153,7 +161,8 @@ struct RecommendedModels: View {
                 }
             }
             if !fitsStarter {
-                Text("Other downloads").font(.headline).accessibilityAddTraits(.isHeader)
+                Text("Other downloads").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+                    .padding(.top, 6).padding(.leading, 4).accessibilityAddTraits(.isHeader)
             }
             ForEach(StarterModel.defaults) { m in
                 starterRow(m, budget: budget, knownLimit: gpu > 0)
@@ -169,8 +178,15 @@ struct RecommendedModels: View {
         let fits = footprint <= budget
         return VStack(alignment: .leading, spacing: 8) {
             if fits {
-                Text(m.id == "qwen" ? "Best default for chat and coding" : "Larger alternative · 4K context")
-                    .font(.caption).foregroundStyle(.secondary)
+                let best = m.id == "qwen"
+                Text(best ? "Best default for chat and coding" : "Larger alternative · 4K context")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(best ? Color.accentColor : Color.secondary)
+                    .padding(.horizontal, 7).padding(.vertical, 2)
+                    .background {
+                        if best { Capsule().fill(Color.accentColor.opacity(0.13)) }
+                        else { Capsule().fill(.quaternary.opacity(0.55)) }
+                    }
             }
             ModelInstallRow(m, restart: { setup.install(m) }) {
                 HStack(spacing: 10) {
@@ -178,8 +194,16 @@ struct RecommendedModels: View {
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(m.name).font(.headline)
-                        Text("\(m.id == "qwen" ? "UD-Q4_K_M" : "UD-IQ2_M") · \(m.size) · \(installed ? "Installed" : "Not installed")")
-                            .font(.caption).foregroundStyle(.secondary)
+                        HStack(spacing: 5) {
+                            Text("\(m.id == "qwen" ? "UD-Q4_K_M" : "UD-IQ2_M") · \(m.size)")
+                                .foregroundStyle(.secondary)
+                            if installed {
+                                Text("Installed").font(.caption2.weight(.semibold)).foregroundStyle(.green)
+                                    .padding(.horizontal, 6).padding(.vertical, 1.5).tintedPill(.green)
+                            } else {
+                                Text("· Not installed").foregroundStyle(.secondary)
+                            }
+                        }.font(.caption)
                     }
                     Spacer(minLength: 4)
                     if !installed && setup.pending?.model.id != m.id {
@@ -192,7 +216,7 @@ struct RecommendedModels: View {
                           ? "About \(SizeText.gib(footprint)) to run · \(SizeText.gib(budget - footprint)) left in budget"
                           : "Not a fit: needs about \(SizeText.gib(footprint)), over this Mac’s model budget.",
                           systemImage: fits ? "memorychip" : "exclamationmark.triangle")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(fits ? Color.secondary : Color.orange)
                 }
             }
             if let pending = setup.pending, pending.model.id == m.id {

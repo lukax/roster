@@ -10,7 +10,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let panel = NSPopover()
     private var host: NSHostingController<ModelPanel>?
-    private var scanPicker: NSOpenPanel?
+    private var filePicker: NSSavePanel?
     private lazy var catalog = CatalogModel(onInstall: { [weak self] in self?.refresh() },
                                             requestScanFolder: { [weak self] in self?.chooseScanFolder() })
     private lazy var setup = StarterSetup(root: root, onInstall: { [weak self] in self?.refresh() })
@@ -128,6 +128,8 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     @MainActor func applicationDidFinishLaunching(_ note: Notification) {
         ModelActivity.shared.record("Roster started.")
         OmpPluginConnection.shared.setUp(manual: false)
+        GlobalHotkey.shared.onTrigger = { [weak self] in self?.showPanel() }
+        GlobalHotkey.shared.applySaved()
         RuntimeUpdates.shared.onAvailable = { [weak self] build in
             self?.announceUpdate("Runtime update available", "llama.cpp b\(build) is available. See Settings → Local services → llama.cpp server.")
         }
@@ -166,6 +168,9 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         UserDefaults.standard.set(true, forKey: "didCheckStarterModels")
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // Quit is accepted here; update finalization may keep the process alive for a while.
+        for session in conversations.values { session.chat.invalidate() }
+        workspace?.chat.invalidate()
         ModelActivity.shared.record("Roster closed.")
         Task { @MainActor in
             do { try await AutomaticAppInstaller.shared.finish(enabled: AppUpdates.shared.automatic) }
@@ -175,7 +180,11 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         return .terminateLater
     }
-    func applicationWillTerminate(_ notification: Notification) { Downloads.shared.save() }
+    func applicationWillTerminate(_ notification: Notification) {
+        Downloads.shared.save()
+        LocalModelRouter.shared.stop()
+        GlobalHotkey.shared.unregister()
+    }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showPanel(); return true
     }
@@ -244,6 +253,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         render()
     }
     func popoverDidClose(_ notification: Notification) {
+        filePicker?.cancel(nil)
         if route == .workspace { workspace?.chat.stopInteraction() }
         if route != .repair || !RepairSession.shared.awaitingBrowserCode { RepairSession.shared.disconnect() }
     }
@@ -261,7 +271,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         presentPanel()
     }
     private func chooseScanFolder() {
-        guard scanPicker == nil, route == .catalog, !catalog.scanningFolders, canRunModelControls() else { return }
+        guard filePicker == nil, route == .catalog, !catalog.scanningFolders, canRunModelControls() else { return }
         let picker = NSOpenPanel()
         picker.title = "Scan for local models"
         picker.message = "Choose a folder to read now and on future scans. Complete GGUF models are added to your library without copying them. Remove the folder in Roster to stop scanning it."
@@ -270,16 +280,25 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         picker.canChooseDirectories = true
         picker.canCreateDirectories = false
         picker.directoryURL = Hub.models
-        scanPicker = picker
-        let previous = panel.behavior
+        presentFilePanel(picker) { [weak self] in
+            guard let self, let url = picker.url, self.canRunModelControls() else { return }
+            self.catalog.showingLocalImport = true
+            self.catalog.addModelFolder(url)
+        }
+    }
+
+    // A separate system file dialog must not dismiss our transient popover and stop Workspace.
+    private func presentFilePanel(_ picker: NSSavePanel, _ accepted: @escaping () -> Void) {
+        guard filePicker == nil, panel.isShown else { return }
+        filePicker = picker
+        let previous = panel.behavior, origin = route
         panel.behavior = .applicationDefined
         picker.begin { [weak self] response in
             guard let self else { return }
-            self.scanPicker = nil
+            self.filePicker = nil
             self.panel.behavior = previous
-            guard response == .OK, let url = picker.url, self.route == .catalog, self.canRunModelControls() else { return }
-            self.catalog.showingLocalImport = true
-            self.catalog.addModelFolder(url)
+            guard response == .OK, self.panel.isShown, self.route == origin, self.notice == nil else { return }
+            accepted()
         }
     }
 
@@ -421,12 +440,24 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let activeBadge: MenuBarState? = index.map { states[$0] == "ready" ? .ready : states[$0] == "sleeping" ? .idle : .waiting }
         item.button?.image = Self.menuBarImages[dependenciesFailed ? .failed : activeBadge ?? (failed ? .failed : waiting ? .waiting : .idle)]
         item.button?.toolTip = label; item.button?.setAccessibilityLabel("Roster: " + label)
+        let controlRoot = root.appendingPathComponent("LocalModels")
         let rows = zip(models, states).map { model, state in
             PanelModel(id: model.id, name: UserDefaults.standard.string(forKey: PanelModel.aliasKey(model.id)) ?? model.name,
-                       state: state, port: model.port, originalName: model.name, logURL: root.appendingPathComponent(model.logPath),
+                       state: state, port: model.port, workerPID: model.workerPID, originalName: model.name, logURL: root.appendingPathComponent(model.logPath),
                        portMode: model.portMode, needsSetup: model.needsSetup, plan: model.plan,
-                       sharedFolderPath: WorkspaceFolder.configuredPath(modelID: model.id), source: model.source, weightsPath: model.weightsPath)
+                       sharedFolderPath: WorkspaceFolder.configuredPath(modelID: model.id), source: model.source, weightsPath: model.weightsPath, sourceRoot: model.sourceRoot, healthWarning: model.healthWarning,
+                       benchmark: model.benchmark, contextTokens: LocalModelRouter.shared.context(for: .init(id: model.id, port: model.port, pid: model.workerPID)))
         }
+        let routerRoutes = rows.filter { $0.endpointVerified && $0.workerPID > 0 }.map { m in
+            LocalModelRouter.Route(worker: .init(id: m.id, port: m.port, pid: m.workerPID),
+                                   alias: m.name, originalName: m.originalName ?? m.name,
+                                   reasoningBudget: ReasoningBudget.read(id: m.id, controlRoot: controlRoot))
+        }
+        LocalModelRouter.shared.updateRoutes(routerRoutes)
+        let routerEnabled = UserDefaults.standard.bool(forKey: LocalModelRouter.enabledKey)
+        let savedRouterPort = UserDefaults.standard.integer(forKey: LocalModelRouter.portKey)
+        let routerPort = (1024...65535).contains(savedRouterPort) ? UInt16(savedRouterPort) : LocalModelRouter.defaultPort
+        LocalModelRouter.shared.sync(enabled: routerEnabled, port: routerPort)
         let dashboard = Dashboard(models: rows, busy: busy) { [weak self] action in self?.perform(action) }
         let changed: () -> Void = { [weak self] in self?.settings = Self.readSettings(); self?.render() }
         let guide = StarterGuide(setup: setup, models: rows, settings: Self.readSettings, externalServers: externalServers, busy: busy, restart: { [weak self] in self?.restartModel($0) }, changed: changed, openModel: { [weak self] id in self?.navigate(.modelSettings(id)) }, repair: { [weak self] in self?.navigate(.repair) })
@@ -458,6 +489,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             self.customSize = clamped
             self.panel.contentSize = NSSize(width: clamped.width, height: clamped.height)
         }, resizeCommit: { [weak self] in self?.render(); self?.clampPanel() },
+        presentFilePanel: { [weak self] picker, accept in self?.presentFilePanel(picker, accept) },
         webLocation: { [weak self] session in
             guard let self, self.conversations[session.modelID]?.chat === session else { throw URLError(.cancelled) }
             return try await self.sharedWebChat.url(for: session)
@@ -526,7 +558,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func perform(_ action: PanelAction) {
         switch action {
-        case .start, .confirmStart, .restart, .stop, .setPort, .selectChat, .chat, .workspace, .copy, .explain, .addModel, .addModelURL:
+        case .start, .confirmStart, .restart, .stop, .setPort, .selectChat, .chat, .workspace, .copy, .explain, .addModel, .addModelURL, .deleteModel, .removeFolderSource:
             guard canRunModelControls() else { return }
         case .revokeFolder, .log, .settings, .modelSettings: break
         }
@@ -602,7 +634,142 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         case .addModelURL(let url): browse(url)
         case .modelSettings(let id): navigate(.modelSettings(id))
         case .settings: navigate(.settings)
+        case .deleteModel(let id): confirmDeleteModel(id)
+        case .removeFolderSource(let id): confirmRemoveFolderSource(id)
         }
+    }
+
+    private struct RemovalWorker {
+        let pid: Int, port: Int
+        func matches(_ token: String) -> Bool {
+            if pid == 0 { return token == "stopped" }
+            let parts = token.split(separator: ":", omittingEmptySubsequences: false)
+            return parts.count == 3 && Int(parts[0]) == pid && Int(parts[1]) == port && (Int64(parts[2]) ?? 0) > 0
+        }
+    }
+
+    private func reviewedWorker(at index: Int) -> RemovalWorker? {
+        let state = states[index], pid = models[index].workerPID, port = models[index].port
+        guard !registrationCheckFailed else { return nil }
+        if state == "stopped", pid == 0 { return .init(pid: 0, port: 0) }
+        guard !state.hasPrefix("unknown"), !state.hasPrefix("not running"), PanelModel.registered(state),
+              pid > 0, (1...65535).contains(port) else { return nil }
+        return .init(pid: pid, port: port)
+    }
+
+    private func confirmDeleteModel(_ id: String) {
+        guard !busy, let i = models.firstIndex(where: { $0.id == id }) else { return }
+        let model = models[i], page = route
+        guard let worker = reviewedWorker(at: i) else {
+            notice = PanelNotice(title: "Cannot verify server registration", detail: "Wait for an updated model status. If a registration has no live worker, stop it explicitly before removing this model.")
+            render(); refresh(); return
+        }
+        guard !Downloads.shared.hasDownload(for: id) else {
+            notice = PanelNotice(title: "This model is in the download queue", detail: "Finish the download, or pause and dismiss it before removing this model.")
+            render(); return
+        }
+        busy = true; render()
+        queue.async { [self] in
+            let result = Result {
+                let (ok, token) = control("delete-identity", model)
+                guard ok, worker.matches(token) else {
+                    throw NSError(domain: "Roster", code: 1, userInfo: [NSLocalizedDescriptionKey: "The server changed or its identity could not be verified. Wait for updated status and review removal again."])
+                }
+                return (try Hub.removalPlan(for: id, weightsPath: model.weightsPath, sourceRoot: model.sourceRoot, root: root), token)
+            }
+            DispatchQueue.main.async { [self] in
+                self.busy = false
+                guard self.route == page else { self.render(); return }
+                switch result {
+                case .failure(let error):
+                    self.notice = PanelNotice(title: "Cannot delete \(model.name)", detail: error.localizedDescription)
+                case .success(let (plan, token)):
+                    let sizeLine = plan.weightCount == 0 ? "No weight files were found on disk." :
+                        "\(SizeText.bytes(plan.totalBytes)) across \(plan.weightCount) weight \(plan.weightCount == 1 ? "file" : "files") in \(plan.location)."
+                    let stop = worker.pid > 0
+                    let detail = "\(sizeLine)\n\nThe reviewed weights, settings, cache files and log will be moved together to the macOS Trash." +
+                        (stop ? "\n\nThe registered server (PID \(worker.pid), port \(worker.port)) will be stopped first." : "")
+                    self.notice = PanelNotice(title: "Move \(model.name) to Trash?", detail: detail,
+                        button: stop ? "Stop & Move to Trash" : "Move to Trash", action: { [weak self] in
+                            self?.performDeleteModel(model, worker: token, plan: plan)
+                        })
+                }
+                self.render()
+            }
+        }
+    }
+
+    private func performDeleteModel(_ model: LocalModel, worker: String, plan: Hub.ModelRemovalPlan) {
+        let id = model.id
+        guard !busy, canRunModelControls() else { return }
+        guard let i = models.firstIndex(where: { $0.id == id }), reviewedWorker(at: i)?.matches(worker) == true,
+              models[i].weightsPath == model.weightsPath, models[i].sourceRoot == model.sourceRoot else {
+            notice = PanelNotice(title: "Model changed", detail: "Review model removal again."); render(); return
+        }
+        guard Downloads.shared.reserveRemoval(id) else {
+            notice = PanelNotice(title: "Cannot remove this model", detail: "Finish the download, or pause and dismiss it before removing this model.")
+            render(); return
+        }
+        let requestPage = route
+        busy = true
+        states[i] = "Unavailable" // Withdraw routing and invalidate chat sessions before touching launchd.
+        render()
+        queue.async {
+            do {
+                if let starter = StarterModel.defaults.first(where: { $0.id == id }), let cache = DownloadActivity.cache(starter),
+                   ExternalTransfer.state(modelDirectory: cache.directory, partialFiles: cache.files) != nil {
+                    throw NSError(domain: "Roster", code: 1, userInfo: [NSLocalizedDescriptionKey: "An external download is using this model. Finish it before removing the model."])
+                }
+                try Hub.trashManagedModel(plan, drain: { lock in
+                    let (ok, text) = control("delete-drain", model, argument: worker, input: lock)
+                    guard ok else { throw NSError(domain: "Roster", code: 1, userInfo: [NSLocalizedDescriptionKey: text]) }
+                })
+                DispatchQueue.main.async {
+                    Downloads.shared.finishRemoval()
+                    UserDefaults.standard.removeObject(forKey: PanelModel.aliasKey(id))
+                    if UserDefaults.standard.string(forKey: Self.autoStartKey) == id {
+                        UserDefaults.standard.removeObject(forKey: Self.autoStartKey)
+                    }
+                    WorkspaceFolder.forget(modelID: id)
+                    self.submitted.removeValue(forKey: id)
+                    self.path.removeAll { $0 == .modelSettings(id) }
+                    ModelActivity.shared.record("Moved model to Trash.", model: model.name)
+                    self.busy = false
+                    self.toast("Moved \(model.name) to Trash")
+                    self.refresh()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    Downloads.shared.finishRemoval()
+                    ModelActivity.shared.record("Could not move model to Trash.", model: model.name, error: true)
+                    self.reportFailure(self.failureNotice("Could not move \(model.name) to Trash", detail: error.localizedDescription), on: requestPage)
+                    self.busy = false; self.render(); self.refresh()
+                }
+            }
+        }
+    }
+
+    private func confirmRemoveFolderSource(_ id: String) {
+        guard !busy, let model = models.first(where: { $0.id == id }), let folderPath = model.sourceRoot else { return }
+        notice = PanelNotice(title: "Stop scanning this folder?",
+                             detail: "\(folderPath)\n\nRoster will stop indexing models from this folder. No files on disk will be deleted.",
+                             button: "Remove folder", action: { [weak self] in
+            guard let self, !self.busy, self.models.contains(where: { $0.id == id && $0.sourceRoot == folderPath }) else { return }
+            self.busy = true
+            self.catalog.removeModelFolder(URL(fileURLWithPath: folderPath, isDirectory: true)) { [weak self] issue in
+                guard let self else { return }
+                self.busy = false
+                if let issue {
+                    self.notice = PanelNotice(title: "Could not finish removing the folder", detail: issue)
+                } else {
+                    self.path.removeAll { $0 == .modelSettings(id) }
+                    self.toast("Removed folder source")
+                }
+                self.render(); self.refresh()
+            }
+            self.render()
+        })
+        render()
     }
     private func closeWorkspace() {
         workspace?.chat.invalidate(); workspace = nil; path.removeAll { $0 == .workspace }
@@ -765,7 +932,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
     @objc private func refresh() {
         guard ToolInventory.shared.healthy && !ToolInventory.shared.checking else { return }
-        if scanPicker == nil { catalog.refreshModelFolders() }
+        if filePicker == nil { catalog.refreshModelFolders() }
         guard !busy && !refreshing else { return }; refreshing = true
         let scanExternal = route == .settings && panel.isShown
         queue.async {
@@ -785,6 +952,14 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 let state = String(parts[3])
                 if m.needsSetup {
                     guard PanelModel.registered(state) else { return nil }
+                }
+                if PanelModel.verifiedEndpointState(state) {
+                    m.benchmark = ModelBenchmarkResult.load(id: m.id, controlRoot: root.appendingPathComponent("LocalModels"))
+                }
+                if state == "ready" {
+                    let (overflows, truncations) = LiveModelHealth.scanLog(root.appendingPathComponent(m.logPath))
+                    if overflows > 0 { m.healthWarning = "Context limit hit" }
+                    else if truncations > 0 { m.healthWarning = "Output limit hit" }
                 }
                 if state == "stopped" && !m.needsSetup {
                     let (known, plan) = control("plan", m)

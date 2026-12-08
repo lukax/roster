@@ -3,14 +3,120 @@ import SwiftUI
 // Canonical surface styles. The design language for rows and status chips is
 // defined once; change it here and every surface follows. Per ADR-0001.
 extension View {
-    /// Standard row/card background: quaternary at 0.5 over a 10-point rounded rect.
+    /// Standard row/card background: quaternary fill over a 10-point continuous rect with hairline border.
     func rowSurface() -> some View {
-        self.background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        self.background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
     }
 
-    /// Standard status-chip background: quaternary at 0.6 over a capsule.
+    /// Standard status-chip background: quaternary fill over a capsule with subtle hairline border.
     func pillSurface() -> some View {
-        self.background(.quaternary.opacity(0.6), in: Capsule())
+        self.background(.quaternary.opacity(0.55), in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.35), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+    }
+
+    /// Tinted status-chip background for semantic badges (Ready, Sleeping, Best default, etc.).
+    func tintedPill(_ color: Color) -> some View {
+        self.background(color.opacity(0.13), in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(color.opacity(0.26), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+    }
+
+    /// Distinct recessed well for code blocks, client snippets, diagnostic previews and file contents.
+    func codeWellSurface() -> some View {
+        self.background(Color(nsColor: .textBackgroundColor).opacity(0.55), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.5), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+    }
+
+    /// Subtle macOS hover highlight for interactive rows and toolbar controls.
+    func hoverSurface(cornerRadius: CGFloat = 6, accent: Bool = false) -> some View {
+        self.modifier(HoverHighlight(cornerRadius: cornerRadius, accent: accent))
+    }
+}
+
+/// Crisp semantic status indicator dot.
+struct StatusDot: View {
+    let color: Color
+    var size: CGFloat = 6.5
+
+    var body: some View {
+        Circle()
+            .fill(color)
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+    }
+}
+
+private struct HoverHighlight: ViewModifier {
+    private final class HoverBox: ObservableObject { @Published var over = false }
+    @StateObject private var box = HoverBox()
+    let cornerRadius: CGFloat
+    let accent: Bool
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .background {
+                shape.fill(box.over ? (accent ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.055)) : .clear)
+                    .allowsHitTesting(false)
+            }
+            .overlay {
+                if accent && box.over {
+                    shape.strokeBorder(Color.accentColor.opacity(0.32), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                }
+            }
+            .animation(.easeOut(duration: 0.12), value: box.over)
+            .onHover { box.over = $0 }
+            .onDisappear { box.over = false }
+    }
+}
+
+/// Groups a macOS-style section header tightly above its card content.
+struct PanelSection<Trailing: View, Content: View>: View {
+    let title: String
+    @ViewBuilder let trailing: () -> Trailing
+    @ViewBuilder let content: () -> Content
+
+    init(_ title: String, @ViewBuilder trailing: @escaping () -> Trailing, @ViewBuilder content: @escaping () -> Content) {
+        self.title = title
+        self.trailing = trailing
+        self.content = content
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 4)
+                trailing()
+            }.padding(.horizontal, 4)
+            content()
+        }
+    }
+}
+
+extension PanelSection where Trailing == EmptyView {
+    init(_ title: String, @ViewBuilder content: @escaping () -> Content) {
+        self.init(title, trailing: { EmptyView() }, content: content)
     }
 }
 
@@ -40,6 +146,11 @@ struct IconTile: View {
             .foregroundStyle(color)
             .frame(width: size, height: size)
             .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: corner, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: corner, style: .continuous)
+                    .strokeBorder(color.opacity(0.18), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
     }
 }
 
@@ -62,14 +173,19 @@ struct PanelSearchField<Field: View>: View {
     @Binding var text: String
     @ViewBuilder var field: () -> Field
     var body: some View {
-        HStack {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").font(.callout).foregroundStyle(.secondary).accessibilityHidden(true)
             field().textFieldStyle(.plain)
             if !text.isEmpty {
-                Button { text = "" } label: { Image(systemName: "xmark.circle.fill") }
-                    .buttonStyle(.plain).accessibilityLabel("Clear search")
+                Button { text = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .imageScale(.small)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 18, height: 18).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).hoverSurface(cornerRadius: 99).accessibilityLabel("Clear search")
             }
-        }.padding(8).rowSurface()
+        }.padding(.horizontal, 9).padding(.vertical, 6).rowSurface()
     }
 }
 

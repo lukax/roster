@@ -1,5 +1,6 @@
 """Drive the real controller against private launchd, admission and port fixtures."""
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import hashlib
 import json
 import os
@@ -34,7 +35,31 @@ def compile_admission(output, *flags):
                    cwd=SCRIPT.parent.parent, check=True)
 
 
+def profile_gguf(architecture, heads=1, token=b'x'):
+    def string(data):
+        return struct.pack('<Q', len(data)) + data
+
+    fields = {'general.architecture': struct.pack('<I', 8) + string(architecture.encode())}
+    if architecture != 'clip':
+        for key, value in [('block_count', 8), ('attention.head_count', heads), ('embedding_length', heads * 128),
+                           ('context_length', 131072)]:
+            fields[architecture + '.' + key] = struct.pack('<II', 4, value)
+        fields['tokenizer.ggml.model'] = struct.pack('<I', 8) + string(b'gpt2')
+        fields['tokenizer.ggml.tokens'] = struct.pack('<IIQ', 9, 8, 1) + string(token)
+    return (struct.pack('<4sIQQ', b'GGUF', 3, 1, len(fields))
+            + b''.join(string(k.encode()) + v for k, v in fields.items()) + bytes(128))
+
+
 class Lifecycle(unittest.TestCase):
+    @classmethod
+    def production_helper(cls):
+        if not hasattr(cls, '_admission'):
+            tmp = tempfile.TemporaryDirectory(dir=Path.home())
+            cls.addClassCleanup(tmp.cleanup)
+            cls._admission = Path(tmp.name) / 'model-admission'
+            compile_admission(cls._admission)
+        return cls._admission
+
     def setUp(self):
         # Real folder grants do not follow symlinks (including the /var alias).
         tmp = tempfile.TemporaryDirectory(dir=Path.home())
@@ -60,21 +85,28 @@ echo "$IDLE_MINUTES"''')
         executable(self.helpers / 'llama-server', '[ "$1" = --help ]')
         executable(self.helpers / 'model-admission', '''
 case "$1" in
- --entry|--launch-profile|--check-files) [ -z "$FILE_ADMISSION" ] || exec "$FILE_ADMISSION" "$@";;
+ --profile|--preflight) [ -z "$FILE_ADMISSION" ] || exec "$FILE_ADMISSION" "$@";;
 esac
 case "$1" in
- --launch-profile) echo metal:65536;;
- --entry)
-   record="$HOME/Models/LocalModels/installed/${2#hub-}.json"
-   [ -f "$record" ] && [ ! -L "$record" ] || exit 1
-   /usr/bin/plutil -extract path raw "$record";;
- --check-files)
-   echo "check $2" >> "$HOME/events"
-   if [ -n "$REQUIRED_MEMBER" ] && [ ! -s "$REQUIRED_MEMBER" ]; then echo 'blocked missing shard'; exit 1; fi
-   echo ok;;
- *) echo "admit $*" >> "$HOME/events"
+ --profile|--preflight)
+   if [ "$1" = --preflight ]; then
+     echo "check $2" >> "$HOME/events"
+     if [ -n "$REQUIRED_MEMBER" ] && [ ! -s "$REQUIRED_MEMBER" ]; then echo 'blocked missing shard'; exit 1; fi
+   fi
+   weights="$HOME/Models/$2.gguf"
+   case "$2" in hub-*)
+     record="$HOME/Models/LocalModels/installed/${2#hub-}.json"
+     [ -f "$record" ] && [ ! -L "$record" ] || exit 1
+     weights=$(/usr/bin/plutil -extract path raw "$record") || exit 1;;
+   esac
+   printf '5120 metal 65536 1 f16 none\\n%s\\n-\\n-\\n' "$weights";;
+ --admit) echo "admit $2" >> "$HOME/events"
+    printf '%s\\n' "$@" > "$HOME/last-admission"
+    if [ -n "$CHANGE_AFTER_ADMIT" ]; then
+      rm -f "$HOME/Models/LocalModels/draft/$2" "$HOME/Models/LocalModels/parallel/$2" "$HOME/Models/LocalModels/ctx/$2"
+    fi
     if [ -n "$DECISION" ]; then echo "$DECISION"
-    elif [ "$#" = 1 ]; then sleep .1; echo 'start fits'
+    elif [ "$#" = 4 ]; then sleep .1; echo 'start fits'
     else echo 'switch one model fits'; fi;;
 esac''')
         executable(bindir / 'netstat', '''
@@ -94,7 +126,8 @@ case "$1" in
      if [ -f "$HOME/job-argv/$2" ]; then
        while IFS= read -r arg; do printf '"%s";\\n' "$arg"; done < "$HOME/job-argv/$2"
      else
-       # Old registrations seeded directly by the drain/restart fixtures.
+       # Seeded registrations carry normal reservations unless a test supplies legacy argv explicitly.
+       printf '"/usr/bin/env";\\n"ROSTER_RESERVATION_MIB=5120";\\n"ROSTER_DRAFT_ID=none";\\n'
        case "$2" in
          *.qwen) port=8089;;
          *.deepseek41-coder) port=8087;;
@@ -153,6 +186,64 @@ esac''')
         result = self.run_ctl(*args, **env)
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result.stdout.strip()
+
+    def test_delete_requires_reviewed_worker_and_keeps_inherited_lock(self):
+        path = self.control / 'lifecycle.lock'
+        with path.open('a+b') as lock, path.open('r+b') as competing:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+
+            def drain(expected, code, **env):
+                result = subprocess.run([SCRIPT, 'delete-drain', A, expected], stdin=lock,
+                                        env={**self.env, **env}, text=True, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            self.job(A).write_text(str(os.getpid()))
+            drain('stopped', 1)
+            drain('-', 1)
+            token = self.assert_command('delete-identity', A)
+            pid, port, birth = map(int, token.split(':'))
+            self.assertEqual(pid, os.getpid())
+            drain(f'{pid + 1}:{port}:{birth}', 1)
+            drain(f'{pid}:{port + 1}:{birth}', 1)
+            drain(f'{pid}:{port}:{birth + 1}', 1)
+            drain(token, 1, BAD_LIST='1')
+            self.assertEqual(self.events.read_text(), '')
+            self.job(A).write_text('-')
+            self.assert_command('delete-identity', A, code=1)
+            drain('-', 1)
+            self.assertTrue(self.job(A).exists())
+            self.job(A).unlink()
+            self.assert_command('delete-drain', A, 'stopped', code=1)  # No inherited fd.
+            self.job(B).write_text('-')
+            argv = self.home / 'job-argv' / (PREFIX + B)
+            argv.write_text('/usr/bin/env\nROSTER_RESERVATION_MIB=128\nROSTER_DRAFT_ID=' + A +
+                            '\n/server\n--model-draft\n/path/to/model.gguf\n')
+            drain('stopped', 1)
+            argv.write_text('/legacy/server\n--model-draft\n/path/to/model.gguf\n')
+            drain('stopped', 1)
+            self.assertEqual(self.events.read_text(), '')
+            argv.write_text('/server\n--port\n8093\n')
+            with subprocess.Popen(['/bin/sleep', '30']) as worker:
+                self.job(A).write_text(str(worker.pid))
+                token = self.assert_command('delete-identity', A)
+                with subprocess.Popen([SCRIPT, 'delete-drain', A, token], stdin=lock,
+                                      env={**self.env, 'NOTIFY_REMOVE': '1'}, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as ctl:
+                    try:
+                        self.assertTrue(select.select([ctl.stderr], [], [], 4)[0], 'reviewed worker was not stopped')
+                        self.assertEqual(ctl.stderr.readline(), b'unregistered\n')
+                        self.assertIsNone(ctl.poll(), 'controller returned before reviewed worker exited')
+                    finally:
+                        worker.terminate()
+                        worker.wait(timeout=2)
+                    out, err = ctl.communicate(timeout=4)
+                    self.assertEqual(ctl.returncode, 0, (out, err))
+            self.assertEqual(self.assert_command('delete-identity', A), 'stopped')
+            drain('stopped', 0)
+            self.assertTrue(self.job(B).exists())
+            self.drain.write_text('cannot verify previous process\n')
+            drain('stopped', 1)
 
     def test_update_requires_verified_idle_controller(self):
         self.assert_command('update-idle')
@@ -376,6 +467,86 @@ esac''')
         self.assertFalse((self.control / 'ports' / A).exists())
         self.assertEqual(list(self.jobs.iterdir()), [self.job(B)])
 
+    def test_unmeasured_legacy_registration_blocks_without_eviction(self):
+        self.job(B).write_text('-')
+        (self.home / 'job-argv' / (PREFIX + B)).write_text('/old/llama-server\n--port\n9000\n')
+        for verb in ('start', 'switch', 'start-anyway'):
+            self.assertIn('Cannot verify the memory reserved', self.assert_command(verb, A, code=1))
+        self.assertTrue(self.job(B).exists())
+        self.assertFalse(self.job(A).exists())
+
+    def test_admitted_pool_draft_projector_and_registered_reservation(self):
+        helper = self.production_helper()
+        self.env.update(CFFIXED_USER_HOME=str(self.home), FILE_ADMISSION=str(helper))
+        folder = self.home / 'Models/Hub'
+        weights, draft, projector = [folder / name for name in ('Tiny model-Q4.gguf', 'draft.gguf', 'mmproj-Tiny model-F16.gguf')]
+        weights.write_bytes(profile_gguf('qwen', 2))
+        draft.write_bytes(profile_gguf('qwen', 1))
+        projector.write_bytes(profile_gguf('clip'))
+        target = 'hub-' + hashlib.sha256(os.fsencode(weights)).hexdigest()
+        receipt = {'path': str(weights), 'sizes': [weights.stat().st_size]}
+
+        def write_record():
+            self.record(target).write_text(json.dumps(receipt))
+
+        def setting(name, value):
+            (self.control / name).mkdir(exist_ok=True)
+            (self.control / name / target).write_text(value + '\n')
+
+        def charge():
+            result = subprocess.check_output([helper, '--profile', target], env=self.env, text=True)
+            return int(result.split()[0])
+
+        self.record(B).write_text(json.dumps(dict(path=str(draft), sizes=[draft.stat().st_size])))
+        write_record()
+        text_charge = charge()
+        receipt.update(mmprojPath=str(projector), mmprojBytes=projector.stat().st_size)
+        write_record()
+        self.assertGreater(charge(), text_charge)
+        setting('draft', B)
+        setting('ctx', '65536 q8')
+        first_slot = charge()
+        setting('parallel', '4')
+        reserved = charge()
+        # Additional 3 x 64K contexts: Q8 target and F16 draft. MiB rounding may differ by one.
+        expected = 3 * 65536 * (8192 * 0.55 + 4096) / 2 ** 20
+        self.assertAlmostEqual(reserved - first_slot, expected, delta=1)
+        self.assert_command('start', target, CHANGE_AFTER_ADMIT='1')
+        argv = (self.home / 'job-argv' / (PREFIX + target)).read_text().splitlines()
+        for flag, value in [('--model', weights), ('--mmproj', projector), ('--model-draft', draft),
+                            ('--spec-type', 'draft-simple'), ('--cache-type-v', 'q8_0'),
+                            ('--ctx-size', 262144), ('--parallel', 4)]:
+            self.assertEqual(argv[argv.index(flag) + 1], str(value))
+        self.assert_command('plan', B)
+        self.assertEqual((self.home / 'last-admission').read_text().splitlines()[-1], str(reserved))
+
+        # All restart preflight failures must preserve the existing registration.
+        setting('draft', B)
+        original = draft.read_bytes()
+        draft.write_bytes(original[:-1])
+        self.assert_command('restart', target, code=1)
+        draft.write_bytes(profile_gguf('qwen', 1, token=b'y'))
+        self.assertIn('tokenizers', self.assert_command('restart', target, code=1))
+        draft.write_bytes(original)
+        setting('draft', 'qwen')  # A partial pinned starter cannot serve as a draft either.
+        partial = self.home / 'Models/Qwen3.6-35B-A3B/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf'
+        partial.parent.mkdir()
+        partial.write_bytes(original)
+        self.assert_command('restart', target, code=1)
+        (self.control / 'draft' / target).unlink()
+        for rogue in (folder / 'mmproj-Other-F16.gguf', self.home / projector.name):
+            rogue.write_bytes(projector.read_bytes())
+            receipt['mmprojPath'] = str(rogue)
+            write_record()
+            self.assert_command('restart', target, code=1)
+        receipt['mmprojPath'] = str(projector)
+        write_record()
+        linked = folder / 'other-link'
+        os.link(projector, linked)
+        self.assert_command('restart', target, code=1)
+        self.assertTrue(self.job(target).exists())
+        self.assertNotIn('remove ', self.events.read_text())
+
     def test_automatic_skips_reserved_port_before_worker_binds(self):
         default = '8091'
         self.assert_command('set-port', B, default)
@@ -464,7 +635,7 @@ esac''')
         self.assertEqual(args[args.index('--port') + 1], '42345')
         self.assertEqual(self.assert_command('endpoint', 'deepseek'), '42345 not running (check log)')
         args = args[args.index('--') + 1:]
-        self.assertEqual(args[:3], ['/bin/sh', str(worker), '--worker'])
+        self.assertEqual(args[3:6], ['/bin/sh', str(worker), '--worker'])
         self.assertEqual(args[-2:], ['--capabilities', 'tools'])
         runner = self.helpers / 'llama-server'
         executable(runner, 'printf "%s\\n" "$@" > "$HOME/deepseek-argv"')
@@ -526,11 +697,59 @@ esac''')
         self.assert_command('restart', A)
         self.assertEqual(argv.read_text().splitlines()[-2:], ['--capabilities', 'tools'])
 
+    def test_reasoning_budget_and_q8_kv_flags(self):
+        rdir = self.control / 'reasoning'
+        rdir.mkdir()
+        rfile = rdir / A
+        rfile.write_text('4096\n')
+        capfile = self.control / 'caps' / A
+        capfile.parent.mkdir()
+        capfile.write_text('tools')
+        marker = self.helpers.parent / 'Resources/llama-capabilities'
+        marker.parent.mkdir()
+        marker.touch()
+        self.assert_command('start', A)
+        args = (self.home / 'argv').read_text().splitlines()
+        self.assertIn('--reasoning-budget', args)
+        self.assertEqual(args[args.index('--reasoning-budget') + 1], '4096')
+        self.assertEqual(args[-2:], ['--capabilities', 'tools'])
+
+        rfile.write_text('off\n')
+        self.assert_command('restart', A)
+        args = (self.home / 'argv').read_text().splitlines()
+        self.assertEqual(args[args.index('--reasoning-budget') + 1], '0')
+
+        rfile.write_text('unlimited\n')
+        self.assert_command('restart', A)
+        args = (self.home / 'argv').read_text().splitlines()
+        self.assertEqual(args[args.index('--reasoning-budget') + 1], '-1')
+
+        # Symlinked reasoning file must be ignored
+        decoy = self.home / 'decoy-reasoning'
+        decoy.write_text('off\n')
+        rfile.unlink()
+        rfile.symlink_to(decoy)
+        self.assert_command('restart', A)
+        args = (self.home / 'argv').read_text().splitlines()
+        self.assertNotIn('--reasoning-budget', args)
+
+        # Never enable a manual slot-file API or pass an unsupported runtime flag.
+        scdir = self.control / 'slotcache'
+        scdir.mkdir()
+        (scdir / A).write_text('on\n')
+        self.assert_command('restart', A)
+        self.assertNotIn('--warm-slots-on-sleep', (self.home / 'argv').read_text().splitlines())
+        (marker.parent / 'llama-idle-cache').touch()
+        self.assert_command('restart', A)
+        args = (self.home / 'argv').read_text().splitlines()
+        self.assertIn('--warm-slots-on-sleep', args)
+        self.assertNotIn('--slot-save-path', args)
+        self.assertEqual(args[-2:], ['--capabilities', 'tools'])
+
     def test_persistent_folder_scan_and_launch(self):
         # Only memory policy and launchd are simulated. Use the production app
         # index and helper for every receipt, grant and weight preflight.
-        helper = self.home / 'actual-admission'
-        compile_admission(helper)
+        helper = self.production_helper()
         repo = SCRIPT.parent.parent
         driver = self.home / 'folder-driver'
         subprocess.run(['/usr/bin/xcrun', 'swiftc', *source_list('app_library_sources'),
@@ -548,17 +767,12 @@ esac''')
             return 'hub-' + hashlib.sha256(os.fsencode(path)).hexdigest()
 
         def preflight(model, expected):
-            for flag in ('--entry', '--check-files', '--launch-profile'):
-                result = subprocess.run([helper, flag, model], env=self.env, capture_output=True, text=True, timeout=3)
-                if expected is None:
-                    self.assertNotEqual(result.returncode, 0, (flag, model, result.stdout))
-                else:
-                    self.assertEqual(result.returncode, 0, (flag, result.stdout, result.stderr))
-                    self.assertEqual(result.stdout.strip(), {'--entry': str(expected), '--check-files': 'ok', '--launch-profile': 'metal:8192'}[flag])
-            if expected is not None:
-                mismatch = subprocess.run([helper, '--launch-profile', model, str(expected) + '.gguf'],
-                                          env=self.env, capture_output=True, timeout=3)
-                self.assertNotEqual(mismatch.returncode, 0)
+            result = subprocess.run([helper, '--profile', model], env=self.env, capture_output=True, text=True, timeout=3)
+            if expected is None:
+                self.assertNotEqual(result.returncode, 0, (model, result.stdout))
+            else:
+                self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+                self.assertEqual(result.stdout.splitlines()[1], str(expected))
 
         def receipts():
             return {f.stem: f.read_bytes() for f in self.registry.glob('*.json')}
@@ -584,6 +798,8 @@ esac''')
         (folder / 'linked directory').symlink_to(sibling, target_is_directory=True)
         os.link(outside, folder / 'hardlinked.gguf')
         (folder / 'mmproj-small.gguf').write_bytes(data)
+        paired_projector = nested / 'mmproj-pair-F16.gguf'
+        paired_projector.write_bytes(profile_gguf('clip'))
         os.mkfifo(folder / 'blocked.gguf')
         fixture('--folders', 'add', folder)
         scan()
@@ -594,6 +810,12 @@ esac''')
             record = json.loads(indexed[model[4:]])
             self.assertEqual((record['path'], record['sourceRoot'], record['sizes']), (str(entry), str(folder), sizes))
             preflight(model, entry)
+        self.assertEqual(json.loads(indexed[pair[4:]])['mmprojPath'], str(paired_projector))
+        self.assertEqual(subprocess.check_output([helper, '--profile', pair], env=self.env, text=True).splitlines()[-1], str(paired_projector))
+        extra_link = sibling / 'projector'
+        os.link(paired_projector, extra_link)
+        preflight(pair, None)
+        extra_link.unlink()
         # Independent invocation: no reselection, extra rows or copied weights.
         scan()
         self.assertEqual(receipts(), indexed)
@@ -603,6 +825,7 @@ esac''')
         self.assertEqual(argv[argv.index('--model') + 1], str(single))
         self.assertEqual(argv[argv.index('--port') + 1], '8091')
         self.assertEqual(argv[argv.index('--alias') + 1], "Small model's")
+        self.assertNotIn('--mmproj', argv)  # An unrelated projector in a shared folder is never attached.
 
         # A receipt neither grants a folder nor selects an arbitrary path in it.
         # Test a sibling prefix after releasing its hard link so containment is
@@ -778,16 +1001,14 @@ class InstalledFilePreflight(unittest.TestCase):
             return subprocess.run([self.helper, *args], capture_output=True, text=True, timeout=3,
                                   env={**os.environ, 'CFFIXED_USER_HOME': str(self.home), 'HOME': str(self.home)})
 
-        self.assertEqual(check('--entry', A).stdout.strip(), str(first))
-        self.assertEqual(check('--check-files', A).stdout.strip(), 'ok')
+        self.assertEqual(check('--profile', A).stdout.splitlines()[1], str(first))
         second.write_bytes(data[:-1])
-        self.assertNotEqual(check('--check-files', A).returncode, 0)
+        self.assertNotEqual(check('--profile', A).returncode, 0)
         second.unlink()
-        self.assertNotEqual(check('--check-files', A).returncode, 0)
+        self.assertNotEqual(check('--profile', A).returncode, 0)
         record.unlink()
         os.mkfifo(record)
-        self.assertNotEqual(check('--entry', A).returncode, 0)
-        self.assertNotEqual(check('--check-files', A).returncode, 0)
+        self.assertNotEqual(check('--profile', A).returncode, 0)
 
 
 if __name__ == '__main__':

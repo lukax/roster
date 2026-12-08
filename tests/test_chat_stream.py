@@ -50,6 +50,13 @@ class Stream(BaseHTTPRequestHandler):
                 if monotonic() > limit: raise TimeoutError('UI never observed the provisional answer')
                 sleep(.005)
 
+        if question == 'history-stream':
+            event({'content': 'First '}); release()
+            event({'content': 'second.'}); finish()
+            return
+        if question.startswith('history-'):
+            event({'content': f'**{question}**'}); finish()
+            return
         if question.startswith('attachments-'):
             event({'content': 'Media fixture reply.'}); finish()
             return
@@ -71,10 +78,24 @@ class Stream(BaseHTTPRequestHandler):
             event({'content': 'Read the Swift source.'}); finish()
         elif question.startswith('write-'):
             if messages[-1]['role'] == 'user':
-                args = json.dumps({'path': question + '.txt', 'content': 'Exact café text.\nSecond line.\n'})
-                event({'tool_calls': [{'index': 0, 'id': 'draft', 'type': 'function', 'function': {'name': 'create_text_file', 'arguments': args}}]})
-                finish('tool_calls')
+                calls = []
+                for index, ext in enumerate(('.txt', '.md')):
+                    args = json.dumps({'path': question + ext, 'content': ('Exact café text.\nSecond line.\n', '# Notes\n')[index]})
+                    calls.append({'index': index, 'id': f'draft{index}', 'type': 'function',
+                                  'function': {'name': 'create_text_file', 'arguments': args}})
+                event({'tool_calls': calls}); finish('tool_calls')
+            elif question == 'write-approve' and messages[-1].get('tool_call_id') == 'draft1':
+                assert messages[-2]['content'].startswith('Created') and messages[-1]['content'].startswith('Created')
+                calls = []
+                for index, name in enumerate((question + '.txt', 'later.md')):
+                    args = json.dumps({'path': name, 'content': 'Changed proposal'})
+                    calls.append({'index': index, 'id': f'later{index}', 'type': 'function',
+                                  'function': {'name': 'create_text_file', 'arguments': args}})
+                event({'tool_calls': calls}); finish('tool_calls')
             else:
+                if question == 'write-approve':
+                    assert messages[-2]['tool_call_id'] == 'later0' and messages[-2]['content'].startswith('Failed')
+                    assert messages[-1]['tool_call_id'] == 'later1' and messages[-1]['content'].startswith('Created')
                 event({'content': 'Reviewed.'}); finish()
         elif question == 'general-tool':
             # Request an existing source file so absence cannot mask unauthorized access.
@@ -111,7 +132,7 @@ def check_requests(requests):
     # Assert on the main thread: an HTTP handler assertion must not masquerade as
     # the expected client-side protocol error.
     media = {q: p for q, p in requests if q.startswith('attachments-')}
-    assert set(media) == {'attachments-browser-before-send', 'attachments-vision', 'attachments-followup', 'attachments-ocr'}
+    assert set(media) == {'attachments-browser-before-send', 'attachments-vision', 'attachments-followup', 'attachments-restored', 'attachments-ocr'}
     before = media['attachments-browser-before-send']['messages']
     assert all(isinstance(m['content'], str) and 'diagram.png' not in m['content'] for m in before)
     parts = media['attachments-vision']['messages'][-1]['content']
@@ -120,9 +141,16 @@ def check_requests(requests):
     url, = [p['image_url']['url'] for p in parts if p['type'] == 'image_url']
     assert url.startswith('data:image/jpeg;base64,') and b64decode(url.split(',', 1)[1]).startswith(b'\xff\xd8')
     assert any(m['content'] == parts for m in media['attachments-followup']['messages'])
+    restored = [m['content'] for m in media['attachments-restored']['messages']]
+    assert all(isinstance(value, str) and 'data:image' not in value and 'Invoice total' not in value for value in restored)
+    assert any('Attachment: invoice.pdf' in value and 'Attachment: diagram.png' in value for value in restored)
     ocr = media['attachments-ocr']['messages'][-1]['content']
     assert isinstance(ocr, str) and 'Image text (OCR): diagram.png' in ocr and '47' in ocr
     requests = [(q, p) for q, p in requests if not q.startswith('attachments-')]
+    bounded = next(p for q, p in requests if q == 'history-11')
+    questions = [m['content'] for m in bounded['messages'] if m['role'] == 'user']
+    assert questions == [f'history-{i}' for i in range(1, 12)], questions
+    requests = [(q, p) for q, p in requests if not q.startswith('history-')]
     research = [p for _, p in requests if is_research(p)]
     workspace = [p for q, p in requests if not q.startswith('general-') and not is_research(p)]
     prompts = {m['content'] for p in workspace for m in p['messages'] if m['role'] == 'system'}

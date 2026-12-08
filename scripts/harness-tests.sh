@@ -10,7 +10,7 @@ app_srcs=$(. ./scripts/sources.sh; app_library_sources)
 out=$(mktemp -d "$HOME/harness-build.XXXXXXXX")
 qhome=$(mktemp -d "$HOME/queue-test.XXXXXXXX")
 trap 'rm -rf "$out" "$qhome"' EXIT
-for t in test_queue test_local_import test_chat_stream test_ranges test_external test_markdown test_components test_catalog_search test_catalog_navigation test_fetch_gate test_activity test_automatic_app_installer test_app_update_download test_app_update_install; do
+for t in test_queue test_local_import test_chat_stream test_ranges test_external test_markdown test_components test_catalog_search test_catalog_navigation test_fetch_gate test_activity test_automatic_app_installer test_app_update_download test_app_update_install test_model_delete; do
     echo "compiling ${t}…"
     xcrun swiftc -o "$out/$t" $app_srcs "tests/$t.swift"
 done
@@ -28,6 +28,7 @@ echo "--- running ---"
 "$out/test-omp-setup"
 python3 tests/test_recovery_repair.py
 "$out/test_activity"
+"$out/test_fetch_gate"
 "$out/test_markdown"
 "$out/test_components"
 "$out/test_catalog_search"
@@ -39,6 +40,8 @@ HOME="$out/catalog-home" CFFIXED_USER_HOME="$out/catalog-home" "$out/test_catalo
 CFFIXED_USER_HOME="$qhome" "$out/test_queue"
 mkdir "$out/import-home"
 HOME="$out/import-home" CFFIXED_USER_HOME="$out/import-home" "$out/test_local_import"
+mkdir "$out/delete-home"
+HOME="$out/delete-home" CFFIXED_USER_HOME="$out/delete-home" "$out/test_model_delete"
 # Streaming + tool calls run against an in-process mock OpenAI server (its own temp home).
 python3 tests/test_chat_stream.py "$out/test_chat_stream"
 python3 tests/test_name_contract.py

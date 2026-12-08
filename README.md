@@ -33,7 +33,15 @@ Downloading a model is easy. Knowing which quantization fits, whether the server
 
 If the model fits the hardware budget but available memory is low, **Start Anyway** tries it once. Your Mac may slow down or the model may fail to load. Cancel leaves it stopped.
 
+Activity shows each worker slot separately on the patched runtime. Opening Activity does not keep a model awake. To reuse prompt state after idle sleep, enable **Warm KV cache across sleep** before starting the model. The worker keeps private temporary checkpoints during sleep; stopping it discards them.
+
 Open Workspace from the model menu in native chat. Use **Access** there to turn off new file requests for the current session, or uncheck **Workspace folder access** in Settings to disable folder tools for all models. General chat and browser chat have no Workspace folder access.
+
+When a model proposes several new files together, Workspace previews every destination and its full contents. **Approve All Shown** authorizes those file creations once. Later proposals require another review. If a destination already exists, that file is skipped with an error; the others can still be created.
+
+History can save, restore, and delete snapshots of completed replies. General chat and each Workspace folder keep separate histories. Older history without a recorded chat mode is not offered for restore; clearing the model’s saved history also removes that older data.
+
+Copy client settings from a verified, running model. Direct configurations use the worker’s reported model name and context size. With the unified router enabled, use the stable model ID from its `/v1/models` response rather than a display alias shared by several models.
 
 ## Use a Roster model in omp
 

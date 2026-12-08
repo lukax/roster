@@ -5,23 +5,49 @@ import SwiftUI
 @MainActor struct ReleaseDetails<Version: Comparable & Codable>: View {
     @ObservedObject var updates: ReleaseUpdates<Version>
     let installedLabel: String, latestLabel: String, format: (Version) -> String
+    var showAutomaticStatus: Bool = true
 
     var body: some View {
+        let hasUpdate = updates.availableBuild != nil
         VStack(alignment: .leading, spacing: 8) {
-            LabeledContent("Automatic checks", value: updates.automatic ? "On · daily" : "Off")
-            LabeledContent(installedLabel) { Text(verbatim: updates.installed.map(format) ?? "Unknown") }
-            LabeledContent(updates.result.failure != nil && updates.result.latest != nil ? "Last known release" : latestLabel) {
-                Text(verbatim: updates.result.latest.map(format) ?? "Unknown")
-            }
-            HStack {
-                Text(updates.status).foregroundStyle(.secondary)
-                Spacer()
+            VStack(alignment: .leading, spacing: 5) {
+                if showAutomaticStatus {
+                    LabeledContent("Automatic checks") {
+                        Text(updates.automatic ? "On · daily" : "Off").foregroundStyle(.secondary)
+                    }
+                }
+                LabeledContent(installedLabel) {
+                    Text(verbatim: updates.installed.map(format) ?? "Unknown")
+                        .monospacedDigit().foregroundStyle(.secondary)
+                }
+                LabeledContent(updates.result.failure != nil && updates.result.latest != nil ? "Last known release" : latestLabel) {
+                    Text(verbatim: updates.result.latest.map(format) ?? "Unknown")
+                        .monospacedDigit()
+                        .fontWeight(hasUpdate ? .semibold : .regular)
+                        .foregroundStyle(hasUpdate ? Color.orange : Color.secondary)
+                }
+            }.foregroundStyle(.primary)
+
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        if updates.currentCheck != nil {
+                            ProgressView().controlSize(.mini).accessibilityHidden(true)
+                        } else if hasUpdate {
+                            StatusDot(color: .orange, size: 6)
+                        } else if updates.result.verified != nil && updates.result.failure == nil {
+                            StatusDot(color: .green, size: 6)
+                        }
+                        Text(updates.status).font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let verified = updates.result.verified {
+                        Text("Last verified: \(verified.formatted(date: .abbreviated, time: .shortened))")
+                            .font(.caption2).foregroundStyle(.tertiary)
+                    }
+                }
+                Spacer(minLength: 4)
                 Button("Check Now") { updates.checkNow() }
                     .controlSize(.small).disabled(updates.currentCheck != nil)
-            }
-            if let verified = updates.result.verified {
-                Text("Last verified: \(verified.formatted(date: .abbreviated, time: .shortened))")
-                    .font(.caption).foregroundStyle(.secondary)
             }
         }.font(.callout)
     }
@@ -130,8 +156,9 @@ struct PanelPreferences: View {
                             Text(form.expanded && status.wiredMB != nil ? budgetLabel : status.wiredLabel)
                                 .foregroundStyle(.secondary).monospacedDigit()
                             Image(systemName: form.expanded ? "chevron.up" : "chevron.down").font(.caption)
-                        }.contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityValue(form.expanded ? "Expanded" : "Collapsed")
+                        }.padding(.horizontal, 4).padding(.vertical, 2).contentShape(Rectangle())
+                            .hoverSurface(cornerRadius: 6)
+                    }.buttonStyle(.plain).padding(.horizontal, -4).accessibilityValue(form.expanded ? "Expanded" : "Collapsed")
                     if form.expanded { Divider(); memory(status).onDisappear { form.pendingBudget?.cancel(); form.editingBudget = false } }
                 }.font(.callout).padding(.vertical, 8)
             } else if kind == .login {
@@ -171,6 +198,11 @@ struct PanelPreferences: View {
             })
             .disabled(Self.maximum == 0 || status.wiredMB == nil)
             .accessibilityLabel("GPU memory budget").accessibilityValue(budgetLabel)
+            HStack {
+                Text("Auto")
+                Spacer()
+                Text("\(Self.maximum) GiB")
+            }.font(.caption2).monospacedDigit().foregroundStyle(.tertiary)
             Text(status.wiredMB == nil ? "Current limit unavailable." : "Double-click for Auto. Changes require macOS approval.")
                 .font(.caption).foregroundStyle(.secondary)
             if !form.message.isEmpty { Text(form.message).font(.caption).textSelection(.enabled) }
@@ -348,7 +380,7 @@ struct PanelPreferences: View {
                         .help("Stop and restart this model with the saved capabilities.")
                 }
             }.controlSize(.small)
-        }.padding(12).frame(maxWidth: .infinity, alignment: .leading).rowSurface()
+        }.frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

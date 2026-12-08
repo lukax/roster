@@ -7,7 +7,7 @@ mode=${3:-online}
 packaging=$(dirname "$0")
 . "$packaging/runtime.sh"
 cache="$HOME/Library/Caches/LocalModels-build"
-patched="$cache/llama-patched-$release-portable-v1"
+patched="$cache/$patched_runtime"
 resources="$app/Contents/Resources"
 helpers="$app/Contents/Helpers"
 licenses="$resources/Licenses"
@@ -72,6 +72,11 @@ server_help "$helpers" "$work/server-help"
   fi
   exit 1
 }
+if grep -q -- '--warm-slots-on-sleep' "$work/server-help"; then
+  printf '%s\n' "$release" >"$resources/llama-idle-cache"
+elif [ "$src" = "$patched" ]; then
+  fail "Patched cache $patched does not support idle slot checkpoints."
+fi
 if has_capabilities "$work/server-help"; then
   printf '%s\n' "$release" >"$resources/llama-capabilities"
 elif [ "$src" = "$patched" ]; then

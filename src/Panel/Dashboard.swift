@@ -1,10 +1,11 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-enum PanelAction { case chat(Int), selectChat(String), workspace(Int), revokeFolder(String), copy(Int), start(String), confirmStart(String), stop(String), restart(String), setPort(String, Int?), log(Int), explain(Int), modelSettings(String), addModel, addModelURL(URL), settings }
+enum PanelAction { case chat(Int), selectChat(String), workspace(Int), revokeFolder(String), copy(Int), start(String), confirmStart(String), stop(String), restart(String), setPort(String, Int?), log(Int), explain(Int), modelSettings(String), addModel, addModelURL(URL), settings, deleteModel(String), removeFolderSource(String) }
 
 struct PanelModel: Identifiable {
     let id: String, name: String, state: String, port: Int
+    var workerPID: Int = 0
     var originalName: String? = nil
     var logURL: URL? = nil
     var portMode = "auto"
@@ -18,6 +19,10 @@ struct PanelModel: Identifiable {
     var sharedFolderPath: String? = nil
     var source: (label: String, url: URL)? = nil
     var weightsPath: String? = nil
+    var sourceRoot: String? = nil
+    var healthWarning: String? = nil
+    var benchmark: ModelBenchmarkResult? = nil
+    var contextTokens: Int? = nil
     var decision: String { String(plan.prefix { !$0.isWhitespace }) }
     var canRequestStart: Bool {
         stopped && !needsSetup && ["start", "switch", "trial", "start-anyway"].contains(decision)
@@ -125,7 +130,7 @@ struct Dashboard: View {
         GeometryReader { geometry in
             let inset: CGFloat = geometry.size.width >= 650 ? 24 : 16
             VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     PanelSearchField(text: $hover.search) {
                         RepositorySearchInput(text: $hover.search, openRepository: { repo in
                             if let url = URL(string: "https://huggingface.co/" + repo) { act(.addModelURL(url)) }
@@ -133,6 +138,11 @@ struct Dashboard: View {
                     }
                     .onAppear { hover.searchFocusRequest += 1 }
                     .help("Filter local models or paste a Hugging Face model link to open Add model.")
+                    Button { act(.addModel) } label: {
+                        Label("Add model", systemImage: "plus")
+                    }
+                        .buttonStyle(.bordered).keyboardShortcut("b", modifiers: .command)
+                        .help("Add a model from Hugging Face or your Mac (⌘B)")
                     Button { act(.settings) } label: {
                         Label("Settings", systemImage: "gearshape")
                     }
@@ -145,73 +155,55 @@ struct Dashboard: View {
                         if let error = downloads.storageError {
                             Label(error, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.red)
                         }
-                        Button { act(.addModel) } label: {
-                            HStack(spacing: 9) {
-                                IconTile(symbol: "plus", color: .secondary, size: 32)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text("Add model").font(.headline)
-                                    Text(hover.dropping
-                                        ? "Drop to open this Hugging Face model in the catalog."
-                                        : "Scan a folder, import a GGUF, or drop a Hugging Face link.")
-                                        .font(.caption).foregroundStyle(.secondary)
-                                }
-                                Spacer(minLength: 6)
-                                rowChevron
-                            }.padding(10).rowSurface().contentShape(Rectangle())
-                        }.buttonStyle(.plain).keyboardShortcut("b", modifiers: .command)
-                        .help("Drop a Hugging Face model link to open it in the catalog.")
-                        .accessibilityHint("Drop a Hugging Face model link to open it in the catalog.")
-                        .onDrop(of: [.url, .plainText], isTargeted: $hover.dropping) { providers in
-                            guard let provider = providers.first,
-                                  provider.hasItemConformingToTypeIdentifier(UTType.url.identifier)
-                                    || provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier)
-                            else { return false }
-                            Task { @MainActor in
-                                if let url = await provider.droppedWebLink() { act(.addModelURL(url)) }
+                        if models.isEmpty {
+                            Button { act(.addModel) } label: {
+                                HStack(spacing: 9) {
+                                    IconTile(symbol: "plus", color: .secondary, size: 32)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text("Add model").font(.headline)
+                                        Text(hover.dropping
+                                            ? "Drop to open this Hugging Face model in the catalog."
+                                            : "Scan a folder, import a GGUF, or drop a Hugging Face link.")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer(minLength: 6)
+                                    rowChevron
+                                }.padding(10).rowSurface().contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                            .help("Drop a Hugging Face model link to open it in the catalog.")
+                            .accessibilityHint("Drop a Hugging Face model link to open it in the catalog.")
+                            .overlay {
+                                let outline = RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                outline.fill(Color.accentColor.opacity(hover.adding ? 0.12 : 0))
+                                    .overlay {
+                                        outline.strokeBorder(Color.accentColor.opacity(hover.adding ? 0.65 : 0), lineWidth: 1)
+                                    }
+                                    .allowsHitTesting(false)
                             }
-                            return true
+                            .onHover { hover.adding = $0 }
+                            .onDisappear { hover.adding = false }
                         }
-                        .overlay {
-                            let outline = RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            outline.fill(Color.accentColor.opacity(hover.dropping ? 0.2 : hover.adding ? 0.12 : 0))
-                                .overlay {
-                                    outline.strokeBorder(Color.accentColor.opacity(hover.dropping ? 1 : hover.adding ? 0.65 : 0),
-                                                         lineWidth: hover.dropping ? 2 : 1)
-                                }
-                                .allowsHitTesting(false)
-                        }
-                        .onHover { hover.adding = $0 }
-                        .onDisappear { hover.adding = false; hover.dropping = false }
                         if !term.isEmpty && visible.isEmpty {
-                            Text("No matching models").font(.callout).foregroundStyle(.secondary)
+                            VStack(spacing: 8) {
+                                Image(systemName: "magnifyingglass").font(.title3).foregroundStyle(.secondary).accessibilityHidden(true)
+                                Text("No matching models").font(.callout.weight(.medium))
+                                Button("Clear search") { hover.search = "" }.buttonStyle(.bordered).controlSize(.small)
+                            }
+                            .frame(maxWidth: .infinity).padding(.vertical, 20).rowSurface()
                         }
-                        LazyVStack(alignment: .leading, spacing: 8) {
-                            ForEach(visible, id: \.self) { i in
-                                let m = models[i]
-                                VStack(spacing: 0) {
-                                    if let job = matched[m.id] {
-                                        DownloadActivity.nativeRow(job, title: m.name).lineLimit(1).padding(10)
-                                    } else {
-                                        modelRow(i, m)
-                                    }
-                                }.rowSurface()
-                                .contextMenu {
-                                    if PanelModel.registered(m.state) {
-                                        Button("Stop model…") { act(.stop(m.id)) }.disabled(busy)
-                                    } else {
-                                        Button("Start model…") { act(.confirmStart(m.id)) }
-                                            .disabled(busy || !m.canRequestStart)
-                                    }
-                                    Divider()
-                                    Button("Model settings…") { act(.modelSettings(m.id)) }
-                                    if let source = m.source {
-                                        Button("Copy model source URL") {
-                                            NSPasteboard.general.clearContents()
-                                            NSPasteboard.general.setString(source.url.absoluteString, forType: .string)
-                                        }
-                                    }
+                        let activeVisible = visible.filter { models[$0].endpointVerified }
+                        let inactiveVisible = visible.filter { !models[$0].endpointVerified }
+                        if term.isEmpty && !activeVisible.isEmpty && !inactiveVisible.isEmpty {
+                            VStack(alignment: .leading, spacing: 14) {
+                                PanelSection("Serving") {
+                                    modelList(activeVisible, matched: matched)
+                                }
+                                PanelSection("Library") {
+                                    modelList(inactiveVisible, matched: matched)
                                 }
                             }
+                        } else {
+                            modelList(visible, matched: matched)
                         }
                         ForEach(pending) { job in
                             secondaryCard { DownloadActivity.nativeRow(job) }
@@ -220,70 +212,186 @@ struct Dashboard: View {
                         .padding(.horizontal, inset).padding(.bottom, 16)
                 }
 
-            }.background(.thinMaterial)
+            }
+            .onDrop(of: [.url, .plainText], isTargeted: $hover.dropping) { providers in
+                guard let provider = providers.first,
+                      provider.hasItemConformingToTypeIdentifier(UTType.url.identifier)
+                        || provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier)
+                else { return false }
+                Task { @MainActor in
+                    if let url = await provider.droppedWebLink() { act(.addModelURL(url)) }
+                }
+                return true
+            }
+            .overlay(alignment: .top) {
+                if hover.dropping {
+                    Label("Drop to open this Hugging Face model", systemImage: "link")
+                        .font(.callout.weight(.medium))
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .background(.regularMaterial, in: Capsule())
+                        .overlay { Capsule().strokeBorder(Color.accentColor, lineWidth: 1) }
+                        .padding(10)
+                        .allowsHitTesting(false)
+                }
+            }
+            .onDisappear { hover.dropping = false }
         }
     }
+
+    @ViewBuilder private func rowMenuItems(_ m: PanelModel) -> some View {
+        if PanelModel.registered(m.state) {
+            Button("Stop model…") { act(.stop(m.id)) }.disabled(busy)
+        } else {
+            Button("Start model…") { act(.confirmStart(m.id)) }
+                .disabled(busy || !m.canRequestStart)
+        }
+        Divider()
+        Button("Model settings…") { act(.modelSettings(m.id)) }
+        if let source = m.source {
+            Button("Copy model source URL") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(source.url.absoluteString, forType: .string)
+            }
+        }
+        Divider()
+        if m.sourceRoot != nil {
+            Button("Remove folder source…") { act(.removeFolderSource(m.id)) }.disabled(busy)
+        } else {
+            Button("Move to Trash…", role: .destructive) { act(.deleteModel(m.id)) }.disabled(busy)
+        }
+    }
+
+    @ViewBuilder private func modelList(_ indices: [Int], matched: [String: Downloads.Item]) -> some View {
+        LazyVStack(alignment: .leading, spacing: 8) {
+            ForEach(indices, id: \.self) { i in
+                let m = models[i]
+                VStack(spacing: 0) {
+                    if let job = matched[m.id] {
+                        DownloadActivity.nativeRow(job, title: m.name).lineLimit(1).padding(10)
+                    } else {
+                        modelRow(i, m)
+                    }
+                }.rowSurface()
+                .contextMenu {
+                    rowMenuItems(m)
+                }
+            }
+        }
+    }
+
     @ViewBuilder private func modelRow(_ i: Int, _ m: PanelModel) -> some View {
         let canStart = !busy && m.canRequestStart
         let showReport = m.stopped && !m.needsSetup && m.decision == "blocked"
-        let row = HStack(spacing: 9) {
+        let transitioning = !m.stopped && !m.endpointVerified && !m.failed && !m.unavailable
+        let lowMemory = m.stopped && (m.decision == "trial" || m.decision == "start-anyway")
+        let ctxTag = m.contextTokens.map { ContextPreference.formatTokens($0) }
+        let benchTag = m.benchmark?.shortDecode
+        let stoppedReason = PlanContract.detail(m.plan).split(separator: ";", maxSplits: 1).first.map(String.init)
+        let highlighted = hover.modelID == m.id
+        let rowContent = HStack(spacing: 10) {
             statusTile(m, i)
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(verbatim: m.name).font(.headline).lineLimit(1).truncationMode(.middle).help(m.name)
-                if m.endpointVerified || canStart || showReport {
-                    HStack(spacing: 3) {
-                        Text(m.endpointVerified ? "Chat · \(m.chatReadiness)" : showReport ? "Details" : m.decision == "switch" ? "Switch" : "Start")
-                            .fixedSize()
-                        Image(systemName: "chevron.right").imageScale(.small)
-                        if m.stopped {
-                            Text(verbatim: m.caption).font(.caption).lineLimit(1)
-                                .padding(.leading, 3).help(m.caption)
-                        }
-                    }.font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                if m.endpointVerified {
+                    HStack(spacing: 5) {
+                        StatusDot(color: m.tint, size: 6)
+                        Text("\(m.chatReadiness) · :\(m.port)\(ctxTag.map { " · \($0)" } ?? "")\(benchTag.map { " · \($0)" } ?? "")")
+                            .monospacedDigit().lineLimit(1)
+                    }.font(.caption).foregroundStyle(.secondary)
                         .accessibilityHidden(true)
+                } else if transitioning {
+                    HStack(spacing: 5) {
+                        ProgressView().controlSize(.mini).accessibilityHidden(true)
+                        Text(verbatim: m.caption).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
                 } else if m.stopped {
-                    Text(verbatim: m.caption).font(.caption).foregroundStyle(.secondary)
+                    let detail = m.decision == "start" ? (stoppedReason ?? "Ready to start") : m.caption
+                    Text(verbatim: detail).font(.caption)
+                        .foregroundStyle(lowMemory ? Color.orange : Color.secondary)
                         .lineLimit(1).help(PlanContract.detail(m.plan))
                 }
                 statusLine(m, i)
             }
             Spacer(minLength: 6)
-        }.padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading).accessibilityElement(children: .contain)
+            if m.endpointVerified || canStart || showReport {
+                let actionLabel = m.endpointVerified ? "Chat" : showReport ? "Details" : m.decision == "switch" ? "Switch" : "Start"
+                HStack(spacing: 3) {
+                    Text(actionLabel).fixedSize()
+                    Image(systemName: "chevron.right").imageScale(.small)
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(highlighted ? Color.accentColor : Color.secondary)
+                .padding(.horizontal, m.endpointVerified ? 8 : 4)
+                .padding(.vertical, m.endpointVerified ? 3 : 0)
+                .background {
+                    if m.endpointVerified {
+                        Capsule().fill(highlighted ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.06))
+                    }
+                }
+                .accessibilityHidden(true)
+            }
+        }.padding(.leading, 10).padding(.trailing, 4).padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        let trailingMenu = Menu {
+            rowMenuItems(m)
+        } label: {
+            Image(systemName: "ellipsis")
+                .foregroundStyle(.secondary)
+                .frame(width: 26, height: 24).contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden)
+        .hoverSurface(cornerRadius: 6)
+        .padding(.trailing, 8)
+        .help("Model actions for \(m.name)")
+        .accessibilityLabel("Actions for \(m.name)")
         if m.endpointVerified || canStart || showReport {
             let outline = RoundedRectangle(cornerRadius: 10, style: .continuous)
-            let highlighted = hover.modelID == m.id
-            Button {
-                if showReport { act(.explain(i)) }
-                else { act(m.endpointVerified ? .chat(i) : .start(m.id)) }
-            } label: {
-                row.contentShape(Rectangle())
-            }.buttonStyle(.plain)
-                .accessibilityLabel(showReport ? "Why \(m.name) can’t start" : m.endpointVerified ? "Chat with \(m.name)" : "\(m.decision == "switch" ? "Switch to" : "Start") \(m.name)")
-                .accessibilityHint(m.caption)
-                .background(Color.accentColor.opacity(highlighted ? 0.12 : 0), in: outline)
-                .overlay { outline.strokeBorder(Color.accentColor.opacity(highlighted ? 0.65 : 0)).allowsHitTesting(false) }
+            HStack(spacing: 0) {
+                Button {
+                    if showReport { act(.explain(i)) }
+                    else { act(m.endpointVerified ? .chat(i) : .start(m.id)) }
+                } label: {
+                    rowContent.contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .accessibilityLabel(showReport ? "Why \(m.name) can’t start" : m.endpointVerified ? "Chat with \(m.name)" : "\(m.decision == "switch" ? "Switch to" : "Start") \(m.name)")
+                    .accessibilityHint(m.caption)
+                trailingMenu
+            }
+                .accessibilityElement(children: .contain)
+                .background(Color.accentColor.opacity(highlighted ? 0.07 : 0), in: outline)
+                .overlay { outline.strokeBorder(Color.accentColor.opacity(highlighted ? 0.32 : 0), lineWidth: 1).allowsHitTesting(false) }
+                .animation(.easeOut(duration: 0.12), value: highlighted)
                 .onHover { inside in
                     if inside { hover.modelID = m.id }
                     else if hover.modelID == m.id { hover.modelID = nil }
                 }
                 .onDisappear { if hover.modelID == m.id { hover.modelID = nil } }
         } else {
-            row
+            HStack(spacing: 0) {
+                rowContent
+                trailingMenu
+            }.accessibilityElement(children: .contain)
         }
     }
 
 
     @ViewBuilder private func statusTile(_ m: PanelModel, _ i: Int) -> some View {
         let lowMemory = m.stopped && (m.decision == "trial" || m.decision == "start-anyway")
-        let symbol = lowMemory ? "exclamationmark" : m.state == "sleeping" ? "moon.fill" : m.running ? "play.fill" : m.stopped ? "stop.fill" : m.failed ? "exclamationmark" : m.unavailable ? "questionmark" : "clock"
+        let alertBadge = lowMemory || m.failed
         let badgeColor: Color = lowMemory ? .orange : m.tint
-        let tile = IconTile(symbol: m.icon, color: m.tint, size: 32)
+        let tile = IconTile(symbol: m.icon, color: m.tint, size: 34, corner: 8)
             .overlay(alignment: .bottomTrailing) {
-                Image(systemName: symbol).font(.system(size: 8, weight: .bold))
-                    .foregroundStyle(badgeColor).frame(width: 14, height: 14)
-                    .background(.background, in: Circle())
-                    .overlay { Circle().strokeBorder(badgeColor, lineWidth: 1) }
+                if alertBadge {
+                    Image(systemName: "exclamationmark").font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(badgeColor).frame(width: 14, height: 14)
+                        .background(.background, in: Circle())
+                        .overlay { Circle().strokeBorder(badgeColor, lineWidth: 1) }
+                        .offset(x: 2, y: 2)
+                } else {
+                    Circle().fill(badgeColor).frame(width: 10, height: 10)
+                        .overlay { Circle().strokeBorder(.background, lineWidth: 1.5) }
+                        .offset(x: 1, y: 1)
+                }
             }
             .contentShape(Rectangle())
         if m.endpointVerified {
@@ -308,6 +416,12 @@ struct Dashboard: View {
                     .accessibilityLabel("Workspace folder: \(path)")
                 Text(WorkspaceFolder.accessEnabled ? "· Workspace" : "· Access off").fixedSize()
             }.font(.caption).foregroundStyle(.secondary).help("Configured Workspace folder: \(path)")
+        }
+        if let warning = m.healthWarning {
+            Button { act(.modelSettings(m.id)) } label: {
+                Label(warning, systemImage: "exclamationmark.triangle.fill")
+            }.buttonStyle(.link).font(.caption).foregroundStyle(.orange)
+                .help("Open Model settings to review context and thinking budget")
         }
         if m.failed {
             Button("Launch failed · Show log") { act(.explain(i)) }.buttonStyle(.link).font(.caption)

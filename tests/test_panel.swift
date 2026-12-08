@@ -277,10 +277,10 @@ import WebKit
         Task { @MainActor in
             let ui = PanelControls(view: host.view), updates = RuntimeUpdates.shared
             guard let installed = updates.installed else { print("Missing bundled build marker"); exit(1) }
-            await ui.expect("runtime toggle below login", scrolling: true) { rows in
-                guard let login = rows.firstIndex(where: { $0.contains("Open at login") }),
-                      let runtime = rows.firstIndex(where: { $0.contains("Auto updates") }) else { return false }
-                return login < runtime
+            await ui.press("Roster app")
+            await ui.expect("auto updates and app version inside Roster app", scrolling: true) { rows in
+                let text = rows.joined(separator: " ")
+                return text.contains("Auto updates") && text.contains("Installed version")
             }
             let initial = updates.automatic
             await ui.press("Auto updates")
@@ -291,6 +291,19 @@ import WebKit
             guard updates.automatic == initial && AppUpdates.shared.automatic == initial else {
                 print("Auto updates did not restore both feeds"); exit(1)
             }
+            let app = AppUpdates.shared
+            if let pending = app.currentCheck { await pending.value }
+            let before = app.result.verified
+            await ui.press("Check Now")
+            if let pending = app.currentCheck { await pending.value }
+            guard app.result.verified != before, app.result.failure == nil, let version = app.result.latest else {
+                print("App release check failed: \(app.status)"); exit(1)
+            }
+            await ui.expect("official app release", scrolling: true) { rows in
+                rows.joined().contains("Latest release") && rows.joined().contains(version.description)
+            }
+            print("Roster GitHub Releases: \(version)")
+            await ui.press("Roster app")
             await ui.press("llama.cpp server")
             if let pending = updates.currentCheck { await pending.value }
             let previous = updates.result.verified
@@ -306,21 +319,6 @@ import WebKit
             ui.requireRow("Installed build", value: "b\(installed)")
             ui.requireRow("Latest stable build", value: "b\(latest)")
             await ui.expect("automatic check status", scrolling: true) { $0.joined().contains("Automatic checks") }
-            await ui.press("llama.cpp server")
-            await ui.press("Roster app")
-            await ui.expect("app version comparison", scrolling: true) { $0.joined().contains("Installed version") }
-            let app = AppUpdates.shared
-            if let pending = app.currentCheck { await pending.value }
-            let before = app.result.verified
-            await ui.press("Check Now")
-            if let pending = app.currentCheck { await pending.value }
-            guard app.result.verified != before, app.result.failure == nil, let version = app.result.latest else {
-                print("App release check failed: \(app.status)"); exit(1)
-            }
-            await ui.expect("official app release", scrolling: true) { rows in
-                rows.joined().contains("Latest release") && rows.joined().contains(version.description)
-            }
-            print("Roster GitHub Releases: \(version)")
             guard let bitmap = host.view.bitmapImageRepForCachingDisplay(in: host.view.bounds) else { exit(1) }
             host.view.cacheDisplay(in: host.view.bounds, to: bitmap)
             guard let png = bitmap.representation(using: .png, properties: [:]) else { exit(1) }
@@ -977,13 +975,14 @@ import WebKit
             chat.setFileCreation(true)
             chat.draft = "Use the create_text_file tool to create receipt.txt containing the exact receipt ID you just found. Do not just show the text in chat."
             chat.send()
-            try await waitForLiveTurn(chat, until: { chat.pendingFile != nil })
+            try await waitForLiveTurn(chat, until: { chat.pendingReview != nil })
             let outputFile = fixture.appendingPathComponent("receipt.txt")
-            guard let proposed = chat.pendingFile, proposed.name == "receipt.txt", proposed.content.localizedCaseInsensitiveContains(receipt)
+            guard let review = chat.pendingReview, review.files.count == 1, let proposed = review.files.first,
+                  proposed.name == "receipt.txt", proposed.content.localizedCaseInsensitiveContains(receipt)
             else { require(false, "missing live file proposal: \(chat.entries.map(\.text))"); return }
             require(!FileManager.default.fileExists(atPath: outputFile.path), "file created before approval")
             try capture(".file-review.png")
-            chat.decideFile(id: proposed.id, allow: true)
+            chat.decideFiles(id: review.id, allow: true)
             try await waitForLiveTurn(chat)
             let bytes = try Data(contentsOf: outputFile)
             require(chat.status == nil && bytes == Data(proposed.content.utf8), "created file differs from the reviewed text")

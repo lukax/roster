@@ -215,11 +215,11 @@ enum GGUF {
     // Arbitrary external files may be truncated while browsing: never mmap them.
     // Grow the prefix only when metadata requires it, with the same 64 MiB bound
     // used by the runtime memory estimator.
-    static func isLocalEntrypoint(_ file: FileHandle, bytes: Int64, parts: Int) throws -> Bool {
+    static func isLocalEntrypoint(_ file: FileHandle, bytes: Int64, parts: Int, projector: Bool = false) throws -> Bool {
         guard var data = try file.read(upToCount: 64 << 10) else { return false }
         let limit = Int(min(bytes, 64 << 20))
         while true {
-            if let valid = decode(data, bytes: bytes, parts: parts) { return valid }
+            if let valid = decode(data, bytes: bytes, parts: parts, projector: projector) { return valid }
             guard data.count < limit, !data.isEmpty,
                   let more = try file.read(upToCount: min(data.count, limit - data.count)), !more.isEmpty else { return false }
             data.append(more)
@@ -227,7 +227,7 @@ enum GGUF {
     }
 
     // nil means the metadata ran past the supplied prefix.
-    private static func decode(_ mapped: Data, bytes: Int64, parts: Int) -> Bool? {
+    private static func decode(_ mapped: Data, bytes: Int64, parts: Int, projector: Bool = false) -> Bool? {
         var short = false
         let valid = mapped.withUnsafeBytes { (data: UnsafeRawBufferPointer) -> Bool in
             var reader = GGUFReader(data), big = false
@@ -267,7 +267,8 @@ enum GGUF {
             for _ in 0..<keys {
                 guard let key = string(), let type = read(UInt32.self) else { return false }
                 switch (key, type) {
-                case ("general.type", 8): guard string() == "model" else { return false }
+                case ("general.type", 8):
+                    guard let kind = string(), kind == "model" || (projector && kind == "mmproj") else { return false }
                 case ("general.architecture", 8): architecture = string()
                 case ("split.no", 2): guard read(UInt16.self) == 0 else { return false }
                 case ("split.count", 2): guard let n = read(UInt16.self), Int(n) == parts else { return false }
@@ -275,9 +276,46 @@ enum GGUF {
                 default: guard skip(type, 1) else { return false }
                 }
             }
-            guard let architecture, !architecture.isEmpty, architecture != "clip", architecture != "llava" else { return false }
+            guard let architecture, !architecture.isEmpty else { return false }
+            if projector ? architecture != "clip" : (architecture == "clip" || architecture == "llava") { return false }
             return tensors == 0 || Int64(reader.offset) < bytes
         }
         return !valid && short ? nil : valid
+    }
+}
+
+// Never infer that a lone projector belongs to every model in its directory.
+// Match an explicit model basename in the same directory, ignoring only known
+// quantization and shard suffixes. Generic mmproj-f16 and ambiguous pairs stay off.
+enum ModelProjector {
+    static func family(_ path: String, projector: Bool) -> String? {
+        let file = path as NSString
+        guard file.pathExtension.lowercased() == "gguf" else { return nil }
+        var stem = ((file.lastPathComponent as NSString).deletingPathExtension).lowercased()
+        if projector {
+            guard stem.hasPrefix("mmproj-") else { return nil }
+            stem.removeFirst("mmproj-".count)
+        } else {
+            stem = stem.replacingOccurrences(of: #"-[0-9]+-of-[0-9]+$"#, with: "", options: .regularExpression)
+        }
+        stem = stem.replacingOccurrences(of: #"(?:^|-(?:ud-)?)(?:i?q[0-9][a-z0-9_]*|bf16|f16|f32)$"#, with: "", options: .regularExpression)
+        return stem.isEmpty ? nil : (file.deletingLastPathComponent as NSString).appendingPathComponent(stem)
+    }
+
+    static func matches(_ url: URL, model: URL) -> Bool {
+        guard url.deletingLastPathComponent().path.utf8.elementsEqual(model.deletingLastPathComponent().path.utf8),
+              let key = family(url.path, projector: true) else { return false }
+        return key == family(model.path, projector: false)
+    }
+
+    static func valid(_ url: URL, expectedBytes: Int64, device: dev_t? = nil) -> Bool {
+        let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY)
+        guard fd >= 0 else { return false }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, ModelFolderGrant.matches(info, device: device ?? info.st_dev),
+              GGUFMagic.fileBytes(fd, expectedBytes: expectedBytes, parts: 1, sourceDevice: device) != nil else { return false }
+        return (try? GGUF.isLocalEntrypoint(handle, bytes: expectedBytes, parts: 1, projector: true)) == true
     }
 }
