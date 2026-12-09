@@ -339,6 +339,50 @@ struct TestModelDelete {
         }
         expect(try shellOutput(snippet(.env) + "\nprintf '%s' \"$OPENAI_MODEL\"") == Data(wire.utf8),
                "exported model must be literal")
+        let claudeOut = try shellOutput("claude() { printf '%s|%s|%s' \"$ANTHROPIC_BASE_URL\" \"$1\" \"$2\"; }\n" + snippet(.claudeCode))
+        expect(String(decoding: claudeOut, as: UTF8.self) == "http://127.0.0.1:11435|--model|\(wire)",
+               "claude snippet must strip /v1 and pass literal model")
+        let codexOut = try shellOutput("codex() { printf '%s|%s|%s' \"$OPENAI_BASE_URL\" \"$1\" \"$2\"; }\n" + snippet(.codex))
+        expect(String(decoding: codexOut, as: UTF8.self) == "\(base)|-m|\(wire)",
+               "codex snippet must preserve baseURL and literal model")
+
+        try SamplingPreset.write(.qwen3, id: id, controlRoot: control)
+        expect(SamplingPreset.read(id: id, controlRoot: control) == .qwen3, "sampling preset round-trip failed")
+        expect(SamplingPreset.recommended(forName: "Qwen3.6-35B-A3B") == .qwen3, "recommended sampling preset mismatch")
+        try ModelRole.write(id, for: .code, controlRoot: control)
+        expect(ModelRole.read(.code, controlRoot: control) == id && ModelRole.allAssignments(controlRoot: control)["roster/code"] == id,
+               "model role round-trip failed")
+        try ModelRole.write(nil, for: .code, controlRoot: control)
+        expect(ModelRole.read(.code, controlRoot: control) == nil, "model role clear failed")
+
+        let brokenArgs = Data(#"{"timings":{"prompt_n":200,"cache_n":150},"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"```json\n{\"a\": 1,}\n```"}}]}}]}"#.utf8)
+        let fixedArgs = LocalModelRouter.repairChatResponse(brokenArgs, hadTools: true, repairEnabled: true)
+        expect(fixedArgs.repaired == 1 && fixedArgs.promptTokens == 200 && fixedArgs.cachedTokens == 150, "tool-call JSON repair failed")
+        let noopArgs = LocalModelRouter.repairChatResponse(brokenArgs, hadTools: true, repairEnabled: false)
+        expect(noopArgs.repaired == 0 && noopArgs.data == brokenArgs, "disabled tool-call repair must be a no-op")
+        let leakedTag = Data(#"{"choices":[{"message":{"role":"assistant","content":"<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"README.md\"}}</tool_call>"}}]}"#.utf8)
+        let rescued = LocalModelRouter.repairChatResponse(leakedTag, hadTools: true, repairEnabled: true)
+        expect(rescued.repaired == 1, "leaked <tool_call> rescue failed")
+        let sseLine = Data("data: {\"timings\":{\"prompt_n\":120,\"cache_n\":96}}\n\n".utf8)
+        let sseStats = LocalModelRouter.extractSSECacheStats(from: sseLine)
+        expect(sseStats?.promptTokens == 120 && sseStats?.cachedTokens == 96, "SSE cache stats extraction failed")
+
+        let cliTmp = control.appendingPathComponent("cli-test", isDirectory: true)
+        let fakeScript = cliTmp.appendingPathComponent("Roster.app/Contents/Resources/scripts/roster")
+        try fm.createDirectory(at: fakeScript.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n".utf8).write(to: fakeScript)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeScript.path)
+        let linkURL = cliTmp.appendingPathComponent(".local/bin/roster")
+        expect(RosterCLISetup.inspect(linkURL: linkURL, targetURL: fakeScript) == .notInstalled, "expected notInstalled")
+        try RosterCLISetup.installLink(linkURL: linkURL, targetURL: fakeScript)
+        expect(RosterCLISetup.inspect(linkURL: linkURL, targetURL: fakeScript) == .linked(linkURL), "expected linked")
+        try RosterCLISetup.removeLink(linkURL: linkURL)
+        expect(RosterCLISetup.inspect(linkURL: linkURL, targetURL: fakeScript) == .notInstalled, "expected removed")
+        try Data("other".utf8).write(to: linkURL)
+        expect(RosterCLISetup.inspect(linkURL: linkURL, targetURL: fakeScript) == .conflict(linkURL), "expected conflict")
+        var blockedOverwrite = false
+        do { try RosterCLISetup.installLink(linkURL: linkURL, targetURL: fakeScript) } catch { blockedOverwrite = true }
+        expect(blockedOverwrite, "CLI setup must never overwrite an existing non-Roster file")
         let curlBody = try shellOutput("curl() { printf '%s' \"$6\"; }\n" + snippet(.curl))
         let decodedCurl = try JSONSerialization.jsonObject(with: curlBody) as? [String: Any]
         expect(decodedCurl?["model"] as? String == wire, "curl must send the original model as valid JSON")

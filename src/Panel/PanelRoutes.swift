@@ -437,7 +437,7 @@ struct ModelPanel: View {
                                 }
                             }.padding(.vertical, 9)
                             Divider().padding(.leading, 28)
-                            ModelBenchmarkRow(model: model, controlRoot: controlRoot)
+                            ModelBenchmarkRow(model: model, allModels: dashboard.models, controlRoot: controlRoot)
                                 .id(model.workerPID)
                         }
                     }.padding(.horizontal, 12).padding(.vertical, 2).rowSurface()
@@ -451,6 +451,9 @@ struct ModelPanel: View {
                             Divider().padding(.leading, 28)
                         }
                         ModelReasoningEditor(model: model, controlRoot: controlRoot, restartModel: capsRestart)
+                            .disabled(dashboard.busy || model.needsSetup)
+                        Divider().padding(.leading, 28)
+                        ModelSamplingEditor(model: model, controlRoot: controlRoot, restartModel: capsRestart)
                             .disabled(dashboard.busy || model.needsSetup)
                     }.padding(.horizontal, 12).padding(.vertical, 2).rowSurface()
                 }
@@ -480,7 +483,7 @@ struct ModelPanel: View {
                             FolderSetting(model: model, save: { shareFolder(model.id, $0) }, revoke: { dashboard.act(.revokeFolder(model.id)) }, presentFilePanel: presentFilePanel)
                         }
                         Divider().padding(.leading, 28)
-                        ServiceRow("Connect clients", status: "omp, OpenCode, curl", icon: "terminal") {
+                        ServiceRow("Connect clients", status: "Claude Code, Codex, omp, OpenCode", icon: "terminal") {
                             ClientSnippetView(model: model)
                         }
                         Divider().padding(.leading, 28)
@@ -790,7 +793,7 @@ private struct ModelPortEditor: View {
                     if !draft.automatic {
                         Text("Fixed loopback port (1024–65535)").font(.caption).foregroundStyle(.secondary)
                     } else if model.port > 0 {
-                        Text("Currently assigned :\(model.port)").font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                        Text("Currently assigned :\(String(model.port))").font(.caption).monospacedDigit().foregroundStyle(.secondary)
                     }
                 }
                 Spacer(minLength: 8)
@@ -919,7 +922,20 @@ private struct ModelBenchmarkRow: View {
     }
     @StateObject private var state = State()
     let model: PanelModel
+    let allModels: [PanelModel]
     let controlRoot: URL
+
+    private func rankLabel(for result: ModelBenchmarkResult) -> String? {
+        var measured = allModels.compactMap { m -> (String, Double)? in
+            if m.id == model.id { return (m.id, result.decodeTokPerSec) }
+            guard let b = m.benchmark else { return nil }
+            return (m.id, b.decodeTokPerSec)
+        }
+        guard measured.count >= 2 else { return nil }
+        measured.sort { $0.1 > $1.1 }
+        guard let idx = measured.firstIndex(where: { $0.0 == model.id }) else { return nil }
+        return "#\(idx + 1) of \(measured.count) measured on this Mac"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -944,6 +960,9 @@ private struct ModelBenchmarkRow: View {
                         metricStat("Memory", String(format: "%.1f GiB", rss))
                     }
                 }.padding(.leading, 28)
+                if let rank = rankLabel(for: result) {
+                    Text(rank).font(.caption2).foregroundStyle(.tertiary).padding(.leading, 28)
+                }
             }
             if !state.error.isEmpty {
                 Text(verbatim: state.error).font(.caption).foregroundStyle(.orange).padding(.leading, 28)
@@ -1175,7 +1194,8 @@ private struct ClientSnippetView: View {
             HStack {
                 Picker("Client", selection: $state.selected) {
                     ForEach(ClientSnippet.allCases) { kind in Text(kind.rawValue).tag(kind) }
-                }.labelsHidden().pickerStyle(.segmented)
+                }.labelsHidden().pickerStyle(.menu).frame(maxWidth: 160, alignment: .leading)
+                Spacer(minLength: 4)
                 Button {
                     guard let snippet, snippet == router.snippet(for: worker, client: state.selected) else { return }
                     NSPasteboard.general.clearContents()
@@ -1369,6 +1389,76 @@ private struct ModelReasoningEditor: View {
                         Text(option.label).tag(option)
                     }
                 }.labelsHidden().frame(maxWidth: 160, alignment: .trailing)
+            }
+            if draft.selected != draft.saved {
+                InlineApplyBar(registered: PanelModel.registered(model.state), onCancel: load,
+                               onSave: { save(andRestart: false) }, onRestart: { save(andRestart: true) })
+            }
+            if !draft.feedback.isEmpty {
+                Text(draft.feedback).font(.caption).foregroundStyle(.secondary).padding(.leading, 28)
+            }
+        }.controlSize(.small).padding(.vertical, 9)
+            .onAppear(perform: load)
+            .onChange(of: model.id) { _, _ in load() }
+    }
+}
+
+private struct ModelSamplingEditor: View {
+    private final class Draft: ObservableObject {
+        @Published var saved: SamplingPreset = .runtimeDefault
+        @Published var selected: SamplingPreset = .runtimeDefault
+        @Published var feedback = ""
+    }
+    @StateObject private var draft = Draft()
+    let model: PanelModel
+    let controlRoot: URL
+    let restartModel: (String) -> Void
+
+    private var recommended: SamplingPreset? {
+        SamplingPreset.recommended(forName: model.originalName ?? model.name)
+    }
+
+    private func load() {
+        let current = SamplingPreset.read(id: model.id, controlRoot: controlRoot)
+        draft.saved = current
+        draft.selected = current
+        draft.feedback = ""
+    }
+
+    private func save(andRestart: Bool) {
+        do {
+            try SamplingPreset.write(draft.selected, id: model.id, controlRoot: controlRoot)
+            draft.saved = draft.selected
+            draft.feedback = andRestart ? "" : "Saved for next start."
+            ModelActivity.shared.record("Saved sampling preset (\(draft.selected.label)).", model: model.name)
+            if andRestart { restartModel(model.id) }
+        } catch {
+            draft.feedback = error.localizedDescription
+            ModelActivity.shared.record("Could not save sampling preset.", model: model.name, error: true)
+        }
+    }
+
+    var body: some View {
+        let options: [SamplingPreset] = {
+            if case .custom = draft.saved, !SamplingPreset.presets.contains(draft.saved) {
+                return SamplingPreset.presets + [draft.saved]
+            }
+            return SamplingPreset.presets
+        }()
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "dial.medium").frame(width: 20).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Sampling preset").font(.callout)
+                    Text(draft.selected.summary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Picker("Sampling preset", selection: $draft.selected) {
+                    ForEach(options, id: \.self) { option in
+                        let suffix = option == recommended ? " (recommended)" : ""
+                        Text(option.label + suffix).tag(option)
+                    }
+                }.labelsHidden().frame(maxWidth: 185, alignment: .trailing)
             }
             if draft.selected != draft.saved {
                 InlineApplyBar(registered: PanelModel.registered(model.state), onCancel: load,

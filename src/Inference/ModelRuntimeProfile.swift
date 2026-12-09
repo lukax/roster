@@ -262,6 +262,154 @@ enum SlotCachePreference: Equatable, Sendable {
     }
 }
 
+enum SamplingPreset: Equatable, Hashable, Sendable {
+    case runtimeDefault
+    case qwen3
+    case deepseek
+    case gemma
+    case llama
+    case custom(temp: Double, topP: Double, minP: Double, repeatPenalty: Double)
+
+    static let presets: [SamplingPreset] = [.runtimeDefault, .qwen3, .deepseek, .gemma, .llama]
+
+    var tag: String {
+        switch self {
+        case .runtimeDefault: return "default"
+        case .qwen3: return "qwen3"
+        case .deepseek: return "deepseek"
+        case .gemma: return "gemma"
+        case .llama: return "llama"
+        case .custom: return "custom"
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .runtimeDefault: return "Runtime default"
+        case .qwen3: return "Qwen3 / Qwen4"
+        case .deepseek: return "DeepSeek"
+        case .gemma: return "Gemma"
+        case .llama: return "Llama"
+        case .custom: return "Custom"
+        }
+    }
+
+    var parameters: (temp: Double, topP: Double, minP: Double, repeatPenalty: Double)? {
+        switch self {
+        case .runtimeDefault: return nil
+        case .qwen3: return (0.60, 0.95, 0.00, 1.00)
+        case .deepseek: return (0.60, 0.95, 0.05, 1.00)
+        case .gemma: return (1.00, 0.95, 0.01, 1.00)
+        case .llama: return (0.60, 0.90, 0.05, 1.05)
+        case let .custom(temp, topP, minP, repeatPenalty): return (temp, topP, minP, repeatPenalty)
+        }
+    }
+
+    var summary: String {
+        guard let p = parameters else { return "llama.cpp server defaults" }
+        return String(format: "temp %.2f · top-p %.2f · min-p %.2f · repeat %.2f", p.temp, p.topP, p.minP, p.repeatPenalty)
+    }
+
+    static func recommended(forName name: String) -> SamplingPreset? {
+        let lower = name.lowercased()
+        if lower.contains("qwen") { return .qwen3 }
+        if lower.contains("deepseek") { return .deepseek }
+        if lower.contains("gemma") { return .gemma }
+        if lower.contains("llama") { return .llama }
+        return nil
+    }
+
+    private static func valid(_ temp: Double, _ topP: Double, _ minP: Double, _ repeatPenalty: Double) -> Bool {
+        temp.isFinite && (0.0...2.0).contains(temp) &&
+        topP.isFinite && (0.0...1.0).contains(topP) &&
+        minP.isFinite && (0.0...1.0).contains(minP) &&
+        repeatPenalty.isFinite && (0.5...2.0).contains(repeatPenalty)
+    }
+
+    static func read(id: String, controlRoot: URL) -> SamplingPreset {
+        guard let line = SafeProfileFile.readLine(subdirectory: "sampling", id: id, controlRoot: controlRoot) else {
+            return .runtimeDefault
+        }
+        let parts = line.split(whereSeparator: \.isWhitespace)
+        guard (4...5).contains(parts.count),
+              let temp = Double(parts[0]),
+              let topP = Double(parts[1]),
+              let minP = Double(parts[2]),
+              let repeatPenalty = Double(parts[3]),
+              valid(temp, topP, minP, repeatPenalty) else { return .runtimeDefault }
+        let tag = parts.count == 5 ? String(parts[4]) : "custom"
+        switch tag {
+        case "qwen3": return .qwen3
+        case "deepseek": return .deepseek
+        case "gemma": return .gemma
+        case "llama": return .llama
+        default: return .custom(temp: temp, topP: topP, minP: minP, repeatPenalty: repeatPenalty)
+        }
+    }
+
+    static func write(_ preset: SamplingPreset, id: String, controlRoot: URL) throws {
+        guard let p = preset.parameters else {
+            try SafeProfileFile.writeLine(nil, subdirectory: "sampling", id: id, controlRoot: controlRoot)
+            return
+        }
+        guard valid(p.temp, p.topP, p.minP, p.repeatPenalty) else {
+            throw ModelRuntimeProfileError.invalidIdentifier
+        }
+        let text = String(format: "%.2f %.2f %.2f %.2f %@", p.temp, p.topP, p.minP, p.repeatPenalty, preset.tag)
+        try SafeProfileFile.writeLine(text, subdirectory: "sampling", id: id, controlRoot: controlRoot)
+    }
+}
+
+enum ModelRole: String, CaseIterable, Identifiable, Sendable {
+    case code
+    case fast
+    case vision
+
+    var id: String { rawValue }
+    var aliasID: String { "roster/\(rawValue)" }
+
+    var label: String {
+        switch self {
+        case .code: return "Code"
+        case .fast: return "Fast"
+        case .vision: return "Vision"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .code: return "Primary coding model (default for roster start)"
+        case .fast: return "Lightweight model for quick turns or subagents"
+        case .vision: return "Multimodal model for image inputs"
+        }
+    }
+
+    static func read(_ role: ModelRole, controlRoot: URL) -> String? {
+        guard let line = SafeProfileFile.readLine(subdirectory: "roles", id: role.rawValue, controlRoot: controlRoot),
+              SafeProfileFile.validID(line) else { return nil }
+        return line
+    }
+
+    static func write(_ modelID: String?, for role: ModelRole, controlRoot: URL) throws {
+        if let modelID {
+            guard SafeProfileFile.validID(modelID) else { throw ModelRuntimeProfileError.invalidIdentifier }
+            try SafeProfileFile.writeLine(modelID, subdirectory: "roles", id: role.rawValue, controlRoot: controlRoot)
+        } else {
+            try SafeProfileFile.writeLine(nil, subdirectory: "roles", id: role.rawValue, controlRoot: controlRoot)
+        }
+    }
+
+    static func allAssignments(controlRoot: URL) -> [String: String] {
+        var map: [String: String] = [:]
+        for role in allCases {
+            if let target = read(role, controlRoot: controlRoot) {
+                map[role.aliasID] = target
+            }
+        }
+        return map
+    }
+}
+
 enum LiveModelHealth {
     static func scanLog(_ url: URL) -> (overflows: Int, truncations: Int) {
         let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)

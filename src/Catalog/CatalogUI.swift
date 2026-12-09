@@ -33,7 +33,7 @@ enum CatalogPick: String, CaseIterable {
         switch self {
         case .largest: return "Largest model whose base estimate fits this budget."
         case .smaller: return "Next smaller quant of the same model; leaves more memory for other work."
-        case .speed: return "Try Q4_K_M for decode speed: compact weights can reduce memory traffic. Speed on this Mac is unmeasured."
+        case .speed: return "Try a compact 4-bit or Dynamic quant for decode speed: smaller weights reduce memory traffic. Speed on this Mac is unmeasured."
         }
     }
 }
@@ -387,7 +387,18 @@ final class CatalogModel: ObservableObject {
 
     // Only compare recognizable quant suffixes on the same model path. A repo can
     // contain unrelated weights; a cheaper file alone doesn't make it an alternative.
-    private static let quantName = #/(?i)(.+?)[.-](?:(?:AD|UD)-)?(I?Q[1-8][A-Z0-9_]*|BF16|F16|F32)(?:-\d+-of-\d+)?\.gguf/#
+    private static let quantName = #/(?i)(.+?)[.-]((?:(?:AD|UD)-)?(?:I?Q[1-8][A-Z0-9_]*|BF16|F16|F32))(?:-\d+-of-\d+)?\.gguf/#
+
+    private static func speedRank(_ quant: String) -> Int? {
+        switch quant.uppercased() {
+        case "UD-Q4_K_XL", "AD-Q4_K_XL": return 0
+        case "UD-Q4_K_M", "AD-Q4_K_M": return 1
+        case "UD-IQ4_XS", "AD-IQ4_XS": return 2
+        case "Q4_K_M": return 3
+        case "IQ4_XS": return 4
+        default: return nil
+        }
+    }
 
     private func recommendations(budget: Double?) -> [CatalogPick: String] {
         guard let budget else { return [:] }
@@ -396,7 +407,7 @@ final class CatalogModel: ObservableObject {
             guard let other else { return true }
             return file.bytes > other.bytes || (file.bytes == other.bytes && file.path < other.path)
         }
-        var best: HubFile?, smaller: HubFile?, speed: HubFile?
+        var best: HubFile?, smaller: HubFile?, speed: (rank: Int, file: HubFile)?
         for file in modelFiles where preferred(file, over: best) {
             if let remaining = CatalogFit(bytes: file.bytes, budget: budget).remaining, remaining >= 0 { best = file }
         }
@@ -404,14 +415,16 @@ final class CatalogModel: ObservableObject {
             for file in modelFiles where file.bytes <= best.bytes {
                 guard let quant = file.path.wholeMatch(of: Self.quantName), quant.1 == winner.1 else { continue }
                 if file.bytes < best.bytes && preferred(file, over: smaller) { smaller = file }
-                if quant.2.uppercased() == "Q4_K_M",
-                   speed.map({ (file.bytes, file.path) < ($0.bytes, $0.path) }) ?? true { speed = file }
+                if let rank = Self.speedRank(String(quant.2)),
+                   speed.map({ (rank, file.bytes, file.path) < ($0.rank, $0.file.bytes, $0.file.path) }) ?? true {
+                    speed = (rank, file)
+                }
             }
         }
         var paths = [CatalogPick: String]()
         paths[.largest] = best?.path
         paths[.smaller] = smaller?.path
-        paths[.speed] = speed?.path
+        paths[.speed] = speed?.file.path
         cachedBestFit = (budget, paths)
         return paths
     }

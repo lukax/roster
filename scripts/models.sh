@@ -654,6 +654,23 @@ submit_job() {
       *) [ "$rbudget" -le 1048576 ] && set -- "$@" --reasoning-budget "$rbudget";;
     esac
   fi
+  sfile="$control/sampling/$id"
+  if [ -f "$sfile" ] && [ ! -L "$sfile" ] && [ -s "$sfile" ]; then
+    svals=$(/usr/bin/head -n 1 "$sfile" | LC_ALL=C awk '
+      function num(v) { return v ~ /^[0-9]+(\.[0-9]+)?$/ }
+      (NF == 4 || NF == 5) && num($1) && num($2) && num($3) && num($4) &&
+      $1+0 >= 0 && $1+0 <= 2 && $2+0 >= 0 && $2+0 <= 1 &&
+      $3+0 >= 0 && $3+0 <= 1 && $4+0 >= 0.5 && $4+0 <= 2 {
+        print $1, $2, $3, $4
+      }')
+    if [ -n "$svals" ]; then
+      set -- "$@" --temp "${svals%% *}"
+      srest=${svals#* }
+      set -- "$@" --top-p "${srest%% *}"
+      srest=${srest#* }
+      set -- "$@" --min-p "${srest%% *}" --repeat-penalty "${srest#* }"
+    fi
+  fi
   capfile="$control/caps/$id"
   if [ -f "$capfile" ] && [ ! -L "$capfile" ] && [ -s "$capfile" ]; then
     if [ -f "$helpers/../Resources/llama-capabilities" ]; then

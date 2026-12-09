@@ -37,6 +37,7 @@ struct StarterGuide: View {
     @AppStorage("autoStartModel") private var autoStartID: String?
     @AppStorage("modelIdleMinutes") private var idleMinutes = 15
     @AppStorage(LocalModelRouter.enabledKey) private var unifiedRouter = true
+    @AppStorage(LocalModelRouter.toolRepairKey) private var toolRepair = true
     @ObservedObject private var hotkey = GlobalHotkey.shared
     @ObservedObject private var router = LocalModelRouter.shared
     @ObservedObject private var repairSession = RepairSession.shared
@@ -58,8 +59,8 @@ struct StarterGuide: View {
             let term = search.text.trimmingCharacters(in: .whitespacesAndNewlines)
             let matches: (String) -> Bool = { term.isEmpty || $0.localizedCaseInsensitiveContains(term) }
             let runtimeMatch = matches("Auto updates llama.cpp runtime installed build latest stable check now automatic checks Roster app updates GitHub releases")
-            let prefs = matches("Preferences GPU memory budget Workspace folder access Auto-start last model Sleep idle models Open at login Global shortcut Unified API router")
-            let connectionMatch = matches("Model connections omp plugin Connect OpenCode")
+            let prefs = matches("Preferences GPU memory budget Workspace folder access Auto-start last model Sleep idle models Open at login Global shortcut Unified API router Tool-call JSON repair")
+            let connectionMatch = matches("Model connections omp plugin Connect OpenCode Claude Code Codex roster CLI role aliases")
             let services = runtimeMatch || connectionMatch || matches("Local services Repair assistant Model API Web UI server Component checks External llama.cpp servers") || LocalComponent.allCases.contains { matches($0.title) }
             let listed = models.filter { matches("Model settings") || $0.matchesFilter(term) }.sorted { $0.endpointVerified && !$1.endpointVerified }
             VStack(alignment: .leading, spacing: 16) {
@@ -109,6 +110,13 @@ struct StarterGuide: View {
                         unifiedRouter = enabled
                         changed()
                     }), router: router)
+                    if unifiedRouter {
+                        Divider()
+                        Toggle(isOn: $toolRepair) {
+                            preferenceLabel("Tool-call JSON repair", icon: "wrench.and.screwdriver")
+                        }.toggleStyle(SettingsToggleStyle()).padding(.vertical, 8)
+                            .help("Normalize minor malformed tool-call JSON and leaked <tool_call> tags in non-streaming router responses.")
+                    }
                 }.font(.callout).padding(.horizontal, 12).rowSurface()
                 }
                 }
@@ -171,6 +179,10 @@ struct StarterGuide: View {
                         }
                         Divider()
                         OpenCodeConnectionRow(router: router, routerEnabled: unifiedRouter)
+                        Divider()
+                        RosterCLIConnectionRow()
+                        Divider()
+                        RoleAliasesEditor(models: models, changed: changed)
                     }
                     Divider()
                     ServiceRow("External llama.cpp servers", status: externalSummary, icon: "network", color: .secondary) {
@@ -379,5 +391,137 @@ struct ServiceRow<Detail: View>: View {
         .onChange(of: revealForSearch, initial: true) { _, reveal in
             if reveal { expansion.open = true }
         }
+    }
+}
+
+private struct RosterCLIConnectionRow: View {
+    private final class State: ObservableObject {
+        @Published var status: RosterCLISetup.Status = .unavailable
+        @Published var agents: [RosterCLISetup.DetectedAgent] = []
+        @Published var inPath = true
+        @Published var message = ""
+    }
+    @StateObject private var state = State()
+
+    private func refresh() {
+        state.status = RosterCLISetup.inspect()
+        state.agents = RosterCLISetup.detectAgents()
+        state.inPath = RosterCLISetup.localBinInPath()
+    }
+
+    private func install() {
+        guard let target = RosterCLISetup.bundledScriptURL() else {
+            state.message = RosterCLISetup.Failure.missingBundledScript.localizedDescription
+            return
+        }
+        do {
+            try RosterCLISetup.installLink(targetURL: target)
+            state.message = "Linked ~/.local/bin/roster. Run `roster start claude` or `roster start codex`."
+            refresh()
+        } catch {
+            state.message = error.localizedDescription
+        }
+    }
+
+    private func remove() {
+        do {
+            try RosterCLISetup.removeLink()
+            state.message = "Removed ~/.local/bin/roster link."
+            refresh()
+        } catch {
+            state.message = error.localizedDescription
+        }
+    }
+
+    var body: some View {
+        let found = state.agents.filter { $0.path != nil }.map(\.name)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                switch state.status {
+                case .linked:
+                    Button("Remove CLI link", action: remove)
+                    Text("roster CLI: Linked (~/.local/bin/roster)")
+                case .notInstalled:
+                    Button("Install roster CLI", action: install)
+                    Text("roster CLI: Not linked")
+                case .conflict(let url):
+                    Text("roster CLI: Existing file at \(url.path)").foregroundStyle(.orange)
+                case .unavailable:
+                    Text("roster CLI: Open from ~/Applications/Roster.app to link")
+                }
+            }.controlSize(.small)
+            if !found.isEmpty {
+                Text("Detected CLIs: \(found.joined(separator: ", "))")
+            }
+            if case .linked = state.status, !state.inPath {
+                Text("Add ~/.local/bin to PATH to run `roster` from any terminal.")
+                    .foregroundStyle(.orange)
+            }
+            if !state.message.isEmpty {
+                Text(state.message).textSelection(.enabled)
+            }
+        }
+        .onAppear(perform: refresh)
+    }
+}
+
+private struct RoleAliasesEditor: View {
+    private final class State: ObservableObject {
+        @Published var assignments: [ModelRole: String] = [:]
+        @Published var feedback = ""
+    }
+    @StateObject private var state = State()
+    let models: [PanelModel]
+    let changed: () -> Void
+
+    private var controlRoot: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Models/LocalModels", isDirectory: true)
+    }
+
+    private func load() {
+        var map: [ModelRole: String] = [:]
+        for role in ModelRole.allCases {
+            map[role] = ModelRole.read(role, controlRoot: controlRoot) ?? ""
+        }
+        state.assignments = map
+    }
+
+    private func update(_ role: ModelRole, to target: String) {
+        do {
+            try ModelRole.write(target.isEmpty ? nil : target, for: role, controlRoot: controlRoot)
+            state.assignments[role] = target
+            state.feedback = ""
+            changed()
+        } catch {
+            state.feedback = error.localizedDescription
+        }
+    }
+
+    var body: some View {
+        let installed = models.filter { !$0.needsSetup }
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Role aliases").fontWeight(.medium).foregroundStyle(.primary)
+            Text("Pin installed models to stable router IDs (roster/code, roster/fast, roster/vision).")
+            ForEach(ModelRole.allCases) { role in
+                HStack(spacing: 8) {
+                    Text(role.aliasID).font(.caption.monospaced()).foregroundStyle(.primary)
+                    Spacer(minLength: 4)
+                    Picker(role.aliasID, selection: Binding(
+                        get: { state.assignments[role] ?? "" },
+                        set: { update(role, to: $0) }
+                    )) {
+                        Text("Unassigned").tag("")
+                        ForEach(installed) { model in
+                            Text(verbatim: model.name).tag(model.id)
+                        }
+                    }.labelsHidden().frame(maxWidth: 180, alignment: .trailing)
+                }
+            }
+            if !state.feedback.isEmpty {
+                Text(state.feedback).foregroundStyle(.orange)
+            }
+        }.controlSize(.small)
+            .onAppear(perform: load)
     }
 }

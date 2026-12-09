@@ -24,6 +24,8 @@ struct PanelModel: Identifiable {
     var benchmark: ModelBenchmarkResult? = nil
     var contextTokens: Int? = nil
     var hasVision = false
+    var roles: [ModelRole] = []
+    var routerStats: LocalModelRouter.ModelStats? = nil
     var decision: String { String(plan.prefix { !$0.isWhitespace }) }
     var canRequestStart: Bool {
         stopped && !needsSetup && ["start", "switch", "trial", "start-anyway"].contains(decision)
@@ -318,13 +320,29 @@ struct Dashboard: View {
                         .fixedSize()
                         .help("Vision projector (mmproj) detected — supports dropped images")
                     }
+                    ForEach(m.roles) { role in
+                        Text(role.rawValue)
+                            .font(.caption2.weight(.medium)).foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 6).padding(.vertical, 1.5)
+                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+                            .fixedSize()
+                            .help("Role alias \(role.aliasID)")
+                    }
                 }
                 if m.endpointVerified {
+                    let cacheTag = m.routerStats?.cacheHitPercent.map { " · cache \($0)%" } ?? ""
+                    let statsHelp: String = {
+                        guard let stats = m.routerStats, stats.requests > 0 else { return "" }
+                        let cachePart = stats.cacheHitPercent.map { " · \($0)% prompt cache hit" } ?? ""
+                        let repairPart = stats.toolRepairs > 0 ? " · \(stats.toolRepairs) tool repair\(stats.toolRepairs == 1 ? "" : "s")" : ""
+                        return "\(stats.requests) routed request\(stats.requests == 1 ? "" : "s")\(cachePart)\(repairPart)"
+                    }()
                     HStack(spacing: 5) {
                         StatusDot(color: m.tint, size: 6)
-                        Text("\(m.chatReadiness) · :\(m.port)\(ctxTag.map { " · \($0)" } ?? "")\(benchTag.map { " · \($0)" } ?? "")")
+                        Text("\(m.chatReadiness) · :\(String(m.port))\(ctxTag.map { " · \($0)" } ?? "")\(benchTag.map { " · \($0)" } ?? "")\(cacheTag)")
                             .monospacedDigit().lineLimit(1)
                     }.font(.caption).foregroundStyle(.secondary)
+                        .help(statsHelp)
                         .accessibilityHidden(true)
                 } else if transitioning {
                     HStack(spacing: 5) {
@@ -348,7 +366,7 @@ struct Dashboard: View {
                 }
                 .font(.caption.weight(.medium))
                 .foregroundStyle(highlighted ? Color.accentColor : Color.secondary)
-                .padding(.horizontal, m.endpointVerified ? 8 : 4)
+                .padding(.horizontal, m.endpointVerified ? 8 : 0)
                 .padding(.vertical, m.endpointVerified ? 3 : 0)
                 .background {
                     if m.endpointVerified {
@@ -357,7 +375,7 @@ struct Dashboard: View {
                 }
                 .accessibilityHidden(true)
             }
-        }.padding(.leading, 10).padding(.trailing, 4).padding(.vertical, 10)
+        }.padding(.leading, 10).padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
         let trailingMenu = Menu {
             rowMenuItems(m)
@@ -373,7 +391,7 @@ struct Dashboard: View {
         .accessibilityLabel("Actions for \(m.name)")
         if m.endpointVerified || canStart || showReport {
             let outline = RoundedRectangle(cornerRadius: 10, style: .continuous)
-            HStack(spacing: 0) {
+            HStack(spacing: 4) {
                 Button {
                     if showReport { act(.explain(i)) }
                     else { act(m.endpointVerified ? .chat(i) : .start(m.id)) }
@@ -394,7 +412,7 @@ struct Dashboard: View {
                 }
                 .onDisappear { if hover.modelID == m.id { hover.modelID = nil } }
         } else {
-            HStack(spacing: 0) {
+            HStack(spacing: 4) {
                 rowContent
                 trailingMenu
             }.accessibilityElement(children: .contain)

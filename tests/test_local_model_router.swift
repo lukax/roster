@@ -13,6 +13,7 @@ import Foundation
                                                  alias: "Loading", originalName: "Loading", reasoningBudget: .runtimeDefault)
         let router = LocalModelRouter(startupTimeout: .seconds(3))
         router.updateRoutes([first, second, unavailable])
+        router.updateRoleAliases(["roster/code": first.id])
         router.sync(enabled: true, port: UInt16(args[1])!)
         defer { router.stop() }
 
@@ -49,6 +50,7 @@ import Foundation
             case "retire-b": router.updateRoutes([first, unavailable])
             case "release-b": releaseCold = true
             case "install":
+                router.updateRoleAliases(["roster/code": first.id, "roster/fast": second.id])
                 router.updateInstalled([
                     .init(id: first.id, name: first.alias, context: 4096),
                     .init(id: second.id, name: "Cold Writer", context: 4096),

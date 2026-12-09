@@ -147,7 +147,10 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         #endif
     }
     @MainActor func applicationDidFinishLaunching(_ note: Notification) {
-        UserDefaults.standard.register(defaults: [LocalModelRouter.enabledKey: true])
+        UserDefaults.standard.register(defaults: [
+            LocalModelRouter.enabledKey: true,
+            LocalModelRouter.toolRepairKey: true
+        ])
         ModelActivity.shared.record("Roster started.")
         GlobalHotkey.shared.onTrigger = { [weak self] in self?.showPanel() }
         GlobalHotkey.shared.applySaved()
@@ -547,12 +550,15 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         item.button?.image = Self.menuBarImages[dependenciesFailed ? .failed : activeBadge ?? (failed ? .failed : waiting ? .waiting : .idle)]
         item.button?.toolTip = label; item.button?.setAccessibilityLabel("Roster: " + label)
         let controlRoot = root.appendingPathComponent("LocalModels")
+        let roleAssignments = ModelRole.allAssignments(controlRoot: controlRoot)
         let rows = zip(models, states).map { model, state in
-            PanelModel(id: model.id, name: displayName(for: model),
+            let pinnedRoles = ModelRole.allCases.filter { roleAssignments[$0.aliasID] == model.id }
+            return PanelModel(id: model.id, name: displayName(for: model),
                        state: state, port: model.port, workerPID: model.workerPID, originalName: model.name, logURL: root.appendingPathComponent(model.logPath),
                        portMode: model.portMode, needsSetup: model.needsSetup, plan: humanizePlan(model.plan),
                        sharedFolderPath: WorkspaceFolder.configuredPath(modelID: model.id), source: model.source, weightsPath: model.weightsPath, sourceRoot: model.sourceRoot, healthWarning: model.healthWarning,
-                       benchmark: model.benchmark, contextTokens: LocalModelRouter.shared.context(for: .init(id: model.id, port: model.port, pid: model.workerPID)), hasVision: model.hasVision)
+                       benchmark: model.benchmark, contextTokens: LocalModelRouter.shared.context(for: .init(id: model.id, port: model.port, pid: model.workerPID)), hasVision: model.hasVision,
+                       roles: pinnedRoles, routerStats: LocalModelRouter.shared.stats(for: model.id))
         }
         let routerRoutes = rows.filter { $0.endpointVerified && $0.workerPID > 0 }.map { m in
             LocalModelRouter.Route(worker: .init(id: m.id, port: m.port, pid: m.workerPID),
@@ -560,6 +566,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                                    reasoningBudget: ReasoningBudget.read(id: m.id, controlRoot: controlRoot), sleeping: m.state == "sleeping")
         }
         LocalModelRouter.shared.updateRoutes(routerRoutes)
+        LocalModelRouter.shared.updateRoleAliases(roleAssignments)
         let installed: [LocalModelRouter.Installed] = ToolInventory.shared.healthy ? zip(rows, models).compactMap { row, model in
             guard !row.needsSetup, row.stopped || row.endpointVerified || row.state == "checking" || row.state.hasPrefix("queued/loading") else { return nil }
             let context = row.contextTokens ?? model.slotContext

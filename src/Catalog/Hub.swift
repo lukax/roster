@@ -1161,7 +1161,7 @@ enum Hub {
             try sidecar(receipt, "receipt.json")
             try sidecar(receipt.deletingLastPathComponent().appendingPathComponent("local.roster.\(id).log"), "server.log")
         } else { try sidecar(weights.folder.appendingPathComponent("server.log"), "server.log") }
-        for setting in ["ports", "caps", "ctx", "reasoning", "parallel", "draft", "slotcache", "mmproj"] {
+        for setting in ["ports", "caps", "ctx", "reasoning", "sampling", "parallel", "draft", "slotcache", "mmproj"] {
             try sidecar(control.appendingPathComponent("\(setting)/\(id)", isDirectory: false), setting)
         }
         try sidecar(control.appendingPathComponent("benchmarks/\(id).json", isDirectory: false), "benchmark.json")

@@ -3,6 +3,8 @@ import Foundation
 enum ClientSnippet: String, CaseIterable, Identifiable {
     case omp = "omp"
     case openCode = "OpenCode"
+    case claudeCode = "Claude Code"
+    case codex = "Codex"
     case env = "Env"
     case curl = "curl"
 
@@ -62,6 +64,20 @@ enum ClientSnippet: String, CaseIterable, Identifiable {
             let data = try! JSONSerialization.data(withJSONObject: ["provider": ["roster": provider]],
                                                    options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
             return String(decoding: data, as: UTF8.self)
+        case .claudeCode:
+            let rootURL = baseURL.hasSuffix("/v1") ? String(baseURL.dropLast(3)) : baseURL
+            return """
+            ANTHROPIC_BASE_URL=\(shell(rootURL)) \\
+            ANTHROPIC_AUTH_TOKEN="roster-local" \\
+            ANTHROPIC_API_KEY="roster-local" \\
+            claude --model \(shell(modelID))
+            """
+        case .codex:
+            return """
+            OPENAI_BASE_URL=\(shell(baseURL)) \\
+            OPENAI_API_KEY="roster-local" \\
+            codex -m \(shell(modelID))
+            """
         case .env:
             return """
             export OPENAI_BASE_URL=\(shell(baseURL))

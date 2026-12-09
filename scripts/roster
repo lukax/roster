@@ -1,0 +1,178 @@
+#!/bin/sh
+# Session-scoped launcher for local coding agents backed by Roster's unified API router.
+set -eu
+
+usage() {
+  cat >&2 <<'EOF'
+Usage:
+  roster status [--port PORT]
+  roster models [--port PORT]
+  roster start <claude|codex|opencode|omp> [--model ID] [--port PORT] [-- <agent args...>]
+  roster help
+
+Environment:
+  ROSTER_PORT   Override the unified API router port (default: Roster setting or 11435).
+EOF
+}
+
+default_port() {
+  if [ -n "${ROSTER_PORT:-}" ]; then
+    printf '%s\n' "$ROSTER_PORT"
+    return
+  fi
+  saved=$(/usr/bin/defaults read local.roster.model-controls unifiedRouterPort 2>/dev/null || true)
+  case "$saved" in
+    [1-9][0-9][0-9][0-9]|[1-9][0-9][0-9][0-9][0-9])
+      if [ "$saved" -ge 1024 ] && [ "$saved" -le 65535 ]; then
+        printf '%s\n' "$saved"
+        return
+      fi;;
+  esac
+  printf '11435\n'
+}
+
+valid_port() {
+  case "$1" in
+    [1-9][0-9][0-9][0-9]|[1-9][0-9][0-9][0-9][0-9]) [ "$1" -ge 1024 ] && [ "$1" -le 65535 ];;
+    *) return 1;;
+  esac
+}
+
+require_router() {
+  if ! /usr/bin/curl -q --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+    printf 'Roster unified API router is not running on 127.0.0.1:%s.\n' "$port" >&2
+    printf 'Open Roster and enable Unified API router in Settings.\n' >&2
+    exit 1
+  fi
+}
+
+fetch_models() {
+  /usr/bin/curl -q --noproxy '*' -fsS --max-time 5 "http://127.0.0.1:$port/v1/models"
+}
+
+format_models() {
+  /usr/bin/osascript -l JavaScript -e '
+    ObjC.import("Foundation");
+    function run(argv) {
+      var data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+      var text = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding));
+      var parsed = JSON.parse(text);
+      var rows = parsed.data || [];
+      if (rows.length === 0) return "No models available.";
+      var out = ["ID\tSTATUS\tCTX\tNAME"];
+      for (var i = 0; i < rows.length; i++) {
+        var r = rows[i];
+        var ctx = (r.meta && r.meta.n_ctx) ? String(r.meta.n_ctx) : "-";
+        var st = r.roster_status || "ready";
+        var name = r.roster_name || r.id;
+        out.push(r.id + "\t" + st + "\t" + ctx + "\t" + name);
+      }
+      return out.join("\n");
+    }
+  '
+}
+
+pick_default_model() {
+  /usr/bin/osascript -l JavaScript -e '
+    ObjC.import("Foundation");
+    function run() {
+      var data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+      var text = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding));
+      var parsed = JSON.parse(text);
+      var rows = parsed.data || [];
+      for (var i = 0; i < rows.length; i++) {
+        if (rows[i].id === "roster/code") return rows[i].id;
+      }
+      for (var i = 0; i < rows.length; i++) {
+        if (rows[i].roster_status === "ready") return rows[i].id;
+      }
+      return rows.length > 0 ? rows[0].id : "";
+    }
+  '
+}
+
+if [ "$#" -lt 1 ]; then
+  usage
+  exit 2
+fi
+
+cmd=$1
+shift
+port=$(default_port)
+
+case "$cmd" in
+  -h|--help|help)
+    usage
+    exit 0;;
+  status|models)
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --port)
+          [ "$#" -ge 2 ] || { usage; exit 2; }
+          port=$2; shift 2;;
+        *) usage; exit 2;;
+      esac
+    done
+    valid_port "$port" || { printf 'Invalid port: %s\n' "$port" >&2; exit 2; }
+    require_router
+    fetch_models | format_models
+    exit 0;;
+  start)
+    [ "$#" -ge 1 ] || { usage; exit 2; }
+    agent=$1
+    shift
+    case "$agent" in
+      claude|codex|opencode|omp) ;;
+      *) printf 'Unsupported agent: %s (expected claude, codex, opencode, or omp)\n' "$agent" >&2; exit 2;;
+    esac
+    model=
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --model|-m)
+          [ "$#" -ge 2 ] || { usage; exit 2; }
+          model=$2; shift 2;;
+        --port)
+          [ "$#" -ge 2 ] || { usage; exit 2; }
+          port=$2; shift 2;;
+        --)
+          shift; break;;
+        *) break;;
+      esac
+    done
+    valid_port "$port" || { printf 'Invalid port: %s\n' "$port" >&2; exit 2; }
+    command -v "$agent" >/dev/null 2>&1 || {
+      printf 'Could not find %s on PATH.\n' "$agent" >&2
+      exit 127
+    }
+    require_router
+    if [ -z "$model" ]; then
+      model=$(fetch_models | pick_default_model)
+      if [ -z "$model" ]; then
+        printf 'No models are installed in Roster.\n' >&2
+        exit 1
+      fi
+    fi
+    base="http://127.0.0.1:$port"
+    case "$agent" in
+      claude)
+        export ANTHROPIC_BASE_URL="$base"
+        export ANTHROPIC_AUTH_TOKEN="roster-local"
+        export ANTHROPIC_API_KEY="roster-local"
+        export ANTHROPIC_MODEL="$model"
+        export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+        exec claude --model "$model" "$@";;
+      codex)
+        export OPENAI_BASE_URL="$base/v1"
+        export OPENAI_API_KEY="roster-local"
+        exec codex -m "$model" "$@";;
+      opencode)
+        export OPENAI_BASE_URL="$base/v1"
+        export OPENAI_API_KEY="roster-local"
+        exec opencode "$@";;
+      omp)
+        exec omp --model "roster/$model" "$@";;
+    esac;;
+  *)
+    usage
+    exit 2;;
+esac

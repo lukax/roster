@@ -46,5 +46,6 @@ HOME="$out/delete-home" CFFIXED_USER_HOME="$out/delete-home" "$out/test_model_de
 python3 tests/test_chat_stream.py "$out/test_chat_stream"
 python3 tests/test_name_contract.py
 python3 tests/test_deepseek_contract.py
+python3 tests/test_roster_cli.py
 sh scripts/check-architecture.sh
 echo "harness-tests: all green"

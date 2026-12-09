@@ -17,6 +17,11 @@ from time import monotonic, sleep
 HOST = '127.0.0.1'
 CHAT = '/v1/chat/completions'
 COMPLETION = '/v1/completions'
+MESSAGES = '/v1/messages'
+COUNT_TOKENS = '/v1/messages/count_tokens'
+RESPONSES = '/v1/responses'
+RESPONSES_INPUT = '/v1/responses/input_tokens'
+EMBEDDINGS = '/v1/embeddings'
 
 
 def event(model, delta, finish=None):
@@ -46,6 +51,7 @@ class Worker(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         self.server.calls.append((self.path, body))
+        self.server.last_headers = dict(self.headers.items())
         model = self.server.model['id']
         if self.path == COMPLETION:
             if body['prompt'] == 'too long':
@@ -54,8 +60,29 @@ class Worker(BaseHTTPRequestHandler):
                 return  # Simulate a worker shutting down before sending response headers.
             return self.send_json(200, {'object': 'text_completion', 'model': model,
                                         'choices': [{'text': 'Worker completion.', 'finish_reason': 'stop'}]})
+        if self.path == MESSAGES:
+            return self.send_json(200, {'id': 'msg_1', 'type': 'message', 'role': 'assistant', 'model': model,
+                                        'content': [{'type': 'text', 'text': 'Anthropic reply.'}]})
+        if self.path == COUNT_TOKENS:
+            return self.send_json(200, {'input_tokens': 42})
+        if self.path == RESPONSES:
+            return self.send_json(200, {'id': 'resp_1', 'object': 'response', 'model': model, 'output_text': 'Codex reply.'})
+        if self.path == RESPONSES_INPUT:
+            return self.send_json(200, {'input_tokens': 17})
+        if self.path == EMBEDDINGS:
+            return self.send_json(200, {'object': 'list', 'model': model, 'data': [{'embedding': [0.1, 0.2]}]})
         if self.path != CHAT: return self.send_error(404)
         if not body.get('stream'):
+            if body['messages'][-1].get('content') == 'broken tool':
+                return self.send_json(200, {
+                    'object': 'chat.completion', 'model': model,
+                    'timings': {'prompt_n': 100, 'cache_n': 80},
+                    'choices': [{'message': {
+                        'role': 'assistant', 'content': None,
+                        'tool_calls': [{'id': 'c1', 'type': 'function',
+                                        'function': {'name': 'read_file', 'arguments': '{"path": "a.txt",}'}}]
+                    }, 'finish_reason': 'tool_calls'}]
+                })
             return self.send_json(200, {'object': 'chat.completion', 'model': model,
                                         'choices': [{'message': {'role': 'assistant', 'content': 'Réponse.'}}]})
         self.send_response(200)
@@ -88,21 +115,24 @@ def worker(wire_id=None, context=None):
 
 
 @contextmanager
-def request(port, path, body=None):
+def request(port, path, body=None, extra_headers=None):
     conn = HTTPConnection(HOST, port, timeout=6)
     try:
         if body is None:
             conn.request('GET', path)
         else:
-            conn.request('POST', path, json.dumps(body).encode(), {'Content-Type': 'application/json'})
+            headers = {'Content-Type': 'application/json'}
+            if extra_headers:
+                headers.update(extra_headers)
+            conn.request('POST', path, json.dumps(body).encode(), headers)
         with conn.getresponse() as response:
             yield response
     finally:
         conn.close()
 
 
-def fetch(port, path, body=None, status=200):
-    with request(port, path, body) as response:
+def fetch(port, path, body=None, status=200, extra_headers=None):
+    with request(port, path, body, extra_headers=extra_headers) as response:
         data = response.read()
         assert response.status == status, (path, response.status, data)
         assert response.headers.get_content_type() == 'application/json', response.headers
@@ -119,7 +149,10 @@ def check_http(port, first, second, loading):
     assert listing['object'] == 'list'
     rows = sorted(listing['data'], key=lambda row: row['id'])
     assert rows == [dict(first.model, id='fixture-a', roster_name='Writer', roster_status='ready'),
-                    dict(second.model, id='fixture-b', roster_name='fixture-a', roster_status='ready')], rows
+                    dict(second.model, id='fixture-b', roster_name='fixture-a', roster_status='ready'),
+                    {'id': 'roster/code', 'object': 'model', 'owned_by': 'roster', 'roster_role': 'code',
+                     'roster_target': 'fixture-a', 'roster_name': 'Writer', 'roster_status': 'ready',
+                     'meta': first.model['meta']}], rows
 
     # A public ID wins even when it is the other worker's display alias.
     body = chat('fixture-a', 'réponds', temperature=0.25, max_tokens=32)
@@ -158,6 +191,20 @@ def check_http(port, first, second, loading):
         'error': {'code': 'context_length', 'message': 'Prompt exceeds context'}}
     assert fetch(port, COMPLETION, {'model': 'fixture-b', 'prompt': 'worker stopped'}, 502)['error']['message']
 
+    # Anthropic /v1/messages, OpenAI /v1/responses, /v1/embeddings, role alias, and tool-call JSON repair.
+    msg_body = {'model': 'roster/code', 'max_tokens': 64, 'messages': [{'role': 'user', 'content': 'hi'}]}
+    msg_reply = fetch(port, MESSAGES, msg_body, extra_headers={'anthropic-version': '2023-06-01'})
+    assert msg_reply['content'][0]['text'] == 'Anthropic reply.', msg_reply
+    assert first.calls[-1] == (MESSAGES, dict(msg_body, model=first.model['id'])), first.calls[-1]
+    assert first.last_headers.get('anthropic-version') == '2023-06-01', first.last_headers
+    assert fetch(port, COUNT_TOKENS, {'model': 'roster/code', 'messages': []})['input_tokens'] == 42
+    assert fetch(port, RESPONSES, {'model': 'fixture-b', 'input': 'hi'})['output_text'] == 'Codex reply.'
+    assert fetch(port, RESPONSES_INPUT, {'model': 'fixture-b', 'input': 'hi'})['input_tokens'] == 17
+    assert fetch(port, EMBEDDINGS, {'model': 'fixture-b', 'input': 'hello'})['data'][0]['embedding'] == [0.1, 0.2]
+    repaired = fetch(port, CHAT, chat('fixture-a', 'broken tool', tools=[{'type': 'function', 'function': {'name': 'read_file'}}]))
+    args = repaired['choices'][0]['message']['tool_calls'][0]['function']['arguments']
+    assert json.loads(args) == {'path': 'a.txt'}, args
+
 
 def check_lazy_start(port, proc, home, second):
     def command(value):
@@ -178,7 +225,7 @@ def check_lazy_start(port, proc, home, second):
     command('install')
     until(lambda: any(r['id'] == 'fixture-b' for r in fetch(port, '/v1/models')['data']))
     rows = fetch(port, '/v1/models')['data']
-    assert sorted(r['id'] for r in rows) == ['abandoned', 'denied', 'fixture-a', 'fixture-b', 'no-worker']
+    assert sorted(r['id'] for r in rows) == ['abandoned', 'denied', 'fixture-a', 'fixture-b', 'no-worker', 'roster/code', 'roster/fast']
     catalog = {r['id']: r for r in rows}
     assert catalog['fixture-a']['meta']['n_ctx'] == 16384  # Verified slot wins over a smaller plan.
     assert catalog['fixture-b']['roster_name'] == 'Cold Writer' and catalog['fixture-b']['meta']['n_ctx'] == 4096
@@ -282,7 +329,7 @@ def exercise(executable, opencode, omp):
                 while fetch(port, '/health')['models'] != 1:
                     assert monotonic() < deadline, 'Retired worker is still advertised'
                     sleep(.02)
-                assert [r['id'] for r in fetch(port, '/v1/models')['data']] == ['fixture-a']
+                assert [r['id'] for r in fetch(port, '/v1/models')['data']] == ['fixture-a', 'roster/code']
                 assert fetch(port, CHAT, chat('fixture-b', 'q'), 404)['error']['message']
                 # The previously ambiguous display name now resolves to the surviving worker.
                 assert fetch(port, CHAT, chat('Twin', 'q'))['choices'][0]['message']['content'] == 'Réponse.'

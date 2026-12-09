@@ -21,7 +21,7 @@ app_library_sources() {
         src/Updates/AppUpdateInstall.swift src/Updates/AppUpdateDownload.swift src/Updates/AutomaticAppInstaller.swift \
         src/Repair/HostedRepair.swift src/Repair/RepairAssistant.swift \
         src/Integrations/OmpPluginSetup.swift src/Integrations/OmpPluginConnection.swift src/Integrations/ClientSnippets.swift \
-        src/Integrations/OpenCodeSetup.swift \
+        src/Integrations/OpenCodeSetup.swift src/Integrations/RosterCLISetup.swift \
         src/Catalog/DownloadQueue.swift src/Catalog/Downloads.swift src/Catalog/ExternalTransfer.swift \
         src/Catalog/StarterModels.swift src/Catalog/CatalogUI.swift src/Catalog/Hub.swift \
         src/Chat/ChatHistory.swift src/Chat/ChatSession.swift src/Chat/ChatView.swift src/Chat/LocalChatAPI.swift src/Chat/FetchGate.swift \
