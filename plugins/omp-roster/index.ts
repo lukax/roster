@@ -152,14 +152,28 @@ export default async function roster(pi: ExtensionAPI) {
 			},
 		});
 		registered = true;
-		return models.map(displayName);
+		return Array.from(routes, ([id, route]) => ({ id, name: displayName(route) }));
 	}
 	pi.registerCommand("roster", {
-		description: "Refresh local models from Roster",
+		description: "Refresh Roster status and choose a local model",
 		async handler(_args, ctx) {
 			try {
-				const names = await refresh();
-				ctx.ui.notify(names.length ? `${names.length} Roster model(s) available in /model:\n${names.join("\n")}` : "No models available. Install a model in Roster, or start one if the router is off, then run /roster.", "info");
+				const rows = await refresh();
+				if (!rows.length) {
+					ctx.ui.notify("No models available. Install a model in Roster, or start one if the router is off, then run /roster.", "info");
+					return;
+				}
+				if (ctx.mode !== "tui") {
+					ctx.ui.notify(`${rows.length} Roster model(s) available in /model:\n${rows.map(r => r.name).join("\n")}`, "info");
+					return;
+				}
+				const choices = rows.map(r => `${r.name}  ·  ${r.id}`);
+				const choice = await ctx.ui.select("Choose a Roster model", choices);
+				if (choice === undefined) return;
+				const row = rows[choices.indexOf(choice)];
+				const model = row && ctx.modelRegistry.find(provider, row.id);
+				if (!model || !(await pi.setModel(model))) ctx.ui.notify("Could not select this model. Run /roster to refresh.", "error");
+				else ctx.ui.notify(`Selected ${row.name}`, "info");
 			} catch (error) { ctx.ui.notify(`Cannot inspect Roster: ${error}`, "error"); }
 		},
 	});

@@ -53,7 +53,7 @@ When opened from `~/Applications/Roster.app`, Roster automatically links its bun
 
 Open a new omp session and select an installed model under **roster** in `/model`. Sending the first message can start the selected model; opening the picker does not. Use `/roster` to refresh after changing the library. With the router off, only verified running workers are available. To link manually, run `omp plugin link "$HOME/Applications/Roster.app/Contents/Resources/omp-roster"`.
 
-`/roster` shows each model’s last observed status: `(ready)`, `(sleep)`, `(loading)`, or `(stopped)`. The `/model` detail shows the same suffix; the selectable ID stays unchanged. Run `/roster` again for a fresh snapshot without waking a worker.
+In stock omp, `/roster` refreshes model status and opens a picker. Choose a model with Enter, or cancel with Escape. The labels show `(ready)`, `(sleep)`, `(loading)`, or `(stopped)` without changing the model ID or starting a worker. Non-interactive clients receive a status list instead.
 
 In the plugin’s model picker, imported models use a readable name and a short installation suffix so different copies stay selectable. The unified API still uses the full installation ID. After updating the plugin, start a new omp session and reselect the model if you previously selected a `hub-…` ID.
 
