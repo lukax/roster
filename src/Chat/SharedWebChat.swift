@@ -2,22 +2,37 @@ import Foundation
 
 /// Browser clients get a capability for one existing general conversation, not a model API proxy.
 @MainActor final class SharedWebChat {
-    private final class Grant {
+    private struct Grant {
         weak var session: ChatSession?
-        init(_ session: ChatSession) { self.session = session }
+        var activeUntil: ContinuousClock.Instant
     }
     private var grants: [UUID: Grant] = [:]
+    private let now: () -> ContinuousClock.Instant
+    var suspendedForUpdate = false
+
+    init(now: @escaping () -> ContinuousClock.Instant = { .now }) { self.now = now }
+
+    // Hidden tabs poll less often and browsers can throttle their timers to once a minute.
+    private var activityDeadline: ContinuousClock.Instant { now() + .seconds(120) }
+
+    var blocksUpdateRestart: Bool {
+        let instant = now()
+        return grants.contains { id, grant in grant.activeUntil > instant && grant.session?.conversationID == id }
+    }
+
     private lazy var http = WebChatHTTP { [weak self] method, target, token, body in
         self?.respond(method, target, token, body) ?? (410, Data())
     }
 
     func url(for session: ChatSession) async throws -> URL {
+        guard !suspendedForUpdate else { throw URLError(.resourceUnavailable) }
         guard session.mode == .general, !session.invalidated else { throw URLError(.noPermissionsToReadFile) }
         let id = session.conversationID
         let port = try await http.start()
+        guard !suspendedForUpdate else { throw URLError(.resourceUnavailable) }
         guard !session.invalidated, session.conversationID == id else { throw URLError(.cancelled) }
         grants = grants.filter { $0.value.session?.conversationID == $0.key }
-        if grants[id] == nil { grants[id] = Grant(session) }
+        grants[id] = Grant(session: session, activeUntil: activityDeadline)
         return URL(string: "http://127.0.0.1:\(port)/#\(id.uuidString.lowercased())")!
     }
 
@@ -28,6 +43,8 @@ import Foundation
     private func respond(_ method: String, _ target: String, _ token: String, _ body: Data) -> (Int, Data) {
         guard let id = UUID(uuidString: token), let session = grants[id]?.session,
               !session.invalidated, session.conversationID == id, session.mode == .general else { return (410, Data()) }
+        guard !suspendedForUpdate else { return (503, Data()) }
+        grants[id]?.activeUntil = activityDeadline // A 204 poll is just as live as a changed transcript.
         let busy = session.status != nil
         switch (method, target.split(separator: "?", maxSplits: 1).first) {
         case ("GET", "/state"):

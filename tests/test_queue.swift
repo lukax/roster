@@ -70,8 +70,11 @@ private final class QueueTransport: URLProtocol {
         guard let job = first.items.first, job.state == .running else {
             throw Failure(message: first.items.first?.error ?? "Download finished before the pause")
         }
+        guard first.blocksUpdateRestart else { throw Failure(message: "Update could interrupt a partial download") }
         first.pause(id)
+        guard first.blocksUpdateRestart else { throw Failure(message: "Pause must finish before restarting") }
         try await waitFor("paused worker") { first.items.first?.state == .paused }
+        guard !first.blocksUpdateRestart else { throw Failure(message: "A paused download blocked an idle update") }
         let saved = first.items[0].progress!.received
         guard saved > 0, !FileManager.default.fileExists(atPath: home + "/Models/Hub/" + repo + "/" + rev.sha + "/" + path) else { throw Failure(message: "Partial exposed as finished") }
         var checkpoint = first.items[0]
@@ -84,6 +87,7 @@ private final class QueueTransport: URLProtocol {
         restored.resume(id)
         try await waitFor("resumed transfer") { restored.items.isEmpty || restored.items.first?.state == .failed }
         guard restored.items.isEmpty else { throw Failure(message: restored.items[0].error ?? "Transfer failed") }
+        guard !restored.blocksUpdateRestart else { throw Failure(message: "A completed download blocked an idle update") }
         let file = URL(fileURLWithPath: home).appendingPathComponent("Models/Hub/" + repo + "/" + rev.sha + "/" + path)
         guard try Data(contentsOf: file) == fixture, load().items.isEmpty, QueueTransport.log.requests == ["full", "bytes=\(partialCount)-"],
               Hub.installedEntry(file.path, sizes: [bytes]) else { throw Failure(message: "Wrong final file, manifest or resumed request") }

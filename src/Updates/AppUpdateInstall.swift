@@ -2,8 +2,8 @@ import Darwin
 import Foundation
 import Security
 
-/// The caller supplies a release DMG whose digest has already been verified, and holds the
-/// server lifecycle lock across apply after checking for live work. Never launches either app.
+/// The caller supplies a release DMG whose digest has already been verified.
+/// Applying the update does not launch the app or change any model job.
 enum AppUpdateInstall {
     private static let bundleName = "Roster.app"
     private static let identifier = "local.roster.model-controls"
@@ -266,6 +266,18 @@ enum AppUpdateInstall {
         lock.lock(); defer { lock.unlock() }
         guard localURL(staged), let receipt = receipts[staged.path], receipt.stage.installed.path == installed.path,
               receipt.stage.located(), canonical(staged) else { throw Failure("This update folder is no longer trusted.") }
+        // Serialize with controller mutations, not with the lifetime of a launchd worker.
+        // A running server keeps its mapped executable; future launches use the new bundle.
+        let dir = fm.homeDirectoryForCurrentUser.appendingPathComponent("Models/LocalModels")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fd = open(dir.appendingPathComponent("lifecycle.lock").path,
+                      O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_EXLOCK, 0o600)
+        guard fd >= 0 else { throw Failure("Could not lock the model controller for the app update.") }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+            throw Failure("Invalid model controller lock.")
+        }
         try validateDestination(installed)
         guard try verifyPair(staged: staged, version: version, installed: installed, pin: receipt.hash) == receipt.installed else {
             throw Failure("The installed app changed since the update was staged.")
@@ -277,6 +289,33 @@ enum AppUpdateInstall {
         }
         receipts.removeValue(forKey: staged.path)
         stage.clean()
+    }
+
+    /// Arm once, after apply succeeds and immediately before quitting for that update.
+    static func relaunchAfterExit(installed: URL) throws {
+        guard canonical(installed), installed.pathExtension == "app" else {
+            throw Failure("Cannot reopen the updated app at its installed path.")
+        }
+        let waiter = Process()
+        waiter.executableURL = URL(fileURLWithPath: "/bin/sh")
+        // Pin the bundle directory as cwd. If another app replaces it while we wait,
+        // don't launch the replacement. Never resolve an app by name or bundle ID.
+        waiter.currentDirectoryURL = installed
+        waiter.arguments = ["-c", """
+            remaining=30
+            while kill -0 "$1" 2>/dev/null; do
+                [ "$remaining" -gt 0 ] || exit 1
+                remaining=$((remaining - 1))
+                /bin/sleep 1
+            done
+            [ . -ef "$2" ] || exit 1
+            exec /usr/bin/open -g -a "$2" --args --after-update
+            """, "roster-update", String(getpid()), installed.path]
+        // A reused PID can only defer/expire the handoff, never trigger an early launch.
+        waiter.standardInput = FileHandle.nullDevice
+        waiter.standardOutput = FileHandle.nullDevice
+        waiter.standardError = FileHandle.nullDevice
+        try waiter.run()
     }
 
     static func discard(staged: URL, installed: URL) {

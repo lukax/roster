@@ -110,6 +110,7 @@ import Combine
     // Reserve before dispatching the off-main stop/Trash operation. A download
     // may include this installed quant alongside other files not installed yet.
     private var removing: String?
+    var blocksUpdateRestart: Bool { !tasks.isEmpty || removing != nil }
     private func includes(_ item: Item, modelID: String) -> Bool {
         item.source.matches(.starter(modelID)) || entryIDs(for: item).contains(modelID)
     }

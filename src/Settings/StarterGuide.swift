@@ -266,39 +266,38 @@ private struct UnifiedRouterRow: View {
     @Binding var enabled: Bool
     @ObservedObject var router: LocalModelRouter
 
+    private var help: String {
+        let detail = enabled ? (router.running ? router.baseURLString : (router.lastError ?? "Starting router…")) : "Only accessible on this Mac."
+        return "Use one OpenAI-compatible address for all running models. Select the model by ID in each request. \(detail)"
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Toggle(isOn: $enabled) {
-                HStack(spacing: 8) {
-                    Image(systemName: "arrow.triangle.branch").frame(width: 20).foregroundStyle(.secondary).accessibilityHidden(true)
-                    Text("Unified API router")
-                }
-            }.toggleStyle(SettingsToggleStyle())
+        HStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.triangle.branch").frame(width: 20).foregroundStyle(.secondary)
+                Text("Unified API router").lineLimit(1)
+                Spacer(minLength: 0)
+            }.contentShape(Rectangle()).onTapGesture { enabled.toggle() }.accessibilityHidden(true)
             if enabled {
-                HStack(spacing: 6) {
-                    StatusDot(color: router.running ? .green : .orange, size: 6)
-                    Text(verbatim: router.running ? router.baseURLString : (router.lastError ?? "Starting router…"))
-                        .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                        .textSelection(.enabled)
-                    Spacer(minLength: 4)
-                    if router.running {
-                        Button(copyState.copied ? "Copied" : "Copy") {
-                            guard !copyState.copied else { return }
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(router.baseURLString, forType: .string)
-                            copyState.copied = true
-                            Task { @MainActor in
-                                try? await Task.sleep(for: .seconds(1.5))
-                                copyState.copied = false
-                            }
-                        }.controlSize(.mini)
+                StatusDot(color: router.running ? .green : .orange, size: 6)
+                if router.running {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(router.baseURLString, forType: .string)
+                        copyState.copied = true
+                    } label: { Image(systemName: copyState.copied ? "checkmark" : "doc.on.doc") }
+                    .buttonStyle(.borderless).controlSize(.small)
+                    .accessibilityLabel("Copy router URL").help("Copy \(router.baseURLString)")
+                    .task(id: copyState.copied) {
+                        guard copyState.copied else { return }
+                        try? await Task.sleep(for: .seconds(1.5))
+                        copyState.copied = false
                     }
-                }.padding(.leading, 28)
-            } else {
-                Text("Single stable endpoint across all running models (port \(LocalModelRouter.defaultPort)).")
-                    .font(.caption).foregroundStyle(.secondary).padding(.leading, 28)
+                }
             }
-        }.padding(.vertical, 8)
+            Toggle("Unified API router", isOn: $enabled)
+                .labelsHidden().toggleStyle(.switch).controlSize(.small).accessibilityHint(help)
+        }.padding(.vertical, 8).help(help)
     }
 }
 
@@ -323,8 +322,8 @@ private struct RosterAppUpdateDetails: View {
                     installer.consider($0 ? appUpdates.availableBuild : nil)
                 })) { Text("Auto updates").font(.callout).foregroundStyle(.primary) }
                     .toggleStyle(SettingsToggleStyle())
-                    .help("Prepare verified Roster updates and install on quit when all managed models are stopped. llama.cpp updates are notifications only.")
-                Text("Checks daily and installs verified updates on quit when models are idle.")
+                    .help("Roster restarts when idle to install verified app updates. Standalone llama.cpp updates are notifications only.")
+                Text("Checks daily and restarts Roster when idle. Running models stay online.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

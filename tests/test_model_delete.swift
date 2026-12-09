@@ -280,9 +280,11 @@ struct TestModelDelete {
         let covered = "hub-" + ModelFolderGrant.registryKey(for: root.appendingPathComponent("Hub/org/model/\(revision.sha)/a.gguf").path)
         let downloads = Downloads(file: home.appendingPathComponent("queue.json"))
         expect(downloads.reserveRemoval(covered), "could not reserve initial removal")
+        expect(downloads.blocksUpdateRestart, "an update could interrupt model removal")
         let job = downloads.start(.catalog(revision, ["a.gguf", "b.gguf"])) { _ in fail("download published during removal") }
         expect(downloads.items.first(where: { $0.id == job })?.state == .failed, "download began during removal")
         downloads.finishRemoval()
+        expect(!downloads.blocksUpdateRestart, "a failed download blocked updates after removal finished")
         expect(!downloads.reserveRemoval(covered), "queued multi-quant retry was ignored")
         downloads.dismiss(job)
         expect(downloads.reserveRemoval(covered), "dismissed download still blocked removal")

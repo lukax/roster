@@ -63,6 +63,7 @@ final class LocalModelRouter: ObservableObject {
     private var probeQueue: [Worker] = []
     private var listener: NWListener?
     private var clients = [ObjectIdentifier: Client]()
+    var hasActiveClients: Bool { !clients.isEmpty }
 
     private static let headerEnd = Data("\r\n\r\n".utf8)
     private static let headerLimit = 64 * 1024

@@ -1,8 +1,7 @@
 import Combine
-import Darwin
 import Foundation
 
-/// Download while Roster is running; replace only during an ordinary, idle quit.
+/// Stage while running; install on an idle restart or an ordinary quit.
 @MainActor final class AutomaticAppInstaller: ObservableObject {
     static let shared = AutomaticAppInstaller(prepare: prepareBundle, install: installBundle,
         discard: { AppUpdateInstall.discard(staged: $0, installed: Bundle.main.bundleURL) })
@@ -35,7 +34,7 @@ import Foundation
                 let bundle = try await prepare(version)
                 guard !Task.isCancelled else { discard(bundle); return }
                 staged = bundle
-                status = "Roster \(version) is ready. Quit with all models stopped to install it."
+                status = "Roster \(version) is ready. Roster will restart when idle; models stay online."
             } catch {
                 guard !Task.isCancelled else { return }
                 target = nil // Retry on the next successful check, not in a tight loop.
@@ -45,15 +44,28 @@ import Foundation
         }
     }
 
-    func finish(enabled: Bool) async throws {
+    func shouldRestart(enabled: Bool, idle: @autoclosure () -> Bool) -> Bool {
+        enabled && !quitting && staged != nil && idle()
+    }
+
+    /// True only after a verified replacement. A deliberate quit never requests a relaunch.
+    func finish(enabled: Bool) async throws -> Bool {
         quitting = true
         pending?.cancel()
         await pending?.value
-        guard let staged, let target else { return }
+        guard let staged, let target else { quitting = false; return false }
         self.staged = nil
-        guard enabled else { discard(staged); return }
-        do { try await install(staged, target) }
-        catch { discard(staged); throw error }
+        guard enabled else { discard(staged); quitting = false; return false }
+        do {
+            try await install(staged, target)
+            return true
+        } catch {
+            discard(staged)
+            self.target = nil
+            quitting = false
+            status = "Couldn’t install Roster \(target): \(error.localizedDescription)"
+            throw error
+        }
     }
 
     nonisolated private static func prepareBundle(_ version: AppVersion) async throws -> URL {
@@ -69,21 +81,6 @@ import Foundation
     }
 
     nonisolated private static func installBundle(_ staged: URL, _ version: AppVersion) async throws {
-        // Hold the controller's BSD lock from the fresh launchd snapshot through the rename.
-        // A stale dashboard or an unregistered worker still draining is not proof of idle.
-        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Models/LocalModels")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let fd = open(dir.appendingPathComponent("lifecycle.lock").path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_EXLOCK, 0o600)
-        guard fd >= 0 else { throw InstallError.busy }
-        defer { close(fd) }
-        var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              control("update-idle").0 else { throw InstallError.busy }
         try AppUpdateInstall.apply(staged: staged, version: version, installed: Bundle.main.bundleURL)
-    }
-
-    private enum InstallError: LocalizedError {
-        case busy
-        var errorDescription: String? { "Could not verify that all managed models are stopped. Roster was not replaced." }
     }
 }

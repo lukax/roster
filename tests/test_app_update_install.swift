@@ -4,6 +4,7 @@ import Foundation
 @main enum AppUpdateInstallChecks {
     static let fm = FileManager.default
     static let executable = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+    static let probeIDPrefix = "local.roster.tests.relaunch."
 
     static func run(_ url: URL, _ arguments: [String], environment: [String: String]? = nil) throws {
         let p = Process()
@@ -20,23 +21,83 @@ import Foundation
         try run(URL(fileURLWithPath: "/usr/bin/codesign"), ["--force", "--sign", "-", "--timestamp=none", app.path])
     }
 
-    static func makeBundle(_ app: URL, version: String) throws {
+    static func makeBundle(_ app: URL, version: String, identifier: String = "local.roster.model-controls") throws {
         let contents = app.appendingPathComponent("Contents")
         let bin = contents.appendingPathComponent("MacOS")
         let resources = contents.appendingPathComponent("Resources")
         try fm.createDirectory(at: bin, withIntermediateDirectories: true)
         try fm.createDirectory(at: resources, withIntermediateDirectories: false)
         try fm.copyItem(at: executable, to: bin.appendingPathComponent("LocalModels"))
-        let info = ["CFBundleIdentifier": "local.roster.model-controls", "CFBundlePackageType": "APPL",
-                    "CFBundleExecutable": "LocalModels", "CFBundleShortVersionString": version,
-                    "CFBundleVersion": version, "LSMinimumSystemVersion": "14.0"]
+        var info: [String: Any] = ["CFBundleIdentifier": identifier, "CFBundlePackageType": "APPL",
+                                  "CFBundleExecutable": "LocalModels", "CFBundleShortVersionString": version,
+                                  "CFBundleVersion": version, "LSMinimumSystemVersion": "14.0"]
+        if identifier.hasPrefix(probeIDPrefix) { info["LSBackgroundOnly"] = true }
         try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0).write(to: contents.appendingPathComponent("Info.plist"))
         try Data(version.utf8).write(to: resources.appendingPathComponent("payload"))
         try sign(app)
     }
 
+    static func waitFor(_ description: String, until ready: () throws -> Bool) throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + 20
+        while try !ready() {
+            precondition(ProcessInfo.processInfo.systemUptime < deadline, "Timed out waiting for \(description)")
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+    }
+
+    static func checkRelaunch(in home: URL) throws {
+        let app = home.appendingPathComponent("Launch Probe '$.app")
+        try makeBundle(app, version: "1.0", identifier: probeIDPrefix + UUID().uuidString.lowercased())
+        let owner = Process(), gate = Pipe()
+        owner.executableURL = executable
+        owner.arguments = ["--arm-handoff", app.path]
+        owner.standardInput = gate
+        try owner.run()
+        let armed = home.appendingPathComponent("armed-pid")
+        try waitFor("the handoff to arm") { fm.fileExists(atPath: armed.path) }
+        func launches() throws -> [String] {
+            try fm.contentsOfDirectory(atPath: home.path).filter { $0.hasSuffix(".launch") }
+        }
+        Thread.sleep(forTimeInterval: 1.25)
+        let before = try launches()
+        precondition(owner.isRunning && before.isEmpty, "Reopened before updater exit")
+        gate.fileHandleForWriting.closeFile()
+        owner.waitUntilExit()
+        precondition(owner.terminationStatus == 0)
+        try waitFor("the installed probe to launch") { try !launches().isEmpty }
+        Thread.sleep(forTimeInterval: 1.25)
+        let after = try launches()
+        precondition(after.count == 1, "Expected one relaunch, got \(after.count)")
+        let report = try String(contentsOf: home.appendingPathComponent(after[0]), encoding: .utf8)
+        precondition(report == app.path, "Unexpected launch: \(report)")
+    }
+
     static func main() throws {
         let arguments = CommandLine.arguments
+        if Bundle.main.bundleIdentifier?.hasPrefix(probeIDPrefix) == true {
+            // This is the harmless GUI-session launch, not another invocation of the harness.
+            let app = Bundle.main.bundleURL, home = app.deletingLastPathComponent()
+            let armed = try? String(contentsOf: home.appendingPathComponent("armed-pid"), encoding: .utf8)
+            let gone = armed.flatMap { pid_t($0) }.map { kill($0, 0) == -1 && errno == ESRCH } ?? false
+            let report = gone && arguments.contains("--after-update") ? app.path : "premature or unmarked launch"
+            try Data(report.utf8).write(to: home.appendingPathComponent(UUID().uuidString + ".launch"), options: .atomic)
+            return
+        }
+        if arguments.count == 3 && arguments[1] == "--arm-handoff" {
+            let app = URL(fileURLWithPath: arguments[2])
+            precondition(Bundle(url: app)?.bundleIdentifier?.hasPrefix(probeIDPrefix) == true)
+            try AppUpdateInstall.relaunchAfterExit(installed: app)
+            try Data(String(getpid()).utf8).write(to: app.deletingLastPathComponent().appendingPathComponent("armed-pid"), options: .atomic)
+            _ = readLine() // hold this exact PID alive until the test releases it
+            return
+        }
+        if arguments.dropFirst() == ["--worker"] {
+            while let line = readLine() {
+                print("\(getpid()) \(line)")
+                fflush(stdout)
+            }
+            return
+        }
         if arguments.count == 1 {
             // Foundation aliases /private/var to /var. Use a physical home-relative
             // directory, as a real installation does, rather than weakening path checks.
@@ -93,9 +154,31 @@ import Foundation
         precondition(!fm.fileExists(atPath: root.path))
 
         let ready = try AppUpdateInstall.stage(dmg: dmg, version: version, installed: installed)
+        // Exercise a running executable from the bundle that will be exchanged and deleted.
+        let worker = Process(), input = Pipe(), output = Pipe()
+        worker.executableURL = installed.appendingPathComponent("Contents/MacOS/LocalModels")
+        worker.arguments = ["--worker"]
+        worker.standardInput = input; worker.standardOutput = output
+        try worker.run()
+        defer { input.fileHandleForWriting.closeFile(); worker.waitUntilExit() }
+        func probe(_ message: String) throws {
+            let reply = Data("\(worker.processIdentifier) \(message)\n".utf8)
+            try input.fileHandleForWriting.write(contentsOf: Data("\(message)\n".utf8))
+            let received = output.fileHandleForReading.readData(ofLength: reply.count)
+            precondition(received == reply, "Original worker did not answer")
+        }
+        try probe("before")
+        let lockPath = home.appendingPathComponent("Models/LocalModels/lifecycle.lock")
+        let fd = open(lockPath.path, O_RDWR | O_EXLOCK | O_NONBLOCK, 0)
+        precondition(fd >= 0)
+        rejected { try AppUpdateInstall.apply(staged: ready, version: version, installed: installed) }
+        close(fd)
+        let deferred = try contents(installed); precondition(deferred == old)
         try AppUpdateInstall.apply(staged: ready, version: version, installed: installed)
+        try probe("after")
         let updated = try contents(installed); precondition(updated == "2.0.0")
         precondition(!fm.fileExists(atPath: ready.deletingLastPathComponent().path))
-        print("Verified private DMG staging, destination restrictions, capability preservation, ad-hoc signature pinning and atomic update.")
+        try checkRelaunch(in: home)
+        print("Verified private DMG staging, destination restrictions, capability preservation, signature pinning, atomic update with a live worker, and a single post-exit relaunch.")
     }
 }

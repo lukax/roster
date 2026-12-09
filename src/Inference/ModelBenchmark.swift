@@ -57,6 +57,8 @@ struct ModelBenchmarkResult: Codable, Equatable, Sendable {
 }
 
 enum ModelBenchmark {
+    @MainActor private static var activeRuns = 0
+    @MainActor static var isMeasuring: Bool { activeRuns > 0 }
     private static let prompt = """
     Summarize the key engineering principles of reliable local inference servers on Apple Silicon: \
     memory admission, unified memory pressure, KV cache sizing, loopback isolation, atomic file updates, \
@@ -68,7 +70,9 @@ enum ModelBenchmark {
         var errorDescription: String? { message }
     }
 
-    static func run(port: Int, workerPID: Int) async throws -> ModelBenchmarkResult {
+    @MainActor static func run(port: Int, workerPID: Int) async throws -> ModelBenchmarkResult {
+        activeRuns += 1
+        defer { activeRuns -= 1 }
         guard (1...65535).contains(port),
               let url = URL(string: "http://127.0.0.1:\(port)/v1/chat/completions") else {
             throw Failure(message: "Invalid model endpoint.")

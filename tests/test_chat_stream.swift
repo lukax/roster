@@ -75,10 +75,12 @@ import PDFKit
         }
         send("stream", to: chat)
         try await waitFor("first visible chunk before completion", in: chat) { chat.entries.last?.text == "First " && chat.status != nil }
+        precondition(chat.blocksUpdateRestart, "A partial reply must not be interrupted")
         let firstID = chat.entries.last!.id
         try release("stream")
         try await waitFor("answer", in: chat) { chat.status == nil }
         precondition(chat.entries.last?.text == "First second." && chat.entries.last?.id == firstID && chat.entries.count == 2)
+        precondition(!chat.blocksUpdateRestart, "A finished transcript is idle")
         send("cancel", to: chat)
         try await waitFor("partial before cancellation", in: chat) { chat.entries.last?.text == "First " }
         chat.cancel(); try release("cancel")
@@ -220,6 +222,7 @@ import PDFKit
         precondition(pdf.write(to: pdfURL))
         await media.importAttachments([pdfURL, imageURL])
         precondition(media.attachments.count == 2, media.attachmentError ?? "missing imported attachments")
+        precondition(media.blocksUpdateRestart, "Unsent attachments must survive an idle update")
         precondition(media.sendMessage("attachments-browser-before-send"))
         try await waitFor("browser reply without pending files", in: media) { media.status == nil }
         precondition(media.attachments.count == 2 && media.entries.last?.text == "Media fixture reply.")
@@ -247,6 +250,7 @@ import PDFKit
             try await waitFor("history turn \(index)", in: general) { general.status == nil }
         }
         general.draft = "unsent private note"
+        precondition(general.blocksUpdateRestart, "An unsent native draft must survive an idle update")
         await general.importAttachments([outside])
         let attachmentIDs = general.attachments.map(\.id)
         precondition(!attachmentIDs.isEmpty && general.sendMessage("history-stream"))
@@ -258,10 +262,12 @@ import PDFKit
         let markdown = general.exportMarkdown()
         precondition(markdown.contains("history-0") && markdown.contains("**history-11**") && !markdown.contains("history-stream"))
         precondition(!markdown.contains(general.draft) && !markdown.contains(outside.lastPathComponent))
-        let browser = SharedWebChat()
+        var browserTime = ContinuousClock.now
+        let browser = SharedWebChat(now: { browserTime })
         let oldURL = try await browser.url(for: general)
-        func browserState(_ url: URL) async throws -> (Int, String) {
-            var req = URLRequest(url: URL(string: "http://127.0.0.1:\(url.port!)/state")!)
+        func browserState(_ url: URL, since: String? = nil) async throws -> (Int, String) {
+            let query = since.map { "?since=" + $0 } ?? ""
+            var req = URLRequest(url: URL(string: "http://127.0.0.1:\(url.port!)/state" + query)!)
             req.setValue("Bearer " + url.fragment!, forHTTPHeaderField: "Authorization")
             let (data, response) = try await URLSession.shared.data(for: req)
             return ((response as! HTTPURLResponse).statusCode, String(decoding: data, as: UTF8.self))
@@ -269,6 +275,16 @@ import PDFKit
         let (code, visible) = try await browserState(oldURL)
         precondition(code == 200 && visible.contains("history-11") && !visible.contains(general.historyFeedback!)
                      && !visible.contains(general.draft) && !visible.contains(outside.lastPathComponent))
+        guard let json = try JSONSerialization.jsonObject(with: Data(visible.utf8)) as? [String: Any],
+              let revision = json["revision"] as? String else { fatalError("Missing browser revision") }
+        browserTime += .seconds(3600)
+        precondition(!browser.blocksUpdateRestart, "A stale browser grant cannot veto updates indefinitely")
+        browser.suspendedForUpdate = true
+        let (suspended, _) = try await browserState(oldURL)
+        precondition(suspended == 503 && !browser.blocksUpdateRestart, "Do not admit browser work during update handoff")
+        browser.suspendedForUpdate = false
+        let (unchanged, _) = try await browserState(oldURL, since: revision)
+        precondition(unchanged == 204 && browser.blocksUpdateRestart, "A polling browser is active even without transcript changes")
         try release("history-stream")
         try await waitFor("complete history stream", in: general) { general.status == nil }
         precondition(general.entries.count == 26 && Set(general.entries.map(\.id)).count == 26)
@@ -277,6 +293,7 @@ import PDFKit
         precondition(expired == 410 && general.entries.count == 24 && general.entries.first?.text == "history-0"
                      && general.entries.last?.blocks != nil && general.attachments.map(\.id) == attachmentIDs
                      && general.draft == "unsent private note")
+        precondition(!browser.blocksUpdateRestart, "A retired conversation no longer has a live browser")
         await general.manageHistory(.delete(snapshot.id))
         let savedGeneral = session(.general)
         await savedGeneral.refreshSavedSessions()
@@ -312,6 +329,7 @@ import PDFKit
             if action == "off" { precondition(chat.pendingReview == nil); continue }
             guard let review = chat.pendingReview, review.files.map(\.name) == [target.lastPathComponent, notes.lastPathComponent],
                   review.files.map(\.content) == [expected, "# Notes\n"] else { fatalError("wrong review") }
+            precondition(chat.blocksUpdateRestart, "Waiting for file approval is an unfinished turn")
             chat.decideFiles(id: UUID(), allow: true)
             precondition(chat.pendingReview?.id == review.id && !FileManager.default.fileExists(atPath: target.path))
             switch action {

@@ -58,6 +58,8 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var submitted = [String: PanelRoute]()
     private var registrationCheckFailed = false
     private var busy = false, refreshing = false
+    private enum ExitIntent { case requestedRestart, restarting, quit }
+    private var exitIntent: ExitIntent?
     private var activeIndex: Int? {
         models.indices.first { models[$0].id == preferredModel && PanelModel.verifiedEndpointState(states[$0]) }
             ?? states.firstIndex(of: "ready") ?? states.firstIndex(where: PanelModel.verifiedEndpointState)
@@ -158,7 +160,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         panel.behavior = .transient
         #endif
         render(); refresh()
-        let timer = Timer(timeInterval: 8, target: self, selector: #selector(refresh), userInfo: nil, repeats: true); RunLoop.main.add(timer, forMode: .common)
+        let timer = Timer(timeInterval: 8, target: self, selector: #selector(periodicRefresh), userInfo: nil, repeats: true); RunLoop.main.add(timer, forMode: .common)
         let first = !UserDefaults.standard.bool(forKey: "didCheckStarterModels")
         let arguments = CommandLine.arguments
         if arguments.contains("--browse") { navigate(.catalog) }
@@ -167,15 +169,60 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         else if first { showPanel() }
         UserDefaults.standard.set(true, forKey: "didCheckStarterModels")
     }
+    private var idleForUpdate: Bool {
+        !panel.isShown && filePicker == nil && RunLoop.current.currentMode != .eventTracking &&
+        !busy && !refreshing && !catalog.localBusy && !catalog.scanningFolders &&
+        !ToolInventory.shared.checking && !RepairSession.shared.working && !RepairSession.shared.awaitingBrowserCode &&
+        !Downloads.shared.blocksUpdateRestart && !ModelBenchmark.isMeasuring &&
+        !LocalModelRouter.shared.hasActiveClients && !sharedWebChat.blocksUpdateRestart &&
+        workspace?.chat.blocksUpdateRestart != true && !conversations.values.contains { $0.chat.blocksUpdateRestart }
+    }
+
+    @objc private func periodicRefresh() {
+        guard exitIntent == nil else { return }
+        if AutomaticAppInstaller.shared.shouldRestart(enabled: AppUpdates.shared.automatic, idle: idleForUpdate) {
+            exitIntent = .requestedRestart
+            NSApp.terminate(nil)
+        } else { refresh() }
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        // Quit is accepted here; update finalization may keep the process alive for a while.
-        for session in conversations.values { session.chat.invalidate() }
-        workspace?.chat.invalidate()
-        ModelActivity.shared.record("Roster closed.")
+        if exitIntent == .restarting || exitIntent == .quit {
+            exitIntent = .quit // A second quit (including logout) supersedes an idle restart.
+            return .terminateLater
+        }
+        let updating = exitIntent == .requestedRestart
+        exitIntent = updating ? .restarting : .quit
+        let installedURL = Bundle.main.bundleURL
+        sharedWebChat.suspendedForUpdate = true
+        LocalModelRouter.shared.stop()
+        func closeChats() {
+            for session in conversations.values { session.chat.invalidate() }
+            workspace?.chat.invalidate()
+        }
+        if !updating { closeChats() }
         Task { @MainActor in
-            do { try await AutomaticAppInstaller.shared.finish(enabled: AppUpdates.shared.automatic) }
+            var installed = false
+            do { installed = try await AutomaticAppInstaller.shared.finish(enabled: AppUpdates.shared.automatic) }
             catch { ModelActivity.shared.record("App update deferred: \(error.localizedDescription)", error: true) }
+            if exitIntent == .restarting && !installed {
+                // A busy controller or failed verification must not quit the working app.
+                sender.reply(toApplicationShouldTerminate: false)
+                exitIntent = nil
+                sharedWebChat.suspendedForUpdate = false
+                render()
+                return
+            }
+            if updating { closeChats() }
+            ModelActivity.shared.record(exitIntent == .restarting ? "Restarting Roster after update." : "Roster closed.")
             await ModelActivity.shared.flush()
+            if exitIntent == .restarting {
+                do { try AppUpdateInstall.relaunchAfterExit(installed: installedURL) }
+                catch {
+                    ModelActivity.shared.record("Roster updated but couldn’t reopen automatically: \(error.localizedDescription)", error: true)
+                    await ModelActivity.shared.flush()
+                }
+            }
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
@@ -258,6 +305,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if route != .repair || !RepairSession.shared.awaitingBrowserCode { RepairSession.shared.disconnect() }
     }
     @objc private func showPanel() {
+        guard exitIntent == nil else { return }
         if NSApp.currentEvent?.type == .rightMouseUp { showContextMenu(); return }
         if panel.isShown { panel.performClose(nil); return }
         if pendingServiceLanding { selectLocalServices(); presentPanel(); return }
@@ -303,6 +351,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func presentPanel() {
+        guard exitIntent == nil else { return }
         guard let button = item.button else { return }
         settings = Self.readSettings(); render(); refresh()
         NSApp.activate()
@@ -406,6 +455,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func render() {
+        guard exitIntent == nil else { return }
         // A worker can be replaced between two polls without ever changing its port.
         func verified(_ session: Session) -> Bool {
             models.indices.contains { models[$0].id == session.id && models[$0].workerPID == session.workerPID &&
@@ -967,6 +1017,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return true
     }
     @objc private func refresh() {
+        guard exitIntent == nil else { return }
         guard ToolInventory.shared.healthy && !ToolInventory.shared.checking else { return }
         if filePicker == nil { catalog.refreshModelFolders() }
         guard !busy && !refreshing else { return }; refreshing = true
@@ -1035,7 +1086,8 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
                 // Startup is a one-shot decision, even if nothing was eligible.
                 // Otherwise a later explicit Stop can trigger an immediate restart.
-                guard initial else { return }
+                // An automatic app update preserves deliberately stopped models, too.
+                guard initial, !CommandLine.arguments.contains("--after-update") else { return }
                 #if !PANEL_TEST
                 guard let auto = UserDefaults.standard.string(forKey: Self.autoStartKey) else { return }
                 guard let i = self.models.firstIndex(where: { $0.id == auto }) else {

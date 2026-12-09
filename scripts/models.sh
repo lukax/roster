@@ -627,11 +627,6 @@ $jobs
 EOF
   stop_job "$label" "$3"; exit $?
 fi
-# The updater holds lifecycle.lock through the final bundle exchange.
-if [ "$#" -eq 1 ] && [ "$1" = update-idle ]; then
-  snapshot && [ -z "$jobs" ] && drained
-  exit $?
-fi
 if [ "$#" -eq 1 ] && [ "$1" = registered ]; then
   snapshot || { echo 'Cannot inspect managed jobs.' >&2; exit 1; }
   printf '%s\n' "$jobs" | awk '$2 ~ /^local\.roster\.hub-/ {sub(/^local\.roster\./,"",$2); print $2}'

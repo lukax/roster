@@ -245,15 +245,6 @@ esac''')
             self.drain.write_text('cannot verify previous process\n')
             drain('stopped', 1)
 
-    def test_update_requires_verified_idle_controller(self):
-        self.assert_command('update-idle')
-        self.assert_command('update-idle', BAD_LIST='1', code=1)
-        self.job(A).write_text('-')
-        self.assert_command('update-idle', code=1)
-        self.job(A).unlink()
-        self.drain.write_text('unverifiable\n')
-        self.assert_command('update-idle', code=1)
-
     def submitted_port(self, model):
         args = (self.home / 'job-argv' / (PREFIX + model)).read_text().splitlines()
         self.assertEqual(args.count('--port'), 1)

@@ -13,7 +13,8 @@ import Foundation
         slow.consider(nil)
         resume!.resume(returning: bundle)
         await slow.pending?.value
-        try await slow.finish(enabled: true)
+        let cancelledInstall = try await slow.finish(enabled: true)
+        precondition(!cancelledInstall && !slow.shouldRestart(enabled: true, idle: true))
         precondition(installed.isEmpty && discarded == [bundle], "A late download survived opt-out")
 
         for enabled in [false, true] {
@@ -23,10 +24,23 @@ import Foundation
             }, discard: { discarded.append($0) })
             updater.consider(version)
             await updater.pending?.value
+            precondition(!updater.shouldRestart(enabled: true, idle: false))
+            precondition(!updater.shouldRestart(enabled: false, idle: true))
+            precondition(updater.shouldRestart(enabled: true, idle: true))
             precondition(installed.isEmpty, "Installed before quit")
-            try await updater.finish(enabled: enabled)
+            let replaced = try await updater.finish(enabled: enabled)
+            precondition(replaced == enabled && !updater.shouldRestart(enabled: true, idle: true))
             precondition(enabled ? installed == [version] && discarded.isEmpty : installed.isEmpty && discarded == [bundle])
         }
-        print("Verified install-on-quit, staged opt-out, and late download disposal.")
+        let failing = AutomaticAppInstaller(prepare: { _ in bundle }, install: { _, _ in throw CocoaError(.fileWriteUnknown) },
+                                           discard: { discarded.append($0) })
+        failing.consider(version)
+        await failing.pending?.value
+        do { _ = try await failing.finish(enabled: true); fatalError("Ignored install failure") } catch is CocoaError { }
+        precondition(!failing.shouldRestart(enabled: true, idle: true))
+        failing.consider(version)
+        await failing.pending?.value
+        precondition(failing.shouldRestart(enabled: true, idle: true), "A failed idle install must allow the next check to retry")
+        print("Verified idle restart eligibility, install-on-quit, opt-out, failed installation, and retry.")
     }
 }

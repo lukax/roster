@@ -93,6 +93,8 @@ final class ChatSession: ObservableObject {
     @Published private(set) var savedSessions: [SavedChatSession] = []
     @Published private(set) var historyFeedback: String?
     @Published private(set) var managingHistory = false
+    // A new transcript can retire the UI operation while its store write is still in flight.
+    private var historyOperations = 0
     private var indexRevision = 0
     private var historyScope: ChatHistory.Scope? {
         mode == .general ? .general : folder.map { .workspace($0.grantID) }
@@ -105,6 +107,11 @@ final class ChatSession: ObservableObject {
     @Published private var listing: Task<Void, Never>?
     var loadingFolders: Bool { listing != nil }
     private var task: Task<Void, Never>?
+    var blocksUpdateRestart: Bool {
+        // The request task owns tool execution, including the wait for a file review decision.
+        task != nil || !draft.isEmpty || !attachments.isEmpty || importingAttachments ||
+            browsing != nil || historyOperations != 0
+    }
     private var provisional: ChatEntry?
     private var servedModel: String?
     // Only complete turns enter subsequent requests; raw tool results last one turn.
@@ -279,6 +286,8 @@ final class ChatSession: ObservableObject {
     func refreshSavedSessions() async {
         guard let scope = historyScope, !invalidated else { savedSessions = []; return }
         let generation = conversationID, revision = indexRevision
+        historyOperations += 1
+        defer { historyOperations -= 1 }
         do {
             let sessions = try await store.sessions(modelID, scope)
             guard generation == conversationID, scope == historyScope, revision == indexRevision else { return }
@@ -293,6 +302,8 @@ final class ChatSession: ObservableObject {
     func manageHistory(_ action: HistoryAction) async {
         guard !invalidated, !managingHistory else { return }
         let generation = conversationID, scope = historyScope
+        historyOperations += 1
+        defer { historyOperations -= 1 }
         func current() -> Bool { !invalidated && conversationID == generation && historyScope == scope }
         managingHistory = true
         defer { if conversationID == generation { managingHistory = false } }
@@ -382,6 +393,8 @@ final class ChatSession: ObservableObject {
         if let index = attachmentTurn?.index, index < history.count - 10 { attachmentTurn = nil }
         guard let scope = historyScope else { return }
         let generation = conversationID
+        historyOperations += 1
+        defer { historyOperations -= 1 }
         do { try await store.append(turn, modelID: modelID, scope: scope) }
         catch {
             if conversationID == generation && scope == historyScope {
