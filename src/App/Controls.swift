@@ -23,7 +23,8 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // replacing its notice invalidates it; an obsolete button cannot launch.
     @MainActor private final class RoutedStart {
         var approved = false
-        var submission: Result<Void, Error>?
+        enum Submission { case accepted, reviewSwitch }
+        var submission: Result<Submission, Error>?
         let cancellation = Progress(totalUnitCount: 1)
     }
     private var routedStart: RoutedStart?, routedReview: RoutedStart?
@@ -1215,9 +1216,26 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
                 return models[current]
             }
-            var argument: String?
-            if decision != "start" {
+            func submit(_ verb: String, argument: String? = nil) async throws -> RoutedStart.Submission {
+                try check()
+                request.submission = nil
+                mutate(try candidate(), verb: verb, openChat: false, argument: argument, routed: request)
+                while true {
+                    try check()
+                    if let result = request.submission { return try result.get() }
+                    try await Task.sleep(for: .milliseconds(150))
+                }
+            }
+            // Only the worker can arbitrate a direct API wake racing a switch.
+            // A declined handoff never authorizes the ordinary switch verb.
+            var needsReview = decision != "start"
+            if decision == "switch" {
                 guard notice == nil, filePicker == nil else { throw StartFailure("Finish the current review in Roster and retry.") }
+                needsReview = try await submit("switch-sleeping") == .reviewSwitch
+            }
+            if needsReview {
+                guard notice == nil, filePicker == nil else { throw StartFailure("Finish the current review in Roster and retry.") }
+                var argument: String?
                 let review = launchReview(model, decision: decision, plan: model.plan) { token in
                     argument = token; request.approved = true
                 }
@@ -1230,11 +1248,10 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     _ = try candidate()
                     try await Task.sleep(for: .milliseconds(150))
                 }
+                _ = try await submit(decision, argument: argument)
+            } else if decision == "start" {
+                _ = try await submit("start")
             }
-            try check()
-            mutate(try candidate(), verb: decision, openChat: false, argument: argument, routed: request)
-            while request.submission == nil { try check(); try await Task.sleep(for: .milliseconds(150)) }
-            try request.submission?.get()
         }
         while true {
             try check()
@@ -1300,7 +1317,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard canRunModelControls() else {
             routed?.submission = .failure(StartFailure("Roster’s local services are unavailable.")); return
         }
-        let operation = verb == "start-anyway" ? "Start Anyway" : verb == "set-port" ? "Port change" : verb == "restart-port" ? "Restart with new port" : verb.capitalized
+        let operation = verb == "switch-sleeping" ? "Sleep-only switch" : verb == "start-anyway" ? "Start Anyway" : verb == "set-port" ? "Port change" : verb == "restart-port" ? "Restart with new port" : verb.capitalized
         guard !busy else {
             ModelActivity.shared.record("\(operation) blocked: another operation is in progress.", model: model.name, error: true)
             routed?.submission = .failure(StartFailure("Another model operation is in progress."))
@@ -1322,7 +1339,13 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         queue.async { [self] in
             let (ok, text) = cancellation?.isCancelled == true ? (false, "Launch cancelled.") : control(verb, model, argument: argument)
             DispatchQueue.main.async {
-                routed?.submission = ok ? .success(()) : .failure(StartFailure(Self.failureCategory(text)))
+                if verb == "switch-sleeping", !ok, PlanContract.decision(text) == "switch", let routed {
+                    routed.submission = .success(.reviewSwitch)
+                    self.busy = false
+                    self.render()
+                    return
+                }
+                routed?.submission = ok ? .success(.accepted) : .failure(StartFailure(Self.failureCategory(text)))
                 if ok {
                     if verb == "stop" { self.submitted.removeValue(forKey: model.id) }
                     else if verb != "set-port" { self.submitted[model.id] = requestPage }
@@ -1343,7 +1366,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     } else { failure = self.controlFailure("\(operation) failed for \(self.displayName(for: model))", detail: self.humanizeText(text), model: model, rawText: text) }
                     self.reportFailure(failure, on: requestPage)
                 }
-                else if (verb == "start" || verb == "switch") && UserDefaults.standard.string(forKey: Self.autoStartKey) != nil {
+                else if ["start", "switch", "switch-sleeping"].contains(verb) && UserDefaults.standard.string(forKey: Self.autoStartKey) != nil {
                     // Follow the last accepted launch; readiness is checked separately.
                     UserDefaults.standard.set(model.id, forKey: Self.autoStartKey)
                 }

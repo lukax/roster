@@ -1,0 +1,177 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -5226,6 +5226,10 @@
+     impl->queue_results.terminate();
+ }
+ 
++bool server_context::terminate_if_sleeping() {
++    return impl->queue_tasks.terminate_if_sleeping();
++}
++
+ llama_context * server_context::get_llama_context() const {
+     return impl->ctx_tgt;
+ }
+--- a/tools/server/server-context.h
++++ b/tools/server/server-context.h
+@@ -77,6 +77,7 @@
+ 
+     // terminate main loop (will unblock start_loop), readers waiting for a result get an error
+     void terminate();
++    bool terminate_if_sleeping();
+ 
+     // get the underlaying llama_context, can return nullptr if sleeping
+     // not thread-safe, should only be used from the main thread
+--- a/tools/server/server-http.cpp
++++ b/tools/server/server-http.cpp
+@@ -10,6 +10,7 @@
+ #include <cctype>
+ #include <cstdio>
+ #include <functional>
++#include <cstdlib>
+ #include <future>
+ #include <memory>
+ #include <string>
+@@ -878,6 +879,28 @@
+     }
+ }
+ 
++void server_http_context::register_roster_idle_switch(const std::function<bool()> & commit) const {
++    const char * token = std::getenv("ROSTER_IDLE_SWITCH_TOKEN");
++    if (!token || !*token) {
++        return;
++    }
++    // Use the transport peer and case-insensitive headers, not Host or forwarded
++    // addresses. Keep this control route out of the inference dispatch table.
++    auto handler = [token = std::string(token), commit](const httplib::Request & req, httplib::Response & res) {
++        if (!addr_is_loopback(req.remote_addr) || req.get_header_value_count("X-Roster-Idle-Token") != 1 ||
++            req.get_header_value("X-Roster-Idle-Token") != token) {
++            res.status = 403;
++        } else if (!req.body.empty() || req.is_multipart_form_data()) {
++            res.status = 400;
++        } else {
++            res.status = commit() ? 200 : 409;
++        }
++    };
++    for (const auto & srv : pimpl->servers) {
++        srv->Post("/roster/shutdown-if-sleeping", handler);
++    }
++}
++
+ void server_http_context::ws(const std::string & path, const server_http_context::ws_handler_t & handler) const {
+     const std::string full_path = path_prefix + path;
+ 
+--- a/tools/server/server-http.h
++++ b/tools/server/server-http.h
+@@ -104,6 +104,7 @@
+     void post(const std::string & path, const handler_t & handler) const;
+     void del(const std::string & path, const handler_t & handler) const;
+     void ws(const std::string & path, const ws_handler_t & handler) const;
++    void register_roster_idle_switch(const std::function<bool()> & commit) const;
+ 
+     // Register the Google Cloud Platform (Vertex AI) compat (AIP_PREDICT_ROUTE env var, or /predict)
+     // Must be called AFTER all other API routes are registered
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -114,18 +114,24 @@
+ 
+ void server_queue::wait_until_no_sleep() {
+     std::unique_lock<std::mutex> lock(mutex_tasks);
++    // Reserve before releasing the lock to wait for reload. Even if the
++    // waiter is descheduled after reload, the loop cannot go back to sleep.
++    n_inflight++;
+     if (sleeping) {
+-        if (!req_stop_sleeping) {
++        if (running && !req_stop_sleeping) {
+             QUE_DBG("%s", "requesting to stop sleeping\n");
+             req_stop_sleeping = true;
+             condition_tasks.notify_one(); // only main thread is waiting on this
+         }
+         QUE_DBG("%s", "waiting until no sleep\n");
+         condition_tasks.wait(lock, [&]{
+-            return !sleeping;
++            return !sleeping || !running;
+         });
++        if (sleeping) {
++            n_inflight--;
++            throw server_queue_stopped();
++        }
+     }
+-    n_inflight++;
+ }
+ 
+ void server_queue::release_inflight() {
+@@ -140,6 +146,18 @@
+     condition_tasks.notify_all();
+ }
+ 
++bool server_queue::terminate_if_sleeping() {
++    // The sleep/wake callbacks hold this lock across model teardown/reload.
++    // Don't wait for a transition, and don't overtake an already admitted wake.
++    std::unique_lock<std::mutex> lock(mutex_tasks, std::try_to_lock);
++    if (!lock.owns_lock() || !sleeping || !running || req_stop_sleeping || n_inflight != 0) {
++        return false;
++    }
++    running = false;  // permanent: later requests cannot wake this loop
++    condition_tasks.notify_all();
++    return true;
++}
++
+ bool server_queue::process_new_tasks(bool is_yielding) {
+     while (true) {
+         std::unique_lock<std::mutex> lock(mutex_tasks);
+--- a/tools/server/server-queue.h
++++ b/tools/server/server-queue.h
+@@ -10,6 +10,10 @@
+ #include <vector>
+ #include <unordered_set>
+ 
++struct server_queue_stopped : std::exception {
++    const char * what() const noexcept override { return "Model worker is stopping"; }
++};
++
+ // struct for managing server tasks
+ // in most cases, use server_response_reader to post new tasks and retrieve results
+ struct server_queue {
+@@ -81,6 +85,7 @@
+ 
+     // end the start_loop routine
+     void terminate();
++    bool terminate_if_sleeping();
+ 
+     /**
+      * Main loop consists of these steps:
+--- a/tools/server/server.cpp
++++ b/tools/server/server.cpp
+@@ -67,6 +67,9 @@
+         error_type error;
+         try {
+             return func(req);
++        } catch (const server_queue_stopped & e) {
++            error = ERROR_TYPE_UNAVAILABLE;
++            message = e.what();
+         } catch (const std::invalid_argument & e) {
+             // treat invalid_argument as invalid request (400)
+             error = ERROR_TYPE_INVALID_REQUEST;
+@@ -192,7 +195,13 @@
+     ctx_http.post("/tts",                      ex_wrapper(routes.post_tts));
+     ctx_http.post("/v1/audio/speech",          ex_wrapper(routes.post_speech_oai));
+     ctx_http.post("/audio/speech",             ex_wrapper(routes.post_speech_oai));
+-    ctx_http.ws  ("/v1/realtime",              routes.ws_realtime);
++    ctx_http.ws  ("/v1/realtime", [handler = routes.ws_realtime](const server_http_req & req, server_http_context::ws_conn & conn) {
++        try {
++            handler(req, conn);
++        } catch (const server_queue_stopped &) {
++            conn.close();
++        }
++    });
+     ctx_http.post("/v1/messages",              ex_wrapper(routes.post_anthropic_messages)); // anthropic messages API
+     ctx_http.post("/infill",                   ex_wrapper(routes.post_infill));
+     ctx_http.post("/embedding",                ex_wrapper(routes.post_embeddings)); // legacy
+@@ -677,6 +686,7 @@
+         server_stream_make_lookup_handler(),
+         server_stream_make_delete_handler());
+     if (!managed) {
++        ctx_http.register_roster_idle_switch([&ctx_server]() { return ctx_server.terminate_if_sleeping(); });
+         ctx_http.get("/models/sse", ex_wrapper(sse.make_handler([&sse_stopping]() {
+             return sse_stopping.load(std::memory_order_relaxed);
+         })));

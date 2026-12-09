@@ -2,7 +2,7 @@
 # in the upstream archive but not in our patched build; dependency checks still
 # require it whenever any shipped image links it.
 release=b12977
-patched_runtime="llama-patched-$release-portable-v2"
+patched_runtime="llama-patched-$release-portable-v3"
 bundle_name=Roster.app
 installed_app="$HOME/Applications/$bundle_name"
 legacy_app="$HOME/Applications/Local Models.app"

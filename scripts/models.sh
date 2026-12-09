@@ -49,7 +49,8 @@ submitted_value() {
   # A registration (even one without a PID) reserves its submitted argv, never
   # a prediction from a preference or from today's automatic selection rules.
   args=$(launchctl list "$1") || return 1
-  printf '%s\n' "$args" | LC_ALL=C awk -v field="$2" -v service="$1" -v deepseek="${prefix}deepseek-flash" '
+  printf '%s\n' "$args" | LC_ALL=C awk -v field="$2" -v service="$1" -v deepseek="${prefix}deepseek-flash" \
+    -v server="$helpers/llama-server" -v wrapper="$scripts/deepseek/run.sh" '
     /^[[:space:]]*"ProgramArguments" = \($/ {if (opened++) bad=1; args=1; next}
     args && /^[[:space:]]*\);$/ {args=0; next}
     args {
@@ -61,6 +62,17 @@ submitted_value() {
       if (field=="reservation") {
         if (argv[1]!="/usr/bin/env" || argv[2] !~ /^ROSTER_RESERVATION_MIB=[1-9][0-9]*$/) exit 1
         sub(/^ROSTER_RESERVATION_MIB=/,"",argv[2]); print argv[2]; exit
+      }
+      if (field=="idle-generation") {
+        if (argv[1]!="/usr/bin/env" || argv[2] !~ /^ROSTER_RESERVATION_MIB=[1-9][0-9]*$/ ||
+            argv[3] !~ /^ROSTER_DRAFT_ID=(none|qwen|hub-[a-zA-Z0-9_-]+)$/ ||
+            argv[4] !~ /^ROSTER_IDLE_SWITCH_TOKEN=[[:xdigit:]-]+$/) exit 1
+        if (service==deepseek) {
+          if (argv[5]!="/bin/sh" || argv[6]!=wrapper || argv[7]!="--worker" || argv[8]!=server) exit 1
+        } else if (argv[5]!=server) exit 1
+        token=argv[4]; sub(/^ROSTER_IDLE_SWITCH_TOKEN=/,"",token)
+        if (split(token,g,"-")!=5 || length(g[1])!=8 || length(g[2])!=4 || length(g[3])!=4 ||
+            length(g[4])!=4 || length(g[5])!=12) exit 1
       }
       # Discovery can also report the per-slot window of a loading worker.
       # Read the submitted settings, not preferences for the next launch.
@@ -77,7 +89,13 @@ submitted_value() {
         value=argv[i+1]
         if (++count>1 || value !~ /^[1-9][0-9]*$/ || value+0>65535) exit 1
       }
-      if (count==1) {if (field=="endpoint") print value+0,window; else print value+0; exit}
+      if (count==1) {
+        if (field=="endpoint") print value+0,window
+        else if (field=="idle-generation") print value+0,token
+        else print value+0
+        exit
+      }
+      if (field=="idle-generation") exit 1
       # Older registrations passed no port to this specific fixed-port wrapper.
       if (service==deepseek && argv[1]=="/bin/sh" && argv[2] ~ /^\/.*\/deepseek\/run\.sh$/ &&
           argv[3]=="--worker" && argv[4] ~ /^\/.*\/llama-server$/ && argv[5] ~ /^\/.*\/DeepSeek-V4-Flash-0731$/ &&
@@ -319,7 +337,7 @@ EOF
 # Only the candidate comes from current settings. Keep the peer reservations
 # from launchd even if the workers are sleeping, queued or no longer on disk.
 memory_request() {
-  first_active=
+  first_active=; active_count=0; idle_generation=
   while read -r pid service last_status; do
     [ -n "$service" ] && [ "$service" != "$label" ] || continue
     active=$(submitted_value "$service" reservation) || {
@@ -327,6 +345,10 @@ memory_request() {
     }
     set -- "$@" "$active"
     [ -n "$first_active" ] || first_active=$service
+    active_count=$((active_count + 1))
+    if [ "$active_count" = 1 ] && [ "${action:-}" = switch-sleeping ]; then
+      idle_generation=$(submitted_value "$service" idle-generation) || idle_generation=
+    fi
   done <<EOF
 $jobs
 EOF
@@ -370,6 +392,53 @@ removal_identity() (
     port=$(submitted_port "$1") && snapshot && [ "$(lookup_pid "$1")" = "$pid" ] &&
     [ "$(process_birth "$pid")" = "$born" ] || exit 1
   printf '%s:%s:%s\n' "$pid" "$port" "$born"
+)
+
+# The worker, not this controller, arbitrates shutdown against incoming wakes.
+# Never signal a process here, even after a 200: a stale socket or a server
+# that did not actually exit must not turn an automatic switch into a kill.
+retire_sleeping_peer() (
+  [ "$active_count" = 1 ] && [ -n "$idle_generation" ] || exit 1
+  peer=$first_active; peer_port=${idle_generation%% *}; planned_jobs=$jobs
+  peer_pid=$(lookup_pid "$peer")
+  [ -n "$peer_pid" ] && [ "$peer_pid" != - ] && born=$(process_birth "$peer_pid") && [ "$born" != - ] &&
+    listener_snapshot && [ "$(listener_count "$peer_port")" = 1 ] && owns_listener "$peer_pid" "$peer_port" &&
+    snapshot && [ "$jobs" = "$planned_jobs" ] && [ "$(submitted_value "$peer" idle-generation)" = "$idle_generation" ] &&
+    [ "$(process_birth "$peer_pid")" = "$born" ] || exit 1
+  code=$(printf 'X-Roster-Idle-Token: %s\n' "${idle_generation#* }" |
+    /usr/bin/curl -q --noproxy '*' --silent --max-time 3 --header @- --data '' -o /dev/null -w '%{http_code}' \
+      "http://127.0.0.1:$peer_port/roster/shutdown-if-sleeping") && [ "$code" = 200 ] || exit 1
+
+  removed=no; tries=0
+  while [ "$tries" -lt 60 ]; do
+    snapshot || exit 1
+    registered=$(lookup_pid "$peer")
+    case "$registered" in ''|-|"$peer_pid") ;; *) exit 1;; esac
+    if [ -n "$registered" ] && [ "$(submitted_value "$peer" idle-generation)" != "$idle_generation" ]; then
+      # A one-shot registration may disappear between the two launchd reads.
+      # Only its verified absence is safe; never operate on a replacement.
+      snapshot && [ -z "$(lookup_pid "$peer")" ] || exit 1
+      registered=
+    fi
+    current=$(process_birth "$peer_pid") || exit 1
+    if [ "$current" = - ] || [ "$current" -gt "$born" ]; then
+      if [ -z "$registered" ]; then printf '%s\n' "$peer_port"; exit 0; fi
+      if [ "$registered" = - ] && [ "$removed" = no ]; then
+        # Only retire the same, now PID-less, launchctl submit registration.
+        # Roster writers hold the lifecycle lock; never chase a respawn.
+        if ! { snapshot && [ "$(lookup_pid "$peer")" = - ] &&
+               [ "$(submitted_value "$peer" idle-generation)" = "$idle_generation" ] &&
+               launchctl remove "$peer" >&2; }; then
+          snapshot && [ -z "$(lookup_pid "$peer")" ] || exit 1
+        fi
+        removed=yes
+        continue
+      fi
+    elif [ "$current" != "$born" ]; then exit 1
+    fi
+    sleep 0.25; tries=$((tries + 1))
+  done
+  exit 1
 )
 
 stop_job() {
@@ -481,7 +550,7 @@ mutate() (
       'start-anyway '*) if [ "$action" != start-anyway ]; then echo "$verdict Use start-anyway to accept the risk of swapping for this launch."; exit 1; fi;;
       'trial '*) if [ "$action" != trial ]; then echo "$verdict Explicit confirmation required."; exit 1; fi;;
       'start '*) if [ -n "$existing" ] && [ "$existing" != - ]; then echo "$verdict"; exit 0; fi;;
-      'switch '*) if [ "$action" != switch ]; then echo "$verdict Use Switch to stop other models."; exit 1; fi;;
+      'switch '*) case "$action" in switch|switch-sleeping) ;; *) echo "$verdict Use Switch to stop other models."; exit 1;; esac;;
     esac
     approved_profile=$profile
     prepare_log || exit 1
@@ -503,7 +572,7 @@ mutate() (
             attempts=$((attempts + 1))
             if [ "$mode" != auto ] || [ "$attempts" -ge 3 ]; then echo "blocked Port $port is already in use."; exit 1; fi
             raced_ports="$raced_ports $port"
-            [ "$action" != switch ] || action=start
+            case "$action" in switch|switch-sleeping) action=start;; esac
             continue
           fi
         fi
@@ -512,7 +581,13 @@ mutate() (
       # Re-read both live capacity and registrations after each removal. Never
       # stop another job once the candidate fits, even with switch consent.
       'switch '*)
-        if [ "$#" -eq 2 ]; then
+        if [ "$action" = switch-sleeping ]; then
+          retired_port=$(retire_sleeping_peer) || { echo "$verdict Automatic sleeping switch unavailable. Review the switch again."; exit 1; }
+          # Do not send stale direct routes to a different model, and never
+          # evict a second peer on a subsequent admission or bind retry.
+          raced_ports="$raced_ports $retired_port"
+          action=start
+        elif [ "$#" -eq 2 ]; then
           # The user saw a particular set of running workers. A new or
           # replaced peer must never be evicted under that earlier consent.
           peer_id=${first_active#"$prefix"}; [ "$peer_id" != deepseek-flash ] || peer_id=deepseek
@@ -590,7 +665,8 @@ submit_job() {
   fi
   # env execs in place: launchd still owns the actual worker PID. Its submitted
   # arguments retain the admission decision even if files/preferences disappear.
-  set -- /usr/bin/env "ROSTER_RESERVATION_MIB=$reservation" "ROSTER_DRAFT_ID=$draft_id" "$@"
+  idle_token=$(/usr/bin/uuidgen) || { echo 'Could not create the worker launch identity.'; return 1; }
+  set -- /usr/bin/env "ROSTER_RESERVATION_MIB=$reservation" "ROSTER_DRAFT_ID=$draft_id" "ROSTER_IDLE_SWITCH_TOKEN=$idle_token" "$@"
   launchctl submit -l "$label" -o "$log" -e "$log" -- "$@" >&2 || {
     code=$?; printf 'launchd could not submit the model server (exit status %s).\n' "$code"; exit "$code"
   }
@@ -682,7 +758,7 @@ if [ "$#" -gt 0 ]; then
       # A verified GGUF remains discoverable when memory admission denies launch.
       window=$profile_slot
       printf '%s %s\n' "$window" "$verdict";;
-    start|start-anyway|restart|switch|stop) mutate "$1";;
+    start|start-anyway|restart|switch|switch-sleeping|stop) mutate "$1";;
     trial) [ "$id" = deepseek41-coder ] || exit 2; mutate trial;;
     *) exit 2;;
   esac

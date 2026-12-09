@@ -130,6 +130,7 @@ Installed models, native chat, Workspace and the loopback web chat can run witho
 
 ## Review round: on-demand client serving
 - Model discovery is passive. The unified router advertises installed models by stable ID; only a completion request may enter the app's launch admission flow. Never infer a ready worker from a library entry.
+- A routed switch can retire one tracked sleeper only by asking that worker to commit a sleep-only shutdown. A status snapshot cannot authorize stopping a worker. Awake and unsupported peers keep the normal reviewed switch; admission is checked again after the old registration drains.
 
 ## Category audit (mandate checklist)
 | Category | Status | Evidence |

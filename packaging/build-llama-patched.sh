@@ -31,6 +31,7 @@ cmake="$work/cmake-3.31.6-macos-universal/CMake.app/Contents/bin/cmake"
 src="$work/llama.cpp-$release"
 /usr/bin/patch -F0 -p1 -d "$src" < "$(dirname "$0")/llama-capabilities.patch"
 /usr/bin/patch -F0 -p1 -d "$src" < "$(dirname "$0")/llama-idle.patch"
+/usr/bin/patch -F0 -p1 -d "$src" < "$(dirname "$0")/llama-idle-switch.patch"
 
 # Use the matching upstream distribution: the source archive alone does not
 # contain the chat frontend. Never fetch a floating UI during the CMake build.

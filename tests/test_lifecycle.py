@@ -1,8 +1,12 @@
 """Drive the real controller against private launchd, admission and port fixtures."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import errno
 import fcntl
 import hashlib
+from http.server import BaseHTTPRequestHandler
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import select
@@ -13,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 
 
 PREFIX = 'local.roster.'
@@ -48,6 +53,30 @@ def profile_gguf(architecture, heads=1, token=b'x', context_length=131072):
         fields['tokenizer.ggml.tokens'] = struct.pack('<IIQ', 9, 8, 1) + string(token)
     return (struct.pack('<4sIQQ', b'GGUF', 3, 1, len(fields))
             + b''.join(string(k.encode()) + v for k, v in fields.items()) + bytes(128))
+
+
+def sleeping_http_peer(listener, token, gate):
+    """Accept only the authenticated empty POST; the test picks the result at commit time."""
+    class Request(BaseHTTPRequestHandler):
+        def do_POST(self):
+            if (self.path != '/roster/shutdown-if-sleeping' or
+                    self.headers.get('X-Roster-Idle-Token') != token or self.headers.get('Content-Length') != '0'):
+                self.send_error(403)
+                return
+            gate.send('sleep gate')
+            self.result = gate.recv()
+            self.send_response_only(self.result)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+
+    with listener, gate:
+        gate.send('listening')
+        while True:
+            connection, address = listener.accept()
+            with connection:
+                request = Request(connection, address, None)
+            if getattr(request, 'result', None) == 200:
+                return
 
 
 class Lifecycle(unittest.TestCase):
@@ -106,7 +135,7 @@ case "$1" in
       rm -f "$HOME/Models/LocalModels/draft/$2" "$HOME/Models/LocalModels/parallel/$2" "$HOME/Models/LocalModels/ctx/$2"
     fi
     if [ -n "$DECISION" ]; then echo "$DECISION"
-    elif [ "$#" = 4 ]; then sleep .1; echo 'start fits'
+    elif [ "$#" = 4 ]; then sleep .1; echo "${ALONE_DECISION:-start fits}"
     else echo 'switch one model fits'; fi;;
 esac''')
         executable(bindir / 'netstat', '''
@@ -255,12 +284,16 @@ esac''')
         return port
 
     def test_idle_preference_applies_on_launch(self):
+        tokens = set()
         for action, minutes, seconds in [('start', '', '900'), ('restart', '2', '120'), ('restart', '0', '0')]:
             with self.subTest(minutes=minutes):
                 self.assert_command(action, A, IDLE_MINUTES=minutes)
                 args = (self.home / 'job-argv' / (PREFIX + A)).read_text().splitlines()
                 self.assertEqual(args.count('--sleep-idle-seconds'), 1)
                 self.assertEqual(args[args.index('--sleep-idle-seconds') + 1], seconds)
+                token = uuid.UUID(args[3].removeprefix('ROSTER_IDLE_SWITCH_TOKEN='))
+                self.assertNotIn(token, tokens)
+                tokens.add(token)
 
     def test_empty_listener_fallback_allows_start_but_errors_block(self):
         lsof = self.home / 'bin/lsof'
@@ -309,11 +342,144 @@ esac''')
                 if worker.poll() is None:
                     worker.terminate()
 
+    @contextmanager
+    def tracked_http_peer(self):
+        # Own our socket before submitting the fixture registration. Picking
+        # the first free automatic port makes reuse of the retired route observable.
+        with socket.socket() as listener:
+            for port in range(8091, 65536):
+                try:
+                    listener.bind(('127.0.0.1', port))
+                    break
+                except OSError as error:
+                    if error.errno != errno.EADDRINUSE:
+                        raise
+            else:
+                self.fail('No private test port available')
+            listener.listen()
+            self.assert_command('set-port', B, str(port))
+            self.assert_command('start', B)
+            args = (self.home / 'job-argv' / (PREFIX + B)).read_text().splitlines()
+            token = next(arg.split('=', 1)[1] for arg in args if arg.startswith('ROSTER_IDLE_SWITCH_TOKEN='))
+            self.env['OCCUPIED'] = ' '.join(map(str, range(8091, port)))
+            (self.home / 'stolen').write_text(str(port))
+            spawn = multiprocessing.get_context('spawn')
+            controller, gate = spawn.Pipe()
+            worker = spawn.Process(target=sleeping_http_peer, args=(listener, token, gate))
+            worker.start()
+            gate.close()
+            listener.close()
+            self.job(B).write_text(str(worker.pid))
+            try:
+                self.assertTrue(controller.poll(3), 'Private HTTP worker did not start')
+                self.assertEqual(controller.recv(), 'listening')
+                yield worker, controller, port
+            finally:
+                controller.close()
+                if worker.is_alive():
+                    worker.terminate()
+                worker.join(2)
+                worker.close()
+
+    def test_sleeping_switch_requires_supported_still_sleeping_worker(self):
+        with self.tracked_http_peer() as (worker, gate, port), ThreadPoolExecutor(1) as pool:
+            for status in (404, 409):
+                with self.subTest(http_status=status):
+                    result = pool.submit(self.assert_command, 'switch-sleeping', A, code=1)
+                    self.assertTrue(gate.poll(4), 'Authenticated POST did not reach the tracked peer')
+                    self.assertEqual(gate.recv(), 'sleep gate')
+                    gate.send(status)
+                    self.assertTrue(result.result().startswith('switch '))
+                    self.assertEqual(self.job(B).read_text(), str(worker.pid))
+                    self.assertFalse(self.job(A).exists())
+                    self.assertTrue(worker.is_alive())
+            self.assertNotIn('remove ', self.events.read_text())
+
+    def test_sleeping_switch_never_probes_unverified_or_multiple_peers(self):
+        with self.tracked_http_peer() as (worker, gate, port):
+            pref = self.control / 'ports' / A
+            pref.write_text(f'{port}\n')
+            self.assertIn(f'Port {port} is already in use', self.assert_command('switch-sleeping', A, code=1))
+            pref.unlink()
+            self.job('qwen').write_text('-')
+            self.assertTrue(self.assert_command('switch-sleeping', A, code=1).startswith('switch '))
+            self.job('qwen').unlink()
+            self.job(B).write_text(str(os.getpid()))  # Same endpoint but owned by a different process.
+            self.assertTrue(self.assert_command('switch-sleeping', A, code=1).startswith('switch '))
+            self.job(B).write_text(str(worker.pid))
+            argv = self.home / 'job-argv' / (PREFIX + B)
+            argv.write_text('\n'.join(arg for arg in argv.read_text().splitlines()
+                                      if not arg.startswith('ROSTER_IDLE_SWITCH_TOKEN=')) + '\n')
+            self.assertTrue(self.assert_command('switch-sleeping', A, code=1).startswith('switch '))
+            self.assertFalse(gate.poll())
+            self.assertEqual(self.job(B).read_text(), str(worker.pid))
+            self.assertFalse(self.job(A).exists())
+            self.assertNotIn('remove ', self.events.read_text())
+
+    def test_sleeping_switch_preserves_replaced_registration(self):
+        with self.tracked_http_peer() as (worker, gate, port), ThreadPoolExecutor(1) as pool:
+            result = pool.submit(self.assert_command, 'switch-sleeping', A, code=1)
+            self.assertTrue(gate.poll(4))
+            gate.recv()
+            # The old generation can reply 200, but a new PID-less registration
+            # at the same port must not be removed under that authority.
+            argv = self.home / 'job-argv' / (PREFIX + B)
+            argv.write_text('\n'.join(f'ROSTER_IDLE_SWITCH_TOKEN={uuid.uuid4()}' if arg.startswith('ROSTER_IDLE_SWITCH_TOKEN=')
+                                      else arg for arg in argv.read_text().splitlines()) + '\n')
+            self.job(B).write_text('-')
+            gate.send(200)
+            worker.join(2)
+            self.assertTrue(result.result().startswith('switch '))
+            self.assertEqual(self.job(B).read_text(), '-')
+            self.assertNotIn('remove ', self.events.read_text())
+            self.assertFalse(self.job(A).exists())
+
+    def test_sleeping_switch_drains_then_readmits_without_reusing_route(self):
+        with self.tracked_http_peer() as (worker, gate, port), ThreadPoolExecutor(1) as pool:
+            self.events.write_text('')
+            result = pool.submit(self.assert_command, 'switch-sleeping', A)
+            self.assertTrue(gate.poll(4))
+            gate.recv()
+            # Release the port in the fixture's listener table, just as a
+            # committed worker does. The target must still avoid that address.
+            self.home.joinpath('stolen').write_text('')
+            gate.send(200)
+            worker.join(2)
+            self.assertEqual(worker.exitcode, 0)
+            self.job(B).write_text('-')
+            self.assertIn('submitted', result.result())
+            self.assertEqual(list(self.jobs.iterdir()), [self.job(A)])
+            self.assertEqual(self.submitted_port(A), str(port + 1))
+            self.assertEqual(self.events.read_text().splitlines(), [
+                f'admit {A}', 'remove ' + PREFIX + B, f'admit {A}', 'submit ' + PREFIX + A])
+
+    def test_sleeping_switch_respects_post_shutdown_memory_warning(self):
+        with self.tracked_http_peer() as (worker, gate, port), ThreadPoolExecutor(1) as pool:
+            warning = 'start-anyway live memory decreased'
+            result = pool.submit(self.assert_command, 'switch-sleeping', A, code=1, ALONE_DECISION=warning)
+            self.assertTrue(gate.poll(4))
+            gate.recv()
+            gate.send(200)
+            worker.join(2)
+            self.assertEqual(worker.exitcode, 0)
+            self.job(B).unlink()  # launchd already discarded this one-shot registration.
+            self.assertTrue(result.result().startswith(warning))
+            self.assertFalse(self.job(A).exists())
+            self.assertNotIn('remove ', self.events.read_text())
+
+    def test_sleeping_switch_starts_without_eviction_when_both_fit(self):
+        with self.tracked_http_peer() as (worker, gate, port):
+            self.assertIn('submitted', self.assert_command('switch-sleeping', A, DECISION='start fits together'))
+            self.assertFalse(gate.poll())
+            self.assertTrue(self.job(A).exists())
+            self.assertEqual(self.job(B).read_text(), str(worker.pid))
+            self.assertNotIn('remove ', self.events.read_text())
+
     def test_start_anyway_consent_is_one_launch_only(self):
         self.job(B).write_text(str(os.getpid()))
         warning = 'start-anyway needs more live memory'
         self.assertEqual(self.assert_command('plan', A, DECISION=warning), warning)
-        for verb in ('start', 'switch'):
+        for verb in ('start', 'switch', 'switch-sleeping'):
             self.assertIn(warning, self.assert_command(verb, A, code=1, DECISION=warning))
         self.assertFalse(self.job(A).exists())
         self.assert_command('start-anyway', A, DECISION=warning)
@@ -487,7 +653,7 @@ esac''')
     def test_unmeasured_legacy_registration_blocks_without_eviction(self):
         self.job(B).write_text('-')
         (self.home / 'job-argv' / (PREFIX + B)).write_text('/old/llama-server\n--port\n9000\n')
-        for verb in ('start', 'switch', 'start-anyway'):
+        for verb in ('start', 'switch', 'switch-sleeping', 'start-anyway'):
             self.assertIn('Cannot verify the memory reserved', self.assert_command(verb, A, code=1))
         self.assertTrue(self.job(B).exists())
         self.assertFalse(self.job(A).exists())
@@ -710,7 +876,8 @@ esac''')
         self.assertEqual(args[args.index('--port') + 1], '42345')
         self.assertEqual(self.assert_command('endpoint', 'deepseek'), '42345 not running (check log)')
         args = args[args.index('--') + 1:]
-        self.assertEqual(args[3:6], ['/bin/sh', str(worker), '--worker'])
+        worker_index = args.index('/bin/sh')
+        self.assertEqual(args[worker_index + 1:worker_index + 3], [str(worker), '--worker'])
         self.assertEqual(args[-2:], ['--capabilities', 'tools'])
         runner = self.helpers / 'llama-server'
         executable(runner, 'printf "%s\\n" "$@" > "$HOME/deepseek-argv"')

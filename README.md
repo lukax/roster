@@ -43,7 +43,7 @@ History can save, restore, and delete snapshots of completed replies. General ch
 
 Copy client settings from a verified, running model. Direct configurations use the worker’s reported model name and context size. With the unified router enabled, use the stable model ID from its `/v1/models` response rather than a display alias shared by several models.
 
-The **Unified API router** is on by default. While Roster is running, clients can list installed models without loading them. The first completion request for a stopped model starts it after a memory check, then sends the original request once the worker is ready. If the start requires switching models, approve the switch in Roster. Turning the router off disables this path.
+The **Unified API router** is on by default. Listing or selecting a model does not load it. The first completion request for a stopped model checks memory and starts it; if both models fit, the other stays running. If switching is necessary, Roster can automatically stop a single tracked worker that accepts shutdown while still asleep. An awake worker, multiple workers, or an older runtime that cannot safely hand off still requires confirmation. A worker started without memory tracking still blocks admission. Turning the router off disables this path.
 
 To connect OpenCode, open **App Settings → Local services → Model connections → Connect OpenCode…**. Review the destination and proposed `roster` provider before saving. Restart OpenCode to load the configuration. When the library or router port changes, use **Review changes…** to update it; Roster does not rewrite your configuration in the background. For a manual connection to one worker, leave the router off and use the model’s **Connect clients → OpenCode → Copy**.
 
