@@ -49,7 +49,13 @@ When opened from `~/Applications/Roster.app`, Roster automatically links its bun
 
 Start a model in Roster, open a new omp session, and select it under **roster** in `/model`. Use `/roster` to refresh after changing servers. To link manually, run `omp plugin link "$HOME/Applications/Roster.app/Contents/Resources/omp-roster"`.
 
+In the plugin’s model picker, imported models use their served name and a short installation suffix so different copies stay selectable. The unified API still uses the full installation ID. After updating the plugin, start a new omp session and reselect the model if you previously selected a `hub-…` ID.
+
 The plugin sends the selected model’s chat requests to Roster on loopback. It does not start models, copy weights, or need an API key. Coding tools and file permissions belong to **omp**, not Roster Workspace. Selecting a local chat model does not change omp’s other model roles or fallback settings.
+
+To check generation without tools, replace `MODEL_ID` with the selector shown under **roster** in `/model` and run `PI_AUTO_QA=0 omp -p --tools= --no-title --model roster/MODEL_ID 'Reply with only the word APRICOT.'` in an empty directory. `--no-tools` would also disable the plugin; `--tools=` alone can still offer omp’s optional `report_issue` tool. `PI_AUTO_QA=0` disables that tool for this invocation only. For coding, keep the tools you need.
+
+If you use copied `models.yml` settings instead of the plugin, re-copy the **omp** snippet after updating Roster. It declares the llama.cpp endpoint and requests non-thinking responses, so omp does not queue reasoning probes ahead of your first prompt.
 
 ## Install from source
 

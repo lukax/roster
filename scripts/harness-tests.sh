@@ -17,7 +17,6 @@ done
 xcrun swiftc -o "$out/test-hosted-repair" src/Repair/HostedRepair.swift tests/test_hosted_repair.swift
 xcrun swiftc -o "$out/test-runtime-updates" src/Updates/RuntimeUpdates.swift src/Updates/AppRelease.swift tests/test_runtime_updates.swift
 xcrun swiftc -o "$out/test-app-release" src/Updates/RuntimeUpdates.swift src/Updates/AppRelease.swift tests/test_app_release.swift
-xcrun swiftc -o "$out/test-omp-setup" src/Integrations/OmpPluginSetup.swift tests/test_omp_setup.swift
 echo "--- running ---"
 "$out/test-hosted-repair"
 "$out/test-runtime-updates"
@@ -25,7 +24,7 @@ echo "--- running ---"
 "$out/test_automatic_app_installer"
 "$out/test_app_update_download"
 "$out/test_app_update_install"
-"$out/test-omp-setup"
+sh tests/check-model-connections.sh
 python3 tests/test_recovery_repair.py
 python3 tests/test_doctor.py
 "$out/test_activity"

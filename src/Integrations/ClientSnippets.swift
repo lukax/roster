@@ -28,11 +28,17 @@ enum ClientSnippet: String, CaseIterable, Identifiable {
             # ~/.omp/agent/models.yml
             providers:
               roster:
+                type: llama.cpp
                 baseUrl: \(json(baseURL))
                 apiKey: roster-local
                 api: openai-completions
                 models:
                   - id: \(json(modelID))
+                    reasoning: false
+                    compat:
+                      extraBody:
+                        enable_thinking: false
+                        chat_template_kwargs: { enable_thinking: false }
                     contextWindow: \(safeContext)
                     maxTokens: \(maxTokens)
             # Recommended: omp config set compaction.summaryMaxTokens \(safeContext * 2 / 5)

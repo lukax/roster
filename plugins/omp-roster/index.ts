@@ -32,20 +32,34 @@ async function describe(id: string) {
 	return { id, wire: row.id as string, url, context: context as number };
 }
 
+// omp shows the provider model ID in /model. Keep installation identity in
+// the selector even when two quants report the same llama.cpp model name.
+function pickerID(id: string, wire: string, ids: Set<string>) {
+	if (!id.startsWith("hub-")) return id;
+	const label = wire.trim().replace(/[^\p{L}\p{N}._-]+/gu, "-").replace(/^-+|-+$/g, "") || "model";
+	let end = Math.min(id.length, 12); // hub- plus eight registry-key characters
+	for (const other of ids) {
+		if (other === id) continue;
+		while (end < id.length && other.startsWith(id.slice(0, end))) end++;
+	}
+	return `${label}-${id.slice(4, end)}`;
+}
+
 export default async function roster(pi: ExtensionAPI) {
 	let registered = false;
 	async function refresh() {
 		const ids = new Set([...bundled, ...(await inspect("registered")).split(/\s+/).filter(id => /^hub-[a-zA-Z0-9_-]+$/.test(id))]);
 		const observations = await Promise.allSettled(Array.from(ids, describe));
-		const routes = new Map(observations.flatMap(obs => obs.status === "fulfilled" && obs.value ? [[obs.value.id, obs.value] as const] : []));
+		const routes = new Map(observations.flatMap(obs => obs.status === "fulfilled" && obs.value
+			? [[pickerID(obs.value.id, obs.value.wire, ids), obs.value] as const] : []));
 		if (registered) { pi.unregisterProvider(provider); registered = false; }
 		if (!routes.size) return 0;
 		pi.registerProvider(provider, {
 			baseUrl: routes.values().next().value!.url + "/v1", apiKey: "roster-local", api: "roster-chat",
-			models: Array.from(routes.values(), r => {
+			models: Array.from(routes, ([selector, r]) => {
 				const safeContext = r.context >= 16384 ? Math.floor(r.context * 0.9) : r.context;
 				return {
-					id: r.id, name: r.wire, input: ["text"], reasoning: false,
+					id: selector, name: r.wire, input: ["text"], reasoning: false,
 					contextWindow: safeContext, maxTokens: Math.min(32768, Math.floor(safeContext / 2)),
 					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 				};

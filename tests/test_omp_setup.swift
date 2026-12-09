@@ -2,6 +2,14 @@ import Foundation
 
 @main enum OmpSetupTests {
     static func main() throws {
+        if CommandLine.arguments.count == 2 {
+            // The integration driver launches this executable inside a temporary
+            // ~/Applications/Roster.app so the production bundle-location check runs.
+            let mode = CommandLine.arguments[1]
+            let result = OmpPluginSetup.installIfNeeded(manual: mode == "manual")
+            print(result)
+            return
+        }
         let fm = FileManager.default, root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: root) }

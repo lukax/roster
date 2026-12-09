@@ -1,0 +1,29 @@
+#!/bin/sh
+# Exercise the production router, then any locally installed client CLIs.
+# No model, running Roster app or existing client configuration is required.
+set -eu
+cd "$(dirname "$0")/.."
+. ./scripts/sources.sh
+out=$(mktemp -d "${TMPDIR:-/tmp}/roster-connections.XXXXXXXX")
+trap 'rm -rf "$out"' EXIT
+export PYTHONDONTWRITEBYTECODE=1
+xcrun swiftc $(inference_sources) src/Inference/LoopbackHTTP.swift src/Inference/LocalModelRouter.swift \
+    src/Integrations/ClientSnippets.swift tests/test_local_model_router.swift -o "$out/router"
+xcrun swiftc src/Integrations/OmpPluginSetup.swift tests/test_omp_setup.swift -o "$out/setup"
+"$out/setup"
+set -- "$out/router"
+if command -v opencode >/dev/null; then
+    set -- "$@" --opencode "$(command -v opencode)"
+else
+    echo 'SKIP: opencode not installed; router HTTP tests still run.'
+fi
+if command -v omp >/dev/null; then
+    set -- "$@" --omp "$(command -v omp)"
+fi
+python3 tests/test_local_model_router.py "$@"
+if command -v omp >/dev/null; then
+    python3 tests/test_omp_link.py "$out/setup"
+    python3 tests/test_omp_provider.py
+else
+    echo 'SKIP: omp not installed; real plugin link and provider tests not run.'
+fi

@@ -1,0 +1,258 @@
+"""macOS: python3 tests/test_omp_provider.py (needs omp with JSONL RPC support).
+
+One real omp session, the shipped extension and controller, and local HTTP listeners.
+Only launchd's registration table and netstat's listener listing are substituted.
+"""
+import asyncio
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import itertools
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import sys
+import tempfile
+import threading
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+OMP = shutil.which('omp')
+HUB = 'hub-cafe1234' + 'a' * 56
+HUB_PICKER_ID = 'Importer-Long-Context-cafe1234'
+
+
+class Daemon(BaseHTTPRequestHandler):
+    def log_message(self, *_): pass
+
+    def do_GET(self):
+        if self.path == '/health':
+            body = {'status': 'ok'}
+        elif self.path == '/props':
+            body = {'is_sleeping': self.server.sleeping}
+        elif self.path == '/v1/models':
+            if self.server.metadata is None:
+                return self.send_error(503)
+            body = {'object': 'list', 'data': self.server.metadata}
+        else:
+            return self.send_error(404)
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+
+    def do_POST(self):
+        if self.path != '/v1/chat/completions':
+            return self.send_error(404)
+        payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        self.server.chats.append(payload)
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.end_headers()
+        for delta, reason in [({'role': 'assistant', 'content': self.server.reply}, None), ({}, 'stop')]:
+            chunk = dict(id='completion-test', object='chat.completion.chunk', created=1,
+                         model=payload['model'], choices=[dict(index=0, delta=delta, finish_reason=reason)])
+            self.wfile.write(f'data: {json.dumps(chunk)}\n\n'.encode())
+        self.wfile.write(b'data: [DONE]\n\n')
+
+
+def advertised(name, context):
+    return {'id': name, 'object': 'model', 'meta': {'n_ctx': context}}
+
+
+def write_script(path, script):
+    path.write_text('#!/bin/sh\n' + script + '\n')
+    path.chmod(0o700)
+
+
+@unittest.skipUnless(sys.platform == 'darwin' and OMP, 'requires macOS and omp on PATH')
+class OmpProvider(unittest.IsolatedAsyncioTestCase):
+    def daemon(self, name, context, sleeping=False):
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Daemon)
+        server.metadata = [advertised(name, context)]
+        server.sleeping = sleeping
+        server.chats = []
+        server.reply = f'Reply from {name}.'
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def jobs(self, **services):
+        self.table.write_text(''.join(f'{os.getpid()} 0 local.roster.{key} {server.server_port}\n'
+                                      for key, server in services.items()))
+
+    async def start_host(self, *, tools='read'):
+        tmp = tempfile.TemporaryDirectory(prefix='roster omp ')
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name).resolve()
+        work, bindir = home / 'workspace', home / 'bin'
+        resources = home / 'Applications/Roster.app/Contents/Resources'
+        scripts, plugin = resources / 'scripts', resources / 'omp-roster'
+        agent, scratch = home / '.omp/agent', home / 'tmp'
+        for directory in [work, bindir, scripts, agent, scratch]:
+            directory.mkdir(parents=True)
+        shutil.copytree(ROOT / 'plugins/omp-roster', plugin)
+        shutil.copy2(ROOT / 'scripts/models.sh', scripts / 'controller.sh')
+        # Keep every invocation on the fixture table even if the host reorders PATH.
+        write_script(scripts / 'models.sh', 'export PATH="$HOME/bin:/usr/bin:/bin:/usr/sbin:/sbin"\n'
+                     'exec /bin/sh "${0%/*}/controller.sh" "$@"')
+        write_script(bindir / 'launchctl', '''[ "$1" = list ] && [ -f "$HOME/jobs" ] || exit 1
+if [ "$#" = 1 ]; then
+    printf 'PID\\tStatus\\tLabel\\n'
+    awk '{print $1, $2, $3}' "$HOME/jobs"
+else
+    port=$(awk -v label="$2" '$3 == label {print $4}' "$HOME/jobs")
+    [ -n "$port" ] || exit 1
+    printf '"ProgramArguments" = (\\n"--port";\\n"%s";\\n);\\n' "$port"
+fi''')
+        write_script(bindir / 'netstat', '''awk 'BEGIN {print "Proto Recv-Q Send-Q Local Foreign State"}
+            {print "tcp4 0 0 127.0.0.1." $4 " *.* LISTEN"}' "$HOME/jobs"''')
+        self.table = home / 'jobs'
+        self.qwen = self.daemon('Qwen small.gguf', 8192)
+        self.hub = self.daemon('Importer/Long-Context', 131072, sleeping=True)
+        self.other = self.daemon('Replacement', 32768)
+        self.other.metadata = None
+        self.jobs(qwen=self.qwen, **{HUB: self.hub, 'deepseek-flash': self.other})
+        (agent / 'config.yml').write_text('retry:\n  enabled: false\n  modelFallback: false\n')
+        self.stderr = home / 'stderr.log'
+        env = dict(HOME=str(home), CFFIXED_USER_HOME=str(home), TMPDIR=str(scratch),
+                   PI_CODING_AGENT_DIR=str(agent), PI_BASH_NO_LOGIN='1', PI_AUTO_QA='0', CI='1',
+                   PATH=f'{Path(OMP).parent}:/usr/bin:/bin:/usr/sbin:/sbin',
+                   HTTPS_PROXY='http://127.0.0.1:1', HTTP_PROXY='http://127.0.0.1:1',
+                   NO_PROXY='127.0.0.1,localhost', OTEL_SDK_DISABLED='true')
+        # Load as installed, not via -e: a broken package manifest or an
+        # undiscoverable link must fail even when index.ts works in isolation.
+        link = await asyncio.create_subprocess_exec(OMP, 'plugin', 'link', str(plugin), cwd=work, env=env,
+                                                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        out, err = await asyncio.wait_for(link.communicate(), 20)
+        self.assertEqual(link.returncode, 0, (out, err))
+        self.ids = itertools.count(1)
+        with self.stderr.open('w') as log:
+            self.proc = await asyncio.create_subprocess_exec(
+                OMP, '--mode', 'rpc', '--no-session', '--offline', '--no-title', '--no-lsp',
+                '--no-skills', '--no-context-files',
+                '--no-rules', f'--tools={tools}', '--system-prompt', 'Answer the user.',
+                cwd=work, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=log, limit=2**21, start_new_session=True)
+        self.addAsyncCleanup(self.stop_host)
+
+    async def stop_host(self):
+        self.proc.stdin.close()
+        try:
+            await asyncio.wait_for(self.proc.wait(), 3)
+        except asyncio.TimeoutError:
+            os.killpg(self.proc.pid, signal.SIGKILL)
+            await self.proc.wait()
+
+    async def request(self, kind, *, until=None, **args):
+        """Wait for both the command acknowledgement and its observable completion."""
+        key = str(next(self.ids))
+        self.proc.stdin.write((json.dumps(dict(type=kind, id=key, **args)) + '\n').encode())
+        await self.proc.stdin.drain()
+
+        async def receive():
+            response = event = None
+            while response is None or (until and event is None):
+                line = await self.proc.stdout.readline()
+                self.assertTrue(line, f'omp exited during {kind}: {self.stderr.read_text()[-2000:]}')
+                frame = json.loads(line)
+                if frame.get('type') == 'response' and frame.get('id') == key:
+                    self.assertTrue(frame['success'], frame.get('error'))
+                    response = frame
+                if until and until(frame, key):
+                    event = frame
+            return event or response.get('data')
+
+        try:
+            return await asyncio.wait_for(receive(), 20)
+        except asyncio.TimeoutError:
+            self.fail(f'omp timed out during {kind} {args}: {self.stderr.read_text()[-2000:]}')
+
+    async def models(self):
+        response = await self.request('get_available_models')
+        return {m['id']: (m['name'], m['contextWindow'], m['maxTokens'])
+                for m in response['models'] if m['provider'] == 'roster'}
+
+    async def refresh(self, level='info'):
+        notice = await self.request('prompt', message='/roster', until=lambda f, _:
+                                    f['type'] == 'extension_ui_request' and f.get('method') == 'notify')
+        self.assertEqual(notice['notifyType'], level, notice['message'])
+        return notice['message']
+
+    async def prompt(self, text):
+        return await self.request('prompt', message=text, until=lambda f, k:
+                                  f['type'] == 'prompt_result' and f.get('id') == k)
+
+    async def test_tool_free_plugin_turn(self):
+        await self.start_host(tools='')
+        await self.request('set_model', provider='roster', modelId=HUB_PICKER_ID)
+        self.assertEqual((await self.prompt('Say hello.'))['status'], 'completed')
+        self.assertEqual((await self.request('get_last_assistant_text'))['text'], self.hub.reply)
+        body, = self.hub.chats
+        self.assertFalse(body.get('tools'), 'A text-only session must not offer report_issue or other tools')
+
+    async def test_matching_model_names_and_short_keys(self):
+        await self.start_host()
+        second = 'hub-cafe1234' + 'b' * 56
+        self.other.metadata = self.hub.metadata
+        self.jobs(**{HUB: self.hub, second: self.other})
+        await self.refresh()
+        self.assertEqual(set(await self.models()), {HUB_PICKER_ID + 'a', HUB_PICKER_ID + 'b'})
+        for suffix, worker in [('b', self.other), ('a', self.hub)]:
+            await self.request('set_model', provider='roster', modelId=HUB_PICKER_ID + suffix)
+            self.assertEqual((await self.prompt('Which worker?'))['status'], 'completed')
+            self.assertEqual((await self.request('get_last_assistant_text'))['text'], worker.reply)
+            body, = worker.chats
+            self.assertEqual(body['model'], 'Importer/Long-Context')
+
+    async def test_discover_route_move_refresh_and_stop(self):
+        await self.start_host()
+        # A failing metadata endpoint must not hide ready or sleeping siblings.
+        self.assertEqual(await self.models(), {'qwen': ('Qwen small.gguf', 8192, 4096),
+                                               HUB_PICKER_ID: ('Importer/Long-Context', 117964, 32768)})
+        await self.request('set_model', provider='roster', modelId=HUB_PICKER_ID)
+        self.assertEqual((await self.prompt('Which server answered?'))['status'], 'completed')
+        self.assertEqual((await self.request('get_last_assistant_text'))['text'], self.hub.reply)
+        body, = self.hub.chats
+        self.assertEqual(body['model'], 'Importer/Long-Context')
+        self.assertIn('read', [t['function']['name'] for t in body['tools']])
+        self.assertIs(body['stream'], True)
+        self.assertIs(body['enable_thinking'], False)
+        self.assertIs(body['chat_template_kwargs']['enable_thinking'], False)
+        self.assertEqual(self.qwen.chats, [])
+
+        # The old listener remains live. A stale selection cannot send to it OR
+        # silently switch ports. It must prompt the operator to rediscover first.
+        self.other.metadata = [advertised('Replacement', 32768)]
+        self.jobs(**{HUB: self.other})
+        failure = await self.prompt('Still the same server?')
+        self.assertEqual(failure['status'], 'error', failure)
+        self.assertIn('/roster', failure['error']['message'])
+        self.assertEqual(self.hub.chats, [body])
+        self.assertEqual(self.other.chats, [])
+
+        self.assertIn('1 Roster model', await self.refresh())
+        self.assertEqual(await self.models(), {'Replacement-cafe1234': ('Replacement', 29491, 14745)})
+        await self.request('set_model', provider='roster', modelId='Replacement-cafe1234')
+        self.assertEqual((await self.prompt('Now which server answered?'))['status'], 'completed')
+        self.assertEqual((await self.request('get_last_assistant_text'))['text'], self.other.reply)
+        self.assertEqual([p['model'] for p in self.other.chats], ['Replacement'])
+
+        # Unavailable controller vs. available controller with no verified routes.
+        self.table.unlink()
+        self.assertIn('Cannot inspect Roster', await self.refresh('error'))
+        self.other.metadata = [advertised('One', 32768), advertised('Two', 32768)]
+        self.jobs(**{HUB: self.other})
+        self.assertIn('No verified models', await self.refresh())
+        self.assertEqual(await self.models(), {})
+        self.jobs(qwen=self.qwen)
+        await self.refresh()
+        self.assertEqual(await self.models(), {'qwen': ('Qwen small.gguf', 8192, 4096)})
+
+
+if __name__ == '__main__':
+    unittest.main()
