@@ -1120,7 +1120,12 @@ private struct ModelContextEditor: View {
     }
 
     private var options: [Int] {
-        ContextPreference.presets.filter { $0 <= info.trainedContext }
+        var list = ContextPreference.presets.filter { $0 <= info.maxSelectableTokens }
+        if draft.selectedTokens > 0 && !list.contains(draft.selectedTokens) && draft.selectedTokens <= info.maxSelectableTokens {
+            list.append(draft.selectedTokens)
+            list.sort()
+        }
+        return list
     }
 
     private func load() {
@@ -1160,7 +1165,8 @@ private struct ModelContextEditor: View {
                     Picker("Context window", selection: $draft.selectedTokens) {
                         Text("Auto (\(ContextPreference.formatTokens(info.defaultTokens)))").tag(0)
                         ForEach(options, id: \.self) { tokens in
-                            Text(ContextPreference.formatTokens(tokens)).tag(tokens)
+                            let label = ContextPreference.formatTokens(tokens)
+                            Text(info.isExtended(tokens) ? "\(label) (extended · YaRN)" : label).tag(tokens)
                         }
                     }.labelsHidden().fixedSize()
                 } else { Text("\(ContextPreference.formatTokens(info.defaultTokens)) (fixed)").foregroundStyle(.secondary) }
@@ -1175,6 +1181,12 @@ private struct ModelContextEditor: View {
                 let note = String(format: "Needs ~%.1f GiB of %.1f GiB budget%@", est.totalGiB, info.budgetGiB,
                                   est.kvDeltaGiB > 0.05 ? String(format: " (KV +%.1f GiB)", est.kvDeltaGiB) : "")
                 Text(note).font(.caption).foregroundStyle(est.fitsBudget ? Color.secondary : Color.orange).padding(.leading, 28)
+                if let yarn = info.yarnExtension(for: est.tokens) {
+                    Text("Exceeds native \(ContextPreference.formatTokens(yarn.origCtx)) trained context; applies \(yarn.scale)× YaRN scaling. Experimental — quality may degrade at long range.")
+                        .font(.caption).foregroundStyle(Color.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.leading, 28)
+                }
             }
             if info.allowsOverrides && proposed != draft.saved {
                 HStack {

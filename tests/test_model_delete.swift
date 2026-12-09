@@ -124,7 +124,10 @@ struct TestModelDelete {
         do { try ReasoningBudget.write(.off, id: "hub-link1234", controlRoot: control) } catch { writeThrew = true }
         expect(writeThrew, "writing over symlinked reasoning file must throw")
 
-        // 2. ModelContextInfo estimate math (F16 vs Q8)
+        // 2. ModelContextInfo estimate math (F16 vs Q8) & extended YaRN context
+        expect(ContextPreference.formatTokens(524_288) == "512K", "512K formatting mismatch")
+        expect(ContextPreference.formatTokens(1_048_576) == "1M", "1M formatting mismatch")
+        expect(ContextPreference.presets.contains(524_288) && ContextPreference.presets.contains(1_048_576), "presets must include 512K and 1M")
         let parsed = ModelContextInfo.parse("262144 65536 32768 20.0 96.0 16384 adjustable")
         expect(parsed != nil, "ModelContextInfo.parse failed")
         if let info = parsed {
@@ -133,6 +136,27 @@ struct TestModelDelete {
             expect(f16.tokens == 131_072 && q8.tokens == 131_072, "tokens mismatch")
             expect(q8.kvDeltaGiB < f16.kvDeltaGiB, "Q8 KV cache must use less memory than F16")
             expect(f16.fitsBudget && q8.fitsBudget, "both should fit 96 GiB budget")
+
+            expect(info.maxSelectableTokens == 1_048_576, "256K trained model should allow up to 1M")
+            expect(!info.isExtended(262_144) && info.yarnExtension(for: 262_144) == nil, "native 256K must not use YaRN")
+            let yarn2 = info.yarnExtension(for: 524_288)
+            expect(info.isExtended(524_288) && yarn2?.scale == "2" && yarn2?.origCtx == 262_144, "512K on 256K model must use 2x YaRN")
+            let yarn4 = info.yarnExtension(for: 1_048_576)
+            expect(info.isExtended(1_048_576) && yarn4?.scale == "4" && yarn4?.origCtx == 262_144, "1M on 256K model must use 4x YaRN")
+            let est256 = info.estimate(for: .fixed(tokens: 262_144, kvQ8: true))
+            let est1m = info.estimate(for: .fixed(tokens: 1_048_576, kvQ8: true))
+            expect(est1m.tokens == 1_048_576 && est1m.kvDeltaGiB > est256.kvDeltaGiB, "1M estimate must not clamp to 256K")
+        }
+        if let trained128 = ModelContextInfo.parse("131072 65536 32768 20.0 96.0 0 adjustable") {
+            expect(trained128.maxSelectableTokens == 524_288, "128K trained model must cap at 4x (512K)")
+            expect(trained128.estimate(for: .fixed(tokens: 1_048_576, kvQ8: true)).tokens == 524_288, "1M on 128K model must clamp to 512K")
+        }
+        if let trained200k = ModelContextInfo.parse("200000 65536 32768 20.0 96.0 0 adjustable") {
+            let yarn = trained200k.yarnExtension(for: 524_288)
+            expect(yarn?.scale == "2.63" && yarn?.origCtx == 200_000, "non-multiple YaRN scale must round up cleanly")
+        }
+        if let native1m = ModelContextInfo.parse("1048576 65536 32768 20.0 96.0 0 adjustable") {
+            expect(!native1m.isExtended(1_048_576) && native1m.yarnExtension(for: 1_048_576) == nil, "native 1M model must not use YaRN")
         }
 
         // 3. Managed Hub multi-shard model removal preserves sibling quant in same revision
@@ -288,6 +312,7 @@ struct TestModelDelete {
             let small = ModelContextInfo.parse("4096 4096 0 0.75 6 0 fixed")!
             let compact = small.estimate(for: .fixed(tokens: 262_144, kvQ8: true), parallel: 4)
             expect(!small.allowsOverrides && compact.tokens == 4096 && compact.totalGiB == 0.75, "fixed launch must ignore saved overrides")
+            expect(small.maxSelectableTokens == 4096 && !small.isExtended(1_048_576) && small.yarnExtension(for: 1_048_576) == nil, "fixed launch must never extend context")
         }
 
         // Client snippets, benchmarks, router headroom, and multimodal install choices.

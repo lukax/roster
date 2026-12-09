@@ -35,14 +35,14 @@ def compile_admission(output, *flags):
                    cwd=SCRIPT.parent.parent, check=True)
 
 
-def profile_gguf(architecture, heads=1, token=b'x'):
+def profile_gguf(architecture, heads=1, token=b'x', context_length=131072):
     def string(data):
         return struct.pack('<Q', len(data)) + data
 
     fields = {'general.architecture': struct.pack('<I', 8) + string(architecture.encode())}
     if architecture != 'clip':
         for key, value in [('block_count', 8), ('attention.head_count', heads), ('embedding_length', heads * 128),
-                           ('context_length', 131072)]:
+                           ('context_length', context_length)]:
             fields[architecture + '.' + key] = struct.pack('<II', 4, value)
         fields['tokenizer.ggml.model'] = struct.pack('<I', 8) + string(b'gpt2')
         fields['tokenizer.ggml.tokens'] = struct.pack('<IIQ', 9, 8, 1) + string(token)
@@ -99,7 +99,7 @@ case "$1" in
      [ -f "$record" ] && [ ! -L "$record" ] || exit 1
      weights=$(/usr/bin/plutil -extract path raw "$record") || exit 1;;
    esac
-   printf '5120 metal 65536 1 f16 none\\n%s\\n-\\n-\\n' "$weights";;
+   printf '5120 metal 65536 1 f16 none none\\n%s\\n-\\n-\\n' "$weights";;
  --admit) echo "admit $2" >> "$HOME/events"
     printf '%s\\n' "$@" > "$HOME/last-admission"
     if [ -n "$CHANGE_AFTER_ADMIT" ]; then
@@ -517,6 +517,7 @@ esac''')
                             ('--spec-type', 'draft-simple'), ('--cache-type-v', 'q8_0'),
                             ('--ctx-size', 262144), ('--parallel', 4)]:
             self.assertEqual(argv[argv.index(flag) + 1], str(value))
+        self.assertNotIn('--rope-scaling', argv)
         self.assert_command('plan', B)
         self.assertEqual((self.home / 'last-admission').read_text().splitlines()[-1], str(reserved))
 
@@ -525,6 +526,7 @@ esac''')
         original = draft.read_bytes()
         draft.write_bytes(original[:-1])
         self.assert_command('restart', target, code=1)
+
         draft.write_bytes(profile_gguf('qwen', 1, token=b'y'))
         self.assertIn('tokenizers', self.assert_command('restart', target, code=1))
         draft.write_bytes(original)
@@ -533,19 +535,69 @@ esac''')
         partial.parent.mkdir()
         partial.write_bytes(original)
         self.assert_command('restart', target, code=1)
+
         (self.control / 'draft' / target).unlink()
         for rogue in (folder / 'mmproj-Other-F16.gguf', self.home / projector.name):
             rogue.write_bytes(projector.read_bytes())
             receipt['mmprojPath'] = str(rogue)
             write_record()
             self.assert_command('restart', target, code=1)
+
         receipt['mmprojPath'] = str(projector)
         write_record()
         linked = folder / 'other-link'
         os.link(projector, linked)
         self.assert_command('restart', target, code=1)
+
         self.assertTrue(self.job(target).exists())
         self.assertNotIn('remove ', self.events.read_text())
+
+    def test_extended_context_enables_yarn_rope_scaling(self):
+        helper = self.production_helper()
+        self.env.update(CFFIXED_USER_HOME=str(self.home), FILE_ADMISSION=str(helper))
+        folder = self.home / 'Models/Hub'
+        weights = folder / 'Long-Q4.gguf'
+        weights.write_bytes(profile_gguf('qwen', 1, context_length=262144))
+        target = 'hub-' + hashlib.sha256(os.fsencode(weights)).hexdigest()
+        self.record(target).write_text(json.dumps({'path': str(weights), 'sizes': [weights.stat().st_size]}))
+
+        def set_ctx(value):
+            (self.control / 'ctx').mkdir(exist_ok=True)
+            (self.control / 'ctx' / target).write_text(value + '\n')
+
+        def start_and_argv():
+            self.assert_command('start', target)
+            argv = (self.home / 'job-argv' / (PREFIX + target)).read_text().splitlines()
+            self.assert_command('stop', target)
+            return argv
+
+        set_ctx('262144')
+        argv = start_and_argv()
+        self.assertEqual(argv[argv.index('--ctx-size') + 1], '262144')
+        self.assertNotIn('--rope-scaling', argv)
+
+        set_ctx('524288 q8')
+        argv = start_and_argv()
+        for flag, value in [('--ctx-size', '524288'), ('--cache-type-k', 'q8_0'), ('--cache-type-v', 'q8_0'),
+                            ('--rope-scaling', 'yarn'), ('--rope-scale', '2'), ('--yarn-orig-ctx', '262144')]:
+            self.assertEqual(argv[argv.index(flag) + 1], value)
+
+        set_ctx('1048576 q8')
+        argv = start_and_argv()
+        for flag, value in [('--ctx-size', '1048576'), ('--rope-scaling', 'yarn'),
+                            ('--rope-scale', '4'), ('--yarn-orig-ctx', '262144')]:
+            self.assertEqual(argv[argv.index(flag) + 1], value)
+
+        short_weights = folder / 'Short-Q4.gguf'
+        short_weights.write_bytes(profile_gguf('qwen', 1, context_length=131072))
+        short_id = 'hub-' + hashlib.sha256(os.fsencode(short_weights)).hexdigest()
+        self.record(short_id).write_text(json.dumps({'path': str(short_weights), 'sizes': [short_weights.stat().st_size]}))
+        (self.control / 'ctx' / short_id).write_text('1048576 q8\n')
+        self.assert_command('start', short_id)
+        argv = (self.home / 'job-argv' / (PREFIX + short_id)).read_text().splitlines()
+        for flag, value in [('--ctx-size', '524288'), ('--rope-scaling', 'yarn'),
+                            ('--rope-scale', '4'), ('--yarn-orig-ctx', '131072')]:
+            self.assertEqual(argv[argv.index(flag) + 1], value)
 
     def test_automatic_skips_reserved_port_before_worker_binds(self):
         default = '8091'

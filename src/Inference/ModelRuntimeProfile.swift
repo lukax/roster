@@ -61,9 +61,12 @@ enum ContextPreference: Equatable, Sendable {
     case auto
     case fixed(tokens: Int, kvQ8: Bool)
 
-    static let presets: [Int] = [32_768, 65_536, 131_072, 262_144]
+    static let minTokens = 4_096
+    static let maxTokens = 1_048_576
+    static let presets: [Int] = [32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]
 
     static func formatTokens(_ tokens: Int) -> String {
+        if tokens >= 1_048_576 && tokens % 1_048_576 == 0 { return "\(tokens / 1_048_576)M" }
         if tokens >= 1024 && tokens % 1024 == 0 { return "\(tokens / 1024)K" }
         return "\(tokens)"
     }
@@ -79,7 +82,7 @@ enum ContextPreference: Equatable, Sendable {
         guard let line = SafeProfileFile.readLine(subdirectory: "ctx", id: id, controlRoot: controlRoot) else { return .auto }
         let parts = line.split(whereSeparator: \.isWhitespace)
         guard (1...2).contains(parts.count),
-              let tokens = Int(parts[0]), (4096...1_048_576).contains(tokens), tokens % 1024 == 0 else { return .auto }
+              let tokens = Int(parts[0]), (minTokens...maxTokens).contains(tokens), tokens % 1024 == 0 else { return .auto }
         if parts.count == 2 {
             guard parts[1] == "q8" else { return .auto }
             return .fixed(tokens: tokens, kvQ8: true)
@@ -92,7 +95,7 @@ enum ContextPreference: Equatable, Sendable {
         case .auto:
             try SafeProfileFile.writeLine(nil, subdirectory: "ctx", id: id, controlRoot: controlRoot)
         case let .fixed(tokens, kvQ8):
-            guard (4096...1_048_576).contains(tokens), tokens % 1024 == 0 else {
+            guard (minTokens...maxTokens).contains(tokens), tokens % 1024 == 0 else {
                 throw ModelRuntimeProfileError.invalidIdentifier
             }
             let text = kvQ8 ? "\(tokens) q8" : "\(tokens)"
@@ -170,6 +173,34 @@ struct ModelContextInfo: Equatable, Sendable {
                                 baseGiB: base, budgetGiB: budget, draftKVBytesPerToken: draftKV, allowsOverrides: parts[6] == "adjustable")
     }
 
+    static let maxYarnFactor = 4
+
+    var maxSelectableTokens: Int {
+        guard allowsOverrides else { return defaultTokens }
+        let cap = ContextPreference.maxTokens
+        let extended = trainedContext >= cap / Self.maxYarnFactor ? cap : trainedContext * Self.maxYarnFactor
+        return min(cap, max(trainedContext, extended))
+    }
+
+    func isExtended(_ tokens: Int) -> Bool {
+        allowsOverrides && tokens > trainedContext
+    }
+
+    func yarnExtension(for tokens: Int) -> (scale: String, origCtx: Int)? {
+        guard isExtended(tokens), trainedContext > 0 else { return nil }
+        if tokens % trainedContext == 0 {
+            return ("\(tokens / trainedContext)", trainedContext)
+        }
+        let hundredths = Int(ceil(Double(tokens) * 100.0 / Double(trainedContext)))
+        let whole = hundredths / 100
+        let frac = hundredths % 100
+        let scale: String
+        if frac == 0 { scale = "\(whole)" }
+        else if frac % 10 == 0 { scale = "\(whole).\(frac / 10)" }
+        else { scale = String(format: "%d.%02d", whole, frac) }
+        return (scale, trainedContext)
+    }
+
     func estimate(for pref: ContextPreference, parallel: Int = 1) -> (tokens: Int, totalGiB: Double, kvDeltaGiB: Double, fitsBudget: Bool) {
         let tokens: Int
         let effectivePerToken: Double
@@ -178,7 +209,7 @@ struct ModelContextInfo: Equatable, Sendable {
             tokens = defaultTokens
             effectivePerToken = kvBytesPerToken
         case let .fixed(requested, kvQ8):
-            tokens = min(requested, trainedContext)
+            tokens = min(requested, maxSelectableTokens)
             effectivePerToken = kvQ8 ? kvBytesPerToken * 0.55 : kvBytesPerToken
         }
         let pool = Double(tokens) * Double(allowsOverrides ? max(1, parallel) : 1)

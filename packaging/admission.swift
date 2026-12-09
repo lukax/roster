@@ -178,6 +178,7 @@ private struct LaunchProfile {
     let cpu: Bool
     let draftID: String?, draftURL: URL?
     let totalTokens: Int, slots: Int, q8: Bool, reservationMiB: Int
+    let yarn: (scale: String, origCtx: Int)?
 
     init(_ id: String, budget: Double = 0) throws {
         let entry = try installed(id)
@@ -210,13 +211,15 @@ private struct LaunchProfile {
         if case .fixed(_, true) = pref { q8 = true } else { q8 = false }
         let estimate = info.estimate(for: pref, parallel: slots)
         totalTokens = estimate.tokens * slots
+        yarn = info.yarnExtension(for: estimate.tokens)
         guard let reservation = Int(exactly: ceil(estimate.totalGiB * 1024)), reservation > 0 else { throw Unavailable("Invalid model memory estimate.") }
         reservationMiB = reservation
     }
 
     // All paths have been validated to contain no control characters; never emit shell syntax.
     var manifest: String {
-        "\(reservationMiB) \(cpu ? "cpu" : "metal") \(totalTokens) \(slots) \(q8 ? "q8" : "f16") \(draftID ?? "none")\n\(entry.url.path)\n\(draftURL?.path ?? "-")\n\(entry.projector?.url.path ?? "-")"
+        let yarnField = yarn.map { "\($0.scale):\($0.origCtx)" } ?? "none"
+        return "\(reservationMiB) \(cpu ? "cpu" : "metal") \(totalTokens) \(slots) \(q8 ? "q8" : "f16") \(draftID ?? "none") \(yarnField)\n\(entry.url.path)\n\(draftURL?.path ?? "-")\n\(entry.projector?.url.path ?? "-")"
     }
 }
 

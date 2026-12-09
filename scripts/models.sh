@@ -279,7 +279,7 @@ capture_profile() {
   # is a whole path (spaces, quotes and glob characters stay literal).
   verdict='blocked Invalid response from launch profile helper.'
   {
-    read -r reservation mode_kind ctx slots cache_type draft_id extra && [ -z "$extra" ] &&
+    read -r reservation mode_kind ctx slots cache_type draft_id yarn extra && [ -z "$extra" ] &&
       IFS= read -r weights && IFS= read -r draft_weights && IFS= read -r mmproj_file &&
       ! IFS= read -r extra
   } <<EOF || return 1
@@ -287,6 +287,15 @@ $profile
 EOF
   case "$reservation:$ctx" in *[!0-9:]*|0*|*:0*|:*|*:) return 1;; esac
   case "$mode_kind:$slots:$cache_type" in metal:[124]:q8|metal:[124]:f16|cpu:1:f16) ;; *) return 1;; esac
+  case "$yarn" in
+    none) yarn_scale=; yarn_orig=;;
+    *:*)
+      yarn_scale=${yarn%%:*}; yarn_orig=${yarn#*:}
+      [ "$yarn_scale:$yarn_orig" = "$yarn" ] || return 1
+      case "$yarn_orig" in ''|0*|*[!0-9]*) return 1;; esac
+      case "$yarn_scale" in ''|0*|.*|*.|*.*.*|*[!0-9.]*) return 1;; esac;;
+    *) return 1;;
+  esac
   case "$weights" in /*.[gG][gG][uU][fF]) ;; *) return 1;; esac
   case "$draft_id:$draft_weights" in none:-|qwen:/*|hub-*:/*) ;; *) return 1;; esac
   case "$mmproj_file" in -|/*) ;; *) return 1;; esac
@@ -514,6 +523,9 @@ submit_job() {
         metal) set -- --ctx-size "$ctx" --parallel "$slots" --gpu-layers all;;
       esac
       if [ "$cache_type" = q8 ]; then set -- "$@" --cache-type-k q8_0 --cache-type-v q8_0; fi
+      if [ -n "$yarn_scale" ]; then
+        set -- "$@" --rope-scaling yarn --rope-scale "$yarn_scale" --yarn-orig-ctx "$yarn_orig"
+      fi
     fi
     set -- "$server" --model "$weights" --alias "$alias" --host 127.0.0.1 --port "$port" "$@"
   fi
