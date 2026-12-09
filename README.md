@@ -2,13 +2,15 @@
 
 # Roster
 
-**Local language models, one Mac menu bar.** Roster manages GGUF weights and runs them with a bundled llama.cpp server. Chat in the native panel, open a browser chat, or copy the model’s OpenAI-compatible base URL into a coding tool. Inference stays on your Mac; no account or separate server installation is required.
+**Pick a local model in your coding agent. Let Roster handle what runs on your Mac.** Connect [omp](#use-a-roster-model-in-omp) or OpenCode to Roster’s unified API and choose from your installed GGUF models, not just the ones already running. Browsing the picker loads nothing. Your first message triggers a memory check and starts the selected model if needed.
 
 [Download for Apple Silicon](https://github.com/lukax/roster/releases/latest) · [Build from source](#install-from-source) · [Contribute](#contributing)
 
 ## What Roster is for
 
-Downloading a model is easy. Knowing which quantization fits, whether the server is ready, and what the model can access takes more work. Roster’s goal is to make those decisions visible before you commit memory, download weights, or grant access to files.
+Say Qwen is running and you pick a different model in OpenCode. If both fit, Roster leaves Qwen running. If one needs to stop, Roster can switch automatically when a single tracked worker confirms it is still asleep. If another request wakes Qwen first, that request keeps its turn: Roster asks before stopping an awake worker.
+
+Roster lives in the Mac menu bar. You can also chat in its native panel or browser view without a coding agent. Inference stays on your Mac; the app bundles llama.cpp, so there’s no account or separate server to set up.
 
 | In the current source build | What you can decide |
 | --- | --- |
