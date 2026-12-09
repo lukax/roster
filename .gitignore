@@ -10,3 +10,4 @@
 *.pfx
 *.key
 __pycache__/
+workers/mlx-worker/.build/

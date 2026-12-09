@@ -1,7 +1,7 @@
 #!/bin/sh
 # Production targets and the testable app source set. Paths are relative to the checkout.
 inference_sources() {
-    printf '%s\n' src/Inference/GGUFReader.swift src/Inference/ModelFootprint.swift src/Inference/CoderModel.swift src/Inference/ModelRuntimeProfile.swift
+    printf '%s\n' src/Inference/GGUFReader.swift src/Inference/MLXMetadata.swift src/Inference/ModelFootprint.swift src/Inference/CoderModel.swift src/Inference/ModelRuntimeProfile.swift
 }
 
 admission_sources() {

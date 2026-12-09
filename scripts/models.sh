@@ -50,7 +50,7 @@ submitted_value() {
   # a prediction from a preference or from today's automatic selection rules.
   args=$(launchctl list "$1") || return 1
   printf '%s\n' "$args" | LC_ALL=C awk -v field="$2" -v service="$1" -v deepseek="${prefix}deepseek-flash" \
-    -v server="$helpers/llama-server" -v wrapper="$scripts/deepseek/run.sh" '
+    -v server="$helpers/llama-server" -v mlx="$helpers/mlx-worker" -v wrapper="$scripts/deepseek/run.sh" '
     /^[[:space:]]*"ProgramArguments" = \($/ {if (opened++) bad=1; args=1; next}
     args && /^[[:space:]]*\);$/ {args=0; next}
     args {
@@ -69,7 +69,7 @@ submitted_value() {
             argv[4] !~ /^ROSTER_IDLE_SWITCH_TOKEN=[[:xdigit:]-]+$/) exit 1
         if (service==deepseek) {
           if (argv[5]!="/bin/sh" || argv[6]!=wrapper || argv[7]!="--worker" || argv[8]!=server) exit 1
-        } else if (argv[5]!=server) exit 1
+        } else if (argv[5]!=server && argv[5]!=mlx) exit 1
         token=argv[4]; sub(/^ROSTER_IDLE_SWITCH_TOKEN=/,"",token)
         if (split(token,g,"-")!=5 || length(g[1])!=8 || length(g[2])!=4 || length(g[3])!=4 ||
             length(g[4])!=4 || length(g[5])!=12) exit 1
@@ -317,7 +317,7 @@ capture_profile() {
 $profile
 EOF
   case "$reservation:$ctx" in *[!0-9:]*|0*|*:0*|:*|*:) return 1;; esac
-  case "$mode_kind:$slots:$cache_type" in metal:[124]:q8|metal:[124]:f16|cpu:1:f16) ;; *) return 1;; esac
+  case "$mode_kind:$slots:$cache_type" in metal:[124]:q8|metal:[124]:f16|cpu:1:f16|mlx:1:f16) ;; *) return 1;; esac
   case "$yarn" in
     none) yarn_scale=; yarn_orig=;;
     *:*)
@@ -327,7 +327,12 @@ EOF
       case "$yarn_scale" in ''|0*|.*|*.|*.*.*|*[!0-9.]*) return 1;; esac;;
     *) return 1;;
   esac
-  case "$weights" in /*.[gG][gG][uU][fF]) ;; *) return 1;; esac
+  if [ "$mode_kind" = mlx ]; then
+    case "$weights" in /*) ;; *) return 1;; esac
+    [ -x "$helpers/mlx-worker" ] || { verdict='blocked Native MLX worker is not installed in this build.'; return 1; }
+  else
+    case "$weights" in /*.[gG][gG][uU][fF]) ;; *) return 1;; esac
+  fi
   case "$draft_id:$draft_weights" in none:-|qwen:/*|hub-*:/*) ;; *) return 1;; esac
   case "$mmproj_file" in -|/*) ;; *) return 1;; esac
   profile_slot=$((ctx / slots))
@@ -613,20 +618,25 @@ submit_job() {
       case "$alias" in *-[0-9]*-of-[0-9]*) alias=${alias%-*-of-*};; esac
       alias=$(printf '%s\n' "$alias" | sed -E 's/(-[Uu][Dd])?-([Ii]?[Qq][0-9][A-Za-z0-9_]*|[Bb]?[Ff]16|[Ff]32)$//');;
     esac
-    if [ "$id" = deepseek41-coder ]; then
-      set -- --ctx-size 4096 --parallel 1 --batch-size 512 --ubatch-size 128 --load-mode mmap --lazy-mode on --gpu-layers all
+    if [ "$mode_kind" = mlx ]; then
+      alias=${weights##*/}
+      set -- "$helpers/mlx-worker" --model "$weights" --alias "$alias" --host 127.0.0.1 --port "$port" --ctx-size "$ctx"
     else
-      # The helper has already admitted this exact total pool, not a per-slot window.
-      case "$mode_kind" in
-        cpu) set -- --ctx-size "$ctx" --parallel "$slots" --gpu-layers 0 --batch-size 128 --ubatch-size 64;;
-        metal) set -- --ctx-size "$ctx" --parallel "$slots" --gpu-layers all;;
-      esac
-      if [ "$cache_type" = q8 ]; then set -- "$@" --cache-type-k q8_0 --cache-type-v q8_0; fi
-      if [ -n "$yarn_scale" ]; then
-        set -- "$@" --rope-scaling yarn --rope-scale "$yarn_scale" --yarn-orig-ctx "$yarn_orig"
+      if [ "$id" = deepseek41-coder ]; then
+        set -- --ctx-size 4096 --parallel 1 --batch-size 512 --ubatch-size 128 --load-mode mmap --lazy-mode on --gpu-layers all
+      else
+        # The helper has already admitted this exact total pool, not a per-slot window.
+        case "$mode_kind" in
+          cpu) set -- --ctx-size "$ctx" --parallel "$slots" --gpu-layers 0 --batch-size 128 --ubatch-size 64;;
+          metal) set -- --ctx-size "$ctx" --parallel "$slots" --gpu-layers all;;
+        esac
+        if [ "$cache_type" = q8 ]; then set -- "$@" --cache-type-k q8_0 --cache-type-v q8_0; fi
+        if [ -n "$yarn_scale" ]; then
+          set -- "$@" --rope-scaling yarn --rope-scale "$yarn_scale" --yarn-orig-ctx "$yarn_orig"
+        fi
       fi
+      set -- "$server" --model "$weights" --alias "$alias" --host 127.0.0.1 --port "$port" "$@"
     fi
-    set -- "$server" --model "$weights" --alias "$alias" --host 127.0.0.1 --port "$port" "$@"
   fi
   # Capture the preference in launchd's argv; changing it never perturbs a live job.
   minutes=$(defaults read local.roster.model-controls modelIdleMinutes 2>/dev/null) || minutes=15
@@ -704,7 +714,7 @@ if [ "$#" -eq 1 ] && [ "$1" = external ]; then
   printf '%s\n' "$listing" | awk -v jobs="$jobs" '
     BEGIN { n=split(jobs, lines, "\n"); for (i=1;i<=n;i++) {split(lines[i], f, " "); managed[f[1]]=1} }
     /^p/ {pid=substr($0,2); llama=0}
-    /^c/ {llama=($0=="cllama-server")}
+    /^c/ {llama=($0=="cllama-server" || $0=="cmlx-worker")}
     /^n/ && llama && !(pid in managed) {print "PID " pid " · " substr($0,2)}' | sort -u
   exit 0
 fi

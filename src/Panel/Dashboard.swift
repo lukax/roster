@@ -24,6 +24,7 @@ struct PanelModel: Identifiable {
     var benchmark: ModelBenchmarkResult? = nil
     var contextTokens: Int? = nil
     var hasVision = false
+    var isMLX = false
     var roles: [ModelRole] = []
     var routerStats: LocalModelRouter.ModelStats? = nil
     var decision: String { String(plan.prefix { !$0.isWhitespace }) }
@@ -310,6 +311,14 @@ struct Dashboard: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(verbatim: m.name).font(.headline).lineLimit(1).truncationMode(.middle).help(m.name)
+                    if m.isMLX {
+                        Text("MLX")
+                            .font(.caption2.weight(.semibold)).foregroundStyle(.teal)
+                            .padding(.horizontal, 6).padding(.vertical, 1.5)
+                            .background(Color.teal.opacity(0.12), in: Capsule())
+                            .fixedSize()
+                            .help("Native Apple Silicon MLX model")
+                    }
                     if m.hasVision {
                         HStack(spacing: 3) {
                             Image(systemName: "eye")

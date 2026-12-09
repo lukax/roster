@@ -68,18 +68,37 @@ private let splitName = try! NSRegularExpression(pattern: #"^(.+-)([0-9]+)(-of-(
 private struct InstalledEntry {
     let url: URL, bytes: Double, sourceDevice: dev_t?
     var projector: (url: URL, bytes: Int64)?
+    var backend: String = "gguf"
 }
 
 // Never return a path until the entire shard set and its grant have been checked.
 private func hubEntry(_ key: String, asDraft: Bool) throws -> InstalledEntry {
     guard !key.isEmpty, key.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95 }) else { throw Unavailable("Invalid registry key.") }
-    struct Record: Decodable { let path: String; let sizes: [Int64]?; let sourceRoot: String?; let mmprojPath: String?; let mmprojBytes: Int64? }
+    struct Record: Decodable { let path: String; let sizes: [Int64]?; let sourceRoot: String?; let mmprojPath: String?; let mmprojBytes: Int64?; let backend: String? }
     let app = models.appendingPathComponent("LocalModels", isDirectory: true)
     let file = app.appendingPathComponent("installed/\(key).json", isDirectory: false)
     let record = try JSONDecoder().decode(Record.self, from: readLocalModelRecord(file, upTo: modelRegistryRecordLimit))
     let path = record.path
-    let invalid = Unavailable("Invalid or no longer approved GGUF location.")
+    let invalid = Unavailable("Invalid or no longer approved model location.")
     guard ModelFolderGrant.clean(path) else { throw invalid }
+    if record.backend == "mlx" {
+        guard !asDraft else { throw Unavailable("MLX models cannot be used as llama.cpp draft models.") }
+        let entry = URL(fileURLWithPath: path, isDirectory: true)
+        let device: dev_t?
+        if let root = record.sourceRoot {
+            guard record.sizes?.isEmpty == false,
+                  ModelFolderGrant.registryKey(for: path) == key,
+                  let approved = ModelFolderGrant.device(for: path, sourceRoot: root, in: app) else { throw invalid }
+            device = approved
+        } else {
+            guard path.hasPrefix(models.appendingPathComponent("Hub", isDirectory: true).path + "/") else { throw invalid }
+            device = nil
+        }
+        guard let mlx = MLXMetadata.inspect(directory: entry, device: device, expectedSizes: record.sizes) else {
+            throw Unavailable("Missing or incomplete installed MLX model files.")
+        }
+        return InstalledEntry(url: entry, bytes: Double(mlx.totalWeightBytes), sourceDevice: device, projector: nil, backend: "mlx")
+    }
     let entry = URL(fileURLWithPath: path, isDirectory: false)
     guard entry.pathExtension.lowercased() == "gguf", !entry.lastPathComponent.lowercased().contains("mmproj") else { throw invalid }
     let device: dev_t?
@@ -184,6 +203,29 @@ private struct LaunchProfile {
         let entry = try installed(id)
         self.entry = entry
         let configurable = id == "qwen" || id.hasPrefix("hub-")
+        if entry.backend == "mlx" {
+            draftID = nil
+            draftURL = nil
+            cpu = false
+            slots = 1
+            q8 = false
+            yarn = nil
+            let mlx = MLXMetadata.inspect(directory: entry.url, device: entry.sourceDevice)
+            let base = ModelFootprint.baseGiB(id: id, weightBytes: entry.bytes)
+            let trained = mlx?.trainedContext ?? baseContext
+            let defaultTok = min(trained, longContext)
+            let kv = mlx?.kvBytesPerToken ?? 0
+            info = ModelContextInfo(trainedContext: trained, defaultTokens: defaultTok, kvBytesPerToken: kv,
+                                    baseGiB: base, budgetGiB: budget, draftKVBytesPerToken: 0, allowsOverrides: kv > 0)
+            let pref = info.allowsOverrides ? ContextPreference.read(id: id, controlRoot: controlRoot) : .auto
+            let estimate = info.estimate(for: pref, parallel: 1)
+            totalTokens = estimate.tokens
+            guard let reservation = Int(exactly: ceil(estimate.totalGiB * 1024)), reservation > 0 else {
+                throw Unavailable("Invalid model memory estimate.")
+            }
+            reservationMiB = reservation
+            return
+        }
         draftID = DraftModelPreference.read(id: id, controlRoot: controlRoot)
         let meta = configurable ? GGUFMetadata(entry.url, device: entry.sourceDevice, allowLinkedDirectories: id == "qwen", tokenizer: draftID != nil) : nil
         var auxiliary = entry.projector.map { ModelFootprint.baseGiB(weightBytes: Double($0.bytes)) } ?? 0
@@ -219,7 +261,8 @@ private struct LaunchProfile {
     // All paths have been validated to contain no control characters; never emit shell syntax.
     var manifest: String {
         let yarnField = yarn.map { "\($0.scale):\($0.origCtx)" } ?? "none"
-        return "\(reservationMiB) \(cpu ? "cpu" : "metal") \(totalTokens) \(slots) \(q8 ? "q8" : "f16") \(draftID ?? "none") \(yarnField)\n\(entry.url.path)\n\(draftURL?.path ?? "-")\n\(entry.projector?.url.path ?? "-")"
+        let mode = entry.backend == "mlx" ? "mlx" : (cpu ? "cpu" : "metal")
+        return "\(reservationMiB) \(mode) \(totalTokens) \(slots) \(q8 ? "q8" : "f16") \(draftID ?? "none") \(yarnField)\n\(entry.url.path)\n\(draftURL?.path ?? "-")\n\(entry.projector?.url.path ?? "-")"
     }
 }
 
@@ -393,7 +436,7 @@ struct AdmissionMain {
             catch { print("blocked Cannot verify installed model record and weights."); exit(1) }
             return
         }
-        guard args.count >= 4, args[0] == "--admit", ["cpu", "metal"].contains(args[2]) else { exit(2) }
+        guard args.count >= 4, args[0] == "--admit", ["cpu", "metal", "mlx"].contains(args[2]) else { exit(2) }
         do {
             let machine = try snapshot(), candidate = args[1], cpu = args[2] == "cpu"
             let candidateGiB = try reservationGiB(args[3])

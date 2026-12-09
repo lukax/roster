@@ -414,8 +414,8 @@ enum Hub {
     }
 
     // A registry record can outlive its files (for example after a manual uninstall).
-    static func installedEntry(_ path: String, sizes: [Int64]? = nil, sourceRoot: String? = nil) -> Bool {
-        let entry = URL(fileURLWithPath: path, isDirectory: false)
+    static func installedEntry(_ path: String, sizes: [Int64]? = nil, sourceRoot: String? = nil, backend: String? = nil) -> Bool {
+        let entry = URL(fileURLWithPath: path, isDirectory: backend == "mlx")
         let device: dev_t?
         if let sourceRoot {
             guard sizes?.isEmpty == false,
@@ -424,6 +424,9 @@ enum Hub {
         } else {
             guard path.hasPrefix(models.appendingPathComponent("Hub").path + "/"), entry.standardizedFileURL.path == path else { return false }
             device = nil
+        }
+        if backend == "mlx" {
+            return MLXMetadata.inspect(directory: entry, device: device, expectedSizes: sizes) != nil
         }
         guard entry.pathExtension.lowercased() == "gguf" else { return false }
         let piece: Shard?
@@ -1053,10 +1056,11 @@ enum Hub {
         let sourceRoot: String?
         let mmprojPath: String?
         let mmprojBytes: Int64?
+        let backend: String?
 
-        init(name: String, path: String, sizes: [Int64]?, sourceRoot: String? = nil, mmprojPath: String? = nil, mmprojBytes: Int64? = nil) {
+        init(name: String, path: String, sizes: [Int64]?, sourceRoot: String? = nil, mmprojPath: String? = nil, mmprojBytes: Int64? = nil, backend: String? = nil) {
             self.name = name; self.path = path; self.sizes = sizes; self.sourceRoot = sourceRoot; self.mmprojPath = mmprojPath
-            self.mmprojBytes = mmprojBytes
+            self.mmprojBytes = mmprojBytes; self.backend = backend
         }
     }
 
@@ -1398,9 +1402,9 @@ enum ModelFolderIndex {
         }
     }
 
-    private static func entry(_ path: String, root: String, sizes: [Int64], mmprojPath: String?, mmprojBytes: Int64?) -> Hub.RegistryEntry {
+    private static func entry(_ path: String, root: String, sizes: [Int64], mmprojPath: String?, mmprojBytes: Int64?, backend: String? = nil) -> Hub.RegistryEntry {
         let relative = String(decoding: path.utf8.dropFirst(root.utf8.count + 1), as: UTF8.self)
-        return .init(name: "Folder · \(relative)", path: path, sizes: sizes, sourceRoot: root, mmprojPath: mmprojPath, mmprojBytes: mmprojBytes)
+        return .init(name: "Folder · \(relative)", path: path, sizes: sizes, sourceRoot: root, mmprojPath: mmprojPath, mmprojBytes: mmprojBytes, backend: backend)
     }
 
     // Ignore unknown receipts, even at a colliding name. Only a folder receipt
@@ -1436,8 +1440,8 @@ enum ModelFolderIndex {
                 // Revoking a nested source must not remove an entry still covered by a
                 // live enclosing grant on the same volume.
                 if let sizes = old.sizes, let other = ordered.first(where: { $0.contains(old.path) &&
-                    Hub.installedEntry(old.path, sizes: sizes, sourceRoot: $0.path) }) {
-                    let replacement = entry(old.path, root: other.path, sizes: sizes, mmprojPath: old.mmprojPath, mmprojBytes: old.mmprojBytes)
+                    Hub.installedEntry(old.path, sizes: sizes, sourceRoot: $0.path, backend: old.backend) }) {
+                    let replacement = entry(old.path, root: other.path, sizes: sizes, mmprojPath: old.mmprojPath, mmprojBytes: old.mmprojBytes, backend: old.backend)
                     try publish(JSONEncoder().encode(replacement), as: name, in: fd, replace: true)
                 } else { try erase(name, in: fd) }
             }

@@ -558,7 +558,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                        portMode: model.portMode, needsSetup: model.needsSetup, plan: humanizePlan(model.plan),
                        sharedFolderPath: WorkspaceFolder.configuredPath(modelID: model.id), source: model.source, weightsPath: model.weightsPath, sourceRoot: model.sourceRoot, healthWarning: model.healthWarning,
                        benchmark: model.benchmark, contextTokens: LocalModelRouter.shared.context(for: .init(id: model.id, port: model.port, pid: model.workerPID)), hasVision: model.hasVision,
-                       roles: pinnedRoles, routerStats: LocalModelRouter.shared.stats(for: model.id))
+                       isMLX: model.isMLX, roles: pinnedRoles, routerStats: LocalModelRouter.shared.stats(for: model.id))
         }
         let routerRoutes = rows.filter { $0.endpointVerified && $0.workerPID > 0 }.map { m in
             LocalModelRouter.Route(worker: .init(id: m.id, port: m.port, pid: m.workerPID),

@@ -130,8 +130,15 @@ struct ModelPanel: View {
                         .accessibilityLabel("Roster")
                 }
                 if notice != nil || route != .dashboard {
-                    Button(action: back) { Label("Back", systemImage: "chevron.backward") }
-                        .buttonStyle(.bordered).keyboardShortcut("[", modifiers: .command)
+                    Button(action: back) {
+                        if width < 350 {
+                            Image(systemName: "chevron.backward").frame(width: 16, height: 16)
+                        } else {
+                            Label("Back", systemImage: "chevron.backward")
+                        }
+                    }
+                    .buttonStyle(.bordered).keyboardShortcut("[", modifiers: .command)
+                    .help("Back (⌘[)").accessibilityLabel("Back")
                 }
                 if route == .dashboard {
                     let serving = dashboard.models.filter(\.running).count
@@ -463,7 +470,7 @@ struct ModelPanel: View {
                             ModelAliasEditor(model: model, changed: changed)
                         }
                         Divider().padding(.leading, 28)
-                        ServiceRow("GGUF file", status: model.weightsPath == nil ? "Unknown location" : "Location and source", icon: "doc") {
+                        ServiceRow(model.isMLX ? "MLX directory" : "GGUF file", status: model.weightsPath == nil ? "Unknown location" : "Location and source", icon: model.isMLX ? "folder" : "doc") {
                             if let path = model.weightsPath {
                                 Text(verbatim: path).font(.caption.monospaced()).textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading).padding(8).codeWellSurface()

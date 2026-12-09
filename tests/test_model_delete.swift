@@ -411,6 +411,26 @@ struct TestModelDelete {
         let decodedLegacy = try JSONDecoder().decode(ModelBenchmarkResult.self, from: legacyJSON)
         expect(decodedLegacy.isLegacyConfig && decodedLegacy.matches(benchCfg), "legacy benchmark JSON must remain readable")
 
+        let mlxDir = control.appendingPathComponent("mlx-test-model", isDirectory: true)
+        try fm.createDirectory(at: mlxDir, withIntermediateDirectories: true)
+        let mlxConfig = #"{"model_type":"qwen3","max_position_embeddings":131072,"num_hidden_layers":36,"num_attention_heads":32,"num_key_value_heads":8,"hidden_size":4096,"quantization":{"bits":4,"group_size":64}}"#
+        try Data(mlxConfig.utf8).write(to: mlxDir.appendingPathComponent("config.json"))
+        try Data(repeating: 0x42, count: 4096).write(to: mlxDir.appendingPathComponent("model-00001-of-00001.safetensors"))
+        guard let mlxMeta = MLXMetadata.inspect(directory: mlxDir, expectedSizes: [4096]) else {
+            fail("valid MLX directory rejected")
+        }
+        expect(mlxMeta.modelType == "qwen3" && mlxMeta.trainedContext == 131_072 && mlxMeta.quantizationBits == 4 &&
+               mlxMeta.totalWeightBytes == 4096 && !mlxMeta.hasVision && (mlxMeta.kvBytesPerToken ?? 0) > 0,
+               "MLXMetadata fields mismatch")
+        expect(MLXMetadata.inspect(directory: mlxDir, expectedSizes: [1234]) == nil,
+               "MLXMetadata must reject mismatched safetensors shard sizes")
+        let mlxVlmDir = control.appendingPathComponent("mlx-vlm-model", isDirectory: true)
+        try fm.createDirectory(at: mlxVlmDir, withIntermediateDirectories: true)
+        let vlmConfig = #"{"model_type":"qwen2_vl","vision_config":{"depth":24},"text_config":{"max_position_embeddings":32768,"num_hidden_layers":28,"num_attention_heads":28,"num_key_value_heads":4,"hidden_size":3584}}"#
+        try Data(vlmConfig.utf8).write(to: mlxVlmDir.appendingPathComponent("config.json"))
+        try Data(repeating: 0x11, count: 2048).write(to: mlxVlmDir.appendingPathComponent("model.safetensors"))
+        expect(MLXMetadata.inspect(directory: mlxVlmDir)?.hasVision == true, "MLX VLM vision_config not detected")
+
         try await checkLoopbackTransport()
         let first = LocalModelRouter.Route(worker: .init(id: "hub-one", port: 8001, pid: 10),
                                           alias: "Local", originalName: "Same", reasoningBudget: .runtimeDefault)

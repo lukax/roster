@@ -63,6 +63,14 @@ xcrun clang -target "arm64-apple-macosx$minimum" -std=c11 -O2 -Wall -Wextra pack
 . ./scripts/sources.sh
 xcrun swiftc -target "arm64-apple-macosx$minimum" -swift-version 5 -O $(admission_sources) -o "$app/Contents/Helpers/model-admission"
 /usr/bin/codesign --force --options runtime $timestamp --sign "${CODESIGN_IDENTITY:--}" "$app/Contents/Helpers/model-admission"
+mlx_cache="$HOME/Library/Caches/LocalModels-build/mlx-worker-arm64"
+if [ -x "$mlx_cache/mlx-worker" ]; then
+  cp "$mlx_cache/mlx-worker" "$app/Contents/Helpers/mlx-worker"
+  if [ -d "$mlx_cache/mlx-swift_Cmlx.bundle" ]; then
+    cp -R "$mlx_cache/mlx-swift_Cmlx.bundle" "$app/Contents/Helpers/mlx-swift_Cmlx.bundle"
+  fi
+  /usr/bin/codesign --force --options runtime $timestamp --sign "${CODESIGN_IDENTITY:--}" "$app/Contents/Helpers/mlx-worker"
+fi
 app_srcs=$(app_sources)
 xcrun swiftc -target "arm64-apple-macosx$minimum" -swift-version 5 -O $app_srcs -o "$app/Contents/MacOS/LocalModels"
 /usr/bin/plutil -create xml1 "$app/Contents/Info.plist"
