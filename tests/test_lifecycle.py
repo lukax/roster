@@ -283,6 +283,32 @@ esac''')
         self.assert_command('stop', loser)
         self.assertEqual(list(self.jobs.iterdir()), [])
 
+    def test_routed_switch_stops_only_reviewed_worker(self):
+        with subprocess.Popen(['/bin/sleep', '30']) as worker:
+            try:
+                self.job(B).write_text(str(worker.pid))
+                token = self.assert_command('delete-identity', B)
+                pid, port, birth = map(int, token.split(':'))
+                for consent in ('', f'qwen {token}', f'{B} {pid}:{port}:{birth + 1}'):
+                    self.assert_command('switch', A, consent, code=1)
+                    self.assertTrue(self.job(B).exists())
+                    self.assertFalse(self.job(A).exists())
+                self.assertNotIn('remove ', self.events.read_text())
+                with subprocess.Popen([SCRIPT, 'switch', A, f'{B} {token}'], env={**self.env, 'NOTIFY_REMOVE': '1'},
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as ctl:
+                    try:
+                        self.assertTrue(select.select([ctl.stderr], [], [], 4)[0], 'reviewed peer was not stopped')
+                        self.assertEqual(ctl.stderr.readline(), b'unregistered\n')
+                    finally:
+                        worker.terminate()
+                        worker.wait(timeout=2)
+                    out, err = ctl.communicate(timeout=4)
+                    self.assertEqual(ctl.returncode, 0, (out, err))
+                self.assertEqual(list(self.jobs.iterdir()), [self.job(A)])
+            finally:
+                if worker.poll() is None:
+                    worker.terminate()
+
     def test_start_anyway_consent_is_one_launch_only(self):
         self.job(B).write_text(str(os.getpid()))
         warning = 'start-anyway needs more live memory'
@@ -502,6 +528,9 @@ esac''')
         # Additional 3 x 64K contexts: Q8 target and F16 draft. MiB rounding may differ by one.
         expected = 3 * 65536 * (8192 * 0.55 + 4096) / 2 ** 20
         self.assertAlmostEqual(reserved - first_slot, expected, delta=1)
+        self.assertEqual(self.assert_command('plan-slot', target), '65536 start fits')
+        self.assertEqual(self.assert_command('plan-slot', target, DECISION='blocked memory limit'), '65536 blocked memory limit')
+        self.assertFalse(self.job(target).exists(), 'catalog discovery submitted a worker')
         self.assert_command('start', target, CHANGE_AFTER_ADMIT='1')
         argv = (self.home / 'job-argv' / (PREFIX + target)).read_text().splitlines()
         for flag, value in [('--model', weights), ('--mmproj', projector), ('--model-draft', draft),
@@ -509,6 +538,9 @@ esac''')
                             ('--ctx-size', 262144), ('--parallel', 4)]:
             self.assertEqual(argv[argv.index(flag) + 1], str(value))
         self.assertNotIn('--rope-scaling', argv)
+        # The saved preferences changed during submission; the running slot
+        # must still describe the actual 4-slot pool, not the new defaults.
+        self.assertEqual(self.assert_command('inspect-library', target).split(maxsplit=4)[3], '65536')
         self.assert_command('plan', B)
         self.assertEqual((self.home / 'last-admission').read_text().splitlines()[-1], str(reserved))
 

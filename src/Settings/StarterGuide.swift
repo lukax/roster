@@ -36,7 +36,7 @@ struct StarterGuide: View {
     @ObservedObject private var ompConnection = OmpPluginConnection.shared
     @AppStorage("autoStartModel") private var autoStartID: String?
     @AppStorage("modelIdleMinutes") private var idleMinutes = 15
-    @AppStorage(LocalModelRouter.enabledKey) private var unifiedRouter = false
+    @AppStorage(LocalModelRouter.enabledKey) private var unifiedRouter = true
     @ObservedObject private var hotkey = GlobalHotkey.shared
     @ObservedObject private var router = LocalModelRouter.shared
     @ObservedObject private var repairSession = RepairSession.shared
@@ -271,7 +271,7 @@ private struct UnifiedRouterRow: View {
 
     private var help: String {
         let detail = enabled ? (router.running ? router.baseURLString : (router.lastError ?? "Starting router…")) : "Only accessible on this Mac."
-        return "Use one OpenAI-compatible address for all running models. Select the model by ID in each request. \(detail)"
+        return "List installed models at one local API address. Browsing does not load a model; the first completion request can start it after a memory check. \(detail)"
     }
 
     var body: some View {

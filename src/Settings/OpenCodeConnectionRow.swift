@@ -53,7 +53,7 @@ struct OpenCodeConnectionRow: View {
             } else if !router.running {
                 Text(router.lastError ?? "Waiting for the unified router to start…")
             } else if current == nil {
-                Text("Start a model and wait for Roster to verify its context size before connecting OpenCode.")
+                Text("Install a model in the library to connect OpenCode.")
             }
             if let review = form.review { reviewDetails(review, current: current) }
             if let error = form.error {

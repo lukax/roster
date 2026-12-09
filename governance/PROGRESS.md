@@ -128,6 +128,9 @@ Installed models, native chat, Workspace and the loopback web chat can run witho
 - Saved conversations belong to a model and chat mode; a Workspace grant is not a general-chat or browser grant. Fetch authorization applies to each connection, not just a URL string.
 - Slot counts come from the non-waking metrics route on the patched worker. Optional idle checkpoints belong to the lifetime of that worker. `tests/test_runtime_idle.py` exercises both settings against an actual GGUF and server binary.
 
+## Review round: on-demand client serving
+- Model discovery is passive. The unified router advertises installed models by stable ID; only a completion request may enter the app's launch admission flow. Never infer a ready worker from a library entry.
+
 ## Category audit (mandate checklist)
 | Category | Status | Evidence |
 |---|---|---|

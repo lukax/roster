@@ -1,7 +1,7 @@
 """macOS: python3 tests/test_omp_provider.py (needs omp with JSONL RPC support).
 
 One real omp session, the shipped extension and controller, and local HTTP listeners.
-Only launchd's registration table and netstat's listener listing are substituted.
+All router preferences, launchd registrations and worker listeners use isolated fixtures.
 """
 import asyncio
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -9,6 +9,7 @@ import itertools
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import signal
 import sys
@@ -27,6 +28,7 @@ class Daemon(BaseHTTPRequestHandler):
     def log_message(self, *_): pass
 
     def do_GET(self):
+        self.server.gets.append(self.path)
         if self.path == '/health':
             body = {'status': 'ok'}
         elif self.path == '/props':
@@ -46,6 +48,11 @@ class Daemon(BaseHTTPRequestHandler):
         if self.path != '/v1/chat/completions':
             return self.send_error(404)
         payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        if redirect := getattr(self.server, 'redirect', None):
+            self.send_response(307)
+            self.send_header('Location', redirect)
+            self.end_headers()
+            return
         self.server.chats.append(payload)
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
@@ -72,6 +79,7 @@ class OmpProvider(unittest.IsolatedAsyncioTestCase):
         server = ThreadingHTTPServer(('127.0.0.1', 0), Daemon)
         server.metadata = [advertised(name, context)]
         server.sleeping = sleeping
+        server.gets = []
         server.chats = []
         server.reply = f'Reply from {name}.'
         thread = threading.Thread(target=server.serve_forever, args=(0.01,))
@@ -85,7 +93,7 @@ class OmpProvider(unittest.IsolatedAsyncioTestCase):
         self.table.write_text(''.join(f'{os.getpid()} 0 local.roster.{key} {server.server_port}\n'
                                       for key, server in services.items()))
 
-    async def start_host(self, *, tools='read'):
+    async def start_host(self, *, tools='read', router=None):
         tmp = tempfile.TemporaryDirectory(prefix='roster omp ')
         self.addCleanup(tmp.cleanup)
         home = Path(tmp.name).resolve()
@@ -117,6 +125,11 @@ fi''')
         self.other = self.daemon('Replacement', 32768)
         self.other.metadata = None
         self.jobs(qwen=self.qwen, **{HUB: self.hub, 'deepseek-flash': self.other})
+        self.prefs = home / 'Library/Preferences/local.roster.model-controls.plist'
+        self.prefs.parent.mkdir(parents=True, exist_ok=True)
+        # Never probe a real router, even at the default port. For direct-mode
+        # tests this fixture port speaks worker metadata, not Roster's schema.
+        self.write_prefs(unifiedRouterPort=(router or self.other).server_port)
         (agent / 'config.yml').write_text('retry:\n  enabled: false\n  modelFallback: false\n')
         self.stderr = home / 'stderr.log'
         env = dict(HOME=str(home), CFFIXED_USER_HOME=str(home), TMPDIR=str(scratch),
@@ -139,6 +152,9 @@ fi''')
                 cwd=work, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=log, limit=2**21, start_new_session=True)
         self.addAsyncCleanup(self.stop_host)
+
+    def write_prefs(self, **prefs):
+        self.prefs.write_bytes(plistlib.dumps(prefs))
 
     async def stop_host(self):
         self.proc.stdin.close()
@@ -187,6 +203,47 @@ fi''')
         return await self.request('prompt', message=text, until=lambda f, k:
                                   f['type'] == 'prompt_result' and f.get('id') == k)
 
+    async def test_installed_models_on_configured_router(self):
+        router = self.daemon('Unified', 8192)
+        router.metadata = [dict(advertised(HUB, 8192), roster_name='Library / Cold Model')]
+        await self.start_host(router=router)
+        selector = 'Library-Cold-Model-cafe1234'
+        self.assertEqual(await self.models(), {selector: ('Library / Cold Model', 8192, 4096)})
+        for status in ('stopped', 'loading', 'ready', 'sleep'):
+            router.metadata[0]['roster_status'] = status
+            self.assertIn(f'Library / Cold Model ({status})', await self.refresh())
+            self.assertEqual(await self.models(), {selector: (f'Library / Cold Model ({status})', 8192, 4096)})
+        await self.request('set_model', provider='roster', modelId=selector)
+        self.assertEqual(router.chats, [], 'Listing, refreshing and selecting must not send an inference request')
+        self.assertEqual(set(router.gets), {'/v1/models'})
+        self.assertEqual(self.qwen.gets + self.hub.gets, [], 'A healthy router replaces per-worker discovery')
+        self.assertEqual((await self.prompt('First turn'))['status'], 'completed')
+        self.assertEqual([body['model'] for body in router.chats], [HUB])
+        self.assertEqual(self.hub.chats, [])
+
+        router.redirect = f'http://127.0.0.1:{self.qwen.server_port}/v1/chat/completions'
+        self.assertEqual((await self.prompt('Private turn'))['status'], 'error')
+        self.assertEqual(self.qwen.chats, [], 'A replacement listener cannot redirect the conversation')
+        router.redirect = None
+
+        # A stale selection cannot send to the old port after explicitly disabling
+        # routing. /roster should now offer just the verified direct workers.
+        before = router.gets.copy()
+        self.write_prefs(unifiedRouterEnabled=False, unifiedRouterPort=router.server_port)
+        failure = await self.prompt('Router is off')
+        self.assertEqual(failure['status'], 'error', failure)
+        self.assertIn('/roster', failure['error']['message'])
+        await self.refresh()
+        self.assertEqual(set(await self.models()), {'qwen', HUB_PICKER_ID})
+        self.assertEqual(router.gets, before)
+        self.assertEqual(len(router.chats), 1)
+
+        # A reachable router with no installations is authoritative.
+        router.metadata = []
+        self.write_prefs(unifiedRouterEnabled=True, unifiedRouterPort=router.server_port)
+        await self.refresh()
+        self.assertEqual(await self.models(), {})
+
     async def test_tool_free_plugin_turn(self):
         await self.start_host(tools='')
         await self.request('set_model', provider='roster', modelId=HUB_PICKER_ID)
@@ -212,8 +269,8 @@ fi''')
     async def test_discover_route_move_refresh_and_stop(self):
         await self.start_host()
         # A failing metadata endpoint must not hide ready or sleeping siblings.
-        self.assertEqual(await self.models(), {'qwen': ('Qwen small.gguf', 8192, 4096),
-                                               HUB_PICKER_ID: ('Importer/Long-Context', 117964, 32768)})
+        self.assertEqual(await self.models(), {'qwen': ('Qwen small.gguf (ready)', 8192, 4096),
+                                               HUB_PICKER_ID: ('Importer/Long-Context (sleep)', 117964, 32768)})
         await self.request('set_model', provider='roster', modelId=HUB_PICKER_ID)
         self.assertEqual((await self.prompt('Which server answered?'))['status'], 'completed')
         self.assertEqual((await self.request('get_last_assistant_text'))['text'], self.hub.reply)
@@ -236,7 +293,7 @@ fi''')
         self.assertEqual(self.other.chats, [])
 
         self.assertIn('1 Roster model', await self.refresh())
-        self.assertEqual(await self.models(), {'Replacement-cafe1234': ('Replacement', 29491, 14745)})
+        self.assertEqual(await self.models(), {'Replacement-cafe1234': ('Replacement (ready)', 29491, 14745)})
         await self.request('set_model', provider='roster', modelId='Replacement-cafe1234')
         self.assertEqual((await self.prompt('Now which server answered?'))['status'], 'completed')
         self.assertEqual((await self.request('get_last_assistant_text'))['text'], self.other.reply)
@@ -247,11 +304,11 @@ fi''')
         self.assertIn('Cannot inspect Roster', await self.refresh('error'))
         self.other.metadata = [advertised('One', 32768), advertised('Two', 32768)]
         self.jobs(**{HUB: self.other})
-        self.assertIn('No verified models', await self.refresh())
+        await self.refresh()
         self.assertEqual(await self.models(), {})
         self.jobs(qwen=self.qwen)
         await self.refresh()
-        self.assertEqual(await self.models(), {'qwen': ('Qwen small.gguf', 8192, 4096)})
+        self.assertEqual(await self.models(), {'qwen': ('Qwen small.gguf (ready)', 8192, 4096)})
 
 
 if __name__ == '__main__':

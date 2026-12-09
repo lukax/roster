@@ -14,8 +14,9 @@ struct LocalModel: Equatable {
     var needsSetup = false
     var workerPID = 0
     var plan = ""
+    var slotContext = 0 // Per-slot launch profile (stopped) or submitted argv (registered).
     static func == (a: Self, b: Self) -> Bool {
-        guard a.benchmark == b.benchmark else { return false }
+        guard a.benchmark == b.benchmark, a.slotContext == b.slotContext else { return false }
         return a.id == b.id && a.name == b.name && a.port == b.port && a.portMode == b.portMode && a.workerPID == b.workerPID && a.needsSetup == b.needsSetup && a.plan == b.plan && a.source?.url == b.source?.url && a.weightsPath == b.weightsPath && a.sourceRoot == b.sourceRoot && a.healthWarning == b.healthWarning && a.hasVision == b.hasVision
     }
     // Hugging Face repository, revision and entry file for the source link under each alias.

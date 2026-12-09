@@ -11,7 +11,7 @@ import Foundation
                                             alias: first.id, originalName: "Twin", reasoningBudget: .runtimeDefault)
         let unavailable = LocalModelRouter.Route(worker: .init(id: "fixture-loading", port: Int(args[4])!, pid: 3),
                                                  alias: "Loading", originalName: "Loading", reasoningBudget: .runtimeDefault)
-        let router = LocalModelRouter()
+        let router = LocalModelRouter(startupTimeout: .seconds(3))
         router.updateRoutes([first, second, unavailable])
         router.sync(enabled: true, port: UInt16(args[1])!)
         defer { router.stop() }
@@ -37,9 +37,47 @@ import Foundation
         try Data(omp.utf8).write(to: ready.deletingLastPathComponent().appendingPathComponent("models.yml"))
         try Data(config.utf8).write(to: ready, options: .atomic)
 
+        var events: [String] = []
+        func record(_ event: String) throws {
+            events.append(event)
+            try Data(events.joined(separator: "\n").utf8).write(
+                to: ready.deletingLastPathComponent().appendingPathComponent("start-events"), options: .atomic)
+        }
+        var releaseCold = false
         for try await command in FileHandle.standardInput.bytes.lines {
-            precondition(command == "retire-b", "Unexpected fixture command: \(command)")
-            router.updateRoutes([first, unavailable])
+            switch command {
+            case "retire-b": router.updateRoutes([first, unavailable])
+            case "release-b": releaseCold = true
+            case "install":
+                router.updateInstalled([
+                    .init(id: first.id, name: first.alias, context: 4096),
+                    .init(id: second.id, name: "Cold Writer", context: 4096),
+                    .init(id: "denied", name: first.alias, context: 2048),
+                    .init(id: "abandoned", name: "Abandoned", context: 2048),
+                    .init(id: "no-worker", name: "No worker", context: 2048),
+                ]) { [weak router] id in
+                    try record("start \(id)")
+                    switch id {
+                    case second.id:
+                        while !releaseCold { try await Task.sleep(for: .milliseconds(10)) }
+                        router?.updateRoutes([first, second, unavailable])
+                    case "denied":
+                        throw NSError(domain: "Fixture", code: 1,
+                                      userInfo: [NSLocalizedDescriptionKey: "Insufficient memory for fixture"])
+                    case "abandoned":
+                        do { try await Task.sleep(for: .seconds(60)) }
+                        catch { try record("cancelled \(id)"); throw error }
+                    case "no-worker": break  // Launch returned, but no verified endpoint appears.
+                    default: preconditionFailure("Unexpected launch: \(id)")
+                    }
+                }
+                let catalog = router.openCodeProvider()!["models"] as! [String: [String: Any]]
+                precondition(Set(catalog.keys) == [first.id, second.id, "denied", "abandoned", "no-worker"])
+                precondition(catalog[second.id]?["name"] as? String == "Cold Writer")
+                precondition((catalog[second.id]?["limit"] as? [String: Int])?["context"] == 4096)
+                precondition((catalog[first.id]?["limit"] as? [String: Int])?["context"] == 14745)
+            default: preconditionFailure("Unexpected fixture command: \(command)")
+            }
         }
     }
 }

@@ -43,17 +43,21 @@ History can save, restore, and delete snapshots of completed replies. General ch
 
 Copy client settings from a verified, running model. Direct configurations use the worker’s reported model name and context size. With the unified router enabled, use the stable model ID from its `/v1/models` response rather than a display alias shared by several models.
 
-To connect OpenCode to multiple models, enable the **Unified API router**, start a model, then open **Settings → Local services → Model connections → Connect OpenCode…**. Review the destination and proposed `roster` provider before saving. Restart OpenCode to load the configuration. When the model list or router port changes, use **Review changes…** to update it; Roster does not rewrite your configuration in the background. For a manual connection to one worker, leave the router off and use the model’s **Connect clients → OpenCode → Copy**.
+The **Unified API router** is on by default. While Roster is running, clients can list installed models without loading them. The first completion request for a stopped model starts it after a memory check, then sends the original request once the worker is ready. If the start requires switching models, approve the switch in Roster. Turning the router off disables this path.
+
+To connect OpenCode, open **App Settings → Local services → Model connections → Connect OpenCode…**. Review the destination and proposed `roster` provider before saving. Restart OpenCode to load the configuration. When the library or router port changes, use **Review changes…** to update it; Roster does not rewrite your configuration in the background. For a manual connection to one worker, leave the router off and use the model’s **Connect clients → OpenCode → Copy**.
 
 ## Use a Roster model in omp
 
 When opened from `~/Applications/Roster.app`, Roster automatically links its bundled `omp-roster` plugin if omp is installed. No checkout or download is needed. If setup fails or you install omp later, choose **Settings → Local services → Model connections → Set up omp plugin** to retry without restarting Roster. Existing plugins are left alone, and removing the plugin with `omp plugin uninstall omp-roster` won't cause Roster to reinstall it on the next launch.
 
-Start a model in Roster, open a new omp session, and select it under **roster** in `/model`. Use `/roster` to refresh after changing servers. To link manually, run `omp plugin link "$HOME/Applications/Roster.app/Contents/Resources/omp-roster"`.
+Open a new omp session and select an installed model under **roster** in `/model`. Sending the first message can start the selected model; opening the picker does not. Use `/roster` to refresh after changing the library. With the router off, only verified running workers are available. To link manually, run `omp plugin link "$HOME/Applications/Roster.app/Contents/Resources/omp-roster"`.
 
-In the plugin’s model picker, imported models use their served name and a short installation suffix so different copies stay selectable. The unified API still uses the full installation ID. After updating the plugin, start a new omp session and reselect the model if you previously selected a `hub-…` ID.
+`/roster` shows each model’s last observed status: `(ready)`, `(sleep)`, `(loading)`, or `(stopped)`. The `/model` detail shows the same suffix; the selectable ID stays unchanged. Run `/roster` again for a fresh snapshot without waking a worker.
 
-The plugin sends the selected model’s chat requests to Roster on loopback. It does not start models, copy weights, or need an API key. Coding tools and file permissions belong to **omp**, not Roster Workspace. Selecting a local chat model does not change omp’s other model roles or fallback settings.
+In the plugin’s model picker, imported models use a readable name and a short installation suffix so different copies stay selectable. The unified API still uses the full installation ID. After updating the plugin, start a new omp session and reselect the model if you previously selected a `hub-…` ID.
+
+The plugin sends the selected model’s chat requests to Roster on loopback. Roster owns model startup; no weights or API key are copied to omp. Coding tools and file permissions belong to **omp**, not Roster Workspace. Selecting a local chat model does not change omp’s other model roles or fallback settings.
 
 To check generation without tools, replace `MODEL_ID` with the selector shown under **roster** in `/model` and run `PI_AUTO_QA=0 omp -p --tools= --no-title --model roster/MODEL_ID 'Reply with only the word APRICOT.'` in an empty directory. `--no-tools` would also disable the plugin; `--tools=` alone can still offer omp’s optional `report_issue` tool. `PI_AUTO_QA=0` disables that tool for this invocation only. For coding, keep the tools you need.
 

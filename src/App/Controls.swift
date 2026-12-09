@@ -3,6 +3,7 @@ import AppKit
 import SwiftUI
 import ServiceManagement
 import CoreServices
+import Darwin
 
 private let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Models")
 
@@ -17,7 +18,20 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private lazy var setup = StarterSetup(root: root, onInstall: { [weak self] in self?.refresh() })
     private var path: [PanelRoute] = [.dashboard]
     private var route: PanelRoute { path.last ?? .dashboard }
-    private var notice: PanelNotice?
+    private var notice: PanelNotice? { willSet { routedReview = nil } }
+    // Only the awaiting inference task can act on an approval. Closing or
+    // replacing its notice invalidates it; an obsolete button cannot launch.
+    @MainActor private final class RoutedStart {
+        var approved = false
+        var submission: Result<Void, Error>?
+        let cancellation = Progress(totalUnitCount: 1)
+    }
+    private var routedStart: RoutedStart?, routedReview: RoutedStart?
+    private struct StartFailure: LocalizedError {
+        let message: String
+        init(_ message: String) { self.message = message }
+        var errorDescription: String? { message }
+    }
     // Kept only in memory; the persistent activity journal contains safe categories.
     private var lastControlFailure: PanelNotice?
     private var pendingServiceLanding = false, focusLocalServices = false
@@ -132,6 +146,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         #endif
     }
     @MainActor func applicationDidFinishLaunching(_ note: Notification) {
+        UserDefaults.standard.register(defaults: [LocalModelRouter.enabledKey: true])
         ModelActivity.shared.record("Roster started.")
         GlobalHotkey.shared.onTrigger = { [weak self] in self?.showPanel() }
         GlobalHotkey.shared.applySaved()
@@ -339,6 +354,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         render()
     }
     func popoverDidClose(_ notification: Notification) {
+        if routedReview != nil { notice = nil }
         filePicker?.cancel(nil)
         if route == .workspace { workspace?.chat.stopInteraction() }
         if route != .repair || !RepairSession.shared.awaitingBrowserCode { RepairSession.shared.disconnect() }
@@ -540,9 +556,20 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let routerRoutes = rows.filter { $0.endpointVerified && $0.workerPID > 0 }.map { m in
             LocalModelRouter.Route(worker: .init(id: m.id, port: m.port, pid: m.workerPID),
                                    alias: m.name, originalName: m.originalName ?? m.name,
-                                   reasoningBudget: ReasoningBudget.read(id: m.id, controlRoot: controlRoot))
+                                   reasoningBudget: ReasoningBudget.read(id: m.id, controlRoot: controlRoot), sleeping: m.state == "sleeping")
         }
         LocalModelRouter.shared.updateRoutes(routerRoutes)
+        let installed: [LocalModelRouter.Installed] = ToolInventory.shared.healthy ? zip(rows, models).compactMap { row, model in
+            guard !row.needsSetup, row.stopped || row.endpointVerified || row.state == "checking" || row.state.hasPrefix("queued/loading") else { return nil }
+            let context = row.contextTokens ?? model.slotContext
+            guard (2...Int(Int32.max)).contains(context) else { return nil }
+            let status = row.state == "sleeping" ? "sleep" : row.stopped ? "stopped" : row.state == "ready" ? "ready" : "loading"
+            return .init(id: row.id, name: row.name, context: context, status: status)
+        } : []
+        LocalModelRouter.shared.updateInstalled(installed) { [weak self] id in
+            guard let self else { throw CancellationError() }
+            try await self.startRouted(id)
+        }
         let routerEnabled = UserDefaults.standard.bool(forKey: LocalModelRouter.enabledKey)
         let savedRouterPort = UserDefaults.standard.integer(forKey: LocalModelRouter.portKey)
         let routerPort = (1024...65535).contains(savedRouterPort) ? UInt16(savedRouterPort) : LocalModelRouter.defaultPort
@@ -727,7 +754,9 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         case .stop(let id):
             if let i = models.firstIndex(where: { $0.id == id }), PanelModel.registered(states[i]) {
                 let model = models[i]
-                notice = PanelNotice(title: "Stop \(model.name)?", detail: "This ends its active requests and disconnects its chats. Unlike idle sleep, the server stays stopped until you start it again.", button: "Stop", action: { [weak self] in
+                let canRequestLaunch = UserDefaults.standard.bool(forKey: LocalModelRouter.enabledKey)
+                let nextLaunch = canRequestLaunch ? "You can start it again, or a request to Roster’s unified API can start it." : "It stays stopped until you start it again."
+                notice = PanelNotice(title: "Stop \(model.name)?", detail: "This ends its active requests and disconnects its chats. \(nextLaunch)", button: "Stop", action: { [weak self] in
                     guard let self else { return }
                     guard let current = self.models.firstIndex(where: { $0.id == id }), PanelModel.registered(self.states[current]),
                           self.models[current].workerPID == model.workerPID, self.models[current].port == model.port else {
@@ -1067,15 +1096,16 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let (listed, registrations) = control("registered")
             let snapshots = LocalModel.candidates(in: root, registeredHubIDs: listed ? registrations.split(separator: "\n") : []).compactMap { entry -> (LocalModel, String)? in
                 var m = entry
-                let (ok, output) = control("inspect-port", m)
-                let parts = output.split(separator: " ", maxSplits: 3)
+                let (ok, output) = control("inspect-library", m)
+                let parts = output.split(separator: " ", maxSplits: 4)
                 // Incomplete staging isn't a library entry. A registered server remains
                 // manageable even if its weights are moved after launch (or the UI restarts).
-                guard ok, parts.count == 4, let port = Int(parts[1]) else { return m.needsSetup ? nil : (m, "Unavailable") }
+                guard ok, parts.count == 5, let port = Int(parts[1]), let context = Int(parts[3]) else { return m.needsSetup ? nil : (m, "Unavailable") }
                 m.port = port
                 m.workerPID = Int(parts[0]) ?? 0
                 m.portMode = String(parts[2])
-                let state = String(parts[3])
+                m.slotContext = context
+                let state = String(parts[4])
                 if m.needsSetup {
                     guard PanelModel.registered(state) else { return nil }
                 }
@@ -1088,8 +1118,11 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     else if truncations > 0 { m.healthWarning = "Output limit hit" }
                 }
                 if state == "stopped" && !m.needsSetup {
-                    let (known, plan) = control("plan", m)
-                    m.plan = known ? plan : "blocked " + plan
+                    let (known, output) = control("plan-slot", m)
+                    let fields = output.split(separator: " ", maxSplits: 1)
+                    if known, fields.count == 2, let context = Int(fields[0]) {
+                        m.slotContext = context; m.plan = String(fields[1])
+                    } else { m.plan = "blocked Could not verify the launch profile." }
                 }
                 return (m, PanelModel.verifiedEndpointState(state) && (m.workerPID <= 0 || !(1...65535).contains(port)) ? "Unavailable" : state)
             }
@@ -1144,41 +1177,133 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
         }
     }
+    // A request for an already-submitted worker waits on the same inspections
+    // as the panel. Approval, submission and loading all have an upper bound.
+    private func startRouted(_ id: String) async throws {
+        try Task.checkCancellation()
+        guard exitIntent == nil, ToolInventory.shared.healthy, !ToolInventory.shared.checking else {
+            throw StartFailure("Roster’s local services are unavailable.")
+        }
+        guard !busy, routedStart == nil else { throw StartFailure("Another model operation is in progress.") }
+        guard let i = models.firstIndex(where: { $0.id == id }), !models[i].needsSetup else { throw StartFailure("The model is no longer installed.") }
+        if PanelModel.verifiedEndpointState(states[i]) { return }
+        let request = RoutedStart()
+        routedStart = request
+        defer {
+            request.cancellation.cancel()
+            routedStart = nil
+            if routedReview === request { notice = nil; render() }
+        }
+        let deadline = ContinuousClock.now + .seconds(120)
+        func check() throws {
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw StartFailure("Timed out waiting for Roster to start the model.") }
+            guard exitIntent == nil, ToolInventory.shared.healthy, !ToolInventory.shared.checking,
+                  UserDefaults.standard.bool(forKey: LocalModelRouter.enabledKey) else { throw CancellationError() }
+        }
+        if states[i] == "stopped", submitted[id] == nil {
+            let model = models[i]
+            guard let decision = PlanContract.decision(model.plan), ["start", "start-anyway", "trial", "switch"].contains(decision) else {
+                throw StartFailure("Roster did not clear the launch: \(humanizeText(PlanContract.detail(model.plan)))")
+            }
+            func candidate() throws -> LocalModel {
+                guard !busy, let current = models.firstIndex(where: { $0.id == id }), states[current] == "stopped",
+                      !models[current].needsSetup, submitted[id] == nil, models[current].weightsPath == model.weightsPath,
+                      models[current].portMode == model.portMode, models[current].slotContext == model.slotContext,
+                      PlanContract.decision(models[current].plan) == decision else {
+                    throw StartFailure("The model or its admission plan changed. Retry the request.")
+                }
+                return models[current]
+            }
+            var argument: String?
+            if decision != "start" {
+                guard notice == nil, filePicker == nil else { throw StartFailure("Finish the current review in Roster and retry.") }
+                let review = launchReview(model, decision: decision, plan: model.plan) { token in
+                    argument = token; request.approved = true
+                }
+                guard review.action != nil else { throw StartFailure(review.detail) }
+                notice = review; routedReview = request
+                if panel.isShown { render() } else { presentPanel() }
+                while !request.approved {
+                    try check()
+                    guard routedReview === request, panel.isShown else { throw StartFailure("The model launch was not approved.") }
+                    _ = try candidate()
+                    try await Task.sleep(for: .milliseconds(150))
+                }
+            }
+            try check()
+            mutate(try candidate(), verb: decision, openChat: false, argument: argument, routed: request)
+            while request.submission == nil { try check(); try await Task.sleep(for: .milliseconds(150)) }
+            try request.submission?.get()
+        }
+        while true {
+            try check()
+            guard let current = models.firstIndex(where: { $0.id == id }), !models[current].needsSetup else { throw StartFailure("The model is no longer installed.") }
+            let state = states[current]
+            if PanelModel.verifiedEndpointState(state) { return }
+            guard state == "checking" || state.hasPrefix("queued/loading") || (state == "stopped" && submitted[id] != nil) else {
+                throw StartFailure("The model did not start. Check its status in Roster.")
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+    }
+
     private func start(_ i: Int, openChat: Bool = false) {
         guard !busy, states[i] == "stopped", !models[i].needsSetup else {
             ModelActivity.shared.record(busy ? "Start blocked: another operation is in progress." : "Start blocked: model is not available for launch.", model: models[i].name, error: true)
             return
         }
         let model = models[i], decision = PlanContract.decision(models[i].plan)
-        if decision == "start-anyway" {
-            notice = memoryWarning(model, plan: model.plan, openChat: openChat)
+        if let decision, decision == "start-anyway" || decision == "switch" {
+            notice = launchReview(model, decision: decision, plan: model.plan) { [weak self] token in
+                guard let self, let current = self.models.firstIndex(where: { $0.id == model.id }),
+                      self.states[current] == "stopped", !self.models[current].needsSetup else { return }
+                self.mutate(self.models[current], verb: decision, openChat: openChat, argument: token)
+            }
             render(); return
         }
         if decision == "trial" {
             mutate(model, verb: "trial", openChat: openChat)
             return
         }
-        if decision == "switch" {
-            let running = models.indices.filter { $0 != i && PanelModel.registered(states[$0]) }
-            notice = PanelNotice(title: "Switch to \(displayName(for: model))?", detail: "\(humanizeText(PlanContract.detail(model.plan)))\n\nStop other models as needed? Their active requests will end.\n\nCurrently running: \(running.map { displayName(for: models[$0]) }.joined(separator: ", ")).", button: "Switch", action: { [weak self] in self?.mutate(model, verb: "switch", openChat: openChat) })
-            render(); return
-        }
         if decision == "start" { mutate(model, verb: "start", openChat: openChat) }
         else { showStartRestriction(model, attempted: true) }
     }
-    private func memoryWarning(_ model: LocalModel, plan: String, openChat: Bool) -> PanelNotice {
+    private func launchReview(_ model: LocalModel, decision: String, plan: String, approved: @escaping (String?) -> Void) -> PanelNotice {
+        let name = displayName(for: model)
+        if decision == "switch" {
+            let running = models.indices.filter { models[$0].id != model.id && PanelModel.registered(states[$0]) }
+            var identities = [String]()
+            for i in running {
+                guard let worker = reviewedWorker(at: i), let pid = pid_t(exactly: worker.pid), pid > 0 else {
+                    return PanelNotice(title: "Cannot verify running models", detail: "Review the running models in Roster before switching.")
+                }
+                var info = proc_bsdinfo()
+                let size = Int32(MemoryLayout.size(ofValue: info))
+                guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size, info.pbi_start_tvsec > 0 else {
+                    return PanelNotice(title: "Server changed", detail: "Wait for updated model status and review the switch again.")
+                }
+                identities.append("\(models[i].id) \(pid):\(worker.port):\(info.pbi_start_tvsec)")
+            }
+            guard !identities.isEmpty else { return PanelNotice(title: "Server changed", detail: "Wait for updated model status and review the switch again.") }
+            let token = identities.joined(separator: "\n")
+            let names = running.map { displayName(for: models[$0]) }.joined(separator: ", ")
+            return PanelNotice(title: "Switch to \(name)?", detail: "\(humanizeText(PlanContract.detail(plan)))\n\nStop other models as needed? Their active requests will end.\n\nCurrently running: \(names).", button: "Switch", action: { approved(token) })
+        }
+        if decision == "trial" {
+            return PanelNotice(title: "Try starting \(name)?", detail: humanizeText(PlanContract.detail(plan)), button: "Start trial", action: { approved(nil) })
+        }
         let estimate = PlanContract.detail(plan).prefix { $0 != ";" }
-        return PanelNotice(title: "Low available memory", detail: "\(model.name) \(estimate). Starting it may slow down your Mac or fail.", button: "Start Anyway", action: { [weak self] in
-            guard let self, let i = self.models.firstIndex(where: { $0.id == model.id }),
-                  self.states[i] == "stopped", !self.models[i].needsSetup else { return }
-            self.mutate(self.models[i], verb: "start-anyway", openChat: openChat)
-        })
+        return PanelNotice(title: "Low available memory", detail: "\(name) \(estimate). Starting it may slow down your Mac or fail.", button: "Start Anyway", action: { approved(nil) })
     }
-    private func mutate(_ model: LocalModel, verb: String, openChat: Bool, argument: String? = nil) {
-        guard canRunModelControls() else { return }
+    private func mutate(_ model: LocalModel, verb: String, openChat: Bool, argument: String? = nil, routed: RoutedStart? = nil) {
+        guard canRunModelControls() else {
+            routed?.submission = .failure(StartFailure("Roster’s local services are unavailable.")); return
+        }
         let operation = verb == "start-anyway" ? "Start Anyway" : verb == "set-port" ? "Port change" : verb == "restart-port" ? "Restart with new port" : verb.capitalized
         guard !busy else {
             ModelActivity.shared.record("\(operation) blocked: another operation is in progress.", model: model.name, error: true)
+            routed?.submission = .failure(StartFailure("Another model operation is in progress."))
             return
         }
         ModelActivity.shared.record("\(operation) requested.", model: model.name)
@@ -1193,9 +1318,11 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         busy = true; render()
         let requestPage = route
-        queue.async {
-            let (ok, text) = control(verb, model, argument: argument)
+        let cancellation = routed?.cancellation
+        queue.async { [self] in
+            let (ok, text) = cancellation?.isCancelled == true ? (false, "Launch cancelled.") : control(verb, model, argument: argument)
             DispatchQueue.main.async {
+                routed?.submission = ok ? .success(()) : .failure(StartFailure(Self.failureCategory(text)))
                 if ok {
                     if verb == "stop" { self.submitted.removeValue(forKey: model.id) }
                     else if verb != "set-port" { self.submitted[model.id] = requestPage }
@@ -1206,9 +1333,14 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
                 if !ok {
                     self.landing = nil
-                    let failure = PlanContract.decision(text) == "start-anyway"
-                        ? self.memoryWarning(model, plan: text, openChat: openChat)
-                        : self.controlFailure("\(operation) failed for \(self.displayName(for: model))", detail: self.humanizeText(text), model: model, rawText: text)
+                    let failure: PanelNotice
+                    if routed == nil, PlanContract.decision(text) == "start-anyway" {
+                        failure = self.launchReview(model, decision: "start-anyway", plan: text) { [weak self] _ in
+                            guard let self, let i = self.models.firstIndex(where: { $0.id == model.id }),
+                                  self.states[i] == "stopped", !self.models[i].needsSetup else { return }
+                            self.mutate(self.models[i], verb: "start-anyway", openChat: openChat)
+                        }
+                    } else { failure = self.controlFailure("\(operation) failed for \(self.displayName(for: model))", detail: self.humanizeText(text), model: model, rawText: text) }
                     self.reportFailure(failure, on: requestPage)
                 }
                 else if (verb == "start" || verb == "switch") && UserDefaults.standard.string(forKey: Self.autoStartKey) != nil {

@@ -11,6 +11,13 @@ final class LocalModelRouter: ObservableObject {
     nonisolated static let portKey = "unifiedRouterPort"
     nonisolated static let defaultPort: UInt16 = 11435
 
+    struct Installed: Equatable {
+        let id: String
+        let name: String
+        let context: Int
+        var status: String = "stopped"
+    }
+
     struct Worker: Hashable, Sendable {
         let id: String
         let port: Int
@@ -23,6 +30,12 @@ final class LocalModelRouter: ObservableObject {
         let originalName: String
         var id: String { worker.id }
         let reasoningBudget: ReasoningBudget
+        var sleeping = false
+
+        func matchesName(_ name: String) -> Bool {
+            alias.caseInsensitiveCompare(name) == .orderedSame ||
+            originalName.caseInsensitiveCompare(name) == .orderedSame
+        }
     }
 
     struct ModelInfo {
@@ -58,6 +71,10 @@ final class LocalModelRouter: ObservableObject {
     @Published private(set) var routedRequests = 0
 
     private var routes: [Route] = []
+    @Published private var installed: [String: Installed] = [:]
+    private var startInstalled: (@MainActor (String) async throws -> Void)?
+    private let startupTimeout: Duration
+    private var startups: [String: Startup] = [:]
     @Published private var metadata: [Worker: ModelInfo] = [:]
     private var probes: [Worker: Task<Void, Never>] = [:]
     private var probeQueue: [Worker] = []
@@ -70,6 +87,19 @@ final class LocalModelRouter: ObservableObject {
     private static let bodyLimit = 8 * 1024 * 1024
 
     var baseURLString: String { "http://127.0.0.1:\(port)/v1" }
+
+    init(startupTimeout: Duration = .seconds(180)) {
+        self.startupTimeout = startupTimeout
+    }
+
+    func updateInstalled(_ models: [Installed], start: @escaping @MainActor (String) async throws -> Void) {
+        startInstalled = start
+        guard installed.count != models.count || models.contains(where: { installed[$0.id] != $0 }) else { return }
+        installed = Dictionary(models.lazy.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        for id in startups.keys where installed[id] == nil {
+            finishStartup(id, with: .unavailable("Model is no longer installed"))
+        }
+    }
 
     func updateRoutes(_ latest: [Route]) {
         routes = latest
@@ -85,10 +115,14 @@ final class LocalModelRouter: ObservableObject {
         }
         // The server caches /v1/models even while sleeping. Never use /slots
         // for discovery: polling it can keep an otherwise idle model awake.
-        for worker in latest.lazy.map(\.worker) where metadata[worker] == nil && probes[worker] == nil && !probeQueue.contains(worker) {
+        for route in latest { enqueueProbe(route.worker) }
+        startProbes()
+    }
+
+    private func enqueueProbe(_ worker: Worker) {
+        if metadata[worker] == nil && probes[worker] == nil && !probeQueue.contains(worker) {
             probeQueue.append(worker)
         }
-        startProbes()
     }
 
     private func startProbes() {
@@ -115,12 +149,25 @@ final class LocalModelRouter: ObservableObject {
                              contextTokens: context)
     }
 
+    // Both discovery surfaces use the same catalog. Planned slot sizes are for
+    // client configuration only; a request still needs a verified wire ID.
+    private func forEachListedModel(_ visit: (String, String, Int?, ModelInfo?, String) -> Void) {
+        var listed = Set<String>()
+        for route in routes {
+            guard let info = metadata[route.worker], listed.insert(route.id).inserted else { continue }
+            let model = installed[route.id]
+            visit(route.id, model?.name ?? route.alias, info.context ?? model?.context, info, route.sleeping ? "sleep" : "ready")
+        }
+        for id in installed.keys.sorted() where !listed.contains(id) {
+            if let model = installed[id] { visit(id, model.name, model.context, nil, model.status) }
+        }
+    }
+
     func openCodeProvider() -> [String: Any]? {
         guard running else { return nil }
         var models: [String: [String: Any]] = [:]
-        for route in routes {
-            guard let context = metadata[route.worker]?.context else { continue }
-            models[route.id] = ClientSnippet.openCodeModel(name: route.alias, context: context)
+        forEachListedModel { id, name, context, _, _ in
+            if let context { models[id] = ClientSnippet.openCodeModel(name: name, context: context) }
         }
         guard !models.isEmpty else { return nil }
         return ClientSnippet.openCodeProvider(baseURL: baseURLString, models: models)
@@ -208,9 +255,24 @@ final class LocalModelRouter: ObservableObject {
         var task: Task<Void, Never>?
         var deadline: Task<Void, Never>?
         var worker: Worker?
+        var pendingID: String?
 
         init(_ connection: NWConnection) { self.connection = connection }
         deinit { deadline?.cancel(); task?.cancel(); connection.cancel() }
+    }
+
+    private enum Readiness {
+        case ready(Route, ModelInfo)
+        case unavailable(String)
+    }
+
+    @MainActor
+    private final class Startup {
+        var waiters: [ObjectIdentifier: (Readiness) -> Void] = [:]
+        var task: Task<Void, Never>?
+        var deadline: Task<Void, Never>?
+
+        func cancel() { task?.cancel(); deadline?.cancel() }
     }
 
     struct RequestHead {
@@ -221,6 +283,14 @@ final class LocalModelRouter: ObservableObject {
 
     private func close(_ client: Client) {
         clients.removeValue(forKey: ObjectIdentifier(client))
+        if let id = client.pendingID, let startup = startups[id] {
+            client.pendingID = nil
+            startup.waiters.removeValue(forKey: ObjectIdentifier(client))
+            if startup.waiters.isEmpty {
+                startups.removeValue(forKey: id)
+                startup.cancel()
+            }
+        }
         client.task?.cancel()
         client.deadline?.cancel()
         client.connection.cancel()
@@ -230,6 +300,7 @@ final class LocalModelRouter: ObservableObject {
         client.deadline?.cancel()
         client.deadline = Task { [weak self, weak client] in
             do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+            guard !Task.isCancelled else { return }
             if let client { self?.close(client) }
         }
     }
@@ -318,13 +389,23 @@ final class LocalModelRouter: ObservableObject {
     }
 
     private func handle(_ head: RequestHead, body: Data, client: Client) {
-        let snapshot = routes
         if head.method == "GET" && head.path == "/health" {
             sendJSON(to: client, status: 200, object: ["status": "ok", "models": metadata.count])
             return
         }
         if head.method == "GET" && head.path == "/v1/models" {
-            let rows = snapshot.compactMap { metadata[$0.worker]?.advertised }
+            var rows: [[String: Any]] = []
+            forEachListedModel { id, name, context, info, status in
+                var row = info?.advertised ?? ["id": id, "object": "model", "owned_by": "roster"]
+                row["roster_name"] = name
+                row["roster_status"] = status
+                if let context, info?.context == nil {
+                    var meta = row["meta"] as? [String: Any] ?? [:]
+                    meta["n_ctx"] = context
+                    row["meta"] = meta
+                }
+                rows.append(row)
+            }
             sendJSON(to: client, status: 200, object: ["object": "list", "data": rows])
             return
         }
@@ -337,30 +418,112 @@ final class LocalModelRouter: ObservableObject {
                 sendJSON(to: client, status: 400, object: ["error": ["message": "A model ID is required"]])
                 return
             }
-            guard let target = Self.resolve(requested, in: snapshot) else {
+            guard let id = modelID(for: requested) else {
                 sendJSON(to: client, status: 404, object: ["error": ["message": "Unknown or ambiguous model. Use an ID from /v1/models."]])
                 return
             }
-            guard let info = metadata[target.worker] else {
+            let matches = routes.lazy.filter { $0.id == id }.prefix(2)
+            if matches.count > 1 {
+                sendJSON(to: client, status: 503, object: ["error": ["message": "Multiple workers claim this model ID"]])
+            } else if startups[id] == nil, let route = matches.first, let info = metadata[route.worker] {
+                forward(payload, path: head.path, client: client, route: route, info: info)
+            } else if installed[id] != nil, let startInstalled {
+                awaitStartup(id: id, start: matches.isEmpty ? startInstalled : nil,
+                             payload: payload, path: head.path, client: client)
+            } else {
                 sendJSON(to: client, status: 503, object: ["error": ["message": "Model metadata is not available"]])
-                return
-            }
-            guard let forwardBody = try? JSONSerialization.data(withJSONObject: info.forwarding(payload, budget: target.reasoningBudget)) else {
-                sendJSON(to: client, status: 500, object: ["error": ["message": "Failed to encode routed request"]])
-                return
-            }
-            routedRequests += 1
-            client.worker = target.worker
-            setDeadline(client, seconds: 600)
-            let path = head.path
-            client.task = Task { [weak self, weak client] in
-                await Self.proxy(path: path, body: forwardBody, to: target.worker.port, connection: client?.connection)
-                guard let self, let client else { return }
-                self.close(client)
             }
             return
         }
         sendJSON(to: client, status: 404, object: ["error": ["message": "Unsupported path \(head.path)"]])
+    }
+
+    private func modelID(for requested: String) -> String? {
+        if installed[requested] != nil { return requested }
+        let live = Self.resolve(requested, in: routes)
+        if routes.contains(where: { $0.id == requested }) { return live?.id }
+        let names = installed.values.lazy.filter { $0.name.caseInsensitiveCompare(requested) == .orderedSame }.prefix(2)
+        guard let named = names.first else { return live?.id }
+        guard names.count == 1,
+              !routes.contains(where: { $0.id != named.id && $0.matchesName(requested) }) else { return nil }
+        return named.id
+    }
+
+    private func awaitStartup(id: String, start: (@MainActor (String) async throws -> Void)?,
+                              payload: [String: Any], path: String, client: Client) {
+        let startup = startups[id] ?? Startup()
+        client.pendingID = id
+        client.deadline?.cancel()
+        startup.waiters[ObjectIdentifier(client)] = { [weak self, weak client] readiness in
+            guard let self, let client else { return }
+            client.pendingID = nil
+            switch readiness {
+            case .ready(let route, let info):
+                self.forward(payload, path: path, client: client, route: route, info: info)
+            case .unavailable(let message):
+                self.setDeadline(client, seconds: 15)
+                self.sendJSON(to: client, status: 503, object: ["error": ["message": message]])
+            }
+        }
+        // This connection serves exactly one request. Keep a read outstanding
+        // so a client that abandons an approval prompt does not own it forever.
+        client.connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self, weak client] _, _, _, _ in
+            MainActor.assumeIsolated {
+                if let client, client.pendingID != nil { self?.close(client) }
+            }
+        }
+        guard startups[id] == nil else { return }
+        startups[id] = startup
+        startup.deadline = Task { [weak self, startupTimeout] in
+            do { try await Task.sleep(for: startupTimeout) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.finishStartup(id, with: .unavailable("Timed out waiting for model startup and verified worker metadata"))
+        }
+        startup.task = Task { [weak self] in
+            do {
+                try Task.checkCancellation()
+                try await start?(id)
+                while !Task.isCancelled, let self {
+                    let matches = self.routes.lazy.filter { $0.id == id }.prefix(2)
+                    if matches.count > 1 {
+                        self.finishStartup(id, with: .unavailable("Multiple workers claim this model ID"))
+                        return
+                    }
+                    if let route = matches.first {
+                        if let info = self.metadata[route.worker] {
+                            self.finishStartup(id, with: .ready(route, info))
+                            return
+                        }
+                        self.enqueueProbe(route.worker)
+                        self.startProbes()
+                    }
+                    try await Task.sleep(for: .milliseconds(250))
+                }
+            } catch {
+                if !Task.isCancelled { self?.finishStartup(id, with: .unavailable(error.localizedDescription)) }
+            }
+        }
+    }
+
+    private func finishStartup(_ id: String, with result: Readiness) {
+        guard let startup = startups.removeValue(forKey: id) else { return }
+        startup.cancel()
+        for respond in startup.waiters.values { respond(result) }
+    }
+
+    private func forward(_ payload: [String: Any], path: String, client: Client, route: Route, info: ModelInfo) {
+        guard let body = try? JSONSerialization.data(withJSONObject: info.forwarding(payload, budget: route.reasoningBudget)) else {
+            sendJSON(to: client, status: 500, object: ["error": ["message": "Failed to encode routed request"]])
+            return
+        }
+        routedRequests += 1
+        client.worker = route.worker
+        setDeadline(client, seconds: 600)
+        client.task = Task { [weak self, weak client] in
+            await Self.proxy(path: path, body: body, to: route.worker.port, connection: client?.connection)
+            guard let self, let client else { return }
+            self.close(client)
+        }
     }
 
     nonisolated static func resolve(_ requested: String, in routes: [Route]) -> Route? {
@@ -369,10 +532,7 @@ final class LocalModelRouter: ObservableObject {
         // alias that happens to be another installation's public ID).
         let ids = routes.lazy.filter { $0.id == requested }.prefix(2)
         if !ids.isEmpty { return ids.count == 1 ? ids.first : nil }
-        let names = routes.lazy.filter {
-            $0.alias.caseInsensitiveCompare(requested) == .orderedSame ||
-            $0.originalName.caseInsensitiveCompare(requested) == .orderedSame
-        }.prefix(2)
+        let names = routes.lazy.filter { $0.matchesName(requested) }.prefix(2)
         return names.count == 1 ? names.first : nil
     }
 

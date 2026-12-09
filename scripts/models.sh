@@ -62,15 +62,28 @@ submitted_value() {
         if (argv[1]!="/usr/bin/env" || argv[2] !~ /^ROSTER_RESERVATION_MIB=[1-9][0-9]*$/) exit 1
         sub(/^ROSTER_RESERVATION_MIB=/,"",argv[2]); print argv[2]; exit
       }
+      # Discovery can also report the per-slot window of a loading worker.
+      # Read the submitted settings, not preferences for the next launch.
+      ctx=slots=0
+      if (field=="endpoint") {
+        for (i=1; i<n; i++) {
+          if (argv[i]=="--ctx-size") ctx=argv[i+1]
+          if (argv[i]=="--parallel") slots=argv[i+1]
+          if (service==deepseek && argv[i] ~ /\/deepseek\/run\.sh$/ && argv[i+1]=="--worker") {ctx=4096; slots=1}
+        }
+        window=(ctx ~ /^[1-9][0-9]*$/ && ctx+0<=2147483647 && slots ~ /^[124]$/) ? int(ctx/slots) : 0
+      }
       for (i=1; i<=n; i++) if (argv[i]=="--port") {
         value=argv[i+1]
         if (++count>1 || value !~ /^[1-9][0-9]*$/ || value+0>65535) exit 1
       }
-      if (count==1) {print value+0; exit}
+      if (count==1) {if (field=="endpoint") print value+0,window; else print value+0; exit}
       # Older registrations passed no port to this specific fixed-port wrapper.
       if (service==deepseek && argv[1]=="/bin/sh" && argv[2] ~ /^\/.*\/deepseek\/run\.sh$/ &&
           argv[3]=="--worker" && argv[4] ~ /^\/.*\/llama-server$/ && argv[5] ~ /^\/.*\/DeepSeek-V4-Flash-0731$/ &&
-          (n==5 || (n==7 && argv[6]=="--capabilities" && length(argv[7])))) {print 8088; exit}
+          (n==5 || (n==7 && argv[6]=="--capabilities" && length(argv[7])))) {
+        if (field=="endpoint") print 8088,window; else print 8088; exit
+      }
       exit 1
     }'
 }
@@ -169,11 +182,12 @@ EOF
 }
 
 status() {
-  worker=-; actual=0; state='unknown (cannot read launchd)'
+  worker=-; actual=0; slot_ctx=0; state='unknown (cannot read launchd)'
   snapshot || return
   pid=$(lookup_pid "$label")
   if [ -z "$pid" ]; then state=stopped; return; fi
-  actual=$(submitted_port "$label") || { actual=0; state='unknown (cannot verify endpoint)'; return; }
+  endpoint=$(submitted_value "$label" endpoint) || { state='unknown (cannot verify endpoint)'; return; }
+  actual=${endpoint% *}; slot_ctx=${endpoint#* }
   if [ "$pid" = - ]; then
     last=$(printf '%s\n' "$jobs" | awk -v label="$label" '$2 == label {print $3}')
     case "$last" in
@@ -298,6 +312,7 @@ EOF
   case "$weights" in /*.[gG][gG][uU][fF]) ;; *) return 1;; esac
   case "$draft_id:$draft_weights" in none:-|qwen:/*|hub-*:/*) ;; *) return 1;; esac
   case "$mmproj_file" in -|/*) ;; *) return 1;; esac
+  profile_slot=$((ctx / slots))
   return 0
 }
 
@@ -496,7 +511,17 @@ mutate() (
         exit 0;;
       # Re-read both live capacity and registrations after each removal. Never
       # stop another job once the candidate fits, even with switch consent.
-      'switch '*) stop_job "$first_active" || exit 1;;
+      'switch '*)
+        if [ "$#" -eq 2 ]; then
+          # The user saw a particular set of running workers. A new or
+          # replaced peer must never be evicted under that earlier consent.
+          peer_id=${first_active#"$prefix"}; [ "$peer_id" != deepseek-flash ] || peer_id=deepseek
+          token=$(printf '%s\n' "$2" | awk -v peer="$peer_id" '$1==peer && NF==2 { print $2 }')
+          [ -n "$token" ] || { echo 'The running models changed. Review the switch again.'; exit 1; }
+          stop_job "$first_active" "$token" || exit 1
+        else
+          stop_job "$first_active" || exit 1
+        fi;;
     esac
   done
 )
@@ -633,6 +658,10 @@ if [ "$#" -eq 1 ] && [ "$1" = registered ]; then
 fi
 if [ "$#" -gt 0 ]; then
   case "$1" in
+    switch)
+      if [ "$#" = 3 ]; then
+        select_model "$2" && mutate switch "$3"; exit $?
+      fi;;
     set-port|restart-port)
       [ "$#" = 3 ] && select_model "$2" || { echo 'Unknown model or invalid arguments.' >&2; exit 2; }
       [ "$3" = auto ] || valid_port "$3" || { echo 'Use Automatic or a decimal port from 1024 to 65535.'; exit 2; }
@@ -643,9 +672,16 @@ if [ "$#" -gt 0 ]; then
     state) status; printf '%s\n' "$state";;
     inspect) status; printf '%s %s %s\n' "$worker" "$actual" "$state";;
     inspect-port) status; mode=$(read_port "$control/ports" auto) || mode=invalid; printf '%s %s %s %s\n' "$worker" "$actual" "$mode" "$state";;
+    inspect-library) status; mode=$(read_port "$control/ports" auto) || mode=invalid; printf '%s %s %s %s %s\n' "$worker" "$actual" "$mode" "$slot_ctx" "$state";;
     endpoint) status; printf '%s %s\n' "$actual" "$state";;
     context-info) runtime_available >/dev/null 2>&1 && "$helpers/model-admission" --context-info "$id";;
     plan) plan; printf '%s\n' "$verdict";;
+    plan-slot)
+      profile_slot=0
+      plan
+      # A verified GGUF remains discoverable when memory admission denies launch.
+      window=$profile_slot
+      printf '%s %s\n' "$window" "$verdict";;
     start|start-anyway|restart|switch|stop) mutate "$1";;
     trial) [ "$id" = deepseek41-coder ] || exit 2; mutate trial;;
     *) exit 2;;

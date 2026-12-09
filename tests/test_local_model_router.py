@@ -1,6 +1,7 @@
 """Drive a compiled test_local_model_router.swift against loopback-only HTTP workers."""
 import argparse
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -38,6 +39,7 @@ class Worker(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path != '/v1/models': return self.send_error(404)
         if self.server.model is None:
+            self.server.loading_probe.set()
             return self.send_json(503, {'error': {'message': 'Loading model'}})
         self.send_json(200, {'object': 'list', 'data': [self.server.model]})
 
@@ -74,6 +76,7 @@ def worker(wire_id=None, context=None):
                         if wire_id else None)
         server.calls = []
         server.release = threading.Event()
+        server.loading_probe = threading.Event()
         thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .05}, daemon=True)
         thread.start()
         try:
@@ -115,7 +118,8 @@ def check_http(port, first, second, loading):
     listing = fetch(port, '/v1/models')
     assert listing['object'] == 'list'
     rows = sorted(listing['data'], key=lambda row: row['id'])
-    assert rows == [dict(first.model, id='fixture-a'), dict(second.model, id='fixture-b')], rows
+    assert rows == [dict(first.model, id='fixture-a', roster_name='Writer', roster_status='ready'),
+                    dict(second.model, id='fixture-b', roster_name='fixture-a', roster_status='ready')], rows
 
     # A public ID wins even when it is the other worker's display alias.
     body = chat('fixture-a', 'réponds', temperature=0.25, max_tokens=32)
@@ -153,6 +157,73 @@ def check_http(port, first, second, loading):
     assert fetch(port, COMPLETION, {'model': 'fixture-b', 'prompt': 'too long'}, 422) == {
         'error': {'code': 'context_length', 'message': 'Prompt exceeds context'}}
     assert fetch(port, COMPLETION, {'model': 'fixture-b', 'prompt': 'worker stopped'}, 502)['error']['message']
+
+
+def check_lazy_start(port, proc, home, second):
+    def command(value):
+        proc.stdin.write((value + '\n').encode())
+        proc.stdin.flush()
+
+    log = Path(home) / 'start-events'
+
+    def events():
+        return log.read_text().splitlines() if log.exists() else []
+
+    def until(predicate):
+        deadline = monotonic() + 2
+        while not predicate():
+            assert monotonic() < deadline, 'Timed out waiting for fixture state'
+            sleep(.01)
+
+    command('install')
+    until(lambda: any(r['id'] == 'fixture-b' for r in fetch(port, '/v1/models')['data']))
+    rows = fetch(port, '/v1/models')['data']
+    assert sorted(r['id'] for r in rows) == ['abandoned', 'denied', 'fixture-a', 'fixture-b', 'no-worker']
+    catalog = {r['id']: r for r in rows}
+    assert catalog['fixture-a']['meta']['n_ctx'] == 16384  # Verified slot wins over a smaller plan.
+    assert catalog['fixture-b']['roster_name'] == 'Cold Writer' and catalog['fixture-b']['meta']['n_ctx'] == 4096
+    assert catalog['fixture-b']['roster_status'] == 'stopped'
+    assert fetch(port, '/health')['models'] == 1
+    for model in ('unknown', 'Writer'):  # "Writer" names both a cold and a ready installation.
+        assert fetch(port, CHAT, chat(model, 'q'), 404)['error']['message']
+    assert fetch(port, CHAT, chat('fixture-a', 'already ready'))['model'] == 'wire-a'
+    assert not events(), 'Browsing, ambiguous/unknown IDs and ready inference must not start models'
+
+    assert 'Insufficient memory' in fetch(port, CHAT, chat('denied', 'q'), 503)['error']['message']
+    assert events() == ['start denied']
+    before = len(second.calls)
+    model, second.model = second.model, None
+    # Send the second request while the first is still waiting for admission.
+    # A separate health request must also be served while both are outstanding.
+    with ThreadPoolExecutor(max_workers=1) as pool, closing(HTTPConnection(HOST, port, timeout=6)) as other:
+        first_body = chat('fixture-b', 'cold chat')
+        other_body = {'model': 'Cold Writer', 'prompt': 'cold completion'}
+        a = pool.submit(fetch, port, CHAT, first_body)
+        until(lambda: 'start fixture-b' in events())
+        other.request('POST', COMPLETION, json.dumps(other_body), {'Content-Type': 'application/json'})
+        assert fetch(port, '/health')['models'] == 1
+        command('release-b')
+        assert second.loading_probe.wait(timeout=2)
+        assert len(second.calls) == before, 'Never forward using a planned context or guessed wire ID'
+        second.model = model
+        assert a.result()['choices'][0]['message']['content'] == 'Réponse.'
+        with other.getresponse() as response:
+            assert response.status == 200 and json.load(response)['choices'][0]['text'] == 'Worker completion.'
+    forwarded = second.calls[before:]
+    assert len(forwarded) == 2 and dict(forwarded) == {CHAT: dict(first_body, model='wire-b'),
+                                                       COMPLETION: dict(other_body, model='wire-b')}
+    assert fetch(port, CHAT, chat('fixture-b', 'now ready'))['model'] == 'wire-b'
+    assert events().count('start fixture-b') == 1
+    assert next(r for r in fetch(port, '/v1/models')['data'] if r['id'] == 'fixture-b')['meta']['n_ctx'] == 8192
+
+    abandoned = HTTPConnection(HOST, port, timeout=3)
+    try:
+        abandoned.request('POST', CHAT, json.dumps(chat('abandoned', 'q')), {'Content-Type': 'application/json'})
+        until(lambda: 'start abandoned' in events())
+    finally:
+        abandoned.close()
+    until(lambda: 'cancelled abandoned' in events())
+    assert 'Timed out' in fetch(port, CHAT, chat('no-worker', 'q'), 503)['error']['message']
 
 
 def check_omp_config(executable, home):
@@ -216,6 +287,7 @@ def exercise(executable, opencode, omp):
                 # The previously ambiguous display name now resolves to the surviving worker.
                 assert fetch(port, CHAT, chat('Twin', 'q'))['choices'][0]['message']['content'] == 'Réponse.'
                 assert first.calls[-1] == (CHAT, chat(first.model['id'], 'q'))
+                check_lazy_start(port, proc, home, second)
             finally:
                 proc.stdin.close()
                 try:
