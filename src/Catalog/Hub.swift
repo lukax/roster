@@ -546,7 +546,7 @@ enum Hub {
 
     private struct Selection {
         let repo: [String], root: URL, files: [HubFile]
-        let entries: [(file: HubFile, sizes: [Int64], projector: HubFile?)]
+        let entries: [(file: HubFile, sizes: [Int64], projector: HubFile?, backend: String?)]
     }
 
     private struct RevisionIndex {
@@ -603,6 +603,38 @@ enum Hub {
         RevisionIndex(revision).projector(for: path)
     }
 
+    private static let mlxAllowedFiles: Set<String> = [
+        "config.json", "model.safetensors.index.json", "tokenizer.json",
+        "tokenizer_config.json", "generation_config.json", "vocab.json",
+        "merges.txt", "special_tokens_map.json", "preprocessor_config.json",
+        "chat_template.jinja"
+    ]
+
+    private static func mlxRepoFiles(_ revision: HubRevision) -> (files: [HubFile], safetensorsSizes: [Int64], totalBytes: Int64)? {
+        let index = RevisionIndex(revision)
+        var picked: [HubFile] = []
+        var hasConfig = false
+        var safetensors: [(name: String, bytes: Int64)] = []
+        var total: Int64 = 0
+        for file in revision.files {
+            guard !index.unusable.contains(file.path), file.bytes > 0,
+                  let components = try? validate(file.path), components.count == 1,
+                  let name = components.last else { continue }
+            let lower = name.lowercased()
+            let isWeight = lower.hasSuffix(".safetensors")
+            guard isWeight || mlxAllowedFiles.contains(lower) else { continue }
+            if lower == "config.json" { hasConfig = true }
+            if isWeight { safetensors.append((name, file.bytes)) }
+            let (sum, overflow) = total.addingReportingOverflow(file.bytes)
+            guard !overflow else { return nil }
+            total = sum
+            picked.append(file)
+        }
+        guard hasConfig, !safetensors.isEmpty else { return nil }
+        let sortedSizes = safetensors.sorted { $0.name < $1.name }.map(\.bytes)
+        return (picked, sortedSizes, total)
+    }
+
     // Each choice is an entrypoint path with the size of its whole download. Only
     // the original revision carries per-file metadata for admission and transfer.
     static func modelFiles(_ revision: HubRevision) -> [HubFile] {
@@ -636,12 +668,21 @@ enum Hub {
             total = sum
             choices.append(choice)
         }
+        if choices.isEmpty, let mlx = mlxRepoFiles(revision) {
+            return [HubFile(path: "config.json", bytes: mlx.totalBytes)]
+        }
         return choices
     }
 
     private static func selection(_ revision: HubRevision, paths: [String]) throws -> Selection {
         let repo = try repoParts(revision.repo)
         try checkSHA(revision.sha)
+        let root = (["Hub"] + repo + [revision.sha]).reduce(models) { $0.appendingPathComponent($1, isDirectory: true) }
+        if paths == ["config.json"], let mlx = mlxRepoFiles(revision),
+           !revision.files.contains(where: { $0.path.lowercased().hasSuffix(".gguf") }) {
+            let entry = (HubFile(path: "config.json", bytes: mlx.totalBytes), mlx.safetensorsSizes, nil as HubFile?, "mlx" as String?)
+            return Selection(repo: repo, root: root, files: mlx.files, entries: [entry])
+        }
         let index = RevisionIndex(revision)
         var wanted = paths.isEmpty ? index.names : Set(paths)
         guard wanted.isSubset(of: index.names), !wanted.isEmpty else { throw HubError("No matching files at the selected revision.") }
@@ -655,15 +696,14 @@ enum Hub {
         for path in wanted {
             if let file = index.projector(for: path) { wanted.insert(file.path) }
         }
-        let root = (["Hub"] + repo + [revision.sha]).reduce(models) { $0.appendingPathComponent($1, isDirectory: true) }
         let files = revision.files.filter { wanted.contains($0.path) }
-        var entries = [(file: HubFile, sizes: [Int64], projector: HubFile?)]()
+        var entries = [(file: HubFile, sizes: [Int64], projector: HubFile?, backend: String?)]()
         for file in files {
             let components = try validate(file.path)
             guard components[0].caseInsensitiveCompare(stageName) != .orderedSame else { throw HubError("Reserved installation path: \(file.path)") }
             guard let name = components.last, isModelName(name) else { continue }
             if let piece = index.shards[file.path], piece.index != 1 { continue }
-            entries.append((file, sizes[file.path] ?? [file.bytes], index.projector(for: file.path)))
+            entries.append((file, sizes[file.path] ?? [file.bytes], index.projector(for: file.path), nil))
         }
         return Selection(repo: repo, root: root, files: files, entries: entries)
     }
@@ -744,8 +784,11 @@ enum Hub {
                 let files = try localMembers(url)
                 return [url.deletingLastPathComponent().appendingPathComponent(files[0].path, isDirectory: false)]
             }
+            if MLXMetadata.inspect(directory: url) != nil {
+                return [url]
+            }
             var found = [URL]()
-            try discover(in: url) { entry, _, _ in found.append(entry) }
+            try discover(in: url) { entry, _, _, _ in found.append(entry) }
             return found.sorted { $0.path < $1.path }
         }
     }
@@ -753,7 +796,7 @@ enum Hub {
     // Anchor every child open to the directory actually enumerated. A rename during
     // discovery cannot turn a validated folder into a path through a link or mount.
     fileprivate static func discover(in url: URL, grant: ModelFolderGrant? = nil, excluding: Set<String> = [],
-                                     visitEntry: (URL, [HubFile], HubFile?) throws -> Void) throws {
+                                     visitEntry: (URL, [HubFile], HubFile?, String?) throws -> Void) throws {
         let fd = Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY)
         guard fd >= 0 else {
             if grant != nil, [ENOENT, ENOTDIR, ELOOP, ESTALE].contains(errno) { return }
@@ -787,13 +830,18 @@ enum Hub {
                     defer { close(next) }
                     var live = stat()
                     guard fstat(next, &live) == 0, live.st_dev == child.st_dev, live.st_ino == child.st_ino else { return }
+                    if let mlx = MLXMetadata.inspect(directory: path, device: root.st_dev) {
+                        let mlxFiles = mlx.shardSizes.enumerated().map { HubFile(path: "shard-\($0.offset)", bytes: $0.element) }
+                        try visitEntry(path, mlxFiles, nil, "mlx")
+                        return
+                    }
                     try visit(path, next, depth: depth + 1)
                 } else if grant != nil, ModelFolderGrant.matches(child, device: root.st_dev),
                           let family = ModelProjector.family(name, projector: true) {
                     projectors[family, default: []].append(HubFile(path: path.path, bytes: child.st_size))
                 } else if ModelFolderGrant.matches(child, device: root.st_dev), path.pathExtension.lowercased() == "gguf",
                           ((try? shard(name))?.index ?? 1) == 1, let files = try? localMembers(path, in: dir, device: root.st_dev) {
-                    if grant == nil { try visitEntry(path, files, nil) }
+                    if grant == nil { try visitEntry(path, files, nil, nil) }
                     else { entries.append((path, files)) }
                 }
             }
@@ -801,7 +849,7 @@ enum Hub {
                 let matches = projectors.isEmpty ? nil : ModelProjector.family(path.lastPathComponent, projector: false).flatMap { projectors[$0] }
                 let projector = matches?.count == 1 ? matches?.first : nil
                 let verified = projector.flatMap { ModelProjector.valid(URL(fileURLWithPath: $0.path), expectedBytes: $0.bytes, device: root.st_dev) ? $0 : nil }
-                try visitEntry(path, files, verified)
+                try visitEntry(path, files, verified, nil)
             }
         }
         try visit(url, fd, depth: 0)
@@ -915,7 +963,10 @@ enum Hub {
 
     static func selectedEntryIDs(_ revision: HubRevision, paths: [String]) -> Set<String> {
         guard let plan = try? selection(revision, paths: paths) else { return [] }
-        return Set(plan.entries.map { "hub-" + registryKey(for: plan.root.appendingPathComponent($0.file.path)) })
+        return Set(plan.entries.map { entry in
+            let url = entry.backend == "mlx" ? plan.root : plan.root.appendingPathComponent(entry.file.path)
+            return "hub-" + registryKey(for: url)
+        })
     }
 
     // A crash may leave a queue checkpoint after publication. Never discard an intent
@@ -923,13 +974,13 @@ enum Hub {
     static func alreadyInstalled(_ revision: HubRevision, paths: [String]) -> Bool {
         guard let plan = try? selection(revision, paths: paths),
               plan.files.allSatisfy({ (try? existingSize(plan.root.appendingPathComponent($0.path))) == $0.bytes }) else { return false }
-        for (file, sizes, projector) in plan.entries {
-            let url = plan.root.appendingPathComponent(file.path)
+        for (file, sizes, projector, backend) in plan.entries {
+            let url = backend == "mlx" ? plan.root : plan.root.appendingPathComponent(file.path)
             guard let record = registryEntry(at: recordURL(for: url)),
-                  record.path == url.path, record.sizes == nil || record.sizes == sizes,
+                  record.path == url.path, record.backend == backend, record.sizes == nil || record.sizes == sizes,
                   record.mmprojPath == projector.map({ plan.root.appendingPathComponent($0.path).path }), record.mmprojBytes == projector?.bytes,
                   projector.map({ ModelProjector.valid(plan.root.appendingPathComponent($0.path), expectedBytes: $0.bytes) }) ?? true,
-                  installedEntry(record.path, sizes: sizes) else { return false }
+                  installedEntry(record.path, sizes: sizes, backend: backend) else { return false }
         }
         return true
     }
@@ -942,7 +993,14 @@ enum Hub {
         for component in ["Hub"] + plan.repo + [revision.sha] { root.appendPathComponent(component, isDirectory: true); try directory(root) }
         try await fetch(plan.files, repo: plan.repo, sha: revision.sha, root: root, namespace: revision.files,
                         configuration: configuration, progress: progress)
-        for (file, sizes, projector) in plan.entries {
+        for (file, sizes, projector, backend) in plan.entries {
+            if backend == "mlx" {
+                guard installedEntry(root.path, sizes: sizes, backend: "mlx") else {
+                    throw HubError("Invalid or incomplete MLX model directory: \(root.path)")
+                }
+                try register(root, name: "\(revision.repo) · MLX (\(revision.sha.prefix(8)))", sizes: sizes, backend: "mlx")
+                continue
+            }
             let url = root.appendingPathComponent(file.path)
             guard GGUF.isEntrypoint(url, parts: sizes.count) else {
                 if FileManager.default.fileExists(atPath: recordURL(for: url).path) {
@@ -1133,6 +1191,21 @@ enum Hub {
             let receipt = root.appendingPathComponent("LocalModels/installed/\(id.dropFirst(4)).json", isDirectory: false)
             guard let record = decodedEntry(at: receipt), record.sourceRoot == nil,
                   record.path.utf8.elementsEqual(path.utf8) else { throw HubError("The installation record changed or is unavailable.") }
+            if record.backend == "mlx" {
+                let dirURL = URL(fileURLWithPath: path, isDirectory: true)
+                let handle = try openDirectory(dirURL)
+                defer { try? handle.close() }
+                var names: [String] = []
+                try directoryNames(handle.fileDescriptor) { name in
+                    guard let name, !name.hasPrefix(".") else { return }
+                    names.append(name)
+                }
+                let files = names.sorted().map { dirURL.appendingPathComponent($0, isDirectory: false) }
+                guard files.contains(where: { $0.pathExtension.lowercased() == "safetensors" }) else {
+                    throw HubError("Invalid MLX model directory.")
+                }
+                return (files, dirURL, receipt)
+            }
             let files = try weightFamily(entry)
             guard record.sizes == nil || record.sizes?.count == files.count else { throw HubError("Invalid model shard record.") }
             return (files, entry.deletingLastPathComponent(), receipt)
@@ -1303,11 +1376,11 @@ enum Hub {
     }
 
     private static func register(_ url: URL, name: String, sizes: [Int64], exclusive: Bool = false,
-                                 mmprojPath: String? = nil, mmprojBytes: Int64? = nil) throws {
+                                 mmprojPath: String? = nil, mmprojBytes: Int64? = nil, backend: String? = nil) throws {
         let app = models.appendingPathComponent("LocalModels"), entries = app.appendingPathComponent("installed")
         try directory(app); try directory(entries)
         let dest = recordURL(for: url)
-        let data = try JSONEncoder().encode(RegistryEntry(name: name, path: url.path, sizes: sizes, mmprojPath: mmprojPath, mmprojBytes: mmprojBytes))
+        let data = try JSONEncoder().encode(RegistryEntry(name: name, path: url.path, sizes: sizes, mmprojPath: mmprojPath, mmprojBytes: mmprojBytes, backend: backend))
         if exclusive {
             let dir = try openDirectory(entries)
             defer { try? dir.close() }
@@ -1459,9 +1532,9 @@ enum ModelFolderIndex {
                 guard !managed(folder) else { continue }
                 do {
                     try Hub.localAccess(folder) {
-                        try Hub.discover(in: folder, grant: grant, excluding: roots) { url, files, projector in
+                        try Hub.discover(in: folder, grant: grant, excluding: roots) { url, files, projector, backend in
                             let name = ModelFolderGrant.registryKey(for: url.path) + ".json"
-                            desired[name] = entry(url.path, root: grant.path, sizes: files.map(\.bytes), mmprojPath: projector?.path, mmprojBytes: projector?.bytes)
+                            desired[name] = entry(url.path, root: grant.path, sizes: files.map(\.bytes), mmprojPath: projector?.path, mmprojBytes: projector?.bytes, backend: backend)
                         }
                     }
                 } catch is CancellationError { throw CancellationError() }

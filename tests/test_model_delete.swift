@@ -431,6 +431,29 @@ struct TestModelDelete {
         try Data(repeating: 0x11, count: 2048).write(to: mlxVlmDir.appendingPathComponent("model.safetensors"))
         expect(MLXMetadata.inspect(directory: mlxVlmDir)?.hasVision == true, "MLX VLM vision_config not detected")
 
+        let mlxRev = HubRevision(repo: "mlx-community/Qwen2.5-3B-Instruct-4bit", sha: "0123456789abcdef0123456789abcdef01234567", files: [
+            HubFile(path: "config.json", bytes: 512),
+            HubFile(path: "tokenizer.json", bytes: 1024),
+            HubFile(path: "model.safetensors", bytes: 1_000_000)
+        ])
+        let mlxChoices = Hub.modelFiles(mlxRev)
+        expect(mlxChoices.count == 1 && mlxChoices[0].path == "config.json" && mlxChoices[0].bytes == 1_001_536,
+               "Hub.modelFiles must surface MLX repo as single config.json choice")
+        let discovered = try Hub.localModels(at: control)
+        expect(discovered.contains(where: { $0.path == mlxDir.path }), "Hub.localModels must discover MLX directories")
+
+        let modelsRoot = control.deletingLastPathComponent()
+        let managedMLX = modelsRoot.appendingPathComponent("Hub/mlx-community/test/0123456789abcdef0123456789abcdef01234567", isDirectory: true)
+        try fm.createDirectory(at: managedMLX, withIntermediateDirectories: true)
+        try Data(mlxConfig.utf8).write(to: managedMLX.appendingPathComponent("config.json"))
+        try Data(repeating: 0x33, count: 4096).write(to: managedMLX.appendingPathComponent("model.safetensors"))
+        let mlxKey = ModelFolderGrant.registryKey(for: managedMLX.path)
+        let mlxReceipt = control.appendingPathComponent("installed/\(mlxKey).json")
+        try JSONEncoder().encode(Hub.RegistryEntry(name: "mlx-community/test · MLX", path: managedMLX.path, sizes: [4096], backend: "mlx"))
+            .write(to: mlxReceipt)
+        let mlxPlan = try Hub.removalPlan(for: "hub-" + mlxKey, weightsPath: managedMLX.path, sourceRoot: nil, root: modelsRoot)
+        expect(mlxPlan.weightCount == 2 && mlxPlan.totalBytes > 4096, "Hub.removalPlan must collect managed MLX files")
+
         try await checkLoopbackTransport()
         let first = LocalModelRouter.Route(worker: .init(id: "hub-one", port: 8001, pid: 10),
                                           alias: "Local", originalName: "Same", reasoningBudget: .runtimeDefault)

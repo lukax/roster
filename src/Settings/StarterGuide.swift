@@ -109,7 +109,7 @@ struct StarterGuide: View {
                     UnifiedRouterRow(enabled: Binding(get: { unifiedRouter }, set: { enabled in
                         unifiedRouter = enabled
                         changed()
-                    }), router: router)
+                    }), router: router, changed: changed)
                     if unifiedRouter {
                         Divider()
                         Toggle(isOn: $toolRepair) {
@@ -150,6 +150,14 @@ struct StarterGuide: View {
                     }
                     Divider()
                     component(.server)
+                    Divider()
+                    let hasMLX = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/mlx-worker").path
+                    let mlxReady = FileManager.default.isExecutableFile(atPath: hasMLX)
+                    ServiceRow("Native MLX worker", status: mlxReady ? "Ready" : "Not bundled", icon: "bolt.horizontal", color: mlxReady ? .green : .secondary) {
+                        Text(mlxReady
+                             ? "Signed native mlx-swift worker is bundled for Apple Silicon MLX models."
+                             : "Optional native MLX worker is not bundled in this build. Run packaging/build-mlx-worker.sh to include it.")
+                    }
                     Divider()
                     ServiceRow("Model connections", status: api.rawValue, icon: "cable.connector", color: api == .serving ? .green : api == .failed || api == .missingRuntime ? .red : .secondary, revealForSearch: !term.isEmpty && connectionMatch) {
                         Text(api.detail)
@@ -276,42 +284,89 @@ struct StarterGuide: View {
 }
 
 private struct UnifiedRouterRow: View {
-    private final class CopyState: ObservableObject { @Published var copied = false }
+    private final class CopyState: ObservableObject {
+        @Published var copied = false
+        @Published var editingPort = false
+        @Published var portText = ""
+        @Published var portError = ""
+    }
     @StateObject private var copyState = CopyState()
     @Binding var enabled: Bool
     @ObservedObject var router: LocalModelRouter
+    let changed: () -> Void
 
     private var help: String {
         let detail = enabled ? (router.running ? router.baseURLString : (router.lastError ?? "Starting router…")) : "Only accessible on this Mac."
         return "List installed models at one local API address. Browsing does not load a model; the first completion request can start it after a memory check. \(detail)"
     }
 
+    private func applyPort() {
+        let trimmed = copyState.portText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value = Int(trimmed), (1024...65535).contains(value) else {
+            copyState.portError = "Enter a port from 1024 to 65535."
+            return
+        }
+        UserDefaults.standard.set(value, forKey: LocalModelRouter.portKey)
+        copyState.portError = ""
+        copyState.editingPort = false
+        changed()
+    }
+
     var body: some View {
-        HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Image(systemName: "arrow.triangle.branch").frame(width: 20).foregroundStyle(.secondary)
-                Text("Unified API router").lineLimit(1)
-                Spacer(minLength: 0)
-            }.contentShape(Rectangle()).onTapGesture { enabled.toggle() }.accessibilityHidden(true)
-            if enabled {
-                StatusDot(color: router.running ? .green : .orange, size: 6)
-                if router.running {
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(router.baseURLString, forType: .string)
-                        copyState.copied = true
-                    } label: { Image(systemName: copyState.copied ? "checkmark" : "doc.on.doc") }
-                    .buttonStyle(.borderless).controlSize(.small)
-                    .accessibilityLabel("Copy router URL").help("Copy \(router.baseURLString)")
-                    .task(id: copyState.copied) {
-                        guard copyState.copied else { return }
-                        try? await Task.sleep(for: .seconds(1.5))
-                        copyState.copied = false
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.triangle.branch").frame(width: 20).foregroundStyle(.secondary)
+                    Text("Unified API router").lineLimit(1)
+                    Spacer(minLength: 0)
+                }.contentShape(Rectangle()).onTapGesture { enabled.toggle() }.accessibilityHidden(true)
+                if enabled {
+                    StatusDot(color: router.running ? .green : .orange, size: 6)
+                    Button(":\(router.port)") {
+                        copyState.portText = "\(router.port)"
+                        copyState.portError = ""
+                        copyState.editingPort.toggle()
+                    }
+                    .buttonStyle(.borderless).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    .help("Change unified router port")
+                    if router.running {
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(router.baseURLString, forType: .string)
+                            copyState.copied = true
+                        } label: { Image(systemName: copyState.copied ? "checkmark" : "doc.on.doc") }
+                        .buttonStyle(.borderless).controlSize(.small)
+                        .accessibilityLabel("Copy router URL").help("Copy \(router.baseURLString)")
+                        .task(id: copyState.copied) {
+                            guard copyState.copied else { return }
+                            try? await Task.sleep(for: .seconds(1.5))
+                            copyState.copied = false
+                        }
                     }
                 }
+                Toggle("Unified API router", isOn: $enabled)
+                    .labelsHidden().toggleStyle(.switch).controlSize(.small).accessibilityHint(help)
             }
-            Toggle("Unified API router", isOn: $enabled)
-                .labelsHidden().toggleStyle(.switch).controlSize(.small).accessibilityHint(help)
+            if enabled && copyState.editingPort {
+                HStack(spacing: 6) {
+                    TextField("11435", text: $copyState.portText)
+                        .textFieldStyle(.roundedBorder).frame(width: 76).font(.caption.monospacedDigit())
+                        .onSubmit(applyPort)
+                    Button("Apply", action: applyPort).buttonStyle(.borderedProminent)
+                    if router.port != LocalModelRouter.defaultPort {
+                        Button("Reset") {
+                            UserDefaults.standard.removeObject(forKey: LocalModelRouter.portKey)
+                            copyState.portError = ""
+                            copyState.editingPort = false
+                            changed()
+                        }
+                    }
+                    Button("Cancel") { copyState.editingPort = false }
+                }.controlSize(.small).padding(.leading, 28)
+                if !copyState.portError.isEmpty {
+                    Text(copyState.portError).font(.caption).foregroundStyle(.orange).padding(.leading, 28)
+                }
+            }
         }.padding(.vertical, 8).help(help)
     }
 }

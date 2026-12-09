@@ -2,7 +2,7 @@
 
 # Roster
 
-**Pick a local model in your coding agent. Let Roster handle what runs on your Mac.** Connect [omp](#use-a-roster-model-in-omp) or OpenCode to Roster’s unified API and choose from your installed GGUF models, not just the ones already running. Browsing the picker loads nothing. Your first message triggers a memory check and starts the selected model if needed.
+**Pick a local model in your coding agent. Let Roster handle what runs on your Mac.** Connect Claude Code, Codex, [omp](#use-a-roster-model-in-omp), or OpenCode to Roster’s unified loopback API (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/v1/embeddings`) and choose from your installed GGUF or native Apple Silicon MLX models, not just the ones already running. Browsing the picker loads nothing. Your first message triggers a memory check and starts the selected model if needed.
 
 [Download for Apple Silicon](https://github.com/lukax/roster/releases/latest) · [Build from source](#install-from-source) · [Contribute](#contributing)
 
@@ -14,10 +14,27 @@ Roster lives in the Mac menu bar. You can also chat in its native panel or brows
 
 | In the current source build | What you can decide |
 | --- | --- |
-| **Model library** | Browse Hugging Face, import a GGUF, or index weights on an external drive without copying them. Complete split models appear once, at their combined size. |
-| **Hardware recommendations** | **Largest that fits** uses the Mac’s base memory budget. **More memory headroom** suggests the next smaller quant of the same model. **Speed candidate** flags a fitting Q4_K_M to try, not a measured winner. Compare live decode rates on your own workload. |
-| **Serving** | Start a model after a live memory check. Copy its verified loopback endpoint, choose a fixed port for a client, or let an idle model sleep and reload on the next request. |
+| **Model library** | Browse Hugging Face (GGUF and MLX repos), import a GGUF, or index GGUF and MLX weights on an external drive without copying them. Complete split models appear once, at their combined size, with paired vision projectors (`mmproj`) shown before install. |
+| **Hardware recommendations** | **Largest that fits** uses the Mac’s base memory budget. **More memory headroom** suggests the next smaller quant of the same model. **Speed candidate** prioritizes compact Dynamic/imatrix 4-bit quants (`UD-Q4_K_XL`, `UD-Q4_K_M`, `UD-IQ4_XS`, `Q4_K_M`) to try, not a measured winner. Compare measured `pp`/`tg` rates side-by-side in **Model settings → Local benchmark**. |
+| **Serving** | Start a GGUF (`llama.cpp`) or native MLX (`mlx-swift`, zero Python) model after a live memory check. Copy its verified loopback endpoint, pin role aliases (`roster/code`, `roster/fast`, `roster/vision`), apply per-family sampling presets, or let an idle model sleep and reload on the next request. |
 | **Workspace** | Open a model’s Workspace to read source files, draft code changes, and fetch public HTTPS documentation. Models default to `~/Models/shared`; a model’s custom folder or removed access takes precedence. Each new `.txt` or `.md` file requires approval of its destination and exact contents. Workspace cannot overwrite files or run code. |
+
+## Apple Silicon performance (GGUF vs. native MLX)
+
+Roster bundles `llama.cpp` for GGUF models and supports an optional ~22 MB native Swift `mlx-worker` (`mlx-swift`, zero Python or `uv` runtime) behind the same memory admission engine and unified loopback router.
+
+Measured on an **Apple M5 Max (128 GiB)** running `Qwen2.5-3B-Instruct` 4-bit (`mlx-community/Qwen2.5-3B-Instruct-4bit` vs. `bartowski/Qwen2.5-3B-Instruct-GGUF` `Q4_K_M`, `ctx=8192`, 84 prompt / 192 output tokens, `temperature=0`, `cache_prompt=false`, median of 3 streaming runs):
+
+| Metric | `llama-server` (GGUF `Q4_K_M`) | Native `mlx-worker` (`mlx-swift` 4-bit) | Delta |
+| --- | ---: | ---: | ---: |
+| **Cold start (`/health` 200)** | `0.46 s` | **`0.33 s`** | **28% faster** |
+| **TTFT (time to first token)** | `39.1 ms` | **`32.4 ms`** | **17% lower** |
+| **Prefill (`pp`)** | `2,189.0 tok/s` | **`2,712.6 tok/s`** | **+23.9% faster** |
+| **Decode (`tg`)** | `160.6 tok/s` | **`218.9 tok/s`** | **+36.3% faster** |
+| **Total wall time (192 tok)** | `1.23 s` | **`0.91 s`** | **26% faster** |
+| **Resident memory (RSS)** | `2.23 GiB` | **`1.71 GiB`** | **23% less RAM** |
+
+Results vary by Mac chip, model, and context size. Run your own hardware measurements and compare installed models side-by-side in **Model settings → Local benchmark**.
 
 ## Install from a release
 
@@ -49,6 +66,20 @@ The **Unified API router** is on by default. Listing or selecting a model does n
 
 To connect OpenCode, open **App Settings → Local services → Model connections → Connect OpenCode…**. Review the destination and proposed `roster` provider before saving. Restart OpenCode to load the configuration. When the library or router port changes, use **Review changes…** to update it; Roster does not rewrite your configuration in the background. For a manual connection to one worker, leave the router off and use the model’s **Connect clients → OpenCode → Copy**.
 
+## Launch coding agents with `roster start`
+
+Open **Settings → Local services → Model connections → Install roster CLI** to link `~/.local/bin/roster` to Roster’s bundled zero-dependency launcher. You can also assign installed models to stable role aliases (`roster/code`, `roster/fast`, `roster/vision`) in the same section.
+
+```sh
+roster status                   # list installed models, roles, context, and status
+roster start claude             # launches Claude Code against Roster's /v1/messages endpoint
+roster start codex              # launches Codex against Roster's /v1/responses endpoint
+roster start opencode           # launches OpenCode with session-scoped loopback env vars
+roster start omp --model ID     # launches omp with a specific model or role alias
+```
+
+`roster start` injects session-scoped environment variables (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, model ID) without modifying global dotfiles, and relies on the unified router for memory-checked lazy startup and warm KV sleep.
+
 ## Use a Roster model in omp
 
 When opened from `~/Applications/Roster.app`, Roster automatically links its bundled `omp-roster` plugin if omp is installed. No checkout or download is needed. If setup fails or you install omp later, choose **Settings → Local services → Model connections → Set up omp plugin** to retry without restarting Roster. Existing plugins are left alone, and removing the plugin with `omp plugin uninstall omp-roster` won't cause Roster to reinstall it on the next launch.
@@ -75,7 +106,7 @@ cd roster
 ./install.sh
 ```
 
-The installer builds, verifies, and opens `~/Applications/Roster.app`. Use `--no-open` to install without launching or `--package-only` to build without replacing your installed copy. A clean build needs internet access. Release DMGs require the patched llama.cpp server with capability overrides and the checksum-verified Web UI from the matching upstream release. Local source builds can fall back to the stock runtime and are ad-hoc signed by default: signature verification checks integrity, not publisher identity.
+The installer builds, verifies, and opens `~/Applications/Roster.app`. Use `--no-open` to install without launching or `--package-only` to build without replacing your installed copy. A clean build needs internet access. To also bundle the optional native MLX worker (`mlx-worker`), install Xcode’s Metal Toolchain (`DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -downloadComponent MetalToolchain`) and run `sh packaging/build-mlx-worker.sh` before `./install.sh`. Release DMGs require the patched llama.cpp server with capability overrides and the checksum-verified Web UI from the matching upstream release. Local source builds can fall back to the stock runtime and are ad-hoc signed by default: signature verification checks integrity, not publisher identity.
 
 **Settings → Auto updates**, below **Open at login**, checks daily for stable Roster and llama.cpp releases. Roster downloads the official Apple Silicon DMG from [GitHub Releases](https://github.com/lukax/roster/releases/latest), verifies its SHA-256 and app signature, and prepares the newer app in a writable Applications folder. With the popover closed, Roster installs and reopens automatically once chats, downloads and router requests are idle. An unsent native draft also postpones the restart. Running models stay online on their own ports; the unified router briefly goes offline, and shared native chat links expire on restart. Each model uses the updated bundled runtime on its next start. Quitting Roster yourself can install a prepared update but leaves the app closed. Turning off Auto updates discards a prepared update. Standalone llama.cpp releases are notifications only. **Settings → Local services → Roster app** shows update status and offers **Check Now**, even when automatic installation is off. Versions through 1.3.1 require a manual installation to get the updater.
 

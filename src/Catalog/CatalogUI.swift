@@ -1020,7 +1020,16 @@ private final class RowHover: ObservableObject {
         return Toggle(isOn: Binding(get: { selected }, set: { setSelected($0) })) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    Text(verbatim: file.path).lineLimit(2).truncationMode(.middle)
+                    Text(verbatim: file.path == "config.json" ? "MLX model (config.json + safetensors)" : file.path)
+                        .lineLimit(2).truncationMode(.middle)
+                    if file.path == "config.json" {
+                        Text("MLX")
+                            .font(.caption2.weight(.semibold)).foregroundStyle(.teal)
+                            .padding(.horizontal, 6).padding(.vertical, 1.5)
+                            .background(Color.teal.opacity(0.12), in: Capsule())
+                            .fixedSize()
+                            .help("Native Apple Silicon MLX model")
+                    }
                     if let projector {
                         HStack(spacing: 3) {
                             Image(systemName: "eye")
