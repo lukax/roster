@@ -363,9 +363,9 @@ struct Dashboard: View {
         } label: {
             Image(systemName: "ellipsis")
                 .foregroundStyle(.secondary)
-                .frame(width: 26, height: 24).contentShape(Rectangle())
         }
         .menuStyle(.borderlessButton).menuIndicator(.hidden)
+        .frame(width: 26, height: 24).contentShape(Rectangle())
         .hoverSurface(cornerRadius: 6)
         .padding(.trailing, 8)
         .help("Model actions for \(m.name)")

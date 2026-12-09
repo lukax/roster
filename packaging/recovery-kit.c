@@ -1,5 +1,5 @@
-// Offline, add-only repair. All destination operations are relative to pinned
-// directory descriptors; renameatx_np(RENAME_EXCL) never clobbers a late writer.
+// Offline repair with pinned directory descriptors. Missing files are add-only;
+// refreshing an obsolete kit exchanges whole directories and preserves the old one.
 #define _DARWIN_C_SOURCE
 #include <copyfile.h>
 #include <dirent.h>
@@ -24,7 +24,6 @@
 #define READ (O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK)
 #define DIRFLAGS (READ | O_DIRECTORY)
 #define ATTR "local.roster.recovery-verified.v1"
-static const char *assets[] = {"install.sh", "restore.command", "packaging/runtime.sh"};
 static const char *names[] = {"install.sh", "restore.command", "runtime.sh"};
 static int stage_parent = -1;
 static char staging[64];
@@ -56,8 +55,8 @@ static int regular(int dir, const char *name, bool optional) {
     if (!S_ISREG(st.st_mode)) errx(1, "Not a plain file: %s. Move it aside and retry.", name);
     int fd = openat(dir, name, READ);
     if (fd < 0 || fstat(fd, &st)) err(1, "Cannot safely read %s", name);
-    if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_size <= 0)
-        errx(1, "Empty, linked or unsafe file: %s. Move it aside and retry.", name);
+    if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || (!optional && st.st_size <= 0))
+        errx(1, "Linked, unsafe or empty required file: %s. Move it aside and retry.", name);
     return fd;
 }
 
@@ -103,11 +102,11 @@ static int seal_file(int app) {
     return fd;
 }
 
-static void validate_stamp(int kit, int seal, int zip) {
+static bool matches_stamp(int kit, int seal, int zip) {
     char expected[256], actual[256]; receipt(expected, seal, zip);
     ssize_t n = fgetxattr(kit, ATTR, actual, sizeof actual, 0, 0);
-    if (n != (ssize_t)strlen(expected) || memcmp(expected, actual, strlen(expected)))
-        errx(1, "Existing recovery.zip has changed or lacks this installation's verification record. Preserve it elsewhere, then retry to create a verified archive.");
+    if (n < 0 && errno != ENOATTR && errno != ERANGE) err(1, "Cannot read the recovery verification record");
+    return n == (ssize_t)strlen(expected) && !memcmp(expected, actual, (size_t)n);
 }
 
 static DIR *listing(int fd) {
@@ -234,25 +233,24 @@ int main(int argc, char **argv) {
     int kit = directory(base, "Recovery", false), pkg = directory(kit, "packaging", false);
     known_entries(kit, false); known_entries(pkg, true);
     int zip = regular(kit, "recovery.zip", true);
-    if (zip >= 0) validate_stamp(kit, seal, zip);
+    bool refresh = zip >= 0 && (!info(zip).st_size || !matches_stamp(kit, seal, zip));
     bool missing[3]; int count = zip < 0;
     for (int i = 0; i < 3; i++) {
         int fd = regular(i == 2 ? pkg : kit, names[i], true);
         missing[i] = fd < 0; count += missing[i];
         if (fd < 0) continue;
-        if (!identical(fd, source[i]) || (i == 1 && !(info(fd).st_mode & S_IXUSR)))
-            errx(1, "Existing %s differs from the bundled restore asset or cannot be launched. Preserve it elsewhere and retry.", assets[i]);
+        if (!refresh && (!identical(fd, source[i]) || (i == 1 && !(info(fd).st_mode & S_IXUSR)))) refresh = true;
         close(fd);
     }
-    if (!count) { puts("Recovery kit ready."); return 0; }
+    if (!count && !refresh) { puts("Recovery kit ready."); return 0; }
     if (!verified) verify(app, ".");
     snprintf(staging, sizeof staging, ".recovery-repair.%08x%08x", arc4random(), arc4random());
     if (mkdirat(base, staging, 0700)) err(1, "Cannot create private recovery stage");
     stage_parent = base; atexit(cleanup);
     int stage = directory(base, staging, false);
     if (stage < 0) err(1, "Cannot open private recovery stage");
-    for (int i = 0; i < 3; i++) if (missing[i]) copy_file(source[i], stage, names[i], info(source[i]).st_mode);
-    if (zip < 0) {
+    for (int i = 0; i < 3; i++) if (refresh || missing[i]) copy_file(source[i], stage, names[i], info(source[i]).st_mode);
+    if (refresh || zip < 0) {
         if (mkdirat(stage, APP, 0755)) err(1, "Cannot stage recovery app");
         int copy = directory(stage, APP, false);
         snapshot(app, copy); close(copy);
@@ -260,14 +258,34 @@ int main(int argc, char **argv) {
         run(stage, (const char *[]){"/usr/bin/ditto", "-c", "-k", "--norsrc", "--keepParent", APP, "recovery.zip", NULL});
         run(stage, (const char *[]){"/usr/bin/unzip", "-tqq", "recovery.zip", NULL});
     }
-    if (kit < 0) kit = directory(base, "Recovery", true);
-    if (pkg < 0) pkg = directory(kit, "packaging", true);
-    for (int i = 0; i < 3; i++) if (missing[i]) publish(stage, names[i], i == 2 ? pkg : kit);
-    if (zip < 0) {
+    // For a refresh, assemble and stamp the complete replacement privately.
+    int dest = refresh ? directory(stage, "Recovery", true) : kit;
+    if (dest < 0) dest = directory(base, "Recovery", true);
+    int dest_pkg = refresh || pkg < 0 ? directory(dest, "packaging", true) : pkg;
+    for (int i = 0; i < 3; i++) if (refresh || missing[i]) publish(stage, names[i], i == 2 ? dest_pkg : dest);
+    if (refresh || zip < 0) {
         // Pin the staged file before publication; never stamp a competing ZIP.
         zip = regular(stage, "recovery.zip", false);
-        publish(stage, "recovery.zip", kit);
-        stamp(kit, seal, zip);
+        publish(stage, "recovery.zip", dest);
+        stamp(dest, seal, zip);
+    }
+    if (refresh) {
+        struct stat pinned = info(kit), live;
+        if (fstatat(base, "Recovery", &live, AT_SYMLINK_NOFOLLOW) ||
+            live.st_dev != pinned.st_dev || live.st_ino != pinned.st_ino)
+            errx(1, "Recovery moved during repair; check again.");
+        if (renameatx_np(stage, "Recovery", base, "Recovery", RENAME_SWAP))
+            err(1, "Cannot exchange the recovery kits; existing files are unchanged");
+        // The stage now holds user data. Never recursively clean it until that
+        // directory has been moved intact to a non-overwriting backup name.
+        stage_parent = -1;
+        char backup[64];
+        snprintf(backup, sizeof backup, "Recovery Backup-%08x%08x", arc4random(), arc4random());
+        if (renameatx_np(stage, "Recovery", base, backup, RENAME_EXCL))
+            err(1, "New kit ready; previous kit preserved at %s/Recovery", staging);
+        stage_parent = base;
+        printf("Recovery kit refreshed from the verified installed app. Previous kit preserved beside it in %s.\n", backup);
+        return 0;
     }
     printf("Repaired %d missing local recovery file%s from the verified installed app.\n", count, count == 1 ? "" : "s");
     return 0;

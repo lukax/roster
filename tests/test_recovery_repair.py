@@ -100,7 +100,7 @@ class RecoveryRepair(unittest.TestCase):
         self.assertIn('Repaired 1', self.ensure().stdout)
         self.assertEqual(self.ensure(deny=deny_archiving).stdout, 'Recovery kit ready.\n')
 
-    def test_existing_corrupt_archive_is_not_overwritten_even_when_mtime_restored(self):
+    def test_corrupt_archive_is_preserved_and_replaced_even_when_mtime_restored(self):
         self.ensure()
         archive = self.kit / 'recovery.zip'
         st = archive.stat()
@@ -108,19 +108,62 @@ class RecoveryRepair(unittest.TestCase):
             dst.write(b'bad!')
         os.utime(archive, ns=(st.st_atime_ns, st.st_mtime_ns))
         missing = self.kit / 'restore.command'; missing.unlink()
-        self.assertIn('recovery.zip', self.ensure(ok=False).stderr)
-        self.assertTrue(archive.read_bytes().startswith(b'bad!'))
-        self.assertFalse(missing.exists())
+        self.assertIn('refreshed', self.ensure().stdout)
+        backup, = self.kit.parent.glob('Recovery Backup-*')
+        self.assertTrue((backup / 'recovery.zip').read_bytes().startswith(b'bad!'))
+        self.assertFalse((backup / missing.name).exists())
+        self.assertTrue(os.access(missing, os.X_OK))
+        with zipfile.ZipFile(archive) as z:
+            self.assertIsNone(z.testzip())
+        self.assertEqual(self.ensure().stdout, 'Recovery kit ready.\n')
+
+    def test_reinstalled_app_rotates_kit_once_and_failed_rebuild_leaves_old_kit_in_place(self):
+        self.ensure()
+        original = self.kit.stat().st_ino
+        # Same signed app, different CodeResources inode, as after a DMG reinstall.
+        replacement = self.app.with_name('new.app')
+        shutil.copytree(self.template, replacement)
+        self.app.rename(self.app.with_name('previous.app')); replacement.rename(self.app)
+        self.ensure(ok=False, deny='(deny process-exec (literal "/usr/bin/ditto"))')
+        self.assertEqual(self.kit.stat().st_ino, original)
+        self.assertEqual(list(self.kit.parent.glob('Recovery Backup-*')), [])
+        self.assertIn('refreshed', self.ensure().stdout)
+        backup, = self.kit.parent.glob('Recovery Backup-*')
+        self.assertEqual(backup.stat().st_ino, original)
+        self.assertEqual(self.ensure(deny='(deny file-write* (subpath ' + json.dumps(str(self.kit.parent)) + '))').stdout,
+                         'Recovery kit ready.\n')
+
+    def test_missing_receipt_and_empty_archive_recover_without_discarding_backups(self):
+        self.ensure()
+        archive = self.kit / 'recovery.zip'
+        for fault in ('missing receipt', 'empty zip'):
+            with self.subTest(fault=fault):
+                if fault == 'missing receipt':
+                    subprocess.run(['/usr/bin/xattr', '-d', 'local.roster.recovery-verified.v1', self.kit], check=True)
+                else:
+                    archive.write_bytes(b'')
+                old = self.kit.stat().st_ino
+                data = archive.read_bytes()
+                self.assertIn('refreshed', self.ensure().stdout)
+                previous, = (p for p in self.kit.parent.glob('Recovery Backup-*') if p.stat().st_ino == old)
+                self.assertEqual((previous / 'recovery.zip').read_bytes(), data)
+                with zipfile.ZipFile(archive) as z:
+                    self.assertIsNone(z.testzip())
+                self.assertEqual(self.ensure().stdout, 'Recovery kit ready.\n')
 
     def test_existing_broken_launcher_and_unknown_entries_are_preserved(self):
         self.ensure()
         launcher = self.kit / 'restore.command'
         launcher.chmod(0o600)
-        self.assertIn('restore.command', self.ensure(ok=False).stderr)
+        self.assertIn('refreshed', self.ensure().stdout)
+        self.assertTrue(os.access(launcher, os.X_OK))
         marker = self.home / 'unexpected-execution'
         launcher.write_text(f'#!/bin/sh\ntouch "{marker}"\n'); launcher.chmod(0o755)
-        self.assertIn('restore.command', self.ensure(ok=False).stderr)
-        self.assertFalse(marker.exists()); self.assertIn(str(marker), launcher.read_text())
+        self.assertIn('refreshed', self.ensure().stdout)
+        self.assertFalse(marker.exists())
+        self.assertNotIn(str(marker), launcher.read_text())
+        self.assertTrue(any(str(marker) in (backup / launcher.name).read_text()
+                            for backup in self.kit.parent.glob('Recovery Backup-*')))
         launcher.unlink()
         unknown = self.kit / 'unrelated'; unknown.write_text('keep')
         self.assertIn('unrelated', self.ensure(ok=False).stderr)

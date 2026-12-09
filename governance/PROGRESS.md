@@ -90,12 +90,13 @@ One app module, no framework or package dependency for the directory layout. `sc
 - The shared panel activity strip leads to a local, bounded operation history. It distinguishes control submission from verified server readiness; operation labels, not prompts, replies, reasoning, tool bodies or attachments, are persisted.
 - Prepared app updates now install on normal quit while launchd models keep serving. A model start, stop or other controller mutation still excludes the bundle swap.
 - With Auto updates enabled, a prepared release restarts Roster when the panel is closed and app work is idle. Explicit Quit stays quit. The unified API router preference keeps status and URL copying on one line, with the explanation on hover.
-- Local services rechecks the installed bundle when its files change and reports broken dependencies without running an unverified tool. Restore a damaged app as a unit; automatic repair remains limited to missing recovery-kit files.
+- Local services rechecks the installed bundle when its files change and reports broken dependencies without running an unverified tool. Restore a damaged app as a unit.
+- A reinstall or stale recovery kit now triggers an offline refresh with the previous kit kept intact. Library row actions stay at the trailing edge with the same compact menu width as the chat header.
 
 ## Offline recovery on this Mac
 
 Keep **both** the trusted `dist/Local Models-this-Mac.zip` and a separate backup of `~/Models` (including `LocalModels/installed` and every model shard). The ZIP contains the app and its inference runtime, not the weights. Protect that backup: it can include chat history.
-Settings → Local services and `./repair.sh doctor` report local tool versions. At startup the app checks the bundle signature before running its tools. From the installed app it also checks the offline kit and repairs missing kit files without replacing existing files. Destructive restores and model restarts remain explicit. Stop models and quit the app before running `~/Library/Application Support/Local Models/Recovery/restore.command`.
+Settings → Local services and `./repair.sh doctor` report local tool versions. At startup the app checks the bundle signature before running its tools. The user installation repairs missing recovery files or refreshes a stale kit while retaining the previous folder. Restoring the app and restarting models remain explicit. Stop models and quit the app before running `~/Library/Application Support/Local Models/Recovery/restore.command`.
 
 1. A failed launch shows the model’s live log directly in the popover. **Copy report** omits raw log text; use the log’s **Copy** button to copy the displayed lines. **Restart** (or **Retry**) targets just that model. **Stop** removes its job even when a model record or weight has gone missing. Do not delete lifecycle locks to force another start.
 2. If local files are missing, restore them to their original paths from the backup. Restore the installation record as well as the GGUFs for a catalog model. Check available memory and port conflicts before retrying.

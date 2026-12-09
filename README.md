@@ -79,6 +79,8 @@ If a model won’t start, open **Settings → Local services** for the failed ch
 
 The kit restores the app and runtime, **not your models**. Back up `~/Models` for managed weights, library records, and chat history. Back up any folders indexed in place separately.
 
+The copy in `~/Applications` checks its recovery kit automatically. After an update or reinstall, or if the archive or restore scripts have changed, Roster builds a fresh kit offline and keeps the old folder beside it as `Recovery Backup-…`. Models keep running. If the kit contains unexpected files or links, Roster leaves it alone and shows a warning.
+
 ## Contributing
 
 For a bug report, include your Mac chip, macOS and Roster versions, reproduction steps, and expected versus actual behavior. Leave out prompts, personal paths, credentials, and model weights.
