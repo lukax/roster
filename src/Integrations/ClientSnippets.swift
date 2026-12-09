@@ -19,11 +19,24 @@ enum ClientSnippet: String, CaseIterable, Identifiable {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
+    private static func limits(_ tokens: Int) -> (context: Int, output: Int) {
+        let context = tokens >= 16_384 ? Int(Double(tokens) * 0.9) : tokens
+        return (context, min(32_768, max(1, context / 2)))
+    }
+
+    static func openCodeModel(name: String, context: Int) -> [String: Any] {
+        let limits = limits(context)
+        return ["name": name, "limit": ["context": limits.context, "output": limits.output]]
+    }
+
+    static func openCodeProvider(baseURL: String, models: [String: [String: Any]]) -> [String: Any] {
+        ["npm": "@ai-sdk/openai-compatible", "options": ["baseURL": baseURL, "apiKey": "roster-local"], "models": models]
+    }
+
     func render(modelID: String, baseURL: String, contextTokens: Int) -> String {
-        let safeContext = contextTokens >= 16_384 ? Int(Double(contextTokens) * 0.9) : contextTokens
-        let maxTokens = min(32_768, max(1, safeContext / 2))
         switch self {
         case .omp:
+            let (safeContext, maxTokens) = Self.limits(contextTokens)
             return """
             # ~/.omp/agent/models.yml
             providers:
@@ -44,19 +57,11 @@ enum ClientSnippet: String, CaseIterable, Identifiable {
             # Recommended: omp config set compaction.summaryMaxTokens \(safeContext * 2 / 5)
             """
         case .openCode:
-            return """
-            {
-              "provider": {
-                "roster": {
-                  "npm": "@ai-sdk/openai-compatible",
-                  "options": { "baseURL": \(json(baseURL)), "apiKey": "roster-local" },
-                  "models": {
-                    \(json(modelID)): { "name": \(json(modelID)), "limit": { "context": \(safeContext), "output": \(maxTokens) } }
-                  }
-                }
-              }
-            }
-            """
+            let model = Self.openCodeModel(name: modelID, context: contextTokens)
+            let provider = Self.openCodeProvider(baseURL: baseURL, models: [modelID: model])
+            let data = try! JSONSerialization.data(withJSONObject: ["provider": ["roster": provider]],
+                                                   options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+            return String(decoding: data, as: UTF8.self)
         case .env:
             return """
             export OPENAI_BASE_URL=\(shell(baseURL))

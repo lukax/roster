@@ -10,7 +10,7 @@ enum PanelRoute: Equatable {
     var title: String {
         switch self {
         case .dashboard: return "Roster"
-        case .settings: return "Settings"
+        case .settings: return "App Settings"
         case .modelSettings: return "Model settings"
         case .workspace: return "Workspace"
         case .catalog: return "Add model"
@@ -192,6 +192,9 @@ struct ModelPanel: View {
                         if case .chat(_, _, let port) = route { conversationActions(chat, port: port) }
                         Button { dashboard.act(.modelSettings(chat.modelID)) } label: {
                             Label("Model settings…", systemImage: "gearshape")
+                        }
+                        Button { dashboard.act(.settings) } label: {
+                            Label("App Settings…", systemImage: "slider.horizontal.3")
                         }
                         Divider()
                         Button(role: .destructive) { dashboard.act(.stop(chat.modelID)) } label: {
@@ -379,6 +382,8 @@ struct ModelPanel: View {
                         }.buttonStyle(.borderedProminent).controlSize(.small)
                     }
                 }
+                Button("App Settings…") { dashboard.act(.settings) }
+                    .buttonStyle(.link).help("Open app-wide preferences, updates and model connections")
                 PanelSection("Server") {
                     VStack(alignment: .leading, spacing: 0) {
                         let registered = PanelModel.registered(model.state)

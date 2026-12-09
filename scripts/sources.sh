@@ -17,9 +17,11 @@ app_library_sources() {
         src/Library/LocalModel.swift src/Panel/Dashboard.swift src/Panel/DesignSystem.swift src/Panel/PanelRoutes.swift \
         src/Settings/StarterGuide.swift src/Settings/PanelPreferences.swift src/Settings/Dependencies.swift \
         src/Updates/RuntimeUpdates.swift src/Updates/AppRelease.swift src/Activity/ModelActivity.swift src/Activity/LiveTelemetry.swift \
+        src/Settings/OpenCodeConnectionRow.swift \
         src/Updates/AppUpdateInstall.swift src/Updates/AppUpdateDownload.swift src/Updates/AutomaticAppInstaller.swift \
         src/Repair/HostedRepair.swift src/Repair/RepairAssistant.swift \
         src/Integrations/OmpPluginSetup.swift src/Integrations/OmpPluginConnection.swift src/Integrations/ClientSnippets.swift \
+        src/Integrations/OpenCodeSetup.swift \
         src/Catalog/DownloadQueue.swift src/Catalog/Downloads.swift src/Catalog/ExternalTransfer.swift \
         src/Catalog/StarterModels.swift src/Catalog/CatalogUI.swift src/Catalog/Hub.swift \
         src/Chat/ChatHistory.swift src/Chat/ChatSession.swift src/Chat/ChatView.swift src/Chat/LocalChatAPI.swift src/Chat/FetchGate.swift \

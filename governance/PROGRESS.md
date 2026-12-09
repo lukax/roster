@@ -14,7 +14,7 @@ Status: converging. Every round is a closed loop: baseline → migrate → delet
 | `src/Inference` | GGUF reader and memory estimates shared with the admission executable |
 | `src/Chat` | `ChatSession` owns the conversation; `LocalChatAPI` handles loopback transport; `ChatView` renders native chat. Folder grants, public fetch policy and browser continuation remain distinct boundaries. |
 | `src/Updates`, `src/Repair`, `src/Activity` | Release checks, repair and activity reporting |
-| `src/Integrations`, `plugins/` | App-side omp setup and the separate omp extension |
+| `src/Integrations`, `plugins/` | App-side omp setup, reviewed OpenCode configuration, and the separate omp extension |
 | `tests/` | Swift test executables, Python contracts and native panel harness |
 
 One app module, no framework or package dependency for the directory layout. `scripts/sources.sh` defines the app, non-entry sources for tests, and admission helper inputs.
@@ -92,6 +92,7 @@ One app module, no framework or package dependency for the directory layout. `sc
 - With Auto updates enabled, a prepared release restarts Roster when the panel is closed and app work is idle. Explicit Quit stays quit. The unified API router preference keeps status and URL copying on one line, with the explanation on hover.
 - Local services rechecks the installed bundle when its files change and reports broken dependencies without running an unverified tool. Restore a damaged app as a unit.
 - A reinstall or stale recovery kit now triggers an offline refresh with the previous kit kept intact. Library row actions stay at the trailing edge with the same compact menu width as the chat header.
+- OpenCode setup lives beside omp in Model connections. It offers the running router’s verified model IDs and display names, and requires review before changing the global provider. Per-model config copying remains available separately.
 
 ## Offline recovery on this Mac
 

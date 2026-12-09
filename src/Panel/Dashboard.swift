@@ -148,7 +148,7 @@ struct Dashboard: View {
                         Label("Settings", systemImage: "gearshape")
                     }
                         .buttonStyle(.bordered).keyboardShortcut(",", modifiers: .command)
-                        .help("Settings")
+                        .help("App Settings")
                 }.padding(.horizontal, inset).padding(.vertical, 8)
 
                 ScrollView {
@@ -261,6 +261,7 @@ struct Dashboard: View {
         }
         Divider()
         Button("Model settings…") { act(.modelSettings(m.id)) }
+        Button("App Settings…") { act(.settings) }
         if let source = m.source {
             Button("Copy model source URL") {
                 NSPasteboard.general.clearContents()

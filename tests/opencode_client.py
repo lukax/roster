@@ -6,8 +6,8 @@ import subprocess
 import tempfile
 
 
-def check_opencode(executable, config):
-    model, = json.loads(config)['provider']['roster']['models']
+def check_opencode(executable, config, model):
+    expected = {'roster/' + key for key in json.loads(config)['provider']['roster']['models']}
     selected = 'roster/' + model
     with tempfile.TemporaryDirectory(prefix='roster-opencode-') as home:
         root = Path(home)
@@ -35,7 +35,7 @@ def check_opencode(executable, config):
             return result.stdout
 
         models = run('models', 'roster').splitlines()
-        assert selected in models, f'OpenCode did not discover {selected}: {models}'
+        assert expected.issubset(models), f'OpenCode did not discover {expected}: {models}'
         events = [json.loads(s) for s in run('run', '--model', selected, '--title', 'Roster smoke',
                                              '--format', 'json', 'Say hello.').splitlines() if s.strip()]
         text = ''.join(e['part']['text'] for e in events if e['type'] == 'text')

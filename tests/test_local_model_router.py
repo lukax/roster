@@ -179,7 +179,7 @@ def exercise(executable, opencode, omp):
         with socket.socket() as reservation:
             reservation.bind((HOST, 0))
             port = reservation.getsockname()[1]
-        config = Path(home) / 'ready.json'
+        config = Path(home).resolve() / 'ready.json'
         args = [executable, str(port), *(str(w.server_port) for w in (first, second, loading)), str(config)]
         env = dict(os.environ, HOME=home, CFFIXED_USER_HOME=home)
         with subprocess.Popen(args, stdin=subprocess.PIPE, env=env) as proc:
@@ -192,7 +192,9 @@ def exercise(executable, opencode, omp):
                 check_http(port, first, second, loading)
                 if opencode:
                     from opencode_client import check_opencode
-                    check_opencode(opencode, config.read_text())
+                    check_opencode(opencode, config.read_text(), 'fixture-a')
+                    check_opencode(opencode, (Path(home) / 'opencode.json').read_text(), 'fixture-b')
+                    assert second.calls[-1][0] == CHAT and second.calls[-1][1]['model'] == second.model['id']
                 if omp:
                     before = len(first.calls)
                     check_omp_config(omp, home)

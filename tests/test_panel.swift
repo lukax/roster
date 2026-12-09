@@ -103,12 +103,13 @@ import WebKit
         }
     }
 
-    func openChatModelSettings(libraryRow: String? = nil, requiredItem: String? = nil) async {
+    func openChatModelSettings(libraryRow: String? = nil, requiredItem: String? = nil, appSettings: Bool = false) async {
         // Select the actual item from the menu AppKit starts tracking. Schedule
         // selection in its tracking loop; it may not return to the normal loop
         // until the menu is dismissed.
         let center = NotificationCenter.default
         let observer = MenuSelection()
+        if appSettings { observer.action = "App Settings…" }
         observer.requiredItem = requiredItem
         center.addObserver(observer, selector: #selector(MenuSelection.began(_:)),
                            name: NSMenu.didBeginTrackingNotification, object: nil)
@@ -127,7 +128,11 @@ import WebKit
             click(at: NSPoint(x: view.bounds.maxX - 61,
                               y: view.isFlipped ? view.bounds.minY + 20 : view.bounds.maxY - 20))
         }
-        await expect("model settings opened from the chat menu") { $0.contains { $0.contains("Chat tool access") } }
+        if appSettings {
+            await expect("app-wide settings opened") { $0.contains { $0.contains("App Settings") } }
+        } else {
+            await expect("model settings opened from the chat menu") { $0.contains { $0.contains("Chat tool access") } }
+        }
     }
 
     func copyComponentReport(_ row: String) async {
@@ -498,6 +503,46 @@ import WebKit
                 guard inventory.healthy else { print("Restored server was not reverified"); exit(1) }
                 print("Verified live missing-server warning, navigation to diagnostics and recovery without restarting."); exit(0)
             } catch { print(error); exit(1) }
+        }
+        return
+    }
+    if ProcessInfo.processInfo.environment["PANEL_TEST_OPENCODE"] == "1" {
+        guard !inspecting, panel.isShown, host.view.window?.isVisible == true,
+              LocalModelRouter.shared.openCodeProvider() != nil,
+              let index = dashboard.models.firstIndex(where: { $0.id == expectedID && $0.endpointVerified }) else { return }
+        inspecting = true
+        Task { @MainActor in
+            do {
+                let target = try OpenCodeSetup.destination()
+                guard target.path == ProcessInfo.processInfo.environment["OPENCODE_CONFIG"],
+                      target.deletingLastPathComponent().lastPathComponent == "opencode-test-config",
+                      Bundle.main.bundleIdentifier == "local.models.panel-check" else { exit(1) }
+                let before = try Data(contentsOf: target)
+                dashboard.act(.chat(index))
+                let ui = PanelControls(view: host.view)
+                try await Task.sleep(for: .milliseconds(300))
+                await ui.openChatModelSettings(requiredItem: "Model settings…", appSettings: true)
+                await ui.press("Back")
+                guard case .chat = host.rootView.route else { print("App Settings did not return to chat"); exit(1) }
+                dashboard.act(.modelSettings(expectedID))
+                await ui.press("App Settings")
+                await ui.press("Model connections")
+                await ui.press("Connect OpenCode")
+                await ui.press("Cancel")
+                guard try Data(contentsOf: target) == before else { print("Cancel wrote the config"); exit(1) }
+                await ui.press("Connect OpenCode")
+                await ui.press("Apply changes")
+                await ui.expect("connected OpenCode provider", scrolling: true) { $0.joined().contains("Review changes") }
+                let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: target)) as? [String: Any]
+                let roster = (saved?["provider"] as? [String: Any])?["roster"] as? [String: Any]
+                guard saved?["autoupdate"] as? Bool == false,
+                      (roster?["models"] as? [String: Any])?[expectedID] != nil else {
+                    print("Expected a merged router config"); exit(1)
+                }
+                await ui.press("Review changes")
+                await ui.expect("matching provider", scrolling: true) { $0.joined().contains("No changes needed") }
+                print("Verified OpenCode preview, cancel, approved merge and connected settings row."); exit(0)
+            } catch { print("OpenCode panel check: \(error)"); exit(1) }
         }
         return
     }

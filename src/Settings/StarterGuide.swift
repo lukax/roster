@@ -59,7 +59,8 @@ struct StarterGuide: View {
             let matches: (String) -> Bool = { term.isEmpty || $0.localizedCaseInsensitiveContains(term) }
             let runtimeMatch = matches("Auto updates llama.cpp runtime installed build latest stable check now automatic checks Roster app updates GitHub releases")
             let prefs = matches("Preferences GPU memory budget Workspace folder access Auto-start last model Sleep idle models Open at login Global shortcut Unified API router")
-            let services = runtimeMatch || matches("Local services Repair assistant Model connections omp plugin Model API Web UI server Component checks External llama.cpp servers") || LocalComponent.allCases.contains { matches($0.title) }
+            let connectionMatch = matches("Model connections omp plugin Connect OpenCode")
+            let services = runtimeMatch || connectionMatch || matches("Local services Repair assistant Model API Web UI server Component checks External llama.cpp servers") || LocalComponent.allCases.contains { matches($0.title) }
             let listed = models.filter { matches("Model settings") || $0.matchesFilter(term) }.sorted { $0.endpointVerified && !$1.endpointVerified }
             VStack(alignment: .leading, spacing: 16) {
                 PanelSearchField(text: $search.text)
@@ -142,7 +143,7 @@ struct StarterGuide: View {
                     Divider()
                     component(.server)
                     Divider()
-                    ServiceRow("Model connections", status: api.rawValue, icon: "cable.connector", color: api == .serving ? .green : api == .failed || api == .missingRuntime ? .red : .secondary) {
+                    ServiceRow("Model connections", status: api.rawValue, icon: "cable.connector", color: api == .serving ? .green : api == .failed || api == .missingRuntime ? .red : .secondary, revealForSearch: !term.isEmpty && connectionMatch) {
                         Text(api.detail)
                         ForEach(models.filter { PanelModel.registered($0.state) }) { model in
                             let url = model.endpointVerified ? URL(string: "http://127.0.0.1:\(model.port)/") : nil
@@ -168,6 +169,8 @@ struct StarterGuide: View {
                         if !ompConnection.busy && !ompConnection.message.isEmpty {
                             Text(ompConnection.message).textSelection(.enabled)
                         }
+                        Divider()
+                        OpenCodeConnectionRow(router: router, routerEnabled: unifiedRouter)
                     }
                     Divider()
                     ServiceRow("External llama.cpp servers", status: externalSummary, icon: "network", color: .secondary) {
@@ -352,10 +355,12 @@ struct ServiceRow<Detail: View>: View {
     private final class Expansion: ObservableObject { @Published var open = false }
     @StateObject private var expansion = Expansion()
     let title: String, status: String, icon: String, color: Color?
+    let revealForSearch: Bool
     @ViewBuilder let detail: () -> Detail
 
-    init(_ title: String, status: String, icon: String, color: Color? = nil, @ViewBuilder detail: @escaping () -> Detail) {
+    init(_ title: String, status: String, icon: String, color: Color? = nil, revealForSearch: Bool = false, @ViewBuilder detail: @escaping () -> Detail) {
         self.title = title; self.status = status; self.icon = icon; self.color = color; self.detail = detail
+        self.revealForSearch = revealForSearch
     }
 
     var body: some View {
@@ -371,5 +376,8 @@ struct ServiceRow<Detail: View>: View {
                     .font(.caption).foregroundStyle(.secondary).padding(.leading, 28).padding(.top, 4).padding(.bottom, 10)
             }
         }.animation(.easeOut(duration: 0.15), value: expansion.open)
+        .onChange(of: revealForSearch, initial: true) { _, reveal in
+            if reveal { expansion.open = true }
+        }
     }
 }

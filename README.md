@@ -43,6 +43,8 @@ History can save, restore, and delete snapshots of completed replies. General ch
 
 Copy client settings from a verified, running model. Direct configurations use the worker’s reported model name and context size. With the unified router enabled, use the stable model ID from its `/v1/models` response rather than a display alias shared by several models.
 
+To connect OpenCode to multiple models, enable the **Unified API router**, start a model, then open **Settings → Local services → Model connections → Connect OpenCode…**. Review the destination and proposed `roster` provider before saving. Restart OpenCode to load the configuration. When the model list or router port changes, use **Review changes…** to update it; Roster does not rewrite your configuration in the background. For a manual connection to one worker, leave the router off and use the model’s **Connect clients → OpenCode → Copy**.
+
 ## Use a Roster model in omp
 
 When opened from `~/Applications/Roster.app`, Roster automatically links its bundled `omp-roster` plugin if omp is installed. No checkout or download is needed. If setup fails or you install omp later, choose **Settings → Local services → Model connections → Set up omp plugin** to retry without restarting Roster. Existing plugins are left alone, and removing the plugin with `omp plugin uninstall omp-roster` won't cause Roster to reinstall it on the next launch.

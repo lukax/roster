@@ -115,6 +115,17 @@ final class LocalModelRouter: ObservableObject {
                              contextTokens: context)
     }
 
+    func openCodeProvider() -> [String: Any]? {
+        guard running else { return nil }
+        var models: [String: [String: Any]] = [:]
+        for route in routes {
+            guard let context = metadata[route.worker]?.context else { continue }
+            models[route.id] = ClientSnippet.openCodeModel(name: route.alias, context: context)
+        }
+        guard !models.isEmpty else { return nil }
+        return ClientSnippet.openCodeProvider(baseURL: baseURLString, models: models)
+    }
+
     func sync(enabled: Bool, port targetPort: UInt16 = defaultPort) {
         let clamped = targetPort >= 1024 ? targetPort : Self.defaultPort
         if !enabled {

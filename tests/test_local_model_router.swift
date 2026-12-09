@@ -23,8 +23,16 @@ import Foundation
             precondition(ContinuousClock.now < deadline, "Fixture worker discovery timed out")
             try await Task.sleep(for: .milliseconds(20))
         }
+        let provider = router.openCodeProvider()!
+        let models = provider["models"] as! [String: [String: Any]]
+        precondition(Set(models.keys) == [first.id, second.id], "Only verified workers should be offered")
+        precondition(models[first.id]?["name"] as? String == "Writer")
+        precondition((models[first.id]?["limit"] as? [String: Int])?["context"] == 14745)
+        precondition((provider["options"] as? [String: String])?["baseURL"] == router.baseURLString)
         let config = router.snippet(for: first.worker, client: .openCode)!
         let ready = URL(fileURLWithPath: args[5])
+        try OpenCodeSetup.preview(at: ready.deletingLastPathComponent().appendingPathComponent("opencode.json"),
+                                  provider: provider).apply()
         let omp = router.snippet(for: first.worker, client: .omp)!
         try Data(omp.utf8).write(to: ready.deletingLastPathComponent().appendingPathComponent("models.yml"))
         try Data(config.utf8).write(to: ready, options: .atomic)
