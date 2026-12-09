@@ -596,6 +596,10 @@ enum Hub {
             && !name.hasPrefix("mtp-") && !name.hasPrefix("ggml-vocab-")
     }
 
+    static func pairedProjector(for path: String, in revision: HubRevision) -> HubFile? {
+        RevisionIndex(revision).projector(for: path)
+    }
+
     // Each choice is an entrypoint path with the size of its whole download. Only
     // the original revision carries per-file metadata for admission and transfer.
     static func modelFiles(_ revision: HubRevision) -> [HubFile] {

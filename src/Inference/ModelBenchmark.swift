@@ -2,12 +2,59 @@ import Darwin
 import Foundation
 
 struct ModelBenchmarkResult: Codable, Equatable, Sendable {
+    struct Config: Equatable, Sendable {
+        let contextTokens: Int?
+        let kvQ8: Bool
+        let parallelSlots: Int
+        let draftModelID: String?
+    }
+
     let timestamp: Date
     let prefillTokPerSec: Double
     let decodeTokPerSec: Double
     let rssGiB: Double?
     let promptTokens: Int
     let predictedTokens: Int
+    let contextTokens: Int?
+    let kvQ8: Bool?
+    let parallelSlots: Int?
+    let draftModelID: String?
+
+    init(timestamp: Date, prefillTokPerSec: Double, decodeTokPerSec: Double, rssGiB: Double?,
+         promptTokens: Int, predictedTokens: Int, contextTokens: Int? = nil, kvQ8: Bool? = nil,
+         parallelSlots: Int? = nil, draftModelID: String? = nil) {
+        self.timestamp = timestamp
+        self.prefillTokPerSec = prefillTokPerSec
+        self.decodeTokPerSec = decodeTokPerSec
+        self.rssGiB = rssGiB
+        self.promptTokens = promptTokens
+        self.predictedTokens = predictedTokens
+        self.contextTokens = contextTokens
+        self.kvQ8 = kvQ8
+        self.parallelSlots = parallelSlots
+        self.draftModelID = draftModelID
+    }
+
+    var isLegacyConfig: Bool {
+        contextTokens == nil && kvQ8 == nil && parallelSlots == nil && draftModelID == nil
+    }
+
+    func matches(_ config: Config) -> Bool {
+        if isLegacyConfig { return true }
+        return contextTokens == config.contextTokens
+            && (kvQ8 ?? false) == config.kvQ8
+            && (parallelSlots ?? 1) == config.parallelSlots
+            && draftModelID == config.draftModelID
+    }
+
+    var configSummary: String? {
+        var parts: [String] = []
+        if let contextTokens { parts.append(ContextPreference.formatTokens(contextTokens)) }
+        if kvQ8 == true { parts.append("Q8 KV") }
+        if let parallelSlots, parallelSlots > 1 { parts.append("\(parallelSlots) slots") }
+        if draftModelID != nil { parts.append("draft") }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
 
     var summary: String {
         let prefill = String(format: "%.0f", prefillTokPerSec)
@@ -70,7 +117,7 @@ enum ModelBenchmark {
         var errorDescription: String? { message }
     }
 
-    @MainActor static func run(port: Int, workerPID: Int) async throws -> ModelBenchmarkResult {
+    @MainActor static func run(port: Int, workerPID: Int, config: ModelBenchmarkResult.Config? = nil) async throws -> ModelBenchmarkResult {
         activeRuns += 1
         defer { activeRuns -= 1 }
         guard (1...65535).contains(port),
@@ -110,7 +157,9 @@ enum ModelBenchmark {
         let predictedN = (timings["predicted_n"] as? NSNumber)?.intValue ?? 0
         let rss = workerPID > 0 ? residentGiB(pid: Int32(workerPID)) : nil
         return ModelBenchmarkResult(timestamp: Date(), prefillTokPerSec: prefill, decodeTokPerSec: decode,
-                                    rssGiB: rss, promptTokens: promptN, predictedTokens: predictedN)
+                                    rssGiB: rss, promptTokens: promptN, predictedTokens: predictedN,
+                                    contextTokens: config?.contextTokens, kvQ8: config?.kvQ8,
+                                    parallelSlots: config?.parallelSlots, draftModelID: config?.draftModelID)
     }
 
     private static func residentGiB(pid: Int32) -> Double? {

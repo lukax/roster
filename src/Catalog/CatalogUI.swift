@@ -838,6 +838,7 @@ struct CatalogBrowser: View {
                             ForEach(model.rankedVisibleFiles(budget: budget), id: \.path) { file in
                                 CatalogFileRow(file: file, fit: CatalogFit(bytes: file.bytes, budget: budget),
                                                badges: model.badges(for: file.path, budget: budget),
+                                               projector: model.revision.flatMap { Hub.pairedProjector(for: file.path, in: $0) },
                                                selected: model.chosen.contains(file.path)) {
                                     model.set(file, selected: $0)
                                 }
@@ -883,7 +884,7 @@ struct CatalogBrowser: View {
                 LazyVStack(alignment: .leading, spacing: 8) {
                     Text("Review installation").font(.title3.weight(.semibold))
                     Text(revision.repo).font(.headline).textSelection(.enabled)
-                    Text("Files download to your Mac. Nothing is run. Download sizes include all required shards.")
+                    Text("Files download to your Mac. Nothing is run. Download sizes include all required shards and paired vision projectors.")
                         .font(.callout).foregroundStyle(.secondary)
                     VStack(alignment: .leading, spacing: 3) {
                         Label("Save to", systemImage: "folder").font(.caption.weight(.semibold))
@@ -905,6 +906,10 @@ struct CatalogBrowser: View {
                                 }
                                 Text(CatalogFit(bytes: file.bytes, budget: budget).caption(showHeadroom: true))
                                     .font(.caption).foregroundStyle(.secondary)
+                                if let projector = Hub.pairedProjector(for: file.path, in: revision) {
+                                    Label("Includes vision projector: \(projector.path) (\(SizeText.bytes(projector.bytes)))", systemImage: "eye")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
                             }.padding(.vertical, 8).accessibilityElement(children: .combine)
                             if i + 1 < selectedFiles.count { Divider() }
                         }
@@ -995,6 +1000,7 @@ private final class RowHover: ObservableObject {
     let file: HubFile
     let fit: CatalogFit
     let badges: [CatalogPick]
+    let projector: HubFile?
     let selected: Bool
     let setSelected: (Bool) -> Void
     @StateObject private var hover = RowHover()
@@ -1015,6 +1021,16 @@ private final class RowHover: ObservableObject {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Text(verbatim: file.path).lineLimit(2).truncationMode(.middle)
+                    if let projector {
+                        HStack(spacing: 3) {
+                            Image(systemName: "eye")
+                            Text("Vision")
+                        }
+                        .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+                        .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface()
+                        .fixedSize()
+                        .help("Includes vision projector: \(projector.path) (\(SizeText.bytes(projector.bytes)))")
+                    }
                     Spacer(minLength: 0)
                     Text(size).font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
                 }

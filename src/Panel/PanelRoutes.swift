@@ -919,25 +919,39 @@ private struct ModelBenchmarkRow: View {
         @Published var result: ModelBenchmarkResult?
         @Published var running = false
         @Published var error = ""
+        @Published var showComparison = false
     }
     @StateObject private var state = State()
     let model: PanelModel
     let allModels: [PanelModel]
     let controlRoot: URL
 
-    private func rankLabel(for result: ModelBenchmarkResult) -> String? {
-        var measured = allModels.compactMap { m -> (String, Double)? in
-            if m.id == model.id { return (m.id, result.decodeTokPerSec) }
+    private var currentConfig: ModelBenchmarkResult.Config {
+        let ctxPref = ContextPreference.read(id: model.id, controlRoot: controlRoot)
+        let kvQ8: Bool = {
+            if case .fixed(_, let q8) = ctxPref { return q8 }
+            return false
+        }()
+        let parallel = ParallelSlotsPreference.read(id: model.id, controlRoot: controlRoot)
+        let draftID = DraftModelPreference.read(id: model.id, controlRoot: controlRoot)
+        return ModelBenchmarkResult.Config(contextTokens: model.contextTokens, kvQ8: kvQ8, parallelSlots: parallel, draftModelID: draftID)
+    }
+
+    private func measuredModels(current: ModelBenchmarkResult) -> [(id: String, name: String, result: ModelBenchmarkResult)] {
+        allModels.compactMap { m in
+            if m.id == model.id { return (m.id, m.name, current) }
             guard let b = m.benchmark else { return nil }
-            return (m.id, b.decodeTokPerSec)
-        }
-        guard measured.count >= 2 else { return nil }
-        measured.sort { $0.1 > $1.1 }
-        guard let idx = measured.firstIndex(where: { $0.0 == model.id }) else { return nil }
+            return (m.id, m.name, b)
+        }.sorted { $0.result.decodeTokPerSec > $1.result.decodeTokPerSec }
+    }
+
+    private func rankLabel(for measured: [(id: String, name: String, result: ModelBenchmarkResult)]) -> String? {
+        guard measured.count >= 2, let idx = measured.firstIndex(where: { $0.id == model.id }) else { return nil }
         return "#\(idx + 1) of \(measured.count) measured on this Mac"
     }
 
     var body: some View {
+        let config = currentConfig
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Image(systemName: "gauge.with.dots.needle.67percent").frame(width: 20).foregroundStyle(.secondary)
@@ -953,6 +967,8 @@ private struct ModelBenchmarkRow: View {
                 }
             }
             if let result = state.result ?? model.benchmark {
+                let measured = measuredModels(current: result)
+                let stale = !result.isLegacyConfig && !result.matches(config)
                 HStack(spacing: 16) {
                     metricStat("Prefill", String(format: "%.0f tok/s", result.prefillTokPerSec))
                     metricStat("Decode", String(format: "%.1f tok/s", result.decodeTokPerSec))
@@ -960,8 +976,43 @@ private struct ModelBenchmarkRow: View {
                         metricStat("Memory", String(format: "%.1f GiB", rss))
                     }
                 }.padding(.leading, 28)
-                if let rank = rankLabel(for: result) {
-                    Text(rank).font(.caption2).foregroundStyle(.tertiary).padding(.leading, 28)
+                if stale {
+                    Text("Measured under different settings (\(result.configSummary ?? "previous")) — re-run to update.")
+                        .font(.caption2).foregroundStyle(.orange).padding(.leading, 28)
+                }
+                if let rank = rankLabel(for: measured) {
+                    HStack(spacing: 8) {
+                        Text(stale ? rank : [rank, result.configSummary].compactMap { $0 }.joined(separator: " · "))
+                            .font(.caption2).foregroundStyle(.tertiary)
+                        Spacer(minLength: 4)
+                        Button(state.showComparison ? "Hide" : "Compare (\(measured.count))") {
+                            state.showComparison.toggle()
+                        }.buttonStyle(.link).font(.caption2)
+                    }.padding(.leading, 28)
+                    if state.showComparison {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(measured, id: \.id) { entry in
+                                HStack(spacing: 6) {
+                                    Text(verbatim: entry.name)
+                                        .font(.caption2.weight(entry.id == model.id ? .semibold : .regular))
+                                        .foregroundStyle(entry.id == model.id ? .primary : .secondary)
+                                        .lineLimit(1).truncationMode(.middle)
+                                    Spacer(minLength: 4)
+                                    Text(String(format: "%.1f tok/s", entry.result.decodeTokPerSec))
+                                        .font(.caption2.monospacedDigit().weight(entry.id == model.id ? .semibold : .regular))
+                                    Text(String(format: "· %.0f pp", entry.result.prefillTokPerSec))
+                                        .font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
+                                    if let rss = entry.result.rssGiB {
+                                        Text(String(format: "· %.1fG", rss))
+                                            .font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(8).codeWellSurface().padding(.leading, 28)
+                    }
+                } else if !stale, let cfg = result.configSummary {
+                    Text(cfg).font(.caption2).foregroundStyle(.tertiary).padding(.leading, 28)
                 }
             }
             if !state.error.isEmpty {
@@ -972,7 +1023,7 @@ private struct ModelBenchmarkRow: View {
                 guard state.running else { return }
                 defer { state.running = false }
                 do {
-                    let result = try await ModelBenchmark.run(port: model.port, workerPID: model.workerPID)
+                    let result = try await ModelBenchmark.run(port: model.port, workerPID: model.workerPID, config: currentConfig)
                     try Task.checkCancellation()
                     state.result = result
                     do {

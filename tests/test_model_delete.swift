@@ -397,10 +397,19 @@ struct TestModelDelete {
         expect(try JSONDecoder().decode(String.self, from: Data(modelLine[prefix.upperBound...].utf8)) == wire &&
                omp.contains("contextWindow: 4096") && omp.contains("maxTokens: 2048"), "omp must use a quoted YAML scalar and reported slot size")
 
-        let bench = ModelBenchmarkResult(timestamp: Date(), prefillTokPerSec: 420.0, decodeTokPerSec: 52.5, rssGiB: 21.4, promptTokens: 256, predictedTokens: 96)
+        let benchCfg = ModelBenchmarkResult.Config(contextTokens: 65_536, kvQ8: true, parallelSlots: 2, draftModelID: "hub-draft")
+        let bench = ModelBenchmarkResult(timestamp: Date(), prefillTokPerSec: 420.0, decodeTokPerSec: 52.5, rssGiB: 21.4,
+                                         promptTokens: 256, predictedTokens: 96, contextTokens: 65_536, kvQ8: true,
+                                         parallelSlots: 2, draftModelID: "hub-draft")
         try ModelBenchmarkResult.save(bench, id: id, controlRoot: control)
         let loadedBench = ModelBenchmarkResult.load(id: id, controlRoot: control)
-        expect(loadedBench?.decodeTokPerSec == 52.5 && loadedBench?.promptTokens == 256, "benchmark round-trip failed")
+        expect(loadedBench?.decodeTokPerSec == 52.5 && loadedBench?.promptTokens == 256 && loadedBench?.matches(benchCfg) == true,
+               "benchmark config round-trip failed")
+        expect(loadedBench?.matches(.init(contextTokens: 32_768, kvQ8: true, parallelSlots: 2, draftModelID: "hub-draft")) == false,
+               "benchmark must detect changed context config")
+        let legacyJSON = Data(#"{"timestamp":0,"prefillTokPerSec":100,"decodeTokPerSec":20,"promptTokens":64,"predictedTokens":32}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(ModelBenchmarkResult.self, from: legacyJSON)
+        expect(decodedLegacy.isLegacyConfig && decodedLegacy.matches(benchCfg), "legacy benchmark JSON must remain readable")
 
         try await checkLoopbackTransport()
         let first = LocalModelRouter.Route(worker: .init(id: "hub-one", port: 8001, pid: 10),
@@ -445,9 +454,13 @@ struct TestModelDelete {
             HubFile(path: "mmproj-vlm-F16.gguf", bytes: 800_000)
         ])
         expect(Hub.modelFiles(rev).first?.bytes == 10_800_000, "catalog choice must include its associated projector download")
+        expect(Hub.pairedProjector(for: "vlm-Q4_K_M.gguf", in: rev)?.path == "mmproj-vlm-F16.gguf",
+               "pairedProjector must surface the unambiguous vision projector")
         let ambiguous = HubRevision(repo: rev.repo, sha: rev.sha, files: rev.files + [
             HubFile(path: "mmproj-vlm-Q8_0.gguf", bytes: 400_000), HubFile(path: "mmproj-F16.gguf", bytes: 300_000)
         ])
+        expect(Hub.pairedProjector(for: "vlm-Q4_K_M.gguf", in: ambiguous) == nil,
+               "pairedProjector must return nil when multiple projectors match")
         expect(Hub.modelFiles(ambiguous).first?.bytes == 10_000_000, "do not pick an ambiguous or generic projector")
 
         print("test_model_delete: OK")
