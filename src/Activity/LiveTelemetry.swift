@@ -93,10 +93,10 @@ struct ModelTelemetryRow: View {
                 HStack(spacing: 6) {
                     if let name {
                         Text(verbatim: name).font(.caption.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                        Spacer(minLength: 4)
                     }
-                    Spacer(minLength: 4)
                     if slots.isEmpty {
-                        Text(!snapshot.sampled ? "Checking slots…" : snapshot.slots == nil ? "Passive slot metrics unavailable" : "Sleeping")
+                        Text(!snapshot.sampled ? "Checking live KV slots…" : snapshot.slots == nil ? "Live slot metrics unavailable" : "Idle · sleeping")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -112,8 +112,7 @@ struct ModelTelemetryRow: View {
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
                     }.font(.caption)
-                    ProgressView(value: slot.fillFraction, total: 1).progressViewStyle(.linear)
-                        .tint(slot.fillFraction > 0.85 ? Color.orange : Color.accentColor)
+                    MeterBar(fraction: slot.fillFraction, tint: slot.fillFraction > 0.85 ? .orange : .accentColor, height: 4)
                 }
             }
         }

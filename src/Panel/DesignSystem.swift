@@ -62,6 +62,28 @@ struct StatusDot: View {
     }
 }
 
+/// Slim, deterministic horizontal progress meter for memory budgets and KV slot usage.
+struct MeterBar: View {
+    let fraction: Double
+    var tint: Color = .accentColor
+    var height: CGFloat = 5
+
+    var body: some View {
+        let clamped = fraction.isFinite ? min(max(fraction, 0), 1) : 0
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.primary.opacity(0.10))
+                if clamped > 0 {
+                    Capsule().fill(tint)
+                        .frame(width: max(height, geo.size.width * clamped))
+                }
+            }
+        }
+        .frame(height: height)
+        .accessibilityHidden(true)
+    }
+}
+
 private struct HoverHighlight: ViewModifier {
     private final class HoverBox: ObservableObject { @Published var over = false }
     @StateObject private var box = HoverBox()
