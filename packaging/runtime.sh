@@ -23,6 +23,14 @@ recognized_app() {
     [ "$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$1/Contents/Info.plist" 2>/dev/null)" = local.roster.model-controls ] &&
     [ "$(/usr/bin/plutil -extract CFBundleExecutable raw -o - "$1/Contents/Info.plist" 2>/dev/null)" = LocalModels ]
 }
+# For read-only checkout diagnostics and repair controls: never follow a
+# substituted helper directory or execute a probe to establish the seal.
+intact_app() {
+  [ -d "$1" ] && [ ! -L "$1" ] && [ ! -L "$1/Contents" ] &&
+    [ -f "$1/Contents/Info.plist" ] && [ ! -L "$1/Contents/Info.plist" ] &&
+    [ ! -L "$1/Contents/Helpers" ] && [ ! -L "$1/Contents/Resources" ] &&
+    /usr/bin/codesign --verify --strict --deep "$1" && recognized_app "$1"
+}
 installed_capabilities() {
   [ -f "$1/Contents/Resources/llama-capabilities" ] ||
     { /usr/bin/codesign --verify --deep --strict "$1" 2>/dev/null &&

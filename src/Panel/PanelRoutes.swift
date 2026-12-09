@@ -54,10 +54,14 @@ struct ModelPanel: View {
     let review: (PanelNotice) -> Void
     @ViewBuilder private var setupAttention: some View {
         if inventory.hasChecked {
-            if let component = LocalComponent.allCases.first(where: { inventory.result(for: $0).state != .ready }) {
+            if let component = LocalComponent.allCases.first(where: {
+                let state = inventory.result(for: $0).state
+                return $0.required ? state != .ready : state == .failed
+            }) {
                 let check = inventory.result(for: component)
                 attention("\(component.title) needs attention", action: "Review") {
-                    review(PanelNotice(title: component.title, detail: check.detail + "\n\n" + ToolInventory.restoreAdvice,
+                    let detail = component.required ? check.detail + "\n\n" + ToolInventory.restoreAdvice : check.detail
+                    review(PanelNotice(title: component.title, detail: detail,
                                        button: "Check again", action: inventory.check, copyReport: {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(inventory.report, forType: .string)

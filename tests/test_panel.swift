@@ -474,6 +474,33 @@ import WebKit
         }
         return
     }
+    if ProcessInfo.processInfo.environment["PANEL_TEST_TOOLS"] == "live-damage" {
+        guard !inspecting, panel.isShown, ToolInventory.shared.healthy else { return }
+        inspecting = true
+        Task { @MainActor in
+            let bundle = Bundle.main.bundleURL
+            guard bundle.lastPathComponent == "Panel Check.app", Bundle.main.bundleIdentifier == "local.models.panel-check" else {
+                print("Refusing to change a non-test installation"); exit(1)
+            }
+            let server = bundle.appendingPathComponent("Contents/Helpers/llama-server")
+            let saved = bundle.deletingLastPathComponent().appendingPathComponent("held-server")
+            do {
+                try FileManager.default.moveItem(at: server, to: saved)
+                let inventory = ToolInventory.shared
+                for _ in 0..<150 {
+                    if inventory.hasChecked && !inventory.healthy && host.rootView.route == .settings { break }
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+                let detected = inventory.hasChecked && !inventory.healthy && host.rootView.route == .settings
+                try FileManager.default.moveItem(at: saved, to: server)
+                guard detected else { print("Missing live server did not open diagnostics"); exit(1) }
+                for _ in 0..<150 where !inventory.healthy { try await Task.sleep(for: .milliseconds(100)) }
+                guard inventory.healthy else { print("Restored server was not reverified"); exit(1) }
+                print("Verified live missing-server warning, navigation to diagnostics and recovery without restarting."); exit(0)
+            } catch { print(error); exit(1) }
+        }
+        return
+    }
     if let mode = ProcessInfo.processInfo.environment["PANEL_TEST_TOOLS"], ["1", "missing"].contains(mode) {
         guard !inspecting, panel.isShown, host.view.window?.isVisible == true, ToolInventory.shared.hasChecked else { return }
         inspecting = true
@@ -942,7 +969,12 @@ import WebKit
             require(panelTestPasteboard.string(forType: .string) == "http://127.0.0.1:\(expectedPort)/v1", "wrong API base URL")
             if let blocked = dashboard.models.first(where: { $0.stopped && !$0.needsSetup && $0.decision == "blocked" }) {
                 dashboard.act(.selectChat(blocked.id))
-                require(host.rootView.notice?.action == nil && host.rootView.notice != nil, "blocked model offered a launch")
+                guard let restriction = host.rootView.notice else { require(false, "missing admission diagnosis for \(blocked.name)"); return }
+                let recoveryOnly = restriction.action == nil || restriction.button == "Use available port" ||
+                    dashboard.models.contains { PanelModel.registered($0.state) && restriction.button == "Stop \($0.name)" }
+                require(restriction.title == "Cannot start \(blocked.name)" && recoveryOnly &&
+                        host.rootView.localChat === firstChat && !host.rootView.dashboard.busy,
+                        "blocked selection did not preserve chat and offer only recovery: \(restriction.title), \(restriction.button ?? "no action")")
                 host.rootView.back(); verify(.chat(id: expectedID, name: ready.name, port: expectedPort))
             }
             host.rootView.back()

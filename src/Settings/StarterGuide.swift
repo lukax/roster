@@ -162,7 +162,7 @@ struct StarterGuide: View {
                         Divider()
                         HStack(spacing: 8) {
                             Button(ompConnection.busy ? "Checking omp…" : "Set up omp plugin") { ompConnection.setUp(manual: true) }
-                                .controlSize(.small).disabled(ompConnection.busy)
+                                .controlSize(.small).disabled(ompConnection.busy || !inventory.healthy)
                             Text("omp plugin: \(ompConnection.statusLabel)").font(.caption).foregroundStyle(.secondary)
                         }
                         if !ompConnection.busy && !ompConnection.message.isEmpty {

@@ -71,7 +71,7 @@ Installed models, native chat, and the loopback API work offline. Update checks 
 
 ## Recovery
 
-If a model won’t start, open **Settings → Local services** for the failed check. To reinstall offline, stop managed models, quit Roster, and run the saved recovery kit:
+If a model won’t start, open **Settings → Local services** for the failed check. Roster rechecks its installation when bundled files change. If `llama-server` or a required library is missing, reinstall the whole app from the official release rather than copying in a binary from another version. If Roster itself won’t open, run `./repair.sh doctor` from a trusted checkout. To reinstall offline, stop managed models, quit Roster, and run your trusted recovery kit:
 
 ```sh
 "$HOME/Library/Application Support/Local Models/Recovery/restore.command"

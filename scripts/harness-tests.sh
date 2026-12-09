@@ -27,6 +27,7 @@ echo "--- running ---"
 "$out/test_app_update_install"
 "$out/test-omp-setup"
 python3 tests/test_recovery_repair.py
+python3 tests/test_doctor.py
 "$out/test_activity"
 "$out/test_fetch_gate"
 "$out/test_markdown"

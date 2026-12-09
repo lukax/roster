@@ -1,7 +1,7 @@
 import Foundation
 
 @main enum ComponentChecks {
-    @MainActor static func main() async {
+    @MainActor static func main() async throws {
         func model(_ state: String, port: Int = 8089, needsSetup: Bool = false) -> PanelModel {
             PanelModel(id: "test", name: "Test", state: state, port: port, needsSetup: needsSetup)
         }
@@ -51,6 +51,78 @@ import Foundation
         precondition(flashMsg.contains("DeepSeek-V4-Flash") && !flashMsg.contains("local.roster."))
         print("Verified \(cases.count) component states: installing weights or opening the UI never implies an API is serving.")
         await checkCatalogSelection()
+        try checkInventory()
+    }
+
+    private static func checkInventory() throws {
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: work, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: work) }
+        let app = work.appendingPathComponent("Roster.app"), ran = work.appendingPathComponent("inventory-ran")
+        let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        func shell(_ script: String) throws {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/sh")
+            p.arguments = ["-eu", "-c", script, "fixture", app.path]
+            p.currentDirectoryURL = repo
+            try p.run()
+            p.waitUntilExit()
+            precondition(p.terminationStatus == 0, "Could not prepare signed inventory fixture.")
+        }
+        // Use the real inventory and package contract. The marker makes even an
+        // unsuccessful attempt to run the inventory after tampering observable.
+        try shell(#"""
+        . ./packaging/runtime.sh
+        c="$1/Contents"; h="$c/Helpers"; r="$c/Resources"
+        mkdir -p "$c/MacOS" "$h" "$r/scripts/deepseek" "$r/RecoveryKit/packaging"
+        /usr/bin/plutil -create xml1 "$c/Info.plist"
+        /usr/bin/plutil -insert CFBundleIdentifier -string test.roster.inventory "$c/Info.plist"
+        /usr/bin/plutil -insert CFBundlePackageType -string APPL "$c/Info.plist"
+        /usr/bin/plutil -insert CFBundleExecutable -string LocalModels "$c/Info.plist"
+        version="${release#b} (fixture)"
+        printf '#include <stdio.h>\nint main(void) { puts("version: %s"); }\n' "$version" |
+          /usr/bin/xcrun clang -x c - -o "$c/MacOS/LocalModels"
+        cp "$c/MacOS/LocalModels" "$h/llama-server"
+        cp "$h/llama-server" "$h/model-admission"
+        /usr/bin/xcrun clang -dynamiclib -x c /dev/null -o "$1/../fixture.dylib"
+        for image in $runtime_images; do
+          [ "$image" = llama-server ] || cp "$1/../fixture.dylib" "$h/$image"
+        done
+        printf 'portable %s\n' "$release" > "$r/runtime-kind"
+        /usr/bin/plutil -create xml1 "$r/tool-versions.plist"
+        /usr/bin/plutil -insert llamaVersion -string "$version" "$r/tool-versions.plist"
+        /usr/bin/plutil -insert webVersion -string 'build fixture' "$r/tool-versions.plist"
+        cp WebChat.html "$r/"
+        cp scripts/models.sh "$r/scripts/"
+        cp scripts/deepseek/run.sh "$r/scripts/deepseek/"
+        cp packaging/runtime.sh "$r/RecoveryKit/packaging/"
+        { printf ': > "$1/../inventory-ran"\n'; cat scripts/tool-inventory.sh; } > "$r/scripts/tool-inventory.sh"
+        """#)
+        let sign = #"/usr/bin/codesign --force --deep --sign - --timestamp=none "$1""#
+        try shell(sign)
+        let intact = ToolInventory.inspect(app)
+        precondition(LocalComponent.allCases.allSatisfy { !$0.required || intact[$0]?.state == .ready }, "\(intact)")
+        precondition(intact[.recovery]?.state == .notChecked, "Non-user installs must not maintain a user's recovery kit.")
+
+        for name in ["llama-server", "libggml-cpu.1.dylib"] {
+            let image = app.appendingPathComponent("Contents/Helpers/\(name)"), saved = work.appendingPathComponent(name)
+            try fm.removeItem(at: ran)
+            try fm.moveItem(at: image, to: saved)
+            let broken = ToolInventory.inspect(app)
+            precondition(broken[.signature]?.state == .failed && broken[.server]?.state == .failed && broken[.server]?.detail.contains(name) == true)
+            precondition(broken[.admission]?.state == .notChecked && !fm.fileExists(atPath: ran.path),
+                         "A damaged seal must neither execute bundled code nor certify remaining files.")
+
+            try shell(sign)
+            let incomplete = ToolInventory.inspect(app)
+            precondition(incomplete[.signature]?.state == .ready && incomplete[.server]?.state == .failed &&
+                         incomplete[.server]?.detail.contains(name) == true && incomplete[.recovery]?.state == .notChecked,
+                         "A valid signature must not hide the missing \(name).")
+            try fm.moveItem(at: saved, to: image)
+            try shell(sign)
+        }
+        print("Verified signed and tampered app diagnostics for missing server and runtime library.")
     }
 
     @MainActor private static func checkCatalogSelection() async {

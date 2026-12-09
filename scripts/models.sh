@@ -6,8 +6,8 @@ control="$root/LocalModels"
 scripts=$(/bin/zsh -fc 'print -r -- ${1:A:h}' _ "$0") || exit 1
 prefix=local.roster.
 case "$scripts" in
-  */Contents/Resources/scripts) helpers="${scripts%/Resources/scripts}/Helpers"; bundled=yes;;
-  *) helpers="$HOME/Applications/Roster.app/Contents/Helpers"; bundled=no;;
+  */Contents/Resources/scripts) helpers="${scripts%/Resources/scripts}/Helpers";;
+  *) helpers="${ROSTER_REPAIR_APP:-$HOME/Applications/Roster.app}/Contents/Helpers";;
 esac
 
 select_model() {
@@ -262,7 +262,6 @@ drained() {
 
 runtime_available() {
   server="$helpers/llama-server"
-  if [ "$bundled" = no ] && [ ! -x "$server" ]; then server=$(command -v llama-server) || server=; fi
   [ -f "$helpers/model-admission" ] && [ -x "$helpers/model-admission" ] && [ -f "$server" ] && [ -x "$server" ] || {
     verdict='blocked The inference runtime or admission helper is missing. Install the complete Roster app.'; return 1;
   }
@@ -539,7 +538,7 @@ submit_job() {
   esac
   set -- "$@" --sleep-idle-seconds "$((minutes * 60))"
   scfile="$control/slotcache/$id"
-  if [ "$server" = "$helpers/llama-server" ] && [ -f "$helpers/../Resources/llama-idle-cache" ] &&
+  if [ -f "$helpers/../Resources/llama-idle-cache" ] &&
      [ ! -L "$control/slotcache" ] && [ -f "$scfile" ] && [ ! -L "$scfile" ] && [ "$(/usr/bin/head -n 1 "$scfile")" = on ]; then
     set -- "$@" --warm-slots-on-sleep
   fi
@@ -557,7 +556,7 @@ submit_job() {
   fi
   capfile="$control/caps/$id"
   if [ -f "$capfile" ] && [ ! -L "$capfile" ] && [ -s "$capfile" ]; then
-    if [ "$server" = "$helpers/llama-server" ] && [ -f "$helpers/../Resources/llama-capabilities" ]; then
+    if [ -f "$helpers/../Resources/llama-capabilities" ]; then
       caps=$(/usr/bin/tr '\n' ',' < "$capfile" | /usr/bin/sed 's/,$//')
       [ -z "$caps" ] || set -- "$@" --capabilities "$caps"
     else

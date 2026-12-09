@@ -90,6 +90,7 @@ One app module, no framework or package dependency for the directory layout. `sc
 - The shared panel activity strip leads to a local, bounded operation history. It distinguishes control submission from verified server readiness; operation labels, not prompts, replies, reasoning, tool bodies or attachments, are persisted.
 - Prepared app updates now install on normal quit while launchd models keep serving. A model start, stop or other controller mutation still excludes the bundle swap.
 - With Auto updates enabled, a prepared release restarts Roster when the panel is closed and app work is idle. Explicit Quit stays quit. The unified API router preference keeps status and URL copying on one line, with the explanation on hover.
+- Local services rechecks the installed bundle when its files change and reports broken dependencies without running an unverified tool. Restore a damaged app as a unit; automatic repair remains limited to missing recovery-kit files.
 
 ## Offline recovery on this Mac
 

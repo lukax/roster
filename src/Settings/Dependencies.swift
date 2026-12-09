@@ -62,12 +62,14 @@ struct ComponentCheck {
     }
 
     var blockerSummary: String? {
-        guard hasChecked, let item = LocalComponent.allCases.first(where: { $0.required && checks[$0]?.state != .ready }) else { return nil }
-        let check = result(for: item)
-        return "\(item.title): \(check.detail.prefix(while: { !$0.isNewline }))"
+        guard hasChecked else { return nil }
+        // Lead with what needs replacing, not just codesign's generic failure.
+        let failedFile = LocalComponent.allCases.first { $0.required && $0 != .signature && checks[$0]?.state == .failed }
+        guard let item = failedFile ?? LocalComponent.allCases.first(where: { $0.required && checks[$0]?.state != .ready }) else { return nil }
+        return "\(item.title): \(result(for: item).detail.prefix(while: { !$0.isNewline }))"
     }
 
-    static let restoreAdvice = "Stop your models and quit Roster. Reinstall the complete app from a trusted offline copy or use ./repair.sh restore /path/to/trusted-recovery.zip. Keep your model weights in place."
+    static let restoreAdvice = "Stop your models and quit Roster before replacing the app. For /Applications/Roster.app, reinstall the whole app from a trusted Roster disk image. To restore ~/Applications/Roster.app offline, run ./repair.sh restore /path/to/trusted-recovery.zip from a trusted Roster checkout. Neither method requires removing your model weights."
     var report: String {
         guard hasChecked else { return "" }
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
@@ -98,7 +100,7 @@ struct ComponentCheck {
         }
     }
 
-    private nonisolated static func inspect(_ bundle: URL) -> [LocalComponent: ComponentCheck] {
+    nonisolated static func inspect(_ bundle: URL) -> [LocalComponent: ComponentCheck] {
         let fm = FileManager.default
         func run(_ program: String, _ arguments: [String]) -> (ok: Bool, output: String) {
             let task = Process(), output = Pipe()
@@ -113,17 +115,54 @@ struct ComponentCheck {
             return (task.terminationStatus == 0, String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
         }
 
+        let contents = bundle.resolvingSymlinksInPath().appendingPathComponent("Contents")
+        func fileProblem(_ path: String, executable: Bool = false) -> String? {
+            let url = contents.appendingPathComponent(path)
+            guard url.resolvingSymlinksInPath().path == url.path else { return "\(path) is a link or is inside a linked directory." }
+            guard let attrs = try? fm.attributesOfItem(atPath: url.path) else { return "\(path) is missing or inaccessible." }
+            guard attrs[.type] as? FileAttributeType == .typeRegular,
+                  let size = attrs[.size] as? NSNumber, size.uint64Value > 0,
+                  fm.isReadableFile(atPath: url.path) else { return "\(path) is not a readable, nonempty file." }
+            if executable && !fm.isExecutableFile(atPath: url.path) { return "\(path) is not executable." }
+            return nil
+        }
+
         // Never run bundled code, including the inventory script, to diagnose a broken seal.
-        let seal = run("/usr/bin/codesign", ["--verify", "--strict", "--deep", bundle.path])
+        let seal = run("/usr/bin/codesign", ["--verify", "--strict", "--deep", "--verbose=1", bundle.path])
         guard seal.ok else {
             let detail = seal.output.replacingOccurrences(of: bundle.path, with: bundle.lastPathComponent)
-            let skipped = ComponentCheck(state: .notChecked, detail: "Skipped because the app signature could not be verified.")
+            let skipped = ComponentCheck(state: .notChecked, detail: "Not verified. No bundled tools were run because the app signature check failed.")
             var checks = Dictionary(uniqueKeysWithValues: LocalComponent.allCases.map { ($0, skipped) })
-            checks[.signature] = ComponentCheck(state: .failed, detail: "The app signature is invalid or the installation is incomplete.\n\(detail)")
+            checks[.signature] = ComponentCheck(state: .failed, detail: "The app signature is invalid or the installation is incomplete. Reinstall the complete app from a trusted copy.\n\(detail)")
+            func diagnose(_ component: LocalComponent, files: [String] = [], executables: [String] = []) {
+                let problems = executables.compactMap { fileProblem($0, executable: true) } + files.compactMap { fileProblem($0) }
+                if !problems.isEmpty { checks[component] = ComponentCheck(state: .failed, detail: problems.joined(separator: "\n")) }
+            }
+            // Baseline images in packaging/runtime.sh, independent of the suspect bundle's manifest.
+            // Optional backend and host-specific libraries are covered by the seal diagnostic.
+            let libraries = ["libllama-server-impl", "libllama-common.1", "libmtmd.1", "libllama.1", "libggml.1",
+                             "libggml-base.1", "libggml-cpu.1", "libggml-blas.1", "libggml-metal.1"]
+            diagnose(.server, files: libraries.map { "Helpers/\($0).dylib" }, executables: ["Helpers/llama-server"])
+            diagnose(.package, files: ["Resources/runtime-kind"])
+            diagnose(.chat, files: ["Resources/tool-versions.plist"])
+            diagnose(.controls, files: ["Resources/scripts/tool-inventory.sh"],
+                     executables: ["MacOS/LocalModels", "Resources/scripts/models.sh", "Resources/scripts/deepseek/run.sh"])
+            diagnose(.admission, executables: ["Helpers/model-admission"])
+            diagnose(.browser, files: ["Resources/WebChat.html"])
+            diagnose(.recovery, files: ["Resources/scripts/ensure-recovery.sh", "Resources/RecoveryKit/install.sh",
+                                        "Resources/RecoveryKit/restore.command", "Resources/RecoveryKit/packaging/runtime.sh"],
+                     executables: ["Helpers/recovery-kit"])
             return checks
         }
         var checks: [LocalComponent: ComponentCheck] = [.signature: ComponentCheck(state: .ready, detail: "The signed app and its bundled files passed verification.")]
         let scripts = bundle.appendingPathComponent("Contents/Resources/scripts")
+        if let problem = fileProblem("Resources/scripts/tool-inventory.sh") ?? fileProblem("Resources/RecoveryKit/packaging/runtime.sh") {
+            checks[.controls] = ComponentCheck(state: .failed, detail: problem)
+            for item in LocalComponent.allCases where checks[item] == nil {
+                checks[item] = ComponentCheck(state: .notChecked, detail: "Skipped because the bundled inventory script is unavailable.")
+            }
+            return checks
+        }
         let inventory = run("/bin/sh", [scripts.appendingPathComponent("tool-inventory.sh").path, bundle.path, "--verified-records"])
         let probes = LocalComponent.allCases.filter { $0 != .signature && $0 != .recovery }
         var valid = true
@@ -134,8 +173,11 @@ struct ComponentCheck {
                   fields[1] == "ready" || fields[1] == "failed" else { valid = false; break }
             checks[component] = ComponentCheck(state: fields[1] == "ready" ? .ready : .failed, detail: String(fields[2]))
         }
-        if !valid || inventory.ok != !probes.contains(where: { checks[$0]?.state == .failed }) {
+        if !valid || probes.contains(where: { checks[$0] == nil }) ||
+            inventory.ok != !probes.contains(where: { checks[$0]?.state == .failed }) {
+            let invalid = ComponentCheck(state: .failed, detail: "The bundled inventory script returned an incomplete or invalid report. Reinstall the complete app from a trusted copy.")
             for item in probes { checks[item] = nil }
+            checks[.controls] = invalid
         }
         for item in probes where checks[item] == nil {
             checks[item] = ComponentCheck(state: .notChecked, detail: "The bundled check did not return a valid result.")
@@ -146,7 +188,7 @@ struct ComponentCheck {
         }
         let installed = fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Roster.app")
         guard bundle.standardizedFileURL.path == installed.standardizedFileURL.path else {
-            checks[.recovery] = ComponentCheck(state: .notChecked, detail: "Open ~/Applications/Roster.app to check and maintain its offline recovery kit.")
+            checks[.recovery] = ComponentCheck(state: .notChecked, detail: "Only the installation in ~/Applications/Roster.app maintains an offline recovery kit. For an app installed in /Applications, keep a trusted Roster disk image for reinstallation.")
             return checks
         }
         let physicalApp = fm.homeDirectoryForCurrentUser.resolvingSymlinksInPath().appendingPathComponent("Applications/Roster.app")
@@ -171,10 +213,13 @@ struct ComponentActions: View {
     var body: some View {
         Button("Check again", action: inventory.check).disabled(inventory.checking)
         Button("Copy report") { copy(inventory.report) }.disabled(!inventory.hasChecked)
-        if item == .recovery && inventory.hasKit || item != .recovery && inventory.result(for: item).state == .failed {
+        if item == .recovery && inventory.hasKit {
             Divider()
             Button("Copy offline restore command") { copy(Self.restoreCommand) }
                 .help("Stop your models and quit Roster before running the command. Your weights stay in place.")
+        } else if item != .recovery && inventory.result(for: item).state == .failed {
+            Divider()
+            Button("Copy reinstall instructions") { copy(ToolInventory.restoreAdvice) }
         }
     }
 

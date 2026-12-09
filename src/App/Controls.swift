@@ -2,6 +2,7 @@
 import AppKit
 import SwiftUI
 import ServiceManagement
+import CoreServices
 
 private let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Models")
 
@@ -21,6 +22,9 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var lastControlFailure: PanelNotice?
     private var pendingServiceLanding = false, focusLocalServices = false
     private var hadRequiredFailure = false
+    private var bundleEvents: FSEventStreamRef?
+    private var inventoryChangedDuringCheck = false
+    private var checkedAutomaticPluginSetup = false
     // Transient status shown as a floating toast, never as a content replacement.
     private var banner: String?
     private static let autoStartKey = "autoStartModel"
@@ -129,7 +133,6 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
     @MainActor func applicationDidFinishLaunching(_ note: Notification) {
         ModelActivity.shared.record("Roster started.")
-        OmpPluginConnection.shared.setUp(manual: false)
         GlobalHotkey.shared.onTrigger = { [weak self] in self?.showPanel() }
         GlobalHotkey.shared.applySaved()
         RuntimeUpdates.shared.onAvailable = { [weak self] build in
@@ -148,6 +151,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         RuntimeUpdates.shared.scheduleAutomaticCheck()
         AppUpdates.shared.scheduleAutomaticCheck()
         ToolInventory.shared.didCheck = { [weak self] in self?.inventoryChecked() }
+        watchInstallation()
         ToolInventory.shared.check()
         item.button?.imagePosition = .imageOnly
         item.button?.target = self; item.button?.action = #selector(showPanel)
@@ -228,6 +232,11 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return .terminateLater
     }
     func applicationWillTerminate(_ notification: Notification) {
+        if let stream = bundleEvents {
+            FSEventStreamStop(stream)
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+        }
         Downloads.shared.save()
         LocalModelRouter.shared.stop()
         GlobalHotkey.shared.unregister()
@@ -246,8 +255,38 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         catalog.openRepository(repo)
         navigate(.catalog)
     }
+    // Recheck the seal on filesystem changes, not on every model status poll.
+    private func watchInstallation() {
+        var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
+                                           retain: nil, release: nil, copyDescription: nil)
+        let path = Bundle.main.bundleURL.path
+        guard let stream = FSEventStreamCreate(nil, { _, info, _, _, _, _ in
+            guard let info else { return }
+            MainActor.assumeIsolated {
+                let controls = Unmanaged<Controls>.fromOpaque(info).takeUnretainedValue()
+                guard controls.exitIntent == nil else { return }
+                if ToolInventory.shared.checking { controls.inventoryChangedDuringCheck = true }
+                else { ToolInventory.shared.check() }
+            }
+        }, &context, [path] as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.5,
+            FSEventStreamCreateFlags(kFSEventStreamCreateFlagWatchRoot)) else { return }
+        FSEventStreamSetDispatchQueue(stream, .main)
+        if FSEventStreamStart(stream) { bundleEvents = stream }
+        else { FSEventStreamInvalidate(stream); FSEventStreamRelease(stream) }
+    }
+
     private func inventoryChecked() {
         let inventory = ToolInventory.shared
+        guard exitIntent == nil else { return }
+        if inventoryChangedDuringCheck {
+            inventoryChangedDuringCheck = false
+            inventory.check()
+            return
+        }
+        if inventory.healthy && !checkedAutomaticPluginSetup {
+            checkedAutomaticPluginSetup = true
+            OmpPluginConnection.shared.setUp(manual: false)
+        }
         let failed = inventory.hasChecked && !inventory.healthy
         if failed && !hadRequiredFailure {
             didAutoStart = true // A later repair is not an unattended launch request.
