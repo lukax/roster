@@ -68,6 +68,7 @@ if [ -x "$mlx_cache/mlx-worker" ]; then
   cp "$mlx_cache/mlx-worker" "$app/Contents/Helpers/mlx-worker"
   if [ -d "$mlx_cache/mlx-swift_Cmlx.bundle" ]; then
     cp -R "$mlx_cache/mlx-swift_Cmlx.bundle" "$app/Contents/Helpers/mlx-swift_Cmlx.bundle"
+    /usr/bin/codesign --force $timestamp --sign "${CODESIGN_IDENTITY:--}" "$app/Contents/Helpers/mlx-swift_Cmlx.bundle"
   fi
   /usr/bin/codesign --force --options runtime $timestamp --sign "${CODESIGN_IDENTITY:--}" "$app/Contents/Helpers/mlx-worker"
 fi

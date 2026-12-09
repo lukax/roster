@@ -114,7 +114,7 @@ actor MLXEngine {
         guard config.sleepIdleSeconds > 0, activeRequests == 0, !sleeping, container != nil else { return }
         if ContinuousClock.now - lastActivity >= .seconds(config.sleepIdleSeconds) {
             container = nil
-            MLX.GPU.clearCache()
+            Memory.clearCache()
             sleeping = true
         }
     }
@@ -139,7 +139,7 @@ actor MLXEngine {
             lastActivity = .now
         }
         let model = try await ensureLoaded()
-        let chatMessages: [Chat.Message] = messages.compactMap { msg in
+        let rawMessages: [(String, String)] = messages.compactMap { msg in
             guard let role = msg["role"] as? String else { return nil }
             let content: String
             if let str = msg["content"] as? String {
@@ -149,28 +149,31 @@ actor MLXEngine {
             } else {
                 return nil
             }
-            switch role {
-            case "system": return .system(content)
-            case "assistant": return .assistant(content)
-            default: return .user(content)
-            }
+            return (role, content)
         }
-        let userInput = UserInput(chat: chatMessages)
         let params = GenerateParameters(
             maxTokens: maxTokens > 0 ? maxTokens : 2048,
             temperature: temperature ?? config.temp,
             topP: topP ?? config.topP,
             repetitionPenalty: config.repeatPenalty > 1.0 ? config.repeatPenalty : nil
         )
-        let startTime = ContinuousClock.now
-        var firstTokenTime: ContinuousClock.Instant?
-        var fullText = ""
-        var promptTokens = 0
-        var predictedTokens = 0
-        var promptTPS = 0.0
-        var decodeTPS = 0.0
+        return try await model.perform { context -> GenerationStats in
+            let chatMessages: [Chat.Message] = rawMessages.map { role, content in
+                switch role {
+                case "system": return .system(content)
+                case "assistant": return .assistant(content)
+                default: return .user(content)
+                }
+            }
+            let userInput = UserInput(chat: chatMessages)
+            let startTime = ContinuousClock.now
+            var firstTokenTime: ContinuousClock.Instant?
+            var fullText = ""
+            var promptTokens = 0
+            var predictedTokens = 0
+            var promptTPS = 0.0
+            var decodeTPS = 0.0
 
-        try await model.perform { context in
             let lmInput = try await context.processor.prepare(input: userInput)
             let stream = try MLXLMCommon.generate(input: lmInput, parameters: params, context: context)
             for await event in stream {
@@ -188,19 +191,19 @@ actor MLXEngine {
                     break
                 }
             }
+            if decodeTPS == 0, predictedTokens > 0, let firstTokenTime {
+                let elapsed = Double((ContinuousClock.now - firstTokenTime).components.seconds)
+                    + Double((ContinuousClock.now - firstTokenTime).components.attoseconds) / 1e18
+                if elapsed > 0 { decodeTPS = Double(predictedTokens) / elapsed }
+            }
+            if promptTPS == 0, promptTokens > 0 {
+                let elapsed = Double(((firstTokenTime ?? .now) - startTime).components.seconds)
+                    + Double(((firstTokenTime ?? .now) - startTime).components.attoseconds) / 1e18
+                if elapsed > 0 { promptTPS = Double(promptTokens) / elapsed }
+            }
+            return GenerationStats(text: fullText, promptTokens: promptTokens, predictedTokens: predictedTokens,
+                                   promptTokPerSec: promptTPS, decodeTokPerSec: decodeTPS)
         }
-        if decodeTPS == 0, predictedTokens > 0, let firstTokenTime {
-            let elapsed = Double((ContinuousClock.now - firstTokenTime).components.seconds)
-                + Double((ContinuousClock.now - firstTokenTime).components.attoseconds) / 1e18
-            if elapsed > 0 { decodeTPS = Double(predictedTokens) / elapsed }
-        }
-        if promptTPS == 0, promptTokens > 0 {
-            let elapsed = Double(((firstTokenTime ?? .now) - startTime).components.seconds)
-                + Double(((firstTokenTime ?? .now) - startTime).components.attoseconds) / 1e18
-            if elapsed > 0 { promptTPS = Double(promptTokens) / elapsed }
-        }
-        return GenerationStats(text: fullText, promptTokens: promptTokens, predictedTokens: predictedTokens,
-                               promptTokPerSec: promptTPS, decodeTokPerSec: decodeTPS)
     }
 }
 
