@@ -24,7 +24,7 @@ if command -v omp >/dev/null; then
 fi
 python3 tests/test_local_model_router.py "$@"
 if command -v omp >/dev/null; then
-    python3 tests/test_omp_link.py "$out/setup"
+    sh tests/check-omp-link.sh "$out/setup"
     python3 tests/test_omp_provider.py
 else
     echo 'SKIP: omp not installed; real plugin link and provider tests not run.'
