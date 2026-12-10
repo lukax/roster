@@ -47,6 +47,13 @@ extension View {
     func hoverSurface(cornerRadius: CGFloat = 6, accent: Bool = false) -> some View {
         self.modifier(HoverHighlight(cornerRadius: cornerRadius, accent: accent))
     }
+
+    /// Centered reading column for wide popovers. Compact widths still fill the
+    /// panel edge to edge, so the default 560pt layout is unchanged.
+    func panelColumn(_ maxWidth: CGFloat = 760) -> some View {
+        self.frame(maxWidth: maxWidth, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .center)
+    }
 }
 
 /// Crisp semantic status indicator dot.
@@ -112,18 +119,27 @@ private struct HoverHighlight: ViewModifier {
 /// Groups a macOS-style section header tightly above its card content.
 struct PanelSection<Trailing: View, Content: View>: View {
     let title: String
+    let symbol: String?
     @ViewBuilder let trailing: () -> Trailing
     @ViewBuilder let content: () -> Content
 
-    init(_ title: String, @ViewBuilder trailing: @escaping () -> Trailing, @ViewBuilder content: @escaping () -> Content) {
+    init(_ title: String, symbol: String? = nil,
+         @ViewBuilder trailing: @escaping () -> Trailing, @ViewBuilder content: @escaping () -> Content) {
         self.title = title
+        self.symbol = symbol
         self.trailing = trailing
         self.content = content
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 5) {
+                if let symbol {
+                    Image(systemName: symbol)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                }
                 Text(title)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.secondary)
@@ -137,8 +153,49 @@ struct PanelSection<Trailing: View, Content: View>: View {
 }
 
 extension PanelSection where Trailing == EmptyView {
-    init(_ title: String, @ViewBuilder content: @escaping () -> Content) {
-        self.init(title, trailing: { EmptyView() }, content: content)
+    init(_ title: String, symbol: String? = nil, @ViewBuilder content: @escaping () -> Content) {
+        self.init(title, symbol: symbol, trailing: { EmptyView() }, content: content)
+    }
+}
+
+/// Shared empty state: one glyph, one sentence of context, and the recovery action.
+/// Used by the library, search results, chat history and activity.
+struct PanelEmptyState<Actions: View>: View {
+    let symbol: String
+    let title: String
+    var detail: String? = nil
+    var tint: Color = .secondary
+    @ViewBuilder let actions: () -> Actions
+
+    init(symbol: String, title: String, detail: String? = nil, tint: Color = .secondary,
+         @ViewBuilder actions: @escaping () -> Actions) {
+        self.symbol = symbol
+        self.title = title
+        self.detail = detail
+        self.tint = tint
+        self.actions = actions
+    }
+
+    var body: some View {
+        VStack(spacing: 9) {
+            IconTile(symbol: symbol, color: tint, size: 38, corner: 9)
+                .accessibilityHidden(true)
+            Text(title).font(.callout.weight(.semibold)).multilineTextAlignment(.center)
+            if let detail {
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 330)
+            }
+            actions()
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 22).padding(.horizontal, 16)
+    }
+}
+
+extension PanelEmptyState where Actions == EmptyView {
+    init(symbol: String, title: String, detail: String? = nil, tint: Color = .secondary) {
+        self.init(symbol: symbol, title: title, detail: detail, tint: tint) { EmptyView() }
     }
 }
 
@@ -208,6 +265,7 @@ struct PanelSearchField<Field: View>: View {
                 .buttonStyle(.plain).hoverSurface(cornerRadius: 99).accessibilityLabel("Clear search")
             }
         }.padding(.horizontal, 9).padding(.vertical, 6).rowSurface()
+            .onExitCommand { if !text.isEmpty { text = "" } }
     }
 }
 

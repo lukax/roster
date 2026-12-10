@@ -143,7 +143,7 @@ struct ModelPanel: View {
                     .buttonStyle(.bordered).keyboardShortcut("[", modifiers: .command)
                     .help("Back (⌘[)").accessibilityLabel("Back")
                 }
-                if route == .dashboard {
+                if route == .dashboard && notice == nil {
                     let serving = dashboard.models.filter(\.running).count
                     HStack(spacing: 5) {
                         if serving > 0 { StatusDot(color: .green, size: 6) }
@@ -182,8 +182,8 @@ struct ModelPanel: View {
                     .menuStyle(.borderlessButton).help("Switch model · \(name)")
                     .accessibilityLabel("Active model: \(name)")
                 }
-                else { Text(route.title).font(.headline).lineLimit(1).truncationMode(.middle) }
-                if notice == nil, let model = chatModel {
+                else { Text(notice == nil ? route.title : notice?.logURL != nil ? "Report" : "Confirm").font(.headline).lineLimit(1).truncationMode(.middle) }
+                if notice == nil, !compactHeader, let model = chatModel {
                     HStack(spacing: 4) {
                         StatusDot(color: model.tint, size: 6)
                         Text(verbatim: model.chatReadiness).font(.caption.weight(.medium)).fixedSize()
@@ -225,31 +225,44 @@ struct ModelPanel: View {
             }.buttonStyle(.borderless).padding(.horizontal, 14).padding(.vertical, 8)
             Divider()
             if let notice {
+                let destructive = notice.button.map {
+                    ["Stop", "Move to Trash", "Remove access", "Delete snapshot", "Clear history", "Remove folder"].contains($0)
+                } ?? false
                 VStack(alignment: .leading, spacing: 0) {
                     if let url = notice.logURL {
                         Text(notice.title).font(.headline).accessibilityAddTraits(.isHeader)
                             .padding(.horizontal, 12).padding(.top, 8)
                         PanelLog(url: url).id(url)
+                        Divider()
+                        noticeActions(notice, destructive: destructive)
                     } else {
                         ScrollView {
-                            VStack(alignment: .leading, spacing: 10) {
-                                Text(notice.title).font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
-                                Text(notice.detail).lineSpacing(2).textSelection(.enabled)
-                            }.frame(maxWidth: .infinity, alignment: .leading).padding(16)
+                            VStack(alignment: .leading, spacing: 12) {
+                                let question = !destructive && notice.button != nil && notice.title.hasSuffix("?")
+                                let warning = !destructive && !question
+                                HStack(alignment: .top, spacing: 12) {
+                                    IconTile(symbol: destructive || warning ? "exclamationmark.triangle.fill" : "questionmark.circle.fill",
+                                             color: destructive ? .red : warning ? .orange : .accentColor,
+                                             size: 36, corner: 9)
+                                        .accessibilityHidden(true)
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        Text(notice.title)
+                                            .font(.title3.weight(.semibold))
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .accessibilityAddTraits(.isHeader)
+                                        Text(notice.detail)
+                                            .font(.callout).lineSpacing(2).foregroundStyle(.secondary)
+                                            .textSelection(.enabled)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                                Divider()
+                                noticeActions(notice, destructive: destructive)
+                            }
+                            .padding(16).frame(maxWidth: 480, alignment: .leading).rowSurface()
+                            .padding(18)
                         }
                     }
-                    Divider()
-                    HStack {
-                        if let copy = notice.copyReport { Button("Copy report", action: copy) }
-                        Spacer()
-                        Button(notice.button == nil ? "Done" : "Cancel", action: back).keyboardShortcut(.cancelAction)
-                        if let button = notice.button {
-                            let destructive = ["Stop", "Move to Trash", "Remove access", "Delete snapshot", "Clear history", "Remove folder"].contains(button)
-                            Button(button, action: confirm)
-                                .buttonStyle(.borderedProminent)
-                                .tint(destructive ? .red : nil)
-                        }
-                    }.padding(12)
                 }
             } else {
                 if route == .dashboard || route == .settings { setupAttention }
@@ -258,7 +271,12 @@ struct ModelPanel: View {
                 case .modelSettings(let id):
                     if let i = dashboard.models.firstIndex(where: { $0.id == id }) {
                         modelSettings(dashboard.models[i], index: i).id(id)
-                    } else { Text("This model is no longer in the library.").padding() }
+                    } else {
+                        PanelEmptyState(symbol: "questionmark.folder", title: "This model is no longer in the library",
+                                        detail: "It may have been removed or reset. Return to the library to pick another model.") {
+                            Button("Back to library", action: back).buttonStyle(.borderedProminent)
+                        }
+                    }
                 case .settings:
                     ScrollViewReader { scroll in
                         ScrollView { guide }
@@ -266,7 +284,7 @@ struct ModelPanel: View {
                                 if focusLocalServices { scroll.scrollTo("local-services", anchor: .top) }
                             }
                     }
-                case .repair: ScrollView { RepairAssistant(models: dashboard.models, settings: settings(), busy: dashboard.busy, restart: guide.restart, review: review).padding(14) }
+                case .repair: ScrollView { RepairAssistant(models: dashboard.models, settings: settings(), busy: dashboard.busy, restart: guide.restart, review: review).panelColumn().padding(14) }
                 case .activity:
                     if let lastControlFailure {
                         Button("Last failure report") { review(lastControlFailure) }
@@ -280,7 +298,7 @@ struct ModelPanel: View {
                         Text("Chat history is unavailable.").foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                case .workspace: if let workspace { NativeChatView(chat: workspace, presentFilePanel: presentFilePanel) }
+                case .workspace: if let workspace { NativeChatView(chat: workspace, presentFilePanel: presentFilePanel, model: chatModel) }
                 case .catalog:
                     let recommendations = RecommendedModels(setup: guide.setup, settings: guide.settings) { repo, file in
                         catalog.select(repo); catalog.filter = file
@@ -288,15 +306,19 @@ struct ModelPanel: View {
                     CatalogBrowser(model: catalog, budget: { recommendations.budgetGiB }, recommendations: recommendations)
                         .disabled(!ToolInventory.shared.healthy || ToolInventory.shared.checking)
                 case .chat(let id, _, _):
-                    if let localChat { NativeChatView(chat: localChat, presentFilePanel: presentFilePanel) }
+                    if let localChat { NativeChatView(chat: localChat, presentFilePanel: presentFilePanel, model: chatModel) }
                     else {
-                        VStack(spacing: 10) {
-                            Text(chatModel?.stopped == true ? "The model is stopped." : "Chat is disconnected.")
+                        let stopped = chatModel?.stopped == true
+                        PanelEmptyState(symbol: stopped ? "stop.circle" : "bolt.horizontal.circle",
+                                        title: stopped ? "The model is stopped" : "Chat is disconnected",
+                                        detail: stopped
+                                            ? "Start the model to continue this conversation. Your draft and saved history stay."
+                                            : "The model endpoint is not answering. Reconnect to keep this conversation going.") {
                             if let model = chatModel, model.endpointVerified || model.stopped {
                                 Button(model.endpointVerified ? "Reconnect chat" : "Start model") { dashboard.act(.selectChat(id)) }
-                                    .disabled(dashboard.busy)
+                                    .buttonStyle(.borderedProminent).disabled(dashboard.busy)
                             }
-                        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }.frame(maxHeight: .infinity)
                     }
                 case .log(_, let url): PanelLog(url: url)
                 }
@@ -343,6 +365,19 @@ struct ModelPanel: View {
         .overlay(alignment: .bottomTrailing) { ResizeGrip(size: size, onChange: resize, onEnded: resizeCommit) }
     }
 
+    @ViewBuilder private func noticeActions(_ notice: PanelNotice, destructive: Bool) -> some View {
+        HStack(spacing: 6) {
+            if let copy = notice.copyReport { Button("Copy report", action: copy) }
+            Spacer(minLength: 4)
+            Button(notice.button == nil ? "Done" : "Cancel", action: back).keyboardShortcut(.cancelAction)
+            if let button = notice.button {
+                Button(button, action: confirm)
+                    .buttonStyle(.borderedProminent)
+                    .tint(destructive ? .red : nil)
+            }
+        }
+    }
+
     private func serverAction(_ title: String, _ symbol: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol).frame(width: 26, height: 24).contentShape(Rectangle())
@@ -361,7 +396,7 @@ struct ModelPanel: View {
                     HStack(spacing: 6) {
                         HStack(spacing: 4) {
                             StatusDot(color: model.tint, size: 6)
-                            Text(model.running ? "Serving" : model.caption)
+                            Text(model.running && model.port > 0 ? "Serving · :\(String(model.port))" : model.running ? "Serving" : model.caption)
                                 .lineLimit(1).truncationMode(.tail)
                         }
                         .font(.caption2.weight(.medium))
@@ -374,6 +409,14 @@ struct ModelPanel: View {
                             Text(ContextPreference.formatTokens(ctx))
                                 .font(.caption2.weight(.medium)).monospacedDigit().foregroundStyle(.secondary)
                                 .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface().fixedSize()
+                        }
+                        if model.isMLX {
+                            Text("MLX")
+                                .font(.caption2.weight(.semibold)).foregroundStyle(.teal)
+                                .padding(.horizontal, 6).padding(.vertical, 1.5)
+                                .background(Color.teal.opacity(0.12), in: Capsule())
+                                .fixedSize()
+                                .help("Native Apple Silicon MLX model")
                         }
                         if model.hasVision {
                             HStack(spacing: 3) {
@@ -388,14 +431,20 @@ struct ModelPanel: View {
                 let chatButton = Button { dashboard.act(.chat(index)) } label: {
                     Label("Chat", systemImage: "bubble.left")
                 }.buttonStyle(.borderedProminent).controlSize(.small)
+                let appSettingsButton = Button { dashboard.act(.settings) } label: {
+                    Label("App Settings", systemImage: "slider.horizontal.3")
+                }.buttonStyle(.bordered).controlSize(.small)
+                    .help("Open app-wide preferences, updates and model connections")
                 if compactHeader {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(alignment: .center, spacing: 12) {
                             IconTile(symbol: model.icon, color: model.tint, size: 40, corner: 10)
                             titleBlock
                         }
-                        if model.endpointVerified {
-                            HStack(spacing: 0) { Spacer(minLength: 0); chatButton }
+                        HStack(spacing: 6) {
+                            Spacer(minLength: 0)
+                            appSettingsButton
+                            if model.endpointVerified { chatButton }
                         }
                     }
                 } else {
@@ -403,12 +452,13 @@ struct ModelPanel: View {
                         IconTile(symbol: model.icon, color: model.tint, size: 40, corner: 10)
                         titleBlock
                         Spacer(minLength: 4)
-                        if model.endpointVerified { chatButton }
+                        HStack(spacing: 6) {
+                            appSettingsButton
+                            if model.endpointVerified { chatButton }
+                        }
                     }
                 }
-                Button("App Settings…") { dashboard.act(.settings) }
-                    .buttonStyle(.link).help("Open app-wide preferences, updates and model connections")
-                PanelSection("Server") {
+                PanelSection("Server", symbol: "server.rack") {
                     VStack(alignment: .leading, spacing: 0) {
                         let registered = PanelModel.registered(model.state)
                         HStack(spacing: 8) {
@@ -466,7 +516,8 @@ struct ModelPanel: View {
                         }
                     }.padding(.horizontal, 12).padding(.vertical, 2).rowSurface()
                 }
-                PanelSection("Inference") {
+                toolAccess(model)
+                PanelSection("Inference", symbol: "cpu") {
                     VStack(alignment: .leading, spacing: 0) {
                         if model.id == "qwen" || model.id.hasPrefix("hub-") {
                             ModelRuntimeEditors(model: model, allModels: dashboard.models, controlRoot: controlRoot, restartModel: capsRestart)
@@ -481,7 +532,7 @@ struct ModelPanel: View {
                             .disabled(dashboard.busy || model.needsSetup)
                     }.padding(.horizontal, 12).padding(.vertical, 2).rowSurface()
                 }
-                PanelSection("Configuration") {
+                PanelSection("Configuration", symbol: "wrench.and.screwdriver") {
                     VStack(alignment: .leading, spacing: 0) {
                         ServiceRow("Display alias", status: model.name == model.originalName ? "Default" : model.name, icon: "pencil") {
                             ModelAliasEditor(model: model, changed: changed)
@@ -489,8 +540,18 @@ struct ModelPanel: View {
                         Divider().padding(.leading, 28)
                         ServiceRow(model.isMLX ? "MLX directory" : "GGUF file", status: model.weightsPath == nil ? "Unknown location" : "Location and source", icon: model.isMLX ? "folder" : "doc") {
                             if let path = model.weightsPath {
+                                let url = URL(fileURLWithPath: path)
                                 Text(verbatim: path).font(.caption.monospaced()).textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading).padding(8).codeWellSurface()
+                                HStack(spacing: 6) {
+                                    Button("Copy path") {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(path, forType: .string)
+                                    }
+                                    Button("Show in Finder") {
+                                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                                    }
+                                }.controlSize(.small)
                             } else {
                                 Text("No model file is recorded.").font(.caption)
                             }
@@ -518,16 +579,15 @@ struct ModelPanel: View {
                         }
                     }.padding(.horizontal, 12).padding(.vertical, 2).rowSurface()
                 }
-                toolAccess(model)
                 if let url = model.logURL {
-                    PanelSection("Logs", trailing: {
+                    PanelSection("Logs", symbol: "doc.text.magnifyingglass", trailing: {
                         Button("Open full log") { dashboard.act(.log(index)) }
                             .buttonStyle(.link).font(.caption)
                     }) {
                         PanelLog(url: url).frame(height: 200).rowSurface()
                     }
                 }
-                PanelSection(model.sourceRoot != nil ? "Folder source" : "Storage") {
+                PanelSection(model.sourceRoot != nil ? "Folder source" : "Storage", symbol: model.sourceRoot != nil ? "folder" : "externaldrive") {
                     Group {
                         if let folderRoot = model.sourceRoot {
                             HStack(alignment: .top, spacing: 8) {
@@ -560,7 +620,7 @@ struct ModelPanel: View {
                         }
                     }.padding(.horizontal, 12).padding(.vertical, 10).rowSurface()
                 }
-            }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+            }.panelColumn().padding(16)
         }
     }
 
@@ -589,7 +649,7 @@ struct ModelPanel: View {
             read = model.sharedFolderPath.map { "Workspace · " + URL(fileURLWithPath: $0).lastPathComponent } ?? "Workspace only"
             create = model.sharedFolderPath == nil ? "Choose a Workspace folder first" : "Open Workspace · review each file"
         }
-        return PanelSection("Chat tool access", trailing: {
+        return PanelSection("Chat tool access", symbol: "hammer", trailing: {
             Text(title).font(.caption).foregroundStyle(.secondary)
         }) {
             VStack(alignment: .leading, spacing: 0) {
@@ -776,8 +836,14 @@ private struct PanelLog: View {
                 }
             }
             Divider()
-            Label("Live log · last 32 KiB · updates every 3 seconds", systemImage: "waveform")
-                .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 12).padding(.vertical, 8)
+            HStack(spacing: 6) {
+                StatusDot(color: .green, size: 5.5)
+                Text("Live log · last 32 KiB · refreshes every 3 seconds")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                Text("\(displayLog().split(separator: "\n", omittingEmptySubsequences: false).count) lines")
+                    .font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
+            }.padding(.horizontal, 12).padding(.vertical, 8)
         }
     }
 

@@ -69,7 +69,7 @@ extension Downloads.State {
             }.font(.caption).foregroundStyle(.secondary).accessibilityElement(children: .combine)
             if let p {
                 if p.total > 0 {
-                    ProgressView(value: p.fraction).progressViewStyle(.linear).accessibilityHidden(true)
+                    MeterBar(fraction: p.fraction, height: 4).accessibilityHidden(true)
                 }
                 Text(verbatim: p.file).font(.caption).lineLimit(1).truncationMode(.middle)
                     .foregroundStyle(.secondary).help(p.file)

@@ -104,15 +104,26 @@ struct ChatHistoryView: View {
                     .disabled(!chat.hasCompletedTurns || !chat.hasHistoryScope || chat.managingHistory)
                 Button { restore(nil, title: "recent turns") } label: { Label("Restore recent…", systemImage: "arrow.uturn.backward") }
                     .disabled(cannotRestore || chat.managingHistory)
-                Button { exportChatMarkdown(chat, presentFilePanel: presentFilePanel) } label: { Label("Export…", systemImage: "square.and.arrow.up") }
-                    .disabled(!chat.hasCompletedTurns || !chat.hasHistoryScope || chat.managingHistory)
                 Spacer(minLength: 4)
-                Button(role: .destructive) {
-                    confirm("Clear all saved history for \(chat.modelName)?", "Delete recent turns and all snapshots for this model, including every Workspace and older unscoped history. Open chats and drafts are kept.", button: "Clear history") {
-                        perform(.clear)
-                    }
-                } label: { Text("Clear all…") }
-                    .disabled(chat.managingHistory)
+                Menu {
+                    Button { exportChatMarkdown(chat, presentFilePanel: presentFilePanel) } label: {
+                        Label("Export Markdown…", systemImage: "square.and.arrow.up")
+                    }.disabled(!chat.hasCompletedTurns || !chat.hasHistoryScope || chat.managingHistory)
+                    Divider()
+                    Button(role: .destructive) {
+                        confirm("Clear all saved history for \(chat.modelName)?", "Delete recent turns and all snapshots for this model, including every Workspace and older unscoped history. Open chats and drafts are kept.", button: "Clear history") {
+                            perform(.clear)
+                        }
+                    } label: { Label("Clear all saved history…", systemImage: "trash") }
+                        .disabled(chat.managingHistory)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden)
+                .frame(width: 26, height: 24).contentShape(Rectangle())
+                .hoverSurface(cornerRadius: 6)
+                .help("Export or clear history")
+                .accessibilityLabel("More history actions")
             }.buttonStyle(.bordered).controlSize(.small)
 
             if let feedback = chat.historyFeedback {
@@ -125,25 +136,19 @@ struct ChatHistoryView: View {
             }
 
             if chat.savedSessions.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "clock.arrow.circlepath").font(.title3).foregroundStyle(.secondary).accessibilityHidden(true)
-                    Text("No saved snapshots").font(.callout.weight(.medium))
-                    Text("Save a snapshot of your conversation to revisit or branch from it later.")
-                        .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                PanelEmptyState(symbol: "clock.arrow.circlepath", title: "No saved snapshots",
+                                detail: "Save a snapshot of your conversation to revisit or branch from it later.") {
                     if chat.hasCompletedTurns && chat.hasHistoryScope {
                         Button("Save current chat") { perform(.save) }
                             .buttonStyle(.bordered).controlSize(.small).disabled(chat.managingHistory)
                     }
-                }
-                .frame(maxWidth: .infinity).padding(.vertical, 24).padding(.horizontal, 16).rowSurface()
+                }.rowSurface()
                 Spacer(minLength: 0)
             } else if visible.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass").font(.title3).foregroundStyle(.secondary).accessibilityHidden(true)
-                    Text("No matching snapshots").font(.callout.weight(.medium))
-                    Button("Clear search") { filter.text = "" }.buttonStyle(.bordered).controlSize(.small)
-                }
-                .frame(maxWidth: .infinity).padding(.vertical, 20).rowSurface()
+                PanelEmptyState(symbol: "magnifyingglass", title: "No matching snapshots") {
+                    Button("Clear search") { filter.text = "" }
+                        .buttonStyle(.bordered).controlSize(.small)
+                }.rowSurface()
                 Spacer(minLength: 0)
             } else {
                 ScrollView {
@@ -181,7 +186,7 @@ struct ChatHistoryView: View {
                 }
             }
         }
-        .padding(14).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .panelColumn().padding(14).frame(maxHeight: .infinity, alignment: .top)
         .task(id: chat.conversationID) { await chat.refreshSavedSessions() }
     }
 }
@@ -190,6 +195,7 @@ struct NativeChatView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @ObservedObject var chat: ChatSession
     let presentFilePanel: PresentFilePanel
+    var model: PanelModel? = nil
     @FocusState private var composing: Bool
     @StateObject private var dropTarget = DropTarget()
     private var importing: Bool { dropTarget.receiving || chat.importingAttachments }
@@ -230,29 +236,41 @@ struct NativeChatView: View {
 
     private var folderContext: some View {
         let displayPath = chat.savedFolderPath.map { ($0 as NSString).abbreviatingWithTildeInPath } ?? "Folder unavailable"
+        let folderName = chat.savedFolderPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Folder unavailable"
         let modeText = needsFolder ? "Access unavailable" : chat.allowsFileCreation ? "Review each new file" : "Read only"
         let modeTint: Color = needsFolder ? .orange : chat.allowsFileCreation ? .accentColor : .secondary
         return HStack(spacing: 10) {
             IconTile(symbol: needsFolder ? "folder.badge.questionmark" : "folder", color: .accentColor, size: 30, corner: 7)
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: displayPath)
-                    .font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.middle)
-                    .textSelection(.enabled).help(chat.savedFolderPath ?? "")
-                HStack(spacing: 5) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(verbatim: folderName)
+                        .font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.middle)
+                        .textSelection(.enabled).help(chat.savedFolderPath ?? "")
                     Text(verbatim: modeText)
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(modeTint)
                         .padding(.horizontal, 6).padding(.vertical, 1.5)
                         .tintedPill(modeTint)
+                }
+                HStack(spacing: 5) {
+                    Text(verbatim: displayPath)
+                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        .help(displayPath)
+                    Text("·").font(.caption2).foregroundStyle(.tertiary)
                     Text(verbatim: chat.modelName)
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(chat.modelName)
+                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(chat.modelName)
                 }
             }
             Spacer(minLength: 5)
             Menu("Access") {
                 if !needsFolder {
                     Toggle("Allow new file requests", isOn: Binding(get: { chat.allowsFileCreation }, set: chat.setFileCreation))
+                    if let path = chat.savedFolderPath {
+                        Button("Reveal in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+                        }
+                    }
                     Divider()
                 }
                 Button("Change Folder…", action: chat.chooseFolder)
@@ -277,17 +295,43 @@ struct NativeChatView: View {
                              : "Ask a question or bring text to work on. \(chat.modelName) runs on this Mac and has no access to your folders.")
                             .font(.body).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
-                    if workspace && !needsFolder && chat.draft.isEmpty && chat.attachments.isEmpty {
-                        HStack(spacing: 8) {
-                            starter("Folder overview", draft: "Give me an overview of this folder.")
-                            starter("Find a file", draft: "Help me find the file that ")
+                    if let model, model.contextTokens != nil || model.isMLX || model.hasVision {
+                        HStack(spacing: 6) {
+                            if let tokens = model.contextTokens {
+                                metaChip("memorychip", "\(ContextPreference.formatTokens(tokens)) context")
+                            }
+                            if model.isMLX { metaChip("bolt.horizontal", "MLX") }
+                            if model.hasVision { metaChip("eye", "Vision") }
+                        }.padding(.top, 2)
+                    }
+                    if chat.draft.isEmpty && chat.attachments.isEmpty {
+                        if workspace && !needsFolder {
+                            HStack(spacing: 8) {
+                                starter("Folder overview", draft: "Give me an overview of this folder.")
+                                starter("Find a file", draft: "Help me find the file that ")
+                            }
+                        } else if !workspace {
+                            HStack(spacing: 8) {
+                                starter("Summarize text", draft: "Summarize this:\n\n")
+                                starter("Explain code", draft: "Explain what this code does:\n\n")
+                            }
                         }
                     }
                 }
-                .frame(maxWidth: 490, alignment: .leading).padding(24)
+                .frame(maxWidth: 500, alignment: .leading).padding(26)
                 .frame(maxWidth: .infinity, minHeight: area.size.height, alignment: .center)
             }.scrollContentBackground(.hidden)
         }
+    }
+
+    private func metaChip(_ symbol: String, _ text: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: symbol).font(.caption2).accessibilityHidden(true)
+            Text(verbatim: text)
+        }
+        .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+        .padding(.horizontal, 7).padding(.vertical, 2.5).pillSurface()
+        .fixedSize()
     }
 
     private func starter(_ title: String, draft: String) -> some View {
@@ -679,9 +723,19 @@ struct NativeChatView: View {
 
     @ViewBuilder private func filePreview(_ file: ProposedFile, in folder: WorkspaceFolder) -> some View {
         ChatEyebrow(text: "Destination")
-        Text(verbatim: URL(fileURLWithPath: folder.path).appendingPathComponent(file.name).path)
-            .font(.callout.monospaced()).textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
+        HStack(alignment: .top, spacing: 9) {
+            IconTile(symbol: "doc.text", color: .accentColor, size: 28, corner: 7)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: file.name).font(.callout.weight(.semibold))
+                Text(verbatim: URL(fileURLWithPath: folder.path).appendingPathComponent(file.name).path)
+                    .font(.caption.monospaced()).foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .lineLimit(2).truncationMode(.middle)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }.padding(9).frame(maxWidth: .infinity, alignment: .leading).rowSurface()
         HStack(alignment: .firstTextBaseline) {
             ChatEyebrow(text: "Exact contents")
             Spacer()
@@ -813,7 +867,7 @@ private struct NativeChatRow: View {
         case .assistant:
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 6) {
-                    Image(systemName: "cpu").foregroundStyle(Color.accentColor).accessibilityHidden(true)
+                    Image(systemName: "sparkles").foregroundStyle(Color.accentColor).accessibilityHidden(true)
                     Text(verbatim: modelName).fontWeight(.semibold).foregroundStyle(.secondary)
                     Spacer(minLength: 4)
                     if entry.liveText == nil && !entry.text.isEmpty {

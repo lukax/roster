@@ -199,12 +199,23 @@ struct PanelPreferences: View {
             .disabled(Self.maximum == 0 || status.wiredMB == nil)
             .accessibilityLabel("GPU memory budget").accessibilityValue(budgetLabel)
             HStack {
-                Text("Auto")
+                if form.draft > 0, status.wiredMB != nil {
+                    Button("Reset to Auto") {
+                        form.draft = 0
+                        scheduleBudget(previous: status.wiredMB)
+                    }
+                    .buttonStyle(.borderless).font(.caption2)
+                    .foregroundStyle(Color.accentColor)
+                    .help("Follow macOS’s automatic GPU memory limit.")
+                } else {
+                    Text("Auto")
+                }
                 Spacer()
                 Text("\(Self.maximum) GiB")
             }.font(.caption2).monospacedDigit().foregroundStyle(.tertiary)
             Text(status.wiredMB == nil ? "Current limit unavailable." : "Double-click for Auto. Changes require macOS approval.")
                 .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             if !form.message.isEmpty { Text(form.message).font(.caption).textSelection(.enabled) }
         }
     }

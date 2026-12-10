@@ -39,5 +39,5 @@ Never change `panel.contentSize` while the popover is shown from a background pa
 - `governance/` holds PROGRESS.md (architecture map + rounds ledger), ADR-0001.md (decisions), and TASKPOOL.md (open/parked work). Read them before large changes; record new rounds there.
 - `scripts/check-architecture.sh` enforces: no raw `@State` (use `@StateObject`), no TODO/FIXME/HACK markers, every Swift source under `src/` declared once in `scripts/sources.sh`, governance artifacts present. It runs as the final stage of `scripts/harness-tests.sh`.
 - `sh tests/check-launch-contracts.sh` checks the actual library names and worker aliases against `tests/model-names.tsv`, and pins the DeepSeek worker's compact launch profile.
-- Design-system tokens live in `DesignSystem.swift` (rowSurface/pillSurface, SizeText, IconTile) — the single source for surfaces.
+- Design-system tokens live in `DesignSystem.swift` (rowSurface/pillSurface, SizeText, IconTile, PanelSection, PanelEmptyState, panelColumn, MeterBar) — the single source for surfaces and page rhythm.
 - Full verify chain: `./install.sh --no-open` → `sh tests/check-panel.sh MODEL_ID PORT OUT` → `python3 -m unittest test_lifecycle test_status` (in tests/) → `sh scripts/harness-tests.sh`.

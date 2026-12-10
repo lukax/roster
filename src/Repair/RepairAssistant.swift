@@ -93,14 +93,23 @@ struct RepairAssistant: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-                Text("Optional and online. The provider gets only the diagnostic you approve. It cannot run commands, read files, or change your Mac.")
-                    .font(.caption).foregroundStyle(.secondary)
+                HStack(alignment: .top, spacing: 10) {
+                    IconTile(symbol: "stethoscope", color: .accentColor, size: 32, corner: 8)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Preview before anything is sent").font(.callout.weight(.semibold))
+                        Text("Optional and online. The provider gets only the diagnostic you approve. It cannot run commands, read files, or change your Mac.")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 Picker("Provider", selection: Binding(get: { session.provider }, set: { session.disconnect(); session.provider = $0 })) {
                     ForEach(RepairProvider.allCases) { provider in Text(provider.title).tag(provider) }
                 }.disabled(session.working)
                 connection
                 Divider()
                 if session.preview == nil {
+                    Text("What is going wrong?").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                     TextField("Describe the issue (no secrets or personal paths)", text: $session.issue)
                         .textFieldStyle(.roundedBorder).accessibilityLabel("Issue to include in the diagnostic")
                     if session.issue.utf8.count > 512 {

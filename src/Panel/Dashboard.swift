@@ -133,6 +133,10 @@ struct Dashboard: View {
         let visible = term.isEmpty ? ordered : ordered.filter { models[$0].matchesFilter(term) }
         GeometryReader { geometry in
             let inset: CGFloat = geometry.size.width >= 650 ? 24 : 16
+            // Below ~430pt the labelled toolbar would squeeze the search field to
+            // a few characters; keep the same shortcuts with icon-only controls.
+            let compactToolbar = geometry.size.width < 430
+            let compactRows = geometry.size.width < 430
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 8) {
                     PanelSearchField(text: $hover.search) {
@@ -143,16 +147,26 @@ struct Dashboard: View {
                     .onAppear { hover.searchFocusRequest += 1 }
                     .help("Filter local models or paste a Hugging Face model link to open Add model.")
                     Button { act(.addModel) } label: {
-                        Label("Add model", systemImage: "plus")
+                        if compactToolbar {
+                            Image(systemName: "plus").frame(width: 16, height: 16)
+                        } else {
+                            Label("Add model", systemImage: "plus")
+                        }
                     }
-                        .buttonStyle(.bordered).keyboardShortcut("b", modifiers: .command)
+                        .buttonStyle(.borderedProminent).keyboardShortcut("b", modifiers: .command)
                         .help("Add a model from Hugging Face or your Mac (⌘B)")
+                        .accessibilityLabel("Add model")
                     Button { act(.settings) } label: {
-                        Label("Settings", systemImage: "gearshape")
+                        if compactToolbar {
+                            Image(systemName: "gearshape").frame(width: 16, height: 16)
+                        } else {
+                            Label("Settings", systemImage: "gearshape")
+                        }
                     }
                         .buttonStyle(.bordered).keyboardShortcut(",", modifiers: .command)
                         .help("App Settings")
-                }.padding(.horizontal, inset).padding(.vertical, 8)
+                        .accessibilityLabel("Settings")
+                }.panelColumn().padding(.horizontal, inset).padding(.vertical, 9)
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
@@ -161,18 +175,14 @@ struct Dashboard: View {
                         }
                         if models.isEmpty {
                             Button { act(.addModel) } label: {
-                                HStack(spacing: 9) {
-                                    IconTile(symbol: "plus", color: .secondary, size: 32)
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text("Add model").font(.headline)
-                                        Text(hover.dropping
-                                            ? "Drop to open this Hugging Face model in the catalog."
-                                            : "Scan a folder, import a GGUF, or drop a Hugging Face link.")
-                                            .font(.caption).foregroundStyle(.secondary)
-                                    }
-                                    Spacer(minLength: 6)
-                                    rowChevron
-                                }.padding(10).rowSurface().contentShape(Rectangle())
+                                PanelEmptyState(symbol: hover.dropping ? "arrow.down.doc" : "plus",
+                                                title: "Add your first model",
+                                                detail: hover.dropping
+                                                    ? "Drop to open this Hugging Face model in the catalog."
+                                                    : "Scan a folder, import a GGUF file, or search Hugging Face for a model that fits this Mac.",
+                                                tint: .accentColor)
+                                    .rowSurface()
+                                    .contentShape(Rectangle())
                             }.buttonStyle(.plain)
                             .help("Drop a Hugging Face model link to open it in the catalog.")
                             .accessibilityHint("Drop a Hugging Face model link to open it in the catalog.")
@@ -188,31 +198,42 @@ struct Dashboard: View {
                             .onDisappear { hover.adding = false }
                         }
                         if !term.isEmpty && visible.isEmpty {
-                            VStack(spacing: 8) {
-                                Image(systemName: "magnifyingglass").font(.title3).foregroundStyle(.secondary).accessibilityHidden(true)
-                                Text("No matching models").font(.callout.weight(.medium))
-                                Button("Clear search") { hover.search = "" }.buttonStyle(.bordered).controlSize(.small)
-                            }
-                            .frame(maxWidth: .infinity).padding(.vertical, 20).rowSurface()
+                            PanelEmptyState(symbol: "magnifyingglass", title: "No matching models",
+                                            detail: "Nothing in your library matches “\(term)”.") {
+                                Button("Clear search") { hover.search = "" }
+                                    .buttonStyle(.bordered).controlSize(.small)
+                            }.rowSurface()
                         }
                         let activeVisible = visible.filter { models[$0].endpointVerified }
                         let inactiveVisible = visible.filter { !models[$0].endpointVerified }
                         if term.isEmpty && !activeVisible.isEmpty && !inactiveVisible.isEmpty {
                             VStack(alignment: .leading, spacing: 14) {
-                                PanelSection("Serving") {
-                                    modelList(activeVisible, matched: matched)
+                                PanelSection("Serving", symbol: "bolt.fill", trailing: {
+                                    countLabel(activeVisible.count)
+                                }) {
+                                    modelList(activeVisible, matched: matched, compact: compactRows)
                                 }
-                                PanelSection("Library") {
-                                    modelList(inactiveVisible, matched: matched)
+                                PanelSection("Library", symbol: "square.stack", trailing: {
+                                    countLabel(inactiveVisible.count)
+                                }) {
+                                    modelList(inactiveVisible, matched: matched, compact: compactRows)
                                 }
                             }
                         } else {
-                            modelList(visible, matched: matched)
+                            modelList(visible, matched: matched, compact: compactRows)
                         }
-                        ForEach(pending) { job in
-                            secondaryCard { DownloadActivity.nativeRow(job) }
+                        if !pending.isEmpty {
+                            PanelSection("Downloads", symbol: "arrow.down.circle", trailing: {
+                                countLabel(pending.count)
+                            }) {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    ForEach(pending) { job in
+                                        secondaryCard { DownloadActivity.nativeRow(job) }
+                                    }
+                                }
+                            }
                         }
-                    }.frame(maxWidth: .infinity, alignment: .leading)
+                    }.panelColumn()
                         .padding(.horizontal, inset).padding(.bottom, 16)
                 }
 
@@ -279,7 +300,7 @@ struct Dashboard: View {
         }
     }
 
-    @ViewBuilder private func modelList(_ indices: [Int], matched: [String: Downloads.Item]) -> some View {
+    @ViewBuilder private func modelList(_ indices: [Int], matched: [String: Downloads.Item], compact: Bool) -> some View {
         LazyVStack(alignment: .leading, spacing: 8) {
             ForEach(indices, id: \.self) { i in
                 let m = models[i]
@@ -287,7 +308,7 @@ struct Dashboard: View {
                     if let job = matched[m.id] {
                         DownloadActivity.nativeRow(job, title: m.name).lineLimit(1).padding(10)
                     } else {
-                        modelRow(i, m)
+                        modelRow(i, m, compact: compact)
                     }
                 }.rowSurface()
                 .contextMenu {
@@ -297,7 +318,7 @@ struct Dashboard: View {
         }
     }
 
-    @ViewBuilder private func modelRow(_ i: Int, _ m: PanelModel) -> some View {
+    @ViewBuilder private func modelRow(_ i: Int, _ m: PanelModel, compact: Bool) -> some View {
         let canStart = !busy && m.canRequestStart
         let showReport = m.stopped && !m.needsSetup && m.decision == "blocked"
         let transitioning = !m.stopped && !m.endpointVerified && !m.failed && !m.unavailable
@@ -310,7 +331,10 @@ struct Dashboard: View {
             statusTile(m, i)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text(verbatim: m.name).font(.headline).lineLimit(1).truncationMode(.middle).help(m.name)
+                    Text(verbatim: m.name).font(.headline)
+                        .lineLimit(compact ? 2 : 1).truncationMode(.middle)
+                        .fixedSize(horizontal: false, vertical: compact)
+                        .help(m.name)
                     if m.isMLX {
                         Text("MLX")
                             .font(.caption2.weight(.semibold)).foregroundStyle(.teal)
@@ -348,7 +372,7 @@ struct Dashboard: View {
                     }()
                     HStack(spacing: 5) {
                         StatusDot(color: m.tint, size: 6)
-                        Text("\(m.chatReadiness) · :\(String(m.port))\(ctxTag.map { " · \($0)" } ?? "")\(benchTag.map { " · \($0)" } ?? "")\(cacheTag)")
+                        Text("\(m.chatReadiness) · \(compact ? ":" : "localhost:")\(String(m.port))\(ctxTag.map { " · \($0) ctx" } ?? "")\(benchTag.map { " · \($0)" } ?? "")\(cacheTag)")
                             .monospacedDigit().lineLimit(1)
                     }.font(.caption).foregroundStyle(.secondary)
                         .help(statsHelp)
@@ -359,29 +383,38 @@ struct Dashboard: View {
                         Text(verbatim: m.caption).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
                 } else if m.stopped {
-                    let detail = m.decision == "start" ? (stoppedReason ?? "Ready to start") : m.caption
+                    let detail = m.decision == "start"
+                        ? (stoppedReason.map { "Ready to start · \($0)" } ?? "Ready to start")
+                        : m.caption
                     Text(verbatim: detail).font(.caption)
                         .foregroundStyle(lowMemory ? Color.orange : Color.secondary)
-                        .lineLimit(1).help(PlanContract.detail(m.plan))
+                        .lineLimit(lowMemory ? 2 : 1)
+                        .fixedSize(horizontal: false, vertical: lowMemory)
+                        .help(PlanContract.detail(m.plan))
                 }
                 statusLine(m, i)
             }
             Spacer(minLength: 6)
             if m.endpointVerified || canStart || showReport {
                 let actionLabel = m.endpointVerified ? "Chat" : showReport ? "Details" : m.decision == "switch" ? "Switch" : "Start"
-                HStack(spacing: 3) {
-                    Text(actionLabel).fixedSize()
+                let actionSymbol = m.endpointVerified ? "bubble.left.fill" : showReport ? "info.circle" : m.decision == "switch" ? "arrow.left.arrow.right" : "play.fill"
+                HStack(spacing: 4) {
+                    Image(systemName: actionSymbol).imageScale(.small)
+                    if !compact { Text(actionLabel).fixedSize() }
                     Image(systemName: "chevron.right").imageScale(.small)
                 }
                 .font(.caption.weight(.medium))
                 .foregroundStyle(highlighted ? Color.accentColor : Color.secondary)
-                .padding(.horizontal, m.endpointVerified ? 8 : 0)
+                .padding(.horizontal, m.endpointVerified ? (compact ? 5 : 8) : 0)
                 .padding(.vertical, m.endpointVerified ? 3 : 0)
                 .background {
                     if m.endpointVerified {
                         Capsule().fill(highlighted ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.06))
                     }
                 }
+                .help(m.endpointVerified ? "Open chat with \(m.name)"
+                      : showReport ? "Why \(m.name) can’t start"
+                      : m.decision == "switch" ? "Switch to \(m.name)" : "Start \(m.name)")
                 .accessibilityHidden(true)
             }
         }.padding(.leading, 10).padding(.vertical, 10)
@@ -486,6 +519,12 @@ struct Dashboard: View {
     private var rowChevron: some View {
         Image(systemName: "chevron.right").font(.body.weight(.semibold))
             .foregroundStyle(.secondary).frame(width: 32, height: 32).accessibilityHidden(true)
+    }
+
+    private func countLabel(_ count: Int) -> some View {
+        Text("\(count)")
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.tertiary)
     }
 
     private func secondaryCard<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {

@@ -67,7 +67,7 @@ struct StarterGuide: View {
                 PanelSearchField(text: $search.text)
                     .focused($filterFocused).onAppear { filterFocused = true }
                 if prefs {
-                PanelSection("Preferences") {
+                PanelSection("Preferences", symbol: "slider.horizontal.3") {
                 VStack(alignment: .leading, spacing: 0) {
                     PanelPreferences(kind: .memory, current: settings, changed: changed)
                     Divider()
@@ -122,7 +122,7 @@ struct StarterGuide: View {
                 }
 
                 if !listed.isEmpty || matches("Model settings") {
-                    PanelSection("Model settings") {
+                    PanelSection("Model settings", symbol: "cpu") {
                         if listed.isEmpty {
                             Text("No models in the library.").font(.callout).foregroundStyle(.secondary)
                                 .padding(12).frame(maxWidth: .infinity, alignment: .leading).rowSurface()
@@ -136,9 +136,14 @@ struct StarterGuide: View {
                             }.font(.callout).padding(.horizontal, 12).rowSurface()
                         }
                     }
-                } else if !prefs && !services { Text("No matching settings").foregroundStyle(.secondary) }
+                } else if !prefs && !services {
+                    PanelEmptyState(symbol: "magnifyingglass", title: "No matching settings",
+                                    detail: "Try a shorter term such as “memory”, “models” or “connection”.") {
+                        Button("Clear search") { search.text = "" }.buttonStyle(.bordered).controlSize(.small)
+                    }.rowSurface()
+                }
                 if services {
-                PanelSection("Local services") {
+                PanelSection("Local services", symbol: "wrench.and.screwdriver") {
                 VStack(alignment: .leading, spacing: 0) {
                     ServiceRow("Roster app", status: rosterAppRow.status, icon: "macwindow", color: rosterAppRow.color) {
                         RosterAppUpdateDetails(
@@ -210,7 +215,7 @@ struct StarterGuide: View {
                 }.id("local-services")
                 }
 
-            }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+            }.panelColumn().padding(16)
                 .background {
                     Button("") { filterFocused = true }
                         .keyboardShortcut("k", modifiers: .command)

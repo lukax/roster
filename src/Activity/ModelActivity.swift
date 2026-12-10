@@ -423,10 +423,9 @@ private struct ResourceReadout: View {
             }
             Divider()
             if activity.entries.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "clock.arrow.circlepath").font(.title3).foregroundStyle(.secondary).accessibilityHidden(true)
-                    Text("No activity yet.").foregroundStyle(.secondary)
-                }.frame(maxWidth: .infinity).padding(.vertical, 24).rowSurface()
+                PanelEmptyState(symbol: "clock.arrow.circlepath", title: "No activity yet",
+                                detail: "Model starts, downloads and repair steps appear here.")
+                    .rowSurface()
                 Spacer()
             } else {
                 ScrollView {
@@ -453,6 +452,6 @@ private struct ResourceReadout: View {
                     }.padding(.horizontal, 12).rowSurface().textSelection(.enabled)
                 }
             }
-        }.padding(14).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }.panelColumn().padding(14).frame(maxHeight: .infinity, alignment: .top)
     }
 }

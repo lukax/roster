@@ -286,7 +286,7 @@ struct ChatMarkdownView: View {
 
     @ViewBuilder private func blockView(_ block: ChatMarkdown.Block) -> some View {
         switch block.kind {
-        case .paragraph: text(block.runs)
+        case .paragraph: text(block.runs).lineSpacing(3)
         case .heading:
             text(block.runs).font(block.level == 1 ? .title2.bold() : block.level == 2 ? .title3.bold() : .headline)
                 .padding(.top, 4)
@@ -294,10 +294,10 @@ struct ChatMarkdownView: View {
         case .bullet, .ordered:
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(verbatim: block.kind == .bullet ? "•" : (block.label ?? "1") + ".").foregroundStyle(.secondary)
-                text(block.runs)
+                text(block.runs).lineSpacing(2)
             }.accessibilityElement(children: .combine)
         case .quote:
-            text(block.runs).foregroundStyle(.secondary).padding(.leading, 11)
+            text(block.runs).lineSpacing(2).foregroundStyle(.secondary).padding(.leading, 11)
                 .overlay(alignment: .leading) { Capsule().fill(Color.accentColor.opacity(0.45)).frame(width: 2.5) }
         case .rule: Divider()
         case .code:

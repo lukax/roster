@@ -575,7 +575,7 @@ struct RepositorySearchInput: NSViewRepresentable {
         field.usesSingleLineMode = true
         cell.isScrollable = true
         field.font = .systemFont(ofSize: NSFont.systemFontSize)
-        field.placeholderString = "Search…"
+        field.placeholderString = "Search models or paste a link"
         field.setAccessibilityLabel("Search")
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -615,7 +615,7 @@ struct CatalogBrowser: View {
             else if model.confirming, let revision = model.revision { confirmation(revision) }
             else if let repo = model.repo { repository(repo) }
             else { search }
-        }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }.panelColumn().frame(maxHeight: .infinity, alignment: .top)
         .onDrop(of: [.url, .plainText], isTargeted: $interaction.targeted) { providers in
             guard let provider = providers.first,
                   provider.hasItemConformingToTypeIdentifier(UTType.url.identifier)
@@ -647,10 +647,17 @@ struct CatalogBrowser: View {
     }
 
     private var localImport: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("Add from Mac", systemImage: "folder").font(.headline)
-            Text("Add a model folder to use its GGUFs in place. It is scanned at launch and about once a minute. To copy an individual model instead, drop its file or paste a path.")
-                .font(.callout).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 12) {
+                IconTile(symbol: "folder.badge.plus", color: .accentColor, size: 36, corner: 9)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Add from Mac").font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                    Text("Add a model folder to use its GGUFs in place. It is scanned at launch and about once a minute. To copy an individual model instead, drop its file or paste a path.")
+                        .font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
             if let directory = model.directory {
                 Text(verbatim: directory.path).font(.caption.monospaced()).lineLimit(1).truncationMode(.head)
                 HStack {
@@ -793,10 +800,11 @@ struct CatalogBrowser: View {
                     }
                 }
             } else if !model.repos.isEmpty {
-                HStack {
-                    Text("Repositories").font(.headline)
-                    Text("· \(model.submitted)").foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                    Spacer()
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Text("Repositories").font(.headline).fixedSize()
+                    Text("· \(model.submitted)").font(.callout).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 4)
                     Text("\(model.repos.count)").monospacedDigit().foregroundStyle(.secondary)
                         .accessibilityLabel("\(model.repos.count) results")
                 }.padding(.horizontal, 14).padding(.top, 10)
@@ -903,11 +911,21 @@ struct CatalogBrowser: View {
         let budget = self.budget()
         return VStack(alignment: .leading, spacing: 0) {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 8) {
-                    Text("Review installation").font(.title3.weight(.semibold))
-                    Text(revision.repo).font(.headline).textSelection(.enabled)
+                LazyVStack(alignment: .leading, spacing: 9) {
+                    HStack(spacing: 12) {
+                        IconTile(symbol: "shippingbox", color: .accentColor, size: 38, corner: 9)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Review installation").font(.title3.weight(.semibold))
+                                .accessibilityAddTraits(.isHeader)
+                            Text(revision.repo).font(.callout).foregroundStyle(.secondary)
+                                .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+                                .help(revision.repo)
+                        }
+                    }
                     Text("Files download to your Mac. Nothing is run. Download sizes include all required shards and paired vision projectors.")
                         .font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     VStack(alignment: .leading, spacing: 3) {
                         Label("Save to", systemImage: "folder").font(.caption.weight(.semibold))
                         Text(verbatim: "~/Models/Hub/\(revision.repo)/\(revision.sha)/")
@@ -1089,10 +1107,10 @@ private final class RowHover: ObservableObject {
                 }
             }.padding(.vertical, 2).contentShape(Rectangle())
         }.toggleStyle(.checkbox).padding(9).rowSurface()
-            .background(selected ? Color.accentColor.opacity(0.08) : hover.over ? Color.primary.opacity(0.04) : .clear, in: shape)
+            .background(selected ? Color.accentColor.opacity(0.11) : hover.over ? Color.primary.opacity(0.04) : .clear, in: shape)
             .overlay {
                 if selected {
-                    shape.strokeBorder(Color.accentColor.opacity(0.35), lineWidth: 1).allowsHitTesting(false)
+                    shape.strokeBorder(Color.accentColor.opacity(0.45), lineWidth: 1).allowsHitTesting(false)
                 }
             }
             .animation(.easeOut(duration: 0.12), value: selected)

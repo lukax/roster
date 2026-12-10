@@ -157,35 +157,29 @@ struct RecommendedModels: View {
         let (budget, preferred) = Self.bestDefault(physicalGiB: Self.physicalGiB, gpuGiB: gpu)
         let fitsStarter = StarterModel.defaults.contains { $0.id == preferred }
         VStack(alignment: .leading, spacing: 10) {
-            Text("Recommended models").font(.headline).accessibilityAddTraits(.isHeader)
-            if StarterSetup.hasMLXWorker && gpu > 0, let mlxPick = Self.mlxPicks.first(where: { $0.need <= budget }) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Fastest on Apple Silicon · Native MLX")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.teal)
-                        .padding(.horizontal, 7).padding(.vertical, 2)
-                        .background(Color.teal.opacity(0.13), in: Capsule())
-                    Text(mlxPick.name).font(.headline)
-                    Text("\(SizeText.gib(Double(mlxPick.bytes) / ModelFootprint.gib)) download · about \(SizeText.gib(mlxPick.need)) to run")
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Recommended models").font(.headline).accessibilityAddTraits(.isHeader)
+                if gpu > 0 {
+                    Text("Chosen for \(SizeText.gib(budget)) of usable model memory on this Mac.")
                         .font(.caption).foregroundStyle(.secondary)
-                    Button("Browse MLX") { browse(mlxPick.id, "config.json") }
-                        .controlSize(.small).accessibilityLabel("Browse MLX for \(mlxPick.name)")
-                }.padding(12).frame(maxWidth: .infinity, alignment: .leading).rowSurface()
+                }
+            }
+            if StarterSetup.hasMLXWorker && gpu > 0, let mlxPick = Self.mlxPicks.first(where: { $0.need <= budget }) {
+                RecommendationCard(eyebrow: "Fastest on Apple Silicon · Native MLX", tint: .teal,
+                                   title: mlxPick.name,
+                                   detail: "\(SizeText.gib(Double(mlxPick.bytes) / ModelFootprint.gib)) download · about \(SizeText.gib(mlxPick.need)) to run",
+                                   action: "Browse MLX",
+                                   perform: { browse(mlxPick.id, "config.json") })
+                    .accessibilityLabel("Browse MLX for \(mlxPick.name)")
             }
             if !fitsStarter && gpu > 0 {
                 if let moePick = Self.compactMoEPicks.first(where: { $0.need <= budget }) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Compact MoE · Dynamic quant")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.indigo)
-                            .padding(.horizontal, 7).padding(.vertical, 2)
-                            .background(Color.indigo.opacity(0.13), in: Capsule())
-                        Text(moePick.name).font(.headline)
-                        Text("\(SizeText.gib(Double(moePick.bytes) / ModelFootprint.gib)) download · about \(SizeText.gib(moePick.need)) to run")
-                            .font(.caption).foregroundStyle(.secondary)
-                        Button("Browse \(moePick.quant)") { browse(moePick.repo, moePick.quant) }
-                            .controlSize(.small).accessibilityLabel("Browse \(moePick.quant) for \(moePick.name)")
-                    }.padding(12).frame(maxWidth: .infinity, alignment: .leading).rowSurface()
+                    RecommendationCard(eyebrow: "Compact MoE · Dynamic quant", tint: .indigo,
+                                       title: moePick.name,
+                                       detail: "\(SizeText.gib(Double(moePick.bytes) / ModelFootprint.gib)) download · about \(SizeText.gib(moePick.need)) to run",
+                                       action: "Browse \(moePick.quant)",
+                                       perform: { browse(moePick.repo, moePick.quant) })
+                        .accessibilityLabel("Browse \(moePick.quant) for \(moePick.name)")
                 }
                 let picks = Self.smaller.drop(while: { $0.need > budget }).prefix(2)
                 if picks.isEmpty, let smallest = Self.smaller.last {
@@ -194,21 +188,13 @@ struct RecommendedModels: View {
                 }
                 ForEach(picks) { pick in
                     let best = pick.id == picks.first?.id
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(best ? "Best default for this Mac" : "Smaller alternative")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(best ? Color.accentColor : Color.secondary)
-                            .padding(.horizontal, 7).padding(.vertical, 2)
-                            .background {
-                                if best { Capsule().fill(Color.accentColor.opacity(0.13)) }
-                                else { Capsule().fill(.quaternary.opacity(0.55)) }
-                            }
-                        Text(pick.name).font(.headline)
-                        Text("\(SizeText.gib(Double(pick.bytes) / ModelFootprint.gib)) download · about \(SizeText.gib(pick.need)) to run")
-                            .font(.caption).foregroundStyle(.secondary)
-                        Button("Browse Q4_K_M") { browse(pick.id, pick.file) }
-                            .controlSize(.small).accessibilityLabel("Browse Q4_K_M for \(pick.name)")
-                    }.padding(12).frame(maxWidth: .infinity, alignment: .leading).rowSurface()
+                    RecommendationCard(eyebrow: best ? "Best default for this Mac" : "Smaller alternative",
+                                       tint: best ? .accentColor : .secondary,
+                                       title: pick.name,
+                                       detail: "\(SizeText.gib(Double(pick.bytes) / ModelFootprint.gib)) download · about \(SizeText.gib(pick.need)) to run",
+                                       action: "Browse Q4_K_M",
+                                       perform: { browse(pick.id, pick.file) })
+                        .accessibilityLabel("Browse Q4_K_M for \(pick.name)")
                 }
             }
             if !fitsStarter {
@@ -227,24 +213,14 @@ struct RecommendedModels: View {
         let installed = m.installed(in: setup.root)
         let footprint = Self.need(m)
         let fits = footprint <= budget
+        let best = m.id == "qwen"
         return VStack(alignment: .leading, spacing: 8) {
-            if fits {
-                let best = m.id == "qwen"
-                Text(best ? "Best default for chat and coding" : "Larger alternative · 4K context")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(best ? Color.accentColor : Color.secondary)
-                    .padding(.horizontal, 7).padding(.vertical, 2)
-                    .background {
-                        if best { Capsule().fill(Color.accentColor.opacity(0.13)) }
-                        else { Capsule().fill(.quaternary.opacity(0.55)) }
-                    }
-            }
             ModelInstallRow(m, restart: { setup.install(m) }) {
                 HStack(spacing: 10) {
                     IconTile(symbol: installed ? "checkmark.circle" : "shippingbox", color: installed ? .green : .secondary)
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(m.name).font(.headline)
+                        Text(m.name).font(.headline).lineLimit(1)
                         HStack(spacing: 5) {
                             Text("\(m.id == "qwen" ? "UD-Q4_K_M" : "UD-IQ2_M") · \(m.size)")
                                 .foregroundStyle(.secondary)
@@ -255,6 +231,17 @@ struct RecommendedModels: View {
                                 Text("· Not installed").foregroundStyle(.secondary)
                             }
                         }.font(.caption)
+                        if fits {
+                            Text(best ? "Best default for chat and coding" : "Larger alternative · 4K context")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(best ? Color.accentColor : Color.secondary)
+                                .padding(.horizontal, 7).padding(.vertical, 2)
+                                .background {
+                                    if best { Capsule().fill(Color.accentColor.opacity(0.13)) }
+                                    else { Capsule().fill(.quaternary.opacity(0.55)) }
+                                }
+                                .fixedSize()
+                        }
                     }
                     Spacer(minLength: 4)
                     if !installed && setup.pending?.model.id != m.id {
@@ -280,5 +267,46 @@ struct RecommendedModels: View {
                 }
             }
         }.padding(12).frame(maxWidth: .infinity, alignment: .leading).rowSurface()
+    }
+}
+
+
+/// One recommendation style for MLX, compact MoE and curated GGUF picks.
+private struct RecommendationCard: View {
+    let eyebrow: String
+    let tint: Color
+    let title: String
+    let detail: String
+    let action: String
+    let perform: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text(eyebrow)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(tint)
+                    .lineLimit(1).truncationMode(.tail)
+                    .padding(.horizontal, 7).padding(.vertical, 2)
+                    .tintedPill(tint)
+                    .help(eyebrow)
+                Spacer(minLength: 4)
+                Button(action: perform) {
+                    HStack(spacing: 4) {
+                        Text(action).fixedSize()
+                        Image(systemName: "chevron.right").imageScale(.small).accessibilityHidden(true)
+                    }
+                }
+                .buttonStyle(.bordered).controlSize(.small)
+                .help("\(action) in the catalog")
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.headline).lineLimit(2)
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        .rowSurface()
     }
 }
