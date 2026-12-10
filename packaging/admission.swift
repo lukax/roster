@@ -198,6 +198,7 @@ private struct LaunchProfile {
     let draftID: String?, draftURL: URL?
     let totalTokens: Int, slots: Int, kvCache: KVCacheQuantization, reservationMiB: Int
     let yarn: (scale: String, origCtx: Int)?
+    let hasMTP: Bool
 
     init(_ id: String, budget: Double = 0) throws {
         let entry = try installed(id)
@@ -209,6 +210,7 @@ private struct LaunchProfile {
             cpu = false
             slots = 1
             yarn = nil
+            hasMTP = false
             let base: Double
             if mlx.isSparseMoE, let kvPerToken = mlx.kvBytesPerToken {
                 base = ModelFootprint.sparseMoEBaseGiB(weightBytes: entry.bytes, baseKVGiB: kvPerToken * Double(baseContext) / gib)
@@ -272,6 +274,7 @@ private struct LaunchProfile {
         let estimate = info.estimate(for: pref, parallel: slots)
         totalTokens = estimate.tokens * slots
         yarn = info.yarnExtension(for: estimate.tokens)
+        hasMTP = id != CoderModel.id && (meta?.hasMTP ?? false)
         guard let reservation = Int(exactly: ceil(estimate.totalGiB * 1024)), reservation > 0 else { throw Unavailable("Invalid model memory estimate.") }
         reservationMiB = reservation
     }
@@ -280,7 +283,8 @@ private struct LaunchProfile {
     var manifest: String {
         let yarnField = yarn.map { "\($0.scale):\($0.origCtx)" } ?? "none"
         let mode = entry.mlx != nil ? "mlx" : (cpu ? "cpu" : "metal")
-        return "\(reservationMiB) \(mode) \(totalTokens) \(slots) \(kvCache.rawValue) \(draftID ?? "none") \(yarnField)\n\(entry.url.path)\n\(draftURL?.path ?? "-")\n\(entry.projector?.url.path ?? "-")"
+        let specField = hasMTP ? " mtp" : ""
+        return "\(reservationMiB) \(mode) \(totalTokens) \(slots) \(kvCache.rawValue) \(draftID ?? "none") \(yarnField)\(specField)\n\(entry.url.path)\n\(draftURL?.path ?? "-")\n\(entry.projector?.url.path ?? "-")"
     }
 }
 
@@ -290,7 +294,7 @@ private struct GGUFMetadata {
     private static let recurrentLayers = ".attention.recurrent_layers"
     private static let wanted = [".block_count", ".context_length", ".embedding_length", ".attention.head_count",
                                  ".attention.head_count_kv", ".attention.key_length", ".attention.value_length", ".full_attention_interval",
-                                 ".expert_count", ".expert_used_count", recurrentLayers]
+                                 ".expert_count", ".expert_used_count", ".nextn_predict_layers", recurrentLayers]
     private var architecture = "", numbers: [String: [Int]] = [:]
     private var recurrentMasks: [String: Data] = [:]
 
@@ -378,6 +382,7 @@ private struct GGUFMetadata {
 
     var isLlama: Bool { architecture == "llama" }
     var trainedContext: Int? { one(".context_length").flatMap { $0 > 0 ? $0 : nil } }
+    var hasMTP: Bool { (one(".nextn_predict_layers") ?? 0) > 0 }
     var isSparseMoE: Bool {
         guard let total = one(".expert_count"), let used = one(".expert_used_count"),
               total >= 4, used > 0, used * 2 <= total else { return false }

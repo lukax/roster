@@ -310,7 +310,7 @@ capture_profile() {
   # is a whole path (spaces, quotes and glob characters stay literal).
   verdict='blocked Invalid response from launch profile helper.'
   {
-    read -r reservation mode_kind ctx slots cache_type draft_id yarn extra && [ -z "$extra" ] &&
+    read -r reservation mode_kind ctx slots cache_type draft_id yarn spec_hint extra && [ -z "$extra" ] &&
       IFS= read -r weights && IFS= read -r draft_weights && IFS= read -r mmproj_file &&
       ! IFS= read -r extra
   } <<EOF || return 1
@@ -318,6 +318,7 @@ $profile
 EOF
   case "$reservation:$ctx" in *[!0-9:]*|0*|*:0*|:*|*:) return 1;; esac
   case "$mode_kind:$slots:$cache_type" in metal:[124]:q4|metal:[124]:q8|metal:[124]:f16|cpu:1:f16|mlx:1:q4|mlx:1:q8|mlx:1:f16) ;; *) return 1;; esac
+  case "$spec_hint" in ""|mtp) ;; *) return 1;; esac
   case "$yarn" in
     none) yarn_scale=; yarn_orig=;;
     *:*)
@@ -668,7 +669,15 @@ submit_job() {
       set -- "$@" --warm-slots-on-sleep
     fi
   fi
-  if [ "$draft_weights" != - ]; then set -- "$@" --spec-type draft-simple --model-draft "$draft_weights"; fi
+  if [ "$draft_weights" != - ]; then
+    set -- "$@" --spec-type draft-simple --model-draft "$draft_weights"
+  elif [ "$mode_kind" = metal ] && [ "$id" != deepseek41-coder ]; then
+    if [ "$spec_hint" = mtp ]; then
+      set -- "$@" --spec-type draft-mtp,ngram-simple
+    else
+      set -- "$@" --spec-type ngram-simple
+    fi
+  fi
   if [ "$mmproj_file" != - ]; then set -- "$@" --mmproj "$mmproj_file"; fi
   rfile="$control/reasoning/$id"
   if [ -f "$rfile" ] && [ ! -L "$rfile" ] && [ -s "$rfile" ]; then
