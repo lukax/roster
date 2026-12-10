@@ -30,7 +30,7 @@ struct WorkerConfig: Sendable {
             switch arg {
             case "--help", "-h":
                 print("""
-                mlx-worker 1.2.0 (mlx-swift)
+                mlx-worker 1.3.0 (mlx-swift)
                 Usage: mlx-worker --model DIR --port PORT [--alias NAME] [--host 127.0.0.1]
                                   [--ctx-size N] [--sleep-idle-seconds N]
                                   [--kv-bits 4|8|16] [--prefill-step-size N]
@@ -39,7 +39,7 @@ struct WorkerConfig: Sendable {
                 """)
                 exit(0)
             case "--version":
-                print("mlx-worker 1.2.0 (mlx-swift)")
+                print("mlx-worker 1.3.0 (mlx-swift)")
                 exit(0)
             case "--model":
                 guard i + 1 < args.count else { return nil }
@@ -171,8 +171,7 @@ actor MLXEngine {
 
     private func loadModel() async throws -> ModelContainer {
         let dir = URL(fileURLWithPath: config.modelPath, isDirectory: true)
-        let modelConfig = ModelConfiguration(directory: dir)
-        let loaded = try await LLMModelFactory.shared.loadContainer(configuration: modelConfig)
+        let loaded = try await LLMModelFactory.shared.loadContainer(from: dir, using: LocalTokenizerLoader())
         // 1-token silent warmup compiles Metal shaders before the first user prompt.
         let warmupParams = GenerateParameters(
             maxTokens: 1,
@@ -184,7 +183,7 @@ actor MLXEngine {
         )
         _ = try? await loaded.perform { context in
             let input = try await context.processor.prepare(input: UserInput(chat: [.user("Hi")]))
-            let cache = context.model.newCache(parameters: warmupParams)
+            let cache = try context.model.newCache(parameters: warmupParams)
             let stream = try MLXLMCommon.generate(input: input, cache: cache, parameters: warmupParams, context: context)
             for await _ in stream {}
         }
@@ -299,7 +298,7 @@ actor MLXEngine {
                 effectiveInput = LMInput(text: lmInput.text[match.cachedTokens...])
                 cachedTokens = match.cachedTokens
             } else {
-                activeCache = context.model.newCache(parameters: params)
+                activeCache = try context.model.newCache(parameters: params)
             }
 
             let stream = try MLXLMCommon.generate(input: effectiveInput, cache: activeCache, parameters: params, context: context)
@@ -328,6 +327,8 @@ actor MLXEngine {
                         name: call.function.name,
                         argumentsJSON: argsJSON
                     ))
+                default:
+                    break
                 }
             }
             if cachePrompt {
