@@ -317,7 +317,7 @@ capture_profile() {
 $profile
 EOF
   case "$reservation:$ctx" in *[!0-9:]*|0*|*:0*|:*|*:) return 1;; esac
-  case "$mode_kind:$slots:$cache_type" in metal:[124]:q8|metal:[124]:f16|cpu:1:f16|mlx:1:f16) ;; *) return 1;; esac
+  case "$mode_kind:$slots:$cache_type" in metal:[124]:q4|metal:[124]:q8|metal:[124]:f16|cpu:1:f16|mlx:1:q4|mlx:1:q8|mlx:1:f16) ;; *) return 1;; esac
   case "$yarn" in
     none) yarn_scale=; yarn_orig=;;
     *:*)
@@ -614,13 +614,19 @@ submit_job() {
     case "$id" in
     qwen) alias=Qwen3.6-35B-A3B;;
     hub-*)
-      alias=${weights##*/}; alias=${alias%.[gG][gG][uU][fF]}
-      case "$alias" in *-[0-9]*-of-[0-9]*) alias=${alias%-*-of-*};; esac
-      alias=$(printf '%s\n' "$alias" | sed -E 's/(-[Uu][Dd])?-([Ii]?[Qq][0-9][A-Za-z0-9_]*|[Bb]?[Ff]16|[Ff]32)$//');;
+      alias=${weights##*/}
+      if [ "$mode_kind" != mlx ]; then
+        alias=${alias%.[gG][gG][uU][fF]}
+        alias=$(printf '%s\n' "$alias" | LC_ALL=C sed -E 's/-[0-9]+-of-[0-9]+$//; s/(-[Uu][Dd])?-([Ii]?[Qq][0-9][A-Za-z0-9_]*|[Bb]?[Ff]16|[Ff]32)$//')
+      fi;;
     esac
     if [ "$mode_kind" = mlx ]; then
-      alias=${weights##*/}
-      set -- "$helpers/mlx-worker" --model "$weights" --alias "$alias" --host 127.0.0.1 --port "$port" --ctx-size "$ctx"
+      case "$cache_type" in
+        q4) kv_bits=4;;
+        q8) kv_bits=8;;
+        *) kv_bits=16;;
+      esac
+      set -- "$helpers/mlx-worker" --model "$weights" --alias "$alias" --host 127.0.0.1 --port "$port" --ctx-size "$ctx" --kv-bits "$kv_bits"
     else
       if [ "$id" = deepseek41-coder ]; then
         set -- --ctx-size 4096 --parallel 1 --batch-size 512 --ubatch-size 128 --load-mode mmap --lazy-mode on --gpu-layers all
@@ -636,7 +642,10 @@ submit_job() {
               *) if [ "$phys_bytes" -ge 34359738368 ]; then set -- "$@" --ubatch-size 1024; fi;;
             esac;;
         esac
-        if [ "$cache_type" = q8 ]; then set -- "$@" --cache-type-k q8_0 --cache-type-v q8_0; fi
+        case "$cache_type" in
+          q8) set -- "$@" --cache-type-k q8_0 --cache-type-v q8_0;;
+          q4) set -- "$@" --cache-type-k q4_0 --cache-type-v q4_0;;
+        esac
         if [ -n "$yarn_scale" ]; then
           set -- "$@" --rope-scaling yarn --rope-scale "$yarn_scale" --yarn-orig-ctx "$yarn_orig"
         fi

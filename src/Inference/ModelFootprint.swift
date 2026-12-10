@@ -32,4 +32,11 @@ enum ModelFootprint {
         let weights = weightBytes / gib
         return weights + max(4, weights * 0.20) + 1
     }
+
+    // Sparse MoE models activate a small subset of experts per token; when KV
+    // geometry is known from metadata, avoid dense-scale activation overhead.
+    static func sparseMoEBaseGiB(weightBytes: Double, baseKVGiB: Double) -> Double {
+        let weights = weightBytes / gib
+        return weights + baseKVGiB + max(1.5, min(3.5, weights * 0.08)) + 0.75
+    }
 }

@@ -63,10 +63,11 @@ case "$mode" in
   *) fail "Unknown runtime packaging mode: $mode";;
 esac
 require_images "$src"
-/usr/bin/python3 "$packaging/stage-images.py" "$src" "$helpers" "$licenses" "$kind" $runtime_images
+sh "$packaging/build-runtime-tool.sh" "$work/runtime-tool"
+"$work/runtime-tool" stage "$src" "$helpers" "$licenses" "$kind" $runtime_images
 server_help "$helpers" "$work/server-help"
 # Inventory the served assets before the enclosing app's signature seals the plist.
-/usr/bin/python3 "$packaging/probe-runtime.py" "$helpers/llama-server" "$resources/tool-versions.plist" "$work" "$release" || {
+"$work/runtime-tool" probe "$helpers/llama-server" "$resources/tool-versions.plist" "$work" "$release" || {
   if [ "$kind" = host-only ]; then
     echo 'To upgrade the installed runtime, run ./install.sh --no-open without --reuse-installed-runtime.' >&2
   fi

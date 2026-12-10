@@ -1,4 +1,4 @@
-"""No real network, model files, compiler, or installed application is needed."""
+"""Offline packaging checks; the inventory check compiles the native build tool."""
 import filecmp
 import json
 import os
@@ -65,8 +65,9 @@ class OfflinePackaging(unittest.TestCase):
                           'echo "version: 1.1.0-dev (build 12785, commit unknown)"\n')
         server.chmod(0o755)
         inventory = self.work / 'tool-versions.plist'
-        result = self.shell('-c', 'exec /usr/bin/python3 packaging/probe-runtime.py "$@"',
-                            'probe', server, inventory, self.work, RELEASE)
+        tool = self.work / 'runtime-tool'
+        subprocess.run(['/bin/sh', ROOT / 'packaging/build-runtime-tool.sh', tool], check=True)
+        result = self.shell('-c', 'exec "$@"', 'test', tool, 'probe', server, inventory, self.work, RELEASE)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(f'Expected {RELEASE}, but the staged runtime reports b12785.', result.stderr)
         self.assertFalse(inventory.exists())

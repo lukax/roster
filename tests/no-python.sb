@@ -1,0 +1,4 @@
+;; Source packaging may invoke the Apple toolchain, but must not launch Python.
+(version 1)
+(allow default)
+(deny process-exec (regex #"/([Pp]ython(w|[0-9.]*)[dt]?|pypy[0-9.]*)$"))

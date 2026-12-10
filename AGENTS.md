@@ -38,6 +38,6 @@ Never change `panel.contentSize` while the popover is shown from a background pa
 - Use Conventional Commits 1.0.0 for every commit, including agent-authored commits. Follow the [commit message guidelines](CONTRIBUTING.md#commit-messages).
 - `governance/` holds PROGRESS.md (architecture map + rounds ledger), ADR-0001.md (decisions), and TASKPOOL.md (open/parked work). Read them before large changes; record new rounds there.
 - `scripts/check-architecture.sh` enforces: no raw `@State` (use `@StateObject`), no TODO/FIXME/HACK markers, every Swift source under `src/` declared once in `scripts/sources.sh`, governance artifacts present. It runs as the final stage of `scripts/harness-tests.sh`.
-- `tests/test_name_contract.py` pins the cross-language model display-name rule (`src/Library/LocalModel.swift` ↔ `scripts/models.sh`); keep fixtures mirrored when the rule changes.
+- `sh tests/check-launch-contracts.sh` checks the actual library names and worker aliases against `tests/model-names.tsv`, and pins the DeepSeek worker's compact launch profile.
 - Design-system tokens live in `DesignSystem.swift` (rowSurface/pillSurface, SizeText, IconTile) — the single source for surfaces.
 - Full verify chain: `./install.sh --no-open` → `sh tests/check-panel.sh MODEL_ID PORT OUT` → `python3 -m unittest test_lifecycle test_status` (in tests/) → `sh scripts/harness-tests.sh`.

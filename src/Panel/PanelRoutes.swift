@@ -952,13 +952,13 @@ private struct ModelBenchmarkRow: View {
 
     private var currentConfig: ModelBenchmarkResult.Config {
         let ctxPref = ContextPreference.read(id: model.id, controlRoot: controlRoot)
-        let kvQ8: Bool = {
-            if case .fixed(_, let q8) = ctxPref { return q8 }
-            return true
+        let kvCache: KVCacheQuantization = {
+            if case .fixed(_, let kv) = ctxPref { return kv }
+            return .q8
         }()
         let parallel = ParallelSlotsPreference.read(id: model.id, controlRoot: controlRoot)
         let draftID = DraftModelPreference.read(id: model.id, controlRoot: controlRoot)
-        return ModelBenchmarkResult.Config(contextTokens: model.contextTokens, kvQ8: kvQ8, parallelSlots: parallel, draftModelID: draftID)
+        return ModelBenchmarkResult.Config(contextTokens: model.contextTokens, kvCache: kvCache, parallelSlots: parallel, draftModelID: draftID)
     }
 
     private func measuredModels(current: ModelBenchmarkResult) -> [(id: String, name: String, result: ModelBenchmarkResult)] {
@@ -1298,7 +1298,7 @@ private struct ModelContextEditor: View {
     private final class Draft: ObservableObject {
         @Published var saved: ContextPreference = .auto
         @Published var selectedTokens: Int = 0 // 0 = auto
-        @Published var kvQ8 = true
+        @Published var kvCache: KVCacheQuantization = .q8
         @Published var feedback = ""
     }
     @StateObject private var draft = Draft()
@@ -1308,7 +1308,7 @@ private struct ModelContextEditor: View {
     let info: ModelContextInfo, parallel: Int
 
     private var proposed: ContextPreference {
-        draft.selectedTokens == 0 ? .auto : .fixed(tokens: draft.selectedTokens, kvQ8: draft.kvQ8)
+        draft.selectedTokens == 0 ? .auto : .fixed(tokens: draft.selectedTokens, kv: draft.kvCache)
     }
 
     private var options: [Int] {
@@ -1326,10 +1326,10 @@ private struct ModelContextEditor: View {
         switch current {
         case .auto:
             draft.selectedTokens = 0
-            draft.kvQ8 = true
-        case let .fixed(tokens, kvQ8):
+            draft.kvCache = .q8
+        case let .fixed(tokens, kv):
             draft.selectedTokens = tokens
-            draft.kvQ8 = kvQ8
+            draft.kvCache = kv
         }
         draft.feedback = ""
     }
@@ -1382,11 +1382,20 @@ private struct ModelContextEditor: View {
                         }
                     }
                 }.padding(.leading, 28)
-                if info.allowsOverrides && draft.selectedTokens >= 65_536 {
-                    Toggle("Compact KV cache (Q8)", isOn: $draft.kvQ8)
-                        .toggleStyle(SettingsToggleStyle()).font(.caption).foregroundStyle(.secondary)
-                        .padding(.leading, 28)
-                        .help("Uses Q8_0 KV cache to roughly halve context memory usage.")
+                if info.allowsOverrides && draft.selectedTokens > 0 {
+                    HStack(spacing: 8) {
+                        Text("KV cache").font(.caption).foregroundStyle(.secondary)
+                        Spacer(minLength: 8)
+                        Picker("KV cache", selection: $draft.kvCache) {
+                            ForEach(KVCacheQuantization.allCases, id: \.self) { mode in
+                                Text(mode.shortLabel).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented).labelsHidden().controlSize(.small)
+                        .frame(maxWidth: 168)
+                    }
+                    .padding(.leading, 28)
+                    .help("F16 keeps full precision; Q8 roughly halves context memory; Q4 cuts context memory by ~70% for tight RAM budgets.")
                 }
                 if let yarn = info.yarnExtension(for: est.tokens) {
                     HStack(alignment: .top, spacing: 6) {

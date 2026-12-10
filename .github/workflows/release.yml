@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - name: Check launch contracts
         working-directory: tests
-        run: python3 -m unittest test_status && python3 test_deepseek_contract.py
+        run: python3 -m unittest test_status && sh check-launch-contracts.sh
       - name: Configure optional signing and notarization
         env:
           CERT: ${{ secrets.APPLE_CERTIFICATE_P12 }}
@@ -70,21 +70,25 @@ jobs:
             'https://huggingface.co/ggml-org/models-moved/resolve/499bc8821c6b12b4e53c5bffcb21ec206f212d81/tinyllamas/stories260K.gguf' -o "$weights"
           printf '%s  %s\n' 270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d "$weights" | shasum -a 256 -c -
           python3 tests/test_runtime_idle.py "$HOME/Library/Caches/LocalModels-build/$patched_runtime/llama-server" "$weights"
-      - name: Build optional native MLX worker
+      - name: Build native MLX worker
         run: |
           if ! xcrun metal --version >/dev/null 2>&1; then
             xcodebuild -downloadComponent MetalToolchain || true
           fi
-          if sh packaging/build-mlx-worker.sh; then
-            ver=$("$HOME/Library/Caches/LocalModels-build/mlx-worker-arm64/mlx-worker" --version 2>/dev/null || echo "built")
-            echo "Bundled native MLX worker: $ver" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "Skipping optional mlx-worker on this runner." >> "$GITHUB_STEP_SUMMARY"
+          if ! xcrun metal --version >/dev/null 2>&1; then
+            echo "Skipping optional mlx-worker: Metal Toolchain unavailable on this runner." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
           fi
+          sh packaging/build-mlx-worker.sh
+          mlx="$HOME/Library/Caches/LocalModels-build/mlx-worker-arm64/mlx-worker"
+          ver=$("$mlx" --version)
+          "$mlx" --help >/dev/null
+          echo "Bundled native MLX worker: $ver" >> "$GITHUB_STEP_SUMMARY"
       - name: Build portable app and verified DMG
         run: |
           test "$(uname -m)" = arm64
-          APP_VERSION="${TAG#v}" ./install.sh --package-only
+          /usr/bin/sandbox-exec -f tests/no-python.sb sh tests/check-runtime-tool.sh
+          APP_VERSION="${TAG#v}" /usr/bin/sandbox-exec -f tests/no-python.sb ./install.sh --package-only
           bash packaging/release-dmg.sh "${TAG#v}"
       - uses: actions/upload-artifact@v4
         with:

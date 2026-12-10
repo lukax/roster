@@ -11,101 +11,144 @@ struct MLXMetadata: Equatable, Sendable {
     let shardSizes: [Int64]
     let quantizationBits: Int?
     let hasVision: Bool
+    let isSparseMoE: Bool
 
     static func inspect(directory: URL, device: dev_t? = nil, expectedSizes: [Int64]? = nil) -> MLXMetadata? {
         let fd = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { return nil }
-        defer { Darwin.close(fd) }
-        if let device, !matchesDevice(fd, device: device) { return nil }
-
-        let configFD = openat(fd, "config.json", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-        guard configFD >= 0 else { return nil }
-        let configHandle = FileHandle(fileDescriptor: configFD, closeOnDealloc: true)
-        defer { try? configHandle.close() }
-        var cfgStat = stat()
-        guard fstat(configFD, &cfgStat) == 0,
-              (cfgStat.st_mode & S_IFMT) == S_IFREG,
-              cfgStat.st_size > 0, cfgStat.st_size <= 1_048_576,
-              let cfgData = try? configHandle.read(upToCount: 1_048_576),
-              let json = (try? JSONSerialization.jsonObject(with: cfgData)) as? [String: Any] else {
+        var root = stat()
+        guard fstat(fd, &root) == 0, root.st_flags & UInt32(SF_DATALESS) == 0,
+              device == nil || device == root.st_dev,
+              let config = readConfig(in: fd, device: root.st_dev),
+              let dir = fdopendir(fd) else {
+            Darwin.close(fd)
             return nil
         }
-
-        let dupFD = dup(fd)
-        guard dupFD >= 0, let dir = fdopendir(dupFD) else {
-            if dupFD >= 0 { Darwin.close(dupFD) }
-            return nil
-        }
-        defer { closedir(dir) }
+        defer { closedir(dir) } // fdopendir took ownership of fd.
 
         var safetensors: [String] = []
-        while let entry = readdir(dir) {
-            let name = withUnsafePointer(to: entry.pointee.d_name) {
-                $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
+        let suffix = ".safetensors", suffixLength = suffix.utf8.count
+        var remaining = 10_000 + 2 // Match folder discovery's limit; readdir also returns "." and "..".
+        while true {
+            errno = 0
+            guard let entry = readdir(dir) else {
+                guard errno == 0 else { return nil }
+                break
             }
-            if name.lowercased().hasSuffix(".safetensors") {
+            guard remaining > 0 else { return nil }
+            remaining -= 1
+            let length = Int(entry.pointee.d_namlen)
+            guard length >= suffixLength else { continue }
+            let valid = withUnsafeBytes(of: &entry.pointee.d_name) { bytes in
+                let start = bytes.bindMemory(to: CChar.self).baseAddress!
+                guard strcasecmp(start.advanced(by: length - suffixLength), suffix) == 0 else { return true }
+                guard safetensors.count < (expectedSizes?.count ?? Int.max),
+                      let name = String(validatingCString: start) else { return false }
                 safetensors.append(name)
+                return true
             }
+            guard valid else { return nil }
         }
+        guard !safetensors.isEmpty, expectedSizes == nil || expectedSizes?.count == safetensors.count else { return nil }
         safetensors.sort()
-        guard !safetensors.isEmpty else { return nil }
 
         var sizes: [Int64] = []
+        sizes.reserveCapacity(safetensors.count)
         var total: Int64 = 0
-        for name in safetensors {
+        for (index, name) in safetensors.enumerated() {
             var st = stat()
             guard fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
-                  (st.st_mode & S_IFMT) == S_IFREG,
-                  st.st_size > 0 else { return nil }
+                  ModelFolderGrant.matches(st, device: root.st_dev),
+                  st.st_size > 0, expectedSizes == nil || expectedSizes?[index] == st.st_size else { return nil }
             let bytes = Int64(st.st_size)
             let (sum, overflow) = total.addingReportingOverflow(bytes)
             guard !overflow else { return nil }
             total = sum
             sizes.append(bytes)
         }
-        if let expectedSizes, sizes != expectedSizes { return nil }
-
-        let textCfg = (json["text_config"] as? [String: Any]) ?? json
-        guard let modelType = (json["model_type"] as? String) ?? (textCfg["model_type"] as? String),
-              !modelType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-
-        let maxPos = intValue(textCfg["max_position_embeddings"]) ?? intValue(json["max_position_embeddings"])
-        let trainedContext = maxPos.flatMap { $0 > 0 ? $0 : nil }
-
-        let layers = intValue(textCfg["num_hidden_layers"])
-        let heads = intValue(textCfg["num_attention_heads"])
-        let kvHeads = intValue(textCfg["num_key_value_heads"]) ?? heads
-        let hiddenSize = intValue(textCfg["hidden_size"])
-        let headDim = intValue(textCfg["head_dim"]) ?? ((hiddenSize != nil && heads != nil && heads! > 0) ? hiddenSize! / heads! : nil)
-        let kvBytesPerToken: Double?
-        if let layers, layers > 0, let kvHeads, kvHeads > 0, let headDim, headDim > 0 {
-            kvBytesPerToken = Double(layers) * Double(kvHeads) * 2.0 * Double(headDim) * 2.0
-        } else {
-            kvBytesPerToken = nil
-        }
-
-        let quantBits = (json["quantization"] as? [String: Any]).flatMap { intValue($0["bits"]) }
-        let hasVision = json["vision_config"] != nil
-
         return MLXMetadata(
-            modelType: modelType,
-            trainedContext: trainedContext,
-            kvBytesPerToken: kvBytesPerToken,
+            modelType: config.modelType,
+            trainedContext: config.trainedContext,
+            kvBytesPerToken: config.kvBytesPerToken,
             totalWeightBytes: total,
             shardSizes: sizes,
-            quantizationBits: quantBits,
-            hasVision: hasVision
+            quantizationBits: config.quantizationBits,
+            hasVision: config.hasVision,
+            isSparseMoE: config.isSparseMoE
         )
     }
 
-    private static func matchesDevice(_ fd: Int32, device: dev_t) -> Bool {
+    private static func readConfig(in directory: Int32, device: dev_t) -> Config? {
+        let fd = openat(directory, "config.json", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_NOCTTY)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
         var st = stat()
-        return fstat(fd, &st) == 0 && st.st_dev == device
+        guard fstat(fd, &st) == 0, ModelFolderGrant.matches(st, device: device),
+              st.st_size > 0, st.st_size <= 1 << 20,
+              let data = try? handle.read(upToCount: Int(st.st_size) + 1), data.count == Int(st.st_size) else { return nil }
+        return try? JSONDecoder().decode(Config.self, from: data)
     }
 
-    private static func intValue(_ raw: Any?) -> Int? {
-        if let n = raw as? Int { return n }
-        if let n = raw as? NSNumber { return n.intValue }
-        return nil
+    private struct Config: Decodable {
+        let modelType: String, trainedContext: Int?, kvBytesPerToken: Double?, quantizationBits: Int?, hasVision: Bool, isSparseMoE: Bool
+        private enum Key: String, CodingKey {
+            case model_type, text_config, vision_config, max_position_embeddings, num_hidden_layers
+            case num_attention_heads, num_key_value_heads, hidden_size, head_dim, quantization, bits
+            case num_experts, n_routed_experts, num_local_experts, num_experts_per_tok
+        }
+
+        init(from decoder: Decoder) throws {
+            let root = try decoder.container(keyedBy: Key.self)
+            func section(_ key: Key) throws -> KeyedDecodingContainer<Key>? {
+                guard root.contains(key), try !root.decodeNil(forKey: key) else { return nil }
+                return try root.nestedContainer(keyedBy: Key.self, forKey: key)
+            }
+            func integer(_ key: Key, in fields: KeyedDecodingContainer<Key>) throws -> Int? {
+                guard let value = try fields.decodeIfPresent(Int.self, forKey: key) else { return nil }
+                guard value > 0 else { throw CocoaError(.fileReadCorruptFile) }
+                return value
+            }
+            func positiveExpert(_ key: Key, in fields: KeyedDecodingContainer<Key>) -> Int? {
+                guard let value = try? fields.decodeIfPresent(Int.self, forKey: key), value > 0 else { return nil }
+                return value
+            }
+            let text = try section(.text_config) ?? root
+            modelType = try root.decodeIfPresent(String.self, forKey: .model_type) ?? text.decode(String.self, forKey: .model_type)
+            guard !modelType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+            trainedContext = try integer(.max_position_embeddings, in: text) ?? integer(.max_position_embeddings, in: root)
+            let heads = try integer(.num_attention_heads, in: text)
+            let kvHeads = try integer(.num_key_value_heads, in: text) ?? heads
+            let layers = try integer(.num_hidden_layers, in: text)
+            let headDim: Int?
+            if let explicit = try integer(.head_dim, in: text) {
+                headDim = explicit
+            } else if let heads, let hidden = try integer(.hidden_size, in: text) {
+                guard hidden % heads == 0 else { throw CocoaError(.fileReadCorruptFile) }
+                headDim = hidden / heads
+            } else {
+                headDim = nil
+            }
+            if let layers, let kvHeads, let headDim {
+                kvBytesPerToken = Double(layers) * Double(kvHeads) * Double(headDim) * 4 // K and V, two bytes each.
+            } else {
+                kvBytesPerToken = nil
+            }
+            quantizationBits = try section(.quantization).flatMap { try integer(.bits, in: $0) }
+            hasVision = try section(.vision_config) != nil
+            let totalExperts = positiveExpert(.num_experts, in: text)
+                ?? positiveExpert(.n_routed_experts, in: text)
+                ?? positiveExpert(.num_local_experts, in: text)
+                ?? positiveExpert(.num_experts, in: root)
+                ?? positiveExpert(.n_routed_experts, in: root)
+                ?? positiveExpert(.num_local_experts, in: root)
+            let activeExperts = positiveExpert(.num_experts_per_tok, in: text)
+                ?? positiveExpert(.num_experts_per_tok, in: root)
+            if let totalExperts, let activeExperts, totalExperts >= 4, activeExperts * 2 <= totalExperts {
+                isSparseMoE = true
+            } else {
+                isSparseMoE = false
+            }
+        }
     }
 }

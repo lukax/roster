@@ -108,6 +108,19 @@ import SwiftUI
         precondition(ladder.badges(for: names[4], budget: 9) == [.largest, .speed])
         precondition(ladder.badges(for: names[4], budget: 8).isEmpty)
         precondition(ladder.rankedVisibleFiles(budget: 9).map(\.path).filter { $0 == names[4] }.count == 1)
+
+        // When 4-bit quants exceed budget, Dynamic 2–3 bit quants should receive the Speed candidate badge.
+        let moeNames = ["moe-UD-Q4_K_M.gguf", "moe-UD-Q3_K_XL.gguf", "moe-UD-Q2_K_XL.gguf"]
+        let moeLadder = CatalogModel(loadRevision: { id in
+            HubRevision(repo: id, sha: String(repeating: "c", count: 40), files:
+                zip(moeNames, [20, 14, 11]).map { HubFile(path: $0.0, bytes: Int64($0.1) * gib) })
+        }, onInstall: {}, requestScanFolder: {})
+        moeLadder.select("org/moe-quants")
+        await until("MoE quant ladder did not load") { !moeLadder.loading }
+        precondition(moeLadder.badges(for: moeNames[1], budget: 20) == [.largest, .speed],
+                     "UD-Q3_K_XL must win Speed candidate when 4-bit is over budget")
+        precondition(moeLadder.badges(for: moeNames[2], budget: 17) == [.largest, .speed],
+                     "UD-Q2_K_XL must win Speed candidate when 3-bit is over budget")
     }
 
     private static func until(_ reason: String, _ condition: () -> Bool) async {

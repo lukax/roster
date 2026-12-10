@@ -57,9 +57,39 @@ private enum SafeProfileFile {
     }
 }
 
+enum KVCacheQuantization: String, CaseIterable, Equatable, Hashable, Sendable {
+    case f16
+    case q8
+    case q4
+
+    var shortLabel: String {
+        switch self {
+        case .f16: return "F16"
+        case .q8: return "Q8"
+        case .q4: return "Q4"
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .f16: return "F16 (Full)"
+        case .q8: return "Q8 (Compact)"
+        case .q4: return "Q4 (Ultra-compact)"
+        }
+    }
+
+    var memoryMultiplier: Double {
+        switch self {
+        case .f16: return 1.0
+        case .q8: return 0.55
+        case .q4: return 0.31
+        }
+    }
+}
+
 enum ContextPreference: Equatable, Sendable {
     case auto
-    case fixed(tokens: Int, kvQ8: Bool)
+    case fixed(tokens: Int, kv: KVCacheQuantization)
 
     static let minTokens = 4_096
     static let maxTokens = 1_048_576
@@ -74,7 +104,9 @@ enum ContextPreference: Equatable, Sendable {
     var shortLabel: String? {
         switch self {
         case .auto: return nil
-        case let .fixed(tokens, kvQ8): return Self.formatTokens(tokens) + (kvQ8 ? " Q8" : "")
+        case let .fixed(tokens, kv):
+            let base = Self.formatTokens(tokens)
+            return kv == .f16 ? base : "\(base) \(kv.shortLabel)"
         }
     }
 
@@ -84,21 +116,24 @@ enum ContextPreference: Equatable, Sendable {
         guard (1...2).contains(parts.count),
               let tokens = Int(parts[0]), (minTokens...maxTokens).contains(tokens), tokens % 1024 == 0 else { return .auto }
         if parts.count == 2 {
-            guard parts[1] == "q8" else { return .auto }
-            return .fixed(tokens: tokens, kvQ8: true)
+            switch parts[1] {
+            case "q8": return .fixed(tokens: tokens, kv: .q8)
+            case "q4": return .fixed(tokens: tokens, kv: .q4)
+            default: return .auto
+            }
         }
-        return .fixed(tokens: tokens, kvQ8: false)
+        return .fixed(tokens: tokens, kv: .f16)
     }
 
     static func write(_ pref: ContextPreference, id: String, controlRoot: URL) throws {
         switch pref {
         case .auto:
             try SafeProfileFile.writeLine(nil, subdirectory: "ctx", id: id, controlRoot: controlRoot)
-        case let .fixed(tokens, kvQ8):
+        case let .fixed(tokens, kv):
             guard (minTokens...maxTokens).contains(tokens), tokens % 1024 == 0 else {
                 throw ModelRuntimeProfileError.invalidIdentifier
             }
-            let text = kvQ8 ? "\(tokens) q8" : "\(tokens)"
+            let text = kv == .f16 ? "\(tokens)" : "\(tokens) \(kv.rawValue)"
             try SafeProfileFile.writeLine(text, subdirectory: "ctx", id: id, controlRoot: controlRoot)
         }
     }
@@ -207,10 +242,10 @@ struct ModelContextInfo: Equatable, Sendable {
         switch allowsOverrides ? pref : .auto {
         case .auto:
             tokens = defaultTokens
-            effectivePerToken = allowsOverrides ? kvBytesPerToken * 0.55 : kvBytesPerToken
-        case let .fixed(requested, kvQ8):
+            effectivePerToken = allowsOverrides ? kvBytesPerToken * KVCacheQuantization.q8.memoryMultiplier : kvBytesPerToken
+        case let .fixed(requested, kv):
             tokens = min(requested, maxSelectableTokens)
-            effectivePerToken = kvQ8 ? kvBytesPerToken * 0.55 : kvBytesPerToken
+            effectivePerToken = kvBytesPerToken * kv.memoryMultiplier
         }
         let pool = Double(tokens) * Double(allowsOverrides ? max(1, parallel) : 1)
         let kvDeltaGiB = (max(0, effectivePerToken * pool - kvBytesPerToken * 8192)

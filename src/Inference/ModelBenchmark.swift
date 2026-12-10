@@ -4,9 +4,22 @@ import Foundation
 struct ModelBenchmarkResult: Codable, Equatable, Sendable {
     struct Config: Equatable, Sendable {
         let contextTokens: Int?
-        let kvQ8: Bool
+        let kvCache: KVCacheQuantization
         let parallelSlots: Int
         let draftModelID: String?
+
+        var kvQ8: Bool { kvCache == .q8 }
+
+        init(contextTokens: Int?, kvCache: KVCacheQuantization, parallelSlots: Int, draftModelID: String?) {
+            self.contextTokens = contextTokens
+            self.kvCache = kvCache
+            self.parallelSlots = parallelSlots
+            self.draftModelID = draftModelID
+        }
+
+        init(contextTokens: Int?, kvQ8: Bool, parallelSlots: Int, draftModelID: String?) {
+            self.init(contextTokens: contextTokens, kvCache: kvQ8 ? .q8 : .f16, parallelSlots: parallelSlots, draftModelID: draftModelID)
+        }
     }
 
     let timestamp: Date
@@ -17,12 +30,13 @@ struct ModelBenchmarkResult: Codable, Equatable, Sendable {
     let predictedTokens: Int
     let contextTokens: Int?
     let kvQ8: Bool?
+    let kvCache: String?
     let parallelSlots: Int?
     let draftModelID: String?
 
     init(timestamp: Date, prefillTokPerSec: Double, decodeTokPerSec: Double, rssGiB: Double?,
          promptTokens: Int, predictedTokens: Int, contextTokens: Int? = nil, kvQ8: Bool? = nil,
-         parallelSlots: Int? = nil, draftModelID: String? = nil) {
+         kvCache: String? = nil, parallelSlots: Int? = nil, draftModelID: String? = nil) {
         self.timestamp = timestamp
         self.prefillTokPerSec = prefillTokPerSec
         self.decodeTokPerSec = decodeTokPerSec
@@ -31,18 +45,24 @@ struct ModelBenchmarkResult: Codable, Equatable, Sendable {
         self.predictedTokens = predictedTokens
         self.contextTokens = contextTokens
         self.kvQ8 = kvQ8
+        self.kvCache = kvCache
         self.parallelSlots = parallelSlots
         self.draftModelID = draftModelID
     }
 
+    var resolvedKVCache: KVCacheQuantization {
+        if let kvCache, let parsed = KVCacheQuantization(rawValue: kvCache) { return parsed }
+        return (kvQ8 ?? false) ? .q8 : .f16
+    }
+
     var isLegacyConfig: Bool {
-        contextTokens == nil && kvQ8 == nil && parallelSlots == nil && draftModelID == nil
+        contextTokens == nil && kvQ8 == nil && kvCache == nil && parallelSlots == nil && draftModelID == nil
     }
 
     func matches(_ config: Config) -> Bool {
         if isLegacyConfig { return true }
         return contextTokens == config.contextTokens
-            && (kvQ8 ?? false) == config.kvQ8
+            && resolvedKVCache == config.kvCache
             && (parallelSlots ?? 1) == config.parallelSlots
             && draftModelID == config.draftModelID
     }
@@ -50,7 +70,11 @@ struct ModelBenchmarkResult: Codable, Equatable, Sendable {
     var configSummary: String? {
         var parts: [String] = []
         if let contextTokens { parts.append(ContextPreference.formatTokens(contextTokens)) }
-        if kvQ8 == true { parts.append("Q8 KV") }
+        switch resolvedKVCache {
+        case .q4: parts.append("Q4 KV")
+        case .q8: parts.append("Q8 KV")
+        case .f16: break
+        }
         if let parallelSlots, parallelSlots > 1 { parts.append("\(parallelSlots) slots") }
         if draftModelID != nil { parts.append("draft") }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
@@ -158,7 +182,8 @@ enum ModelBenchmark {
         let rss = workerPID > 0 ? residentGiB(pid: Int32(workerPID)) : nil
         return ModelBenchmarkResult(timestamp: Date(), prefillTokPerSec: prefill, decodeTokPerSec: decode,
                                     rssGiB: rss, promptTokens: promptN, predictedTokens: predictedN,
-                                    contextTokens: config?.contextTokens, kvQ8: config?.kvQ8,
+                                    contextTokens: config?.contextTokens, kvQ8: config?.kvCache == .q8,
+                                    kvCache: config?.kvCache.rawValue,
                                     parallelSlots: config?.parallelSlots, draftModelID: config?.draftModelID)
     }
 

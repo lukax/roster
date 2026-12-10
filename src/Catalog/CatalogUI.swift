@@ -33,7 +33,7 @@ enum CatalogPick: String, CaseIterable {
         switch self {
         case .largest: return "Largest model whose base estimate fits this budget."
         case .smaller: return "Next smaller quant of the same model; leaves more memory for other work."
-        case .speed: return "Try a compact 4-bit or Dynamic quant for decode speed: smaller weights reduce memory traffic. Speed on this Mac is unmeasured."
+        case .speed: return "Try a compact 4-bit or Dynamic 2–4 bit quant for decode speed: smaller weights reduce memory traffic. Speed on this Mac is unmeasured."
         }
     }
 }
@@ -410,6 +410,14 @@ final class CatalogModel: ObservableObject {
         case "UD-IQ4_XS", "AD-IQ4_XS": return 2
         case "Q4_K_M": return 3
         case "IQ4_XS": return 4
+        case "UD-Q3_K_XL", "AD-Q3_K_XL": return 5
+        case "UD-IQ3_XXS", "AD-IQ3_XXS": return 6
+        case "UD-Q2_K_XL", "AD-Q2_K_XL": return 7
+        case "UD-IQ2_M", "AD-IQ2_M": return 8
+        case "UD-IQ2_XXS", "AD-IQ2_XXS": return 9
+        case "IQ3_XXS": return 10
+        case "IQ2_M": return 11
+        case "IQ2_XXS": return 12
         default: return nil
         }
     }

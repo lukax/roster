@@ -196,7 +196,7 @@ private struct LaunchProfile {
     let info: ModelContextInfo
     let cpu: Bool
     let draftID: String?, draftURL: URL?
-    let totalTokens: Int, slots: Int, q8: Bool, reservationMiB: Int
+    let totalTokens: Int, slots: Int, kvCache: KVCacheQuantization, reservationMiB: Int
     let yarn: (scale: String, origCtx: Int)?
 
     init(_ id: String, budget: Double = 0) throws {
@@ -208,15 +208,23 @@ private struct LaunchProfile {
             draftURL = nil
             cpu = false
             slots = 1
-            q8 = false
             yarn = nil
-            let base = ModelFootprint.baseGiB(id: id, weightBytes: entry.bytes)
+            let base: Double
+            if mlx.isSparseMoE, let kvPerToken = mlx.kvBytesPerToken {
+                base = ModelFootprint.sparseMoEBaseGiB(weightBytes: entry.bytes, baseKVGiB: kvPerToken * Double(baseContext) / gib)
+            } else {
+                base = ModelFootprint.baseGiB(id: id, weightBytes: entry.bytes)
+            }
             let trained = mlx.trainedContext ?? baseContext
             let defaultTok = min(trained, longContext)
             let kv = mlx.kvBytesPerToken ?? 0
             info = ModelContextInfo(trainedContext: trained, defaultTokens: defaultTok, kvBytesPerToken: kv,
                                     baseGiB: base, budgetGiB: budget, draftKVBytesPerToken: 0, allowsOverrides: kv > 0)
             let pref = info.allowsOverrides ? ContextPreference.read(id: id, controlRoot: controlRoot) : .auto
+            switch pref {
+            case .auto: kvCache = info.allowsOverrides ? .q8 : .f16
+            case let .fixed(_, mode): kvCache = mode
+            }
             let estimate = info.estimate(for: pref, parallel: 1)
             totalTokens = estimate.tokens
             guard let reservation = Int(exactly: ceil(estimate.totalGiB * 1024)), reservation > 0 else {
@@ -244,14 +252,22 @@ private struct LaunchProfile {
             auxiliary += ModelFootprint.baseGiB(weightBytes: draft.bytes)
         } else { draftURL = nil }
         let compact = id.hasPrefix("hub-") && ModelFootprint.compactCandidate(bytes: entry.bytes, physicalGiB: Double(ProcessInfo.processInfo.physicalMemory) / gib)
-        let base = id == CoderModel.id ? CoderModel.requiredGiB : ModelFootprint.baseGiB(id: id, weightBytes: entry.bytes)
+        let base: Double
+        if id == CoderModel.id {
+            base = CoderModel.requiredGiB
+        } else if configurable, !compact, meta?.isSparseMoE == true, let perToken = meta?.kvBytesPerToken {
+            base = ModelFootprint.sparseMoEBaseGiB(weightBytes: entry.bytes, baseKVGiB: perToken * Double(baseContext) / gib)
+        } else {
+            base = ModelFootprint.baseGiB(id: id, weightBytes: entry.bytes)
+        }
         (info, cpu) = contextInfo(metadata: meta, configurable: configurable, compactCandidate: compact, weightBytes: entry.bytes,
                                   targetBase: base, auxiliaryGiB: auxiliary, draftKV: draftKV, budget: budget)
         let pref = info.allowsOverrides ? ContextPreference.read(id: id, controlRoot: controlRoot) : .auto
         slots = info.allowsOverrides ? ParallelSlotsPreference.read(id: id, controlRoot: controlRoot) : 1
+        let canQuantizeKV = info.allowsOverrides && !cpu && (meta?.supportsQ8KV ?? false)
         switch pref {
-        case .auto: q8 = info.allowsOverrides && !cpu && (meta?.supportsQ8KV ?? false)
-        case let .fixed(_, flag): q8 = flag
+        case .auto: kvCache = canQuantizeKV ? .q8 : .f16
+        case let .fixed(_, mode): kvCache = canQuantizeKV ? mode : .f16
         }
         let estimate = info.estimate(for: pref, parallel: slots)
         totalTokens = estimate.tokens * slots
@@ -264,7 +280,7 @@ private struct LaunchProfile {
     var manifest: String {
         let yarnField = yarn.map { "\($0.scale):\($0.origCtx)" } ?? "none"
         let mode = entry.mlx != nil ? "mlx" : (cpu ? "cpu" : "metal")
-        return "\(reservationMiB) \(mode) \(totalTokens) \(slots) \(q8 ? "q8" : "f16") \(draftID ?? "none") \(yarnField)\n\(entry.url.path)\n\(draftURL?.path ?? "-")\n\(entry.projector?.url.path ?? "-")"
+        return "\(reservationMiB) \(mode) \(totalTokens) \(slots) \(kvCache.rawValue) \(draftID ?? "none") \(yarnField)\n\(entry.url.path)\n\(draftURL?.path ?? "-")\n\(entry.projector?.url.path ?? "-")"
     }
 }
 
@@ -273,7 +289,8 @@ private struct LaunchProfile {
 private struct GGUFMetadata {
     private static let recurrentLayers = ".attention.recurrent_layers"
     private static let wanted = [".block_count", ".context_length", ".embedding_length", ".attention.head_count",
-                                 ".attention.head_count_kv", ".attention.key_length", ".attention.value_length", ".full_attention_interval", recurrentLayers]
+                                 ".attention.head_count_kv", ".attention.key_length", ".attention.value_length", ".full_attention_interval",
+                                 ".expert_count", ".expert_used_count", recurrentLayers]
     private var architecture = "", numbers: [String: [Int]] = [:]
     private var recurrentMasks: [String: Data] = [:]
 
@@ -361,6 +378,11 @@ private struct GGUFMetadata {
 
     var isLlama: Bool { architecture == "llama" }
     var trainedContext: Int? { one(".context_length").flatMap { $0 > 0 ? $0 : nil } }
+    var isSparseMoE: Bool {
+        guard let total = one(".expert_count"), let used = one(".expert_used_count"),
+              total >= 4, used > 0, used * 2 <= total else { return false }
+        return true
+    }
 
     // F16 K and V per token. An explicit mask identifies full-attention layers
     // directly; older files encode their distribution with head counts or an interval.

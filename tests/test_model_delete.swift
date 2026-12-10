@@ -97,8 +97,11 @@ struct TestModelDelete {
         let shard1 = revDir.appendingPathComponent("m-00001-of-00002.gguf")
         let key = ModelFolderGrant.registryKey(for: shard1.path), id = "hub-" + key
         expect(ContextPreference.read(id: id, controlRoot: control) == .auto, "missing ctx should be auto")
-        try ContextPreference.write(.fixed(tokens: 131_072, kvQ8: true), id: id, controlRoot: control)
-        expect(ContextPreference.read(id: id, controlRoot: control) == .fixed(tokens: 131_072, kvQ8: true), "ctx round-trip failed")
+        try ContextPreference.write(.fixed(tokens: 131_072, kv: .q8), id: id, controlRoot: control)
+        expect(ContextPreference.read(id: id, controlRoot: control) == .fixed(tokens: 131_072, kv: .q8), "ctx q8 round-trip failed")
+        try ContextPreference.write(.fixed(tokens: 131_072, kv: .q4), id: id, controlRoot: control)
+        let q4Pref = ContextPreference.read(id: id, controlRoot: control)
+        expect(q4Pref == .fixed(tokens: 131_072, kv: .q4) && q4Pref.shortLabel == "128K Q4", "ctx q4 round-trip failed")
         try ContextPreference.write(.auto, id: id, controlRoot: control)
         expect(ContextPreference.read(id: id, controlRoot: control) == .auto, "ctx auto reset failed")
 
@@ -131,11 +134,14 @@ struct TestModelDelete {
         let parsed = ModelContextInfo.parse("262144 65536 32768 20.0 96.0 16384 adjustable")
         expect(parsed != nil, "ModelContextInfo.parse failed")
         if let info = parsed {
-            let f16 = info.estimate(for: .fixed(tokens: 131_072, kvQ8: false))
-            let q8 = info.estimate(for: .fixed(tokens: 131_072, kvQ8: true))
-            expect(f16.tokens == 131_072 && q8.tokens == 131_072, "tokens mismatch")
-            expect(q8.kvDeltaGiB < f16.kvDeltaGiB, "Q8 KV cache must use less memory than F16")
-            expect(f16.fitsBudget && q8.fitsBudget, "both should fit 96 GiB budget")
+            let f16 = info.estimate(for: .fixed(tokens: 131_072, kv: .f16))
+            let q8 = info.estimate(for: .fixed(tokens: 131_072, kv: .q8))
+            let q4 = info.estimate(for: .fixed(tokens: 131_072, kv: .q4))
+            expect(f16.tokens == 131_072 && q8.tokens == 131_072 && q4.tokens == 131_072, "tokens mismatch")
+            expect(q4.kvDeltaGiB < q8.kvDeltaGiB && q8.kvDeltaGiB < f16.kvDeltaGiB, "Q4 < Q8 < F16 KV memory ordering failed")
+            expect(f16.fitsBudget && q8.fitsBudget && q4.fitsBudget, "all should fit 96 GiB budget")
+            expect(ModelFootprint.sparseMoEBaseGiB(weightBytes: 12 * ModelFootprint.gib, baseKVGiB: 0.2) < ModelFootprint.baseGiB(weightBytes: 12 * ModelFootprint.gib),
+                   "sparse MoE base estimate must be lower than dense fallback")
 
             expect(info.maxSelectableTokens == 1_048_576, "256K trained model should allow up to 1M")
             expect(!info.isExtended(262_144) && info.yarnExtension(for: 262_144) == nil, "native 256K must not use YaRN")
@@ -143,13 +149,13 @@ struct TestModelDelete {
             expect(info.isExtended(524_288) && yarn2?.scale == "2" && yarn2?.origCtx == 262_144, "512K on 256K model must use 2x YaRN")
             let yarn4 = info.yarnExtension(for: 1_048_576)
             expect(info.isExtended(1_048_576) && yarn4?.scale == "4" && yarn4?.origCtx == 262_144, "1M on 256K model must use 4x YaRN")
-            let est256 = info.estimate(for: .fixed(tokens: 262_144, kvQ8: true))
-            let est1m = info.estimate(for: .fixed(tokens: 1_048_576, kvQ8: true))
+            let est256 = info.estimate(for: .fixed(tokens: 262_144, kv: .q8))
+            let est1m = info.estimate(for: .fixed(tokens: 1_048_576, kv: .q8))
             expect(est1m.tokens == 1_048_576 && est1m.kvDeltaGiB > est256.kvDeltaGiB, "1M estimate must not clamp to 256K")
         }
         if let trained128 = ModelContextInfo.parse("131072 65536 32768 20.0 96.0 0 adjustable") {
             expect(trained128.maxSelectableTokens == 524_288, "128K trained model must cap at 4x (512K)")
-            expect(trained128.estimate(for: .fixed(tokens: 1_048_576, kvQ8: true)).tokens == 524_288, "1M on 128K model must clamp to 512K")
+            expect(trained128.estimate(for: .fixed(tokens: 1_048_576, kv: .q8)).tokens == 524_288, "1M on 128K model must clamp to 512K")
         }
         if let trained200k = ModelContextInfo.parse("200000 65536 32768 20.0 96.0 0 adjustable") {
             let yarn = trained200k.yarnExtension(for: 524_288)
@@ -170,7 +176,7 @@ struct TestModelDelete {
         let receipt = control.appendingPathComponent("installed/\(key).json")
         let record = Hub.RegistryEntry(name: "m", path: shard1.path, sizes: [1024, 2048])
         try JSONEncoder().encode(record).write(to: receipt)
-        try ContextPreference.write(.fixed(tokens: 65_536, kvQ8: false), id: id, controlRoot: control)
+        try ContextPreference.write(.fixed(tokens: 65_536, kv: .f16), id: id, controlRoot: control)
         try ReasoningBudget.write(.tokens(4096), id: id, controlRoot: control)
 
         func review() throws -> Hub.ModelRemovalPlan {
@@ -308,11 +314,11 @@ struct TestModelDelete {
         expect(SlotCachePreference.read(id: id, controlRoot: control) == false, "slotcache off failed")
 
         if let info = parsed {
-            let p1 = info.estimate(for: .fixed(tokens: 65_536, kvQ8: false), parallel: 1)
-            let p2 = info.estimate(for: .fixed(tokens: 65_536, kvQ8: false), parallel: 2)
+            let p1 = info.estimate(for: .fixed(tokens: 65_536, kv: .f16), parallel: 1)
+            let p2 = info.estimate(for: .fixed(tokens: 65_536, kv: .f16), parallel: 2)
             expect(p2.totalGiB - p1.totalGiB == 3, "a second 64K slot needs 2 GiB of target KV plus 1 GiB of draft KV")
             let small = ModelContextInfo.parse("4096 4096 0 0.75 6 0 fixed")!
-            let compact = small.estimate(for: .fixed(tokens: 262_144, kvQ8: true), parallel: 4)
+            let compact = small.estimate(for: .fixed(tokens: 262_144, kv: .q8), parallel: 4)
             expect(!small.allowsOverrides && compact.tokens == 4096 && compact.totalGiB == 0.75, "fixed launch must ignore saved overrides")
             expect(small.maxSelectableTokens == 4096 && !small.isExtended(1_048_576) && small.yarnExtension(for: 1_048_576) == nil, "fixed launch must never extend context")
         }
@@ -412,18 +418,36 @@ struct TestModelDelete {
                "benchmark config round-trip failed")
         expect(loadedBench?.matches(.init(contextTokens: 32_768, kvQ8: true, parallelSlots: 2, draftModelID: "hub-draft")) == false,
                "benchmark must detect changed context config")
+        let benchQ4 = ModelBenchmarkResult(timestamp: Date(), prefillTokPerSec: 400.0, decodeTokPerSec: 55.0, rssGiB: 19.2,
+                                           promptTokens: 256, predictedTokens: 96, contextTokens: 65_536, kvQ8: false,
+                                           kvCache: "q4", parallelSlots: 2, draftModelID: "hub-draft")
+        expect(benchQ4.configSummary?.contains("Q4 KV") == true, "Q4 benchmark summary must label Q4 KV")
+        expect(benchQ4.matches(.init(contextTokens: 65_536, kvCache: .q4, parallelSlots: 2, draftModelID: "hub-draft")) == true,
+               "Q4 benchmark must match Q4 config")
+        expect(benchQ4.matches(benchCfg) == false, "Q4 benchmark must not match Q8 config")
         let legacyJSON = Data(#"{"timestamp":0,"prefillTokPerSec":100,"decodeTokPerSec":20,"promptTokens":64,"predictedTokens":32}"#.utf8)
         let decodedLegacy = try JSONDecoder().decode(ModelBenchmarkResult.self, from: legacyJSON)
         expect(decodedLegacy.isLegacyConfig && decodedLegacy.matches(benchCfg), "legacy benchmark JSON must remain readable")
 
         let mlxDir = control.appendingPathComponent("mlx-test-model", isDirectory: true)
         try fm.createDirectory(at: mlxDir, withIntermediateDirectories: true)
-        let mlxConfig = #"{"model_type":"qwen3","max_position_embeddings":131072,"num_hidden_layers":36,"num_attention_heads":32,"num_key_value_heads":8,"hidden_size":4096,"quantization":{"bits":4,"group_size":64},"vision_config":null}"#
+        let mlxConfig = #"{"model_type":"qwen3","max_position_embeddings":131072,"num_hidden_layers":36,"num_attention_heads":32,"num_key_value_heads":8,"hidden_size":4096,"num_experts":0,"quantization":{"bits":4,"group_size":64},"vision_config":null}"#
         try Data(mlxConfig.utf8).write(to: mlxDir.appendingPathComponent("config.json"))
         try Data(repeating: 0x42, count: 4096).write(to: mlxDir.appendingPathComponent("model-00001-of-00001.safetensors"))
         guard let mlxMeta = MLXMetadata.inspect(directory: mlxDir, expectedSizes: [4096]) else {
             fail("valid MLX directory rejected")
         }
+        expect(!mlxMeta.isSparseMoE, "dense MLX model with num_experts: 0 must not be marked sparse MoE")
+
+        let mlxMoEDir = control.appendingPathComponent("mlx-moe-model", isDirectory: true)
+        try fm.createDirectory(at: mlxMoEDir, withIntermediateDirectories: true)
+        let mlxMoEConfig = #"{"model_type":"qwen3_moe","max_position_embeddings":131072,"num_hidden_layers":48,"num_attention_heads":32,"num_key_value_heads":4,"hidden_size":2048,"num_experts":128,"num_experts_per_tok":8,"quantization":{"bits":3,"group_size":64}}"#
+        try Data(mlxMoEConfig.utf8).write(to: mlxMoEDir.appendingPathComponent("config.json"))
+        try Data(repeating: 0x42, count: 4096).write(to: mlxMoEDir.appendingPathComponent("model-00001-of-00001.safetensors"))
+        guard let mlxMoEMeta = MLXMetadata.inspect(directory: mlxMoEDir, expectedSizes: [4096]) else {
+            fail("valid MLX MoE directory rejected")
+        }
+        expect(mlxMoEMeta.isSparseMoE && mlxMoEMeta.quantizationBits == 3, "sparse MLX MoE metadata mismatch")
         expect(mlxMeta.modelType == "qwen3" && mlxMeta.trainedContext == 131_072 && mlxMeta.quantizationBits == 4 &&
                mlxMeta.totalWeightBytes == 4096 && !mlxMeta.hasVision && mlxMeta.kvBytesPerToken == 147_456,
                "MLXMetadata fields mismatch")

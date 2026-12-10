@@ -26,8 +26,32 @@ private func gguf(shard: UInt16? = nil) -> Data {
         var errorDescription: String? { message }
     }
 
+    private static func checkNames(_ fixture: String) throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let registry = root.appendingPathComponent("LocalModels/installed")
+        try fm.createDirectory(at: registry, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        var expected = [String: String]()
+        for (index, line) in try String(contentsOfFile: fixture, encoding: .utf8).split(separator: "\n").enumerated() {
+            let fields = line.components(separatedBy: "\t")
+            guard fields.count == 3, ["gguf", "mlx"].contains(fields[0]) else { throw Failure(message: "Invalid fixture: \(line)") }
+            let key = String(format: "%04x", index)
+            let record = Hub.RegistryEntry(name: "receipt", path: root.appendingPathComponent(fields[1]).path,
+                                           sizes: nil, backend: fields[0] == "mlx" ? "mlx" : nil)
+            try JSONEncoder().encode(record).write(to: registry.appendingPathComponent("\(key).json"))
+            expected["hub-" + key] = fields[2]
+        }
+        let models = LocalModel.candidates(in: root, registeredHubIDs: [])
+        let names = Dictionary(uniqueKeysWithValues: models.map { ($0.id, $0.name) })
+        for (id, name) in expected where names[id] != name {
+            throw Failure(message: "\(id): expected library name \(name), got \(names[id] ?? "<missing>")")
+        }
+    }
+
     static func main() throws {
         let args = CommandLine.arguments
+        if args.count == 3, args[1] == "--check-names" { try checkNames(args[2]); return }
         if args.dropFirst().first == "--folders" {
             // Drive the production index in separate processes to exercise saved
             // grants and restart behavior. Refuse to touch a real library.

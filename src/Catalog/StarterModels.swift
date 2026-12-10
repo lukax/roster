@@ -137,10 +137,19 @@ struct RecommendedModels: View {
         let id: String, name: String, bytes: Int64, need: Double
     }
     private static let mlxPicks: [MLXPick] = [
-        MLXPick(id: "mlx-community/Qwen3-30B-A3B-4bit", name: "Qwen3-30B-A3B (MLX 4-bit)", bytes: 18_468_359_372, need: 21.5),
+        MLXPick(id: "mlx-community/Qwen3-30B-A3B-4bit", name: "Qwen3-30B-A3B (MLX 4-bit)", bytes: 18_468_359_372, need: 20.5),
+        MLXPick(id: "mlx-community/Qwen3-30B-A3B-3bit", name: "Qwen3-30B-A3B (MLX 3-bit MoE)", bytes: 14_500_000_000, need: 16.5),
         MLXPick(id: "mlx-community/Qwen3-14B-4bit", name: "Qwen3-14B (MLX 4-bit)", bytes: 9_019_431_321, need: 11.5),
         MLXPick(id: "mlx-community/Qwen3-8B-4bit", name: "Qwen3-8B (MLX 4-bit)", bytes: 4_939_212_390, need: 7.0),
         MLXPick(id: "mlx-community/Qwen2.5-3B-Instruct-4bit", name: "Qwen2.5-3B-Instruct (MLX 4-bit)", bytes: 1_825_361_100, need: 3.0)
+    ]
+
+    private struct CompactMoEPick: Identifiable {
+        let id: String, repo: String, name: String, quant: String, bytes: Int64, need: Double
+    }
+    private static let compactMoEPicks: [CompactMoEPick] = [
+        CompactMoEPick(id: "qwen36-ud-q3-k-xl", repo: "unsloth/Qwen3.6-35B-A3B-GGUF", name: "Qwen3.6-35B-A3B (UD-Q3_K_XL)", quant: "UD-Q3_K_XL", bytes: 16_800_000_000, need: 19.5),
+        CompactMoEPick(id: "qwen36-ud-q2-k-xl", repo: "unsloth/Qwen3.6-35B-A3B-GGUF", name: "Qwen3.6-35B-A3B (UD-Q2_K_XL)", quant: "UD-Q2_K_XL", bytes: 12_300_000_000, need: 15.0)
     ]
 
     var body: some View {
@@ -164,6 +173,20 @@ struct RecommendedModels: View {
                 }.padding(12).frame(maxWidth: .infinity, alignment: .leading).rowSurface()
             }
             if !fitsStarter && gpu > 0 {
+                if let moePick = Self.compactMoEPicks.first(where: { $0.need <= budget }) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Compact MoE · Dynamic quant")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.indigo)
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .background(Color.indigo.opacity(0.13), in: Capsule())
+                        Text(moePick.name).font(.headline)
+                        Text("\(SizeText.gib(Double(moePick.bytes) / ModelFootprint.gib)) download · about \(SizeText.gib(moePick.need)) to run")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Button("Browse \(moePick.quant)") { browse(moePick.repo, moePick.quant) }
+                            .controlSize(.small).accessibilityLabel("Browse \(moePick.quant) for \(moePick.name)")
+                    }.padding(12).frame(maxWidth: .infinity, alignment: .leading).rowSurface()
+                }
                 let picks = Self.smaller.drop(while: { $0.need > budget }).prefix(2)
                 if picks.isEmpty, let smallest = Self.smaller.last {
                     Text("No curated model fits this budget. The smallest needs about \(SizeText.gib(smallest.need)).")

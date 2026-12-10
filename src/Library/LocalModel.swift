@@ -41,17 +41,18 @@ struct LocalModel: Equatable {
             let key = file.deletingPathExtension().lastPathComponent
             guard key.count >= 4, Int(key.prefix(4), radix: 16) != nil else { continue }
             // Show the weights' file name; the repository and revision stay in the registry record.
-            let stem = URL(fileURLWithPath: entry.path).deletingPathExtension().lastPathComponent
-            // Drop shard numbering and the quantization tag (for example -UD-Q6_K, -IQ2_M, -BF16).
-            let name = stem.replacingOccurrences(of: #"-[0-9]+-of-[0-9]+$"#, with: "", options: .regularExpression)
+            let isMLX = entry.backend == "mlx"
+            let url = URL(fileURLWithPath: entry.path, isDirectory: isMLX)
+            // MLX serves the directory name verbatim; only GGUF files carry shard and quantization suffixes.
+            let name = isMLX ? url.lastPathComponent : url.deletingPathExtension().lastPathComponent
+                .replacingOccurrences(of: #"-[0-9]+-of-[0-9]+$"#, with: "", options: .regularExpression)
                 .replacingOccurrences(of: #"(-UD)?-(I?Q[0-9][A-Z0-9_]*|B?F16|F32)$"#, with: "", options: [.regularExpression, .caseInsensitive])
             // Registry paths are ~/Models/Hub/<owner>/<repo>/<revision>/<file>.
             let parts = entry.path.components(separatedBy: "/")
             let hub = parts.lastIndex(of: "Hub").flatMap { i in parts.count > i + 4 ? i : nil }
             let source = entry.sourceRoot == nil ? hub.flatMap { reference(repo: parts[$0 + 1] + "/" + parts[$0 + 2], revision: parts[$0 + 3], file: parts[($0 + 4)...].joined(separator: "/")) } : nil
             let id = "hub-" + key
-            let isMLX = entry.backend == "mlx"
-            let vision = entry.mmprojPath != nil || (isMLX && MLXMetadata.inspect(directory: URL(fileURLWithPath: entry.path, isDirectory: true))?.hasVision == true)
+            let vision = entry.mmprojPath != nil || (isMLX && MLXMetadata.inspect(directory: url)?.hasVision == true)
             result.append(Self(id: id, name: name, source: source, weightsPath: entry.path, sourceRoot: entry.sourceRoot, hasVision: vision, isMLX: isMLX, logPath: "LocalModels/installed/local.roster.\(id).log",
                                needsSetup: !Hub.installedEntry(entry.path, sizes: entry.sizes, sourceRoot: entry.sourceRoot, backend: entry.backend)))
         }

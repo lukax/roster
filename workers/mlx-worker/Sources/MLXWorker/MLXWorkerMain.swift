@@ -100,75 +100,23 @@ struct CapturedToolCall: Sendable {
     let argumentsJSON: String
 }
 
-struct RawChatMessage: Sendable {
-    let role: String
-    let content: String
-}
-
-private func toSendableValue(_ value: Any) -> any Sendable {
-    if let s = value as? String { return s }
-    if let b = value as? Bool { return b }
-    if let i = value as? Int { return i }
-    if let d = value as? Double { return d }
-    if let n = value as? NSNumber { return n.doubleValue }
-    if let arr = value as? [Any] { return arr.map(toSendableValue) }
-    if let dict = value as? [String: Any] {
-        var out: [String: any Sendable] = [:]
-        for (k, v) in dict { out[k] = toSendableValue(v) }
-        return out
-    }
-    return ""
-}
-
 private func normalizeToolSpecs(_ rawTools: [[String: Any]]?) -> [[String: any Sendable]]? {
     guard let rawTools, !rawTools.isEmpty else { return nil }
     var specs: [[String: any Sendable]] = []
     for tool in rawTools {
         if tool["type"] as? String == "function", let fn = tool["function"] as? [String: Any] {
             var fnDict: [String: any Sendable] = [:]
-            for (k, v) in fn { fnDict[k] = toSendableValue(v) }
+            for (k, v) in fn { fnDict[k] = templateValue(v) }
             specs.append(["type": "function", "function": fnDict])
         } else if let name = tool["name"] as? String, !name.isEmpty {
             // Anthropic tool schema: {name, description, input_schema}
             var fnDict: [String: any Sendable] = ["name": name]
             if let desc = tool["description"] as? String { fnDict["description"] = desc }
-            if let schema = tool["input_schema"] { fnDict["parameters"] = toSendableValue(schema) }
+            if let schema = tool["input_schema"] { fnDict["parameters"] = templateValue(schema) }
             specs.append(["type": "function", "function": fnDict])
         }
     }
     return specs.isEmpty ? nil : specs
-}
-
-private func parseRawMessages(_ raw: [[String: Any]]) -> [RawChatMessage] {
-    var out: [RawChatMessage] = []
-    for msg in raw {
-        guard let role = msg["role"] as? String else { continue }
-        if let str = msg["content"] as? String {
-            out.append(RawChatMessage(role: role, content: str))
-        } else if let parts = msg["content"] as? [[String: Any]] {
-            var texts: [String] = []
-            for part in parts {
-                let ptype = part["type"] as? String ?? ""
-                if ptype == "tool_result" {
-                    let resultText: String
-                    if let s = part["content"] as? String {
-                        resultText = s
-                    } else if let nested = part["content"] as? [[String: Any]] {
-                        resultText = nested.compactMap { $0["text"] as? String }.joined(separator: "\n")
-                    } else {
-                        resultText = ""
-                    }
-                    out.append(RawChatMessage(role: "tool", content: resultText))
-                } else if let text = part["text"] as? String {
-                    texts.append(text)
-                }
-            }
-            if !texts.isEmpty {
-                out.append(RawChatMessage(role: role, content: texts.joined(separator: "\n")))
-            }
-        }
-    }
-    return out
 }
 
 // ModelContainer.perform serializes access. Release the previous slot before allocating
@@ -199,7 +147,7 @@ private final class PrefixCacheBox: @unchecked Sendable {
     }
 }
 
-private struct WorkerRequestError: LocalizedError {
+struct WorkerRequestError: LocalizedError {
     let status: Int
     let message: String
     var errorDescription: String? { message }
@@ -295,16 +243,7 @@ actor MLXEngine {
         defer { activeRequests -= 1; lastActivity = .now }
         let model = try await ensureLoaded()
         return try await model.perform { context -> Int in
-            let chatMessages: [Chat.Message] = messages.map { msg in
-                switch msg.role {
-                case "system": return .system(msg.content)
-                case "assistant": return .assistant(msg.content)
-                case "tool": return .tool(msg.content)
-                default: return .user(msg.content)
-                }
-            }
-            let userInput = UserInput(chat: chatMessages, tools: tools)
-            let lmInput = try await context.processor.prepare(input: userInput)
+            let lmInput = try await RawChatMessage.prepare(messages, tools: tools, in: context)
             return lmInput.text.tokens.size
         }
     }
@@ -332,15 +271,6 @@ actor MLXEngine {
         )
         let cacheBox = prefixCache
         return try await model.perform { context -> GenerationStats in
-            let chatMessages: [Chat.Message] = messages.map { msg in
-                switch msg.role {
-                case "system": return .system(msg.content)
-                case "assistant": return .assistant(msg.content)
-                case "tool": return .tool(msg.content)
-                default: return .user(msg.content)
-                }
-            }
-            let userInput = UserInput(chat: chatMessages, tools: tools)
             var fullText = ""
             var capturedCalls: [CapturedToolCall] = []
             var reachedLimit = false
@@ -349,14 +279,15 @@ actor MLXEngine {
             var promptTPS = 0.0
             var decodeTPS = 0.0
 
-            let lmInput = try await context.processor.prepare(input: userInput)
+            let lmInput = try await RawChatMessage.prepare(messages, tools: tools, in: context)
             let tokens = lmInput.text.tokens
             let promptTokens = tokens.size
             guard promptTokens > 0, promptTokens < contextLimit else {
                 throw WorkerRequestError(status: 400, message: "Prompt has \(promptTokens) tokens; expected 1..<\(contextLimit)")
             }
             var params = defaults
-            params.maxTokens = min(maxTokens > 0 ? maxTokens : 2048, contextLimit - promptTokens)
+            let outputLimit = min(maxTokens > 0 ? maxTokens : 2048, contextLimit - promptTokens)
+            params.maxTokens = outputLimit
             let flatTokens = cachePrompt && cacheBox.hasSlot ? tokens.asArray(Int32.self) : nil
 
             var activeCache: [KVCache]
@@ -379,8 +310,9 @@ actor MLXEngine {
                     if retainText { fullText += piece }
                     if let onChunk { await onChunk(piece) }
                 case .info(let info):
-                    reachedLimit = info.stopReason == .length
                     predictedTokens = info.generationTokenCount
+                    // mlx-swift-lm 2.31.3 can report cancellation after exhausting its iterator copy.
+                    reachedLimit = info.stopReason == .length || predictedTokens == outputLimit
                     promptTPS = info.promptTokensPerSecond.isFinite ? info.promptTokensPerSecond : 0
                     decodeTPS = info.tokensPerSecond.isFinite ? info.tokensPerSecond : 0
                 case .toolCall(let call):
@@ -392,7 +324,7 @@ actor MLXEngine {
                         argsJSON = "{}"
                     }
                     capturedCalls.append(CapturedToolCall(
-                        id: "call_mlx_\(capturedCalls.count + 1)",
+                        id: "call_mlx_\(UUID().uuidString)",
                         name: call.function.name,
                         argumentsJSON: argsJSON
                     ))
@@ -498,26 +430,26 @@ final class LoopbackServer: @unchecked Sendable {
         }
     }
 
-    private func extractMessages(path: String, payload: [String: Any]) -> [RawChatMessage] {
+    private func extractMessages(path: String, payload: [String: Any]) throws -> [RawChatMessage] {
         if path == "/v1/completions" {
-            return [RawChatMessage(role: "user", content: (payload["prompt"] as? String) ?? "")]
+            return [RawChatMessage(role: .user, content: (payload["prompt"] as? String) ?? "")]
         }
         if path == "/v1/responses" || path == "/v1/responses/input_tokens" {
             var list: [RawChatMessage] = []
             if let instructions = payload["instructions"] as? String, !instructions.isEmpty {
-                list.append(RawChatMessage(role: "system", content: instructions))
+                list.append(RawChatMessage(role: .system, content: instructions))
             }
             if let inputStr = payload["input"] as? String {
-                list.append(RawChatMessage(role: "user", content: inputStr))
+                list.append(RawChatMessage(role: .user, content: inputStr))
             } else if let inputArr = payload["input"] as? [[String: Any]] {
-                list.append(contentsOf: parseRawMessages(inputArr))
+                list.append(contentsOf: try RawChatMessage.parse(inputArr, responses: true))
             }
             return list
         }
-        var list = parseRawMessages((payload["messages"] as? [[String: Any]]) ?? [])
+        var list = try RawChatMessage.parse((payload["messages"] as? [[String: Any]]) ?? [])
         if (path == "/v1/messages" || path == "/v1/messages/count_tokens"),
            let sys = payload["system"] as? String, !sys.isEmpty {
-            list.insert(RawChatMessage(role: "system", content: sys), at: 0)
+            list.insert(RawChatMessage(role: .system, content: sys), at: 0)
         }
         return list
     }
@@ -571,9 +503,9 @@ final class LoopbackServer: @unchecked Sendable {
                 await sendJSON(400, ["error": ["message": "Invalid JSON body"]], on: connection)
                 return
             }
-            let messages = extractMessages(path: path, payload: payload)
             let tools = normalizeToolSpecs(payload["tools"] as? [[String: Any]])
             do {
+                let messages = try extractMessages(path: path, payload: payload)
                 let count = try await engine.countTokens(messages: messages, tools: tools)
                 await sendJSON(200, ["input_tokens": count], on: connection)
             } catch {
@@ -591,13 +523,13 @@ final class LoopbackServer: @unchecked Sendable {
             let temp = (payload["temperature"] as? NSNumber)?.floatValue
             let topP = (payload["top_p"] as? NSNumber)?.floatValue
             let cachePrompt = (payload["cache_prompt"] as? Bool) ?? true
-            let messages = extractMessages(path: path, payload: payload)
             let tools = normalizeToolSpecs(payload["tools"] as? [[String: Any]])
             let start: @Sendable (Int) async -> Void = { count in
                 await self.startStream(path: path, promptTokens: count, on: connection)
             }
 
             do {
+                let messages = try extractMessages(path: path, payload: payload)
                 if stream && path == "/v1/chat/completions" {
                     let alias = config.alias
                     let stats = try await engine.generate(messages: messages, tools: tools, maxTokens: maxTokens, temperature: temp, topP: topP, cachePrompt: cachePrompt, retainText: false, onStart: start) { piece in

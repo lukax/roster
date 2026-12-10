@@ -40,7 +40,7 @@ def compile_admission(output, *flags):
                    cwd=SCRIPT.parent.parent, check=True)
 
 
-def profile_gguf(architecture, heads=1, token=b'x', context_length=131072):
+def profile_gguf(architecture, heads=1, token=b'x', context_length=131072, expert_count=None, expert_used_count=None):
     def string(data):
         return struct.pack('<Q', len(data)) + data
 
@@ -49,6 +49,10 @@ def profile_gguf(architecture, heads=1, token=b'x', context_length=131072):
         for key, value in [('block_count', 8), ('attention.head_count', heads), ('embedding_length', heads * 128),
                            ('context_length', context_length)]:
             fields[architecture + '.' + key] = struct.pack('<II', 4, value)
+        if expert_count is not None:
+            fields[architecture + '.expert_count'] = struct.pack('<II', 4, expert_count)
+        if expert_used_count is not None:
+            fields[architecture + '.expert_used_count'] = struct.pack('<II', 4, expert_used_count)
         fields['tokenizer.ggml.model'] = struct.pack('<I', 8) + string(b'gpt2')
         fields['tokenizer.ggml.tokens'] = struct.pack('<IIQ', 9, 8, 1) + string(token)
     return (struct.pack('<4sIQQ', b'GGUF', 3, 1, len(fields))
@@ -772,6 +776,12 @@ esac''')
                             ('--rope-scaling', 'yarn'), ('--rope-scale', '2'), ('--yarn-orig-ctx', '262144')]:
             self.assertEqual(argv[argv.index(flag) + 1], value)
 
+        set_ctx('524288 q4')
+        argv = start_and_argv()
+        for flag, value in [('--ctx-size', '524288'), ('--cache-type-k', 'q4_0'), ('--cache-type-v', 'q4_0'),
+                            ('--rope-scaling', 'yarn'), ('--rope-scale', '2'), ('--yarn-orig-ctx', '262144')]:
+            self.assertEqual(argv[argv.index(flag) + 1], value)
+
         set_ctx('1048576 q8')
         argv = start_and_argv()
         for flag, value in [('--ctx-size', '1048576'), ('--rope-scaling', 'yarn'),
@@ -1250,7 +1260,36 @@ class InstalledFilePreflight(unittest.TestCase):
 
         result = profile()
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertEqual(result.stdout.splitlines()[0].split()[1:3], ['mlx', '16384'])
+        fields = result.stdout.splitlines()[0].split()
+        self.assertEqual(fields[1:5], ['mlx', '16384', '1', 'q8'])
+        dense_res = int(fields[0])
+
+        ctx_dir = home / 'Models/LocalModels/ctx'
+        ctx_dir.mkdir(parents=True, exist_ok=True)
+        (ctx_dir / A).write_text('16384 q4\n')
+        q4_fields = profile().stdout.splitlines()[0].split()
+        self.assertEqual(q4_fields[1:5], ['mlx', '16384', '1', 'q4'])
+        self.assertLessEqual(int(q4_fields[0]), dense_res)
+        (ctx_dir / A).unlink()
+
+        moe_config = {**config, 'text_config': {**config['text_config'], 'num_experts': 128, 'num_experts_per_tok': 8}}
+        path.write_text(json.dumps(moe_config))
+        moe_res = int(profile().stdout.splitlines()[0].split()[0])
+        self.assertLess(moe_res, dense_res)
+        path.write_text(json.dumps(config))
+
+        gguf_dense = home / 'Models/Hub/dense-Q4.gguf'
+        gguf_moe = home / 'Models/Hub/moe-Q4.gguf'
+        gguf_dense.write_bytes(profile_gguf('qwen3moe', 2))
+        gguf_moe.write_bytes(profile_gguf('qwen3moe', 2, expert_count=128, expert_used_count=8))
+        for key, file in (('dense1', gguf_dense), ('moe1', gguf_moe)):
+            (home / f'Models/LocalModels/installed/{key}.json').write_text(
+                json.dumps({'path': str(file), 'sizes': [file.stat().st_size]}))
+        d_res = int(subprocess.check_output([self.helper, '--profile', 'hub-dense1'], text=True,
+                                            env={**os.environ, 'CFFIXED_USER_HOME': str(home), 'HOME': str(home)}).split()[0])
+        m_res = int(subprocess.check_output([self.helper, '--profile', 'hub-moe1'], text=True,
+                                            env={**os.environ, 'CFFIXED_USER_HOME': str(home), 'HOME': str(home)}).split()[0])
+        self.assertLess(m_res, d_res)
         for bad in (True, 1.5, 1 << 65):
             with self.subTest(invalid_layer_count=bad):
                 path.write_text(json.dumps({**config, 'text_config': {**config['text_config'], 'num_hidden_layers': bad}}))

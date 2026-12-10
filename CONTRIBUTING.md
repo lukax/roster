@@ -16,6 +16,15 @@ For popover changes, install with `./install.sh --no-open`, open Roster, and sta
 
 After changing the bundled llama.cpp version, run `python3 tests/test_packaging.py`. With a patched source build installed and a local Qwen4 GGUF, `sh tests/check-qwen4-runtime.sh /path/to/first-shard.gguf` loads the actual vocabulary with the installed library and round-trips text without allocating the model weights.
 
+Source packaging uses the Apple toolchain, not Python. With the pinned runtime cached, run `sh tests/check-runtime-tool.sh` for Mach-O staging and Web UI inventory checks. Run `/usr/bin/sandbox-exec -f tests/no-python.sb ./install.sh --offline --package-only` for the release packaging gate without replacing your installed app. Existing Python integration suites are development tools; prefer standalone Swift for new native tests.
+
+For the MLX worker, build with `sh packaging/build-mlx-worker.sh`, then run the offline test on a Mac with Metal:
+
+```sh
+xcrun swiftc -parse-as-library tests/test_mlx_worker.swift -o "$TMPDIR/test-mlx-worker"
+"$TMPDIR/test-mlx-worker" "$HOME/Library/Caches/LocalModels-build/mlx-worker-arm64/mlx-worker"
+```
+
 Keep application Swift in the owning feature directory under `src/` and tests in `tests/`. Declare new sources in `scripts/sources.sh`; use `app_library_sources` for tests that provide their own entry point. Run `sh scripts/check-architecture.sh` for architecture changes. The [architecture map](governance/PROGRESS.md) describes ownership.
 
 ## Commit messages

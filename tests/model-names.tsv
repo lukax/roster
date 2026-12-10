@@ -1,0 +1,12 @@
+gguf	Qwen3.6-35B-A3B-UD-Q4_K_M.gguf	Qwen3.6-35B-A3B
+gguf	Qwen3.8-27B-UD-Q6_K.gguf	Qwen3.8-27B
+gguf	DeepSeek-V4-Flash-0731-00001-of-00003.gguf	DeepSeek-V4-Flash-0731
+gguf	stories260K.gguf	stories260K
+gguf	model-Q8_0.gguf	model
+gguf	model-BF16.gguf	model
+gguf	model-F32.gguf	model
+gguf	Model [v2]-ud-iq2_m-00001-of-00003.GGuF	Model [v2]
+gguf	Model-1-of-2-preview-Q4.gguf	Model-1-of-2-preview
+gguf	Model-1x-of-2.gguf	Model-1x-of-2
+mlx	Qwen3.5-4B-Q4	Qwen3.5-4B-Q4
+mlx	tokenizer.json	tokenizer.json
