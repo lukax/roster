@@ -178,6 +178,12 @@ import Foundation
         try probe("after")
         let updated = try contents(installed); precondition(updated == "2.0.0")
         precondition(!fm.fileExists(atPath: ready.deletingLastPathComponent().path))
+        do {
+            _ = try AppUpdateInstall.stage(dmg: dmg, version: version, installed: installed)
+            fatalError("Staged a release that is already installed")
+        } catch let result as AppUpdateInstall.AlreadyInstalled {
+            precondition(result.version == version)
+        }
         try checkRelaunch(in: home)
         print("Verified private DMG staging, destination restrictions, capability preservation, signature pinning, atomic update with a live worker, and a single post-exit relaunch.")
     }

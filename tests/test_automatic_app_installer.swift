@@ -32,6 +32,26 @@ import Foundation
             precondition(replaced == enabled && !updater.shouldRestart(enabled: true, idle: true))
             precondition(enabled ? installed == [version] && discarded.isEmpty : installed.isEmpty && discarded == [bundle])
         }
+        let newer = AppVersion(tag: "v2.1.0")!
+        for duringPrepare in [true, false] {
+            let alreadyInstalled = AppUpdateInstall.AlreadyInstalled(version: newer)
+            var preparations = 0
+            let updater = AutomaticAppInstaller(prepare: { _ in
+                preparations += 1
+                if duringPrepare { throw alreadyInstalled }
+                return bundle
+            }, install: { _, _ in throw alreadyInstalled }, discard: { _ in })
+            updater.consider(version)
+            await updater.pending?.value
+            if !duringPrepare {
+                let replaced = try await updater.finish(enabled: true)
+                precondition(!replaced)
+            }
+            updater.consider(version)
+            await updater.pending?.value
+            precondition(updater.status == "Roster 2.1.0 is installed. Quit and reopen the app to use it.")
+            precondition(preparations == 1 && !updater.shouldRestart(enabled: true, idle: true))
+        }
         let failing = AutomaticAppInstaller(prepare: { _ in bundle }, install: { _, _ in throw CocoaError(.fileWriteUnknown) },
                                            discard: { discarded.append($0) })
         failing.consider(version)

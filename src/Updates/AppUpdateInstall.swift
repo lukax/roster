@@ -13,6 +13,11 @@ enum AppUpdateInstall {
         init(_ reason: String) { errorDescription = reason }
     }
 
+    struct AlreadyInstalled: LocalizedError {
+        let version: AppVersion
+        var errorDescription: String? { "Roster \(version) is installed. Quit and reopen the app to use it." }
+    }
+
     private static func localURL(_ url: URL) -> Bool {
         url.isFileURL && (url.host ?? "").isEmpty && !url.path.utf8.contains(0)
     }
@@ -140,7 +145,7 @@ enum AppUpdateInstall {
         }
         let current = try version(of: bundleInfo(installed))
         guard current < expected else {
-            throw Failure("Roster \(current) is already installed on disk. Quit and reopen Roster to use it.")
+            throw AlreadyInstalled(version: current)
         }
         guard supportedMinimum(candidate["LSMinimumSystemVersion"]) else { throw Failure("This release requires a different macOS version.") }
         if let perArch = candidate["LSMinimumSystemVersionByArchitecture"] {

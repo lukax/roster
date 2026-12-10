@@ -35,6 +35,9 @@ import Foundation
                 guard !Task.isCancelled else { discard(bundle); return }
                 staged = bundle
                 status = "Roster \(version) is ready. Roster will restart when idle; models stay online."
+            } catch let installed as AppUpdateInstall.AlreadyInstalled {
+                guard !Task.isCancelled else { return }
+                status = installed.localizedDescription
             } catch {
                 guard !Task.isCancelled else { return }
                 target = nil // Retry on the next successful check, not in a tight loop.
@@ -61,8 +64,12 @@ import Foundation
             return true
         } catch {
             discard(staged)
-            self.target = nil
             quitting = false
+            if let installed = error as? AppUpdateInstall.AlreadyInstalled {
+                status = installed.localizedDescription
+                return false
+            }
+            self.target = nil
             status = "Couldn’t install Roster \(target): \(error.localizedDescription)"
             throw error
         }
