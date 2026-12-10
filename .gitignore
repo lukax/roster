@@ -11,3 +11,4 @@
 *.key
 __pycache__/
 workers/mlx-worker/.build/
+workers/mlx-worker/Package.resolved

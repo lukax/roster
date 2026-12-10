@@ -135,8 +135,12 @@ enum AppUpdateInstall {
 
     private static func verifyPair(staged: URL, version expected: AppVersion, installed: URL, pin: Data) throws -> Seal {
         let candidate = try bundleInfo(staged)
-        guard try version(of: candidate) == expected, try version(of: bundleInfo(installed)) < expected else {
-            throw Failure("The staged release is not the expected, newer Roster version.")
+        guard try version(of: candidate) == expected else {
+            throw Failure("The staged release is not the expected Roster version.")
+        }
+        let current = try version(of: bundleInfo(installed))
+        guard current < expected else {
+            throw Failure("Roster \(current) is already installed on disk. Quit and reopen Roster to use it.")
         }
         guard supportedMinimum(candidate["LSMinimumSystemVersion"]) else { throw Failure("This release requires a different macOS version.") }
         if let perArch = candidate["LSMinimumSystemVersionByArchitecture"] {
