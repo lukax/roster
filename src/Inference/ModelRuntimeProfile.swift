@@ -254,11 +254,11 @@ enum DraftModelPreference: Equatable, Sendable {
 
 enum SlotCachePreference: Equatable, Sendable {
     static func read(id: String, controlRoot: URL) -> Bool {
-        SafeProfileFile.readLine(subdirectory: "slotcache", id: id, controlRoot: controlRoot) == "on"
+        SafeProfileFile.readLine(subdirectory: "slotcache", id: id, controlRoot: controlRoot) != "off"
     }
 
     static func write(_ enabled: Bool, id: String, controlRoot: URL) throws {
-        try SafeProfileFile.writeLine(enabled ? "on" : nil, subdirectory: "slotcache", id: id, controlRoot: controlRoot)
+        try SafeProfileFile.writeLine(enabled ? nil : "off", subdirectory: "slotcache", id: id, controlRoot: controlRoot)
     }
 }
 
@@ -326,10 +326,19 @@ enum SamplingPreset: Equatable, Hashable, Sendable {
         repeatPenalty.isFinite && (0.5...2.0).contains(repeatPenalty)
     }
 
+    static func effective(id: String, modelName: String, controlRoot: URL) -> SamplingPreset {
+        if let line = SafeProfileFile.readLine(subdirectory: "sampling", id: id, controlRoot: controlRoot) {
+            if line == "default" { return .runtimeDefault }
+            return read(id: id, controlRoot: controlRoot)
+        }
+        return recommended(forName: modelName) ?? .runtimeDefault
+    }
+
     static func read(id: String, controlRoot: URL) -> SamplingPreset {
         guard let line = SafeProfileFile.readLine(subdirectory: "sampling", id: id, controlRoot: controlRoot) else {
             return .runtimeDefault
         }
+        if line == "default" { return .runtimeDefault }
         let parts = line.split(whereSeparator: \.isWhitespace)
         guard (4...5).contains(parts.count),
               let temp = Double(parts[0]),
@@ -347,9 +356,9 @@ enum SamplingPreset: Equatable, Hashable, Sendable {
         }
     }
 
-    static func write(_ preset: SamplingPreset, id: String, controlRoot: URL) throws {
+    static func write(_ preset: SamplingPreset, id: String, controlRoot: URL, explicitDefault: Bool = false) throws {
         guard let p = preset.parameters else {
-            try SafeProfileFile.writeLine(nil, subdirectory: "sampling", id: id, controlRoot: controlRoot)
+            try SafeProfileFile.writeLine(explicitDefault ? "default" : nil, subdirectory: "sampling", id: id, controlRoot: controlRoot)
             return
         }
         guard valid(p.temp, p.topP, p.minP, p.repeatPenalty) else {

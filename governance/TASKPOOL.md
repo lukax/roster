@@ -14,6 +14,7 @@ Priority order (value ÷ risk). Items requiring product decision or major change
 - [ ] Overlay memory-budget and login panels as separate routes vs PresentationKit — no change unless a second entry point appears.
 
 ## Done
+- [x] Round 41: Fastest-by-default Apple Silicon settings — Warm KV cache across sleep (`SlotCachePreference`) and per-family `SamplingPreset` ON by default, top Native MLX recommendation card in `StarterModels.swift`, and fastest-measured / MLX default model selection in `LocalModelRouter` + `scripts/roster`.
 - [x] Round 40: Agent-ready `mlx-worker` (tool calling, multi-turn `KVCache` prefix reuse, Anthropic `/v1/messages` SSE + `count_tokens`, OpenAI `/v1/responses`), MLX local folder scan + Hugging Face MLX catalog downloads + safe MLX Trash deletion (`Hub.swift`, `CatalogUI.swift`), and `Native MLX worker` status + custom Unified Router port editor (`StarterGuide.swift`).
 - [x] Round 39: Optional native `mlx-swift` worker backend (`ADR-0002`) — `MLXMetadata.swift` shared by app + `model-admission`, `mode_kind = mlx` admission and `models.sh` lifecycle, `Hub`/`LocalModel`/`Dashboard` `MLX` badge support, standalone `workers/mlx-worker` SwiftPM package + `packaging/build-mlx-worker.sh`, and optional `install.sh` bundling.
 - [x] Round 38: Paired `mmproj` visibility in Catalog & Review installation (`Hub.pairedProjector`), config-tagged `ModelBenchmarkResult` with stale-measurement notice and side-by-side `Compare` table in `ModelBenchmarkRow`, and `governance/ADR-0002.md` for an optional isolated native `mlx-worker` backend.

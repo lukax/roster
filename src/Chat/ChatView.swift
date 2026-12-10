@@ -550,7 +550,9 @@ struct NativeChatView: View {
                 .task(id: needsFolder) {
                     guard !needsFolder else { return }
                     await Task.yield()
-                    if !Task.isCancelled { composing = true }
+                    // Focusing a TextField that already holds a restored draft selects
+                    // all of it, so the next keystroke would discard the draft.
+                    if !Task.isCancelled, chat.draft.isEmpty { composing = true }
                 }
             HStack(alignment: .center, spacing: 8) {
                 if let status = chat.status {

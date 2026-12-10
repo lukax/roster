@@ -33,6 +33,10 @@ final class StarterSetup: ObservableObject {
         guard let url = Bundle.main.executableURL?.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Helpers/llama-server") else { return false }
         return FileManager.default.isExecutableFile(atPath: url.path)
     }
+    static var hasMLXWorker: Bool {
+        guard let url = Bundle.main.executableURL?.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Helpers/mlx-worker") else { return false }
+        return FileManager.default.isExecutableFile(atPath: url.path)
+    }
     func install(_ model: StarterModel) {
         guard !Downloads.shared.items.contains(where: { $0.source.matches(.starter(model.id)) }) else { return }
         status = ""
@@ -129,12 +133,36 @@ struct RecommendedModels: View {
         return (budget, id)
     }
 
+    private struct MLXPick: Identifiable {
+        let id: String, name: String, bytes: Int64, need: Double
+    }
+    private static let mlxPicks: [MLXPick] = [
+        MLXPick(id: "mlx-community/Qwen3-30B-A3B-4bit", name: "Qwen3-30B-A3B (MLX 4-bit)", bytes: 18_468_359_372, need: 21.5),
+        MLXPick(id: "mlx-community/Qwen3-14B-4bit", name: "Qwen3-14B (MLX 4-bit)", bytes: 9_019_431_321, need: 11.5),
+        MLXPick(id: "mlx-community/Qwen3-8B-4bit", name: "Qwen3-8B (MLX 4-bit)", bytes: 4_939_212_390, need: 7.0),
+        MLXPick(id: "mlx-community/Qwen2.5-3B-Instruct-4bit", name: "Qwen2.5-3B-Instruct (MLX 4-bit)", bytes: 1_825_361_100, need: 3.0)
+    ]
+
     var body: some View {
         let gpu = gpuGiB
         let (budget, preferred) = Self.bestDefault(physicalGiB: Self.physicalGiB, gpuGiB: gpu)
         let fitsStarter = StarterModel.defaults.contains { $0.id == preferred }
         VStack(alignment: .leading, spacing: 10) {
             Text("Recommended models").font(.headline).accessibilityAddTraits(.isHeader)
+            if StarterSetup.hasMLXWorker && gpu > 0, let mlxPick = Self.mlxPicks.first(where: { $0.need <= budget }) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Fastest on Apple Silicon · Native MLX")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.teal)
+                        .padding(.horizontal, 7).padding(.vertical, 2)
+                        .background(Color.teal.opacity(0.13), in: Capsule())
+                    Text(mlxPick.name).font(.headline)
+                    Text("\(SizeText.gib(Double(mlxPick.bytes) / ModelFootprint.gib)) download · about \(SizeText.gib(mlxPick.need)) to run")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("Browse MLX") { browse(mlxPick.id, "config.json") }
+                        .controlSize(.small).accessibilityLabel("Browse MLX for \(mlxPick.name)")
+                }.padding(12).frame(maxWidth: .infinity, alignment: .leading).rowSurface()
+            }
             if !fitsStarter && gpu > 0 {
                 let picks = Self.smaller.drop(while: { $0.need > budget }).prefix(2)
                 if picks.isEmpty, let smallest = Self.smaller.last {

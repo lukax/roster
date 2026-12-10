@@ -285,7 +285,7 @@ esac''')
 
     def test_idle_preference_applies_on_launch(self):
         tokens = set()
-        for action, minutes, seconds in [('start', '', '900'), ('restart', '2', '120'), ('restart', '0', '0')]:
+        for action, minutes, seconds in [('start', '', '900'), ('restart', '2', '120'), ('restart', '0', '-1')]:
             with self.subTest(minutes=minutes):
                 self.assert_command(action, A, IDLE_MINUTES=minutes)
                 args = (self.home / 'job-argv' / (PREFIX + A)).read_text().splitlines()

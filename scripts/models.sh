@@ -640,17 +640,18 @@ submit_job() {
   fi
   # Capture the preference in launchd's argv; changing it never perturbs a live job.
   minutes=$(defaults read local.roster.model-controls modelIdleMinutes 2>/dev/null) || minutes=15
-  # llama-server accepts a signed int in seconds. Reject malformed or overflowing defaults.
+  # llama-server accepts a signed int in seconds (-1 disables idle sleep; 0 is rejected).
   case "$minutes" in
-    0) ;;
-    ''|0*|*[!0-9]*|?????????*) minutes=15;;
-    *) [ "$minutes" -le 35791394 ] || minutes=15;;
+    0) sleep_seconds=-1;;
+    ''|0*|*[!0-9]*|?????????*) sleep_seconds=900;;
+    *) if [ "$minutes" -le 35791394 ]; then sleep_seconds=$((minutes * 60)); else sleep_seconds=900; fi;;
   esac
-  set -- "$@" --sleep-idle-seconds "$((minutes * 60))"
+  set -- "$@" --sleep-idle-seconds "$sleep_seconds"
   scfile="$control/slotcache/$id"
-  if [ -f "$helpers/../Resources/llama-idle-cache" ] &&
-     [ ! -L "$control/slotcache" ] && [ -f "$scfile" ] && [ ! -L "$scfile" ] && [ "$(/usr/bin/head -n 1 "$scfile")" = on ]; then
-    set -- "$@" --warm-slots-on-sleep
+  if [ "$mode_kind" != mlx ] && [ -f "$helpers/../Resources/llama-idle-cache" ] && [ ! -L "$control/slotcache" ]; then
+    if [ ! -e "$scfile" ] || { [ -f "$scfile" ] && [ ! -L "$scfile" ] && [ "$(/usr/bin/head -n 1 "$scfile")" != off ]; }; then
+      set -- "$@" --warm-slots-on-sleep
+    fi
   fi
   if [ "$draft_weights" != - ]; then set -- "$@" --spec-type draft-simple --model-draft "$draft_weights"; fi
   if [ "$mmproj_file" != - ]; then set -- "$@" --mmproj "$mmproj_file"; fi
@@ -666,20 +667,31 @@ submit_job() {
   fi
   sfile="$control/sampling/$id"
   if [ -f "$sfile" ] && [ ! -L "$sfile" ] && [ -s "$sfile" ]; then
-    svals=$(/usr/bin/head -n 1 "$sfile" | LC_ALL=C awk '
-      function num(v) { return v ~ /^[0-9]+(\.[0-9]+)?$/ }
-      (NF == 4 || NF == 5) && num($1) && num($2) && num($3) && num($4) &&
-      $1+0 >= 0 && $1+0 <= 2 && $2+0 >= 0 && $2+0 <= 1 &&
-      $3+0 >= 0 && $3+0 <= 1 && $4+0 >= 0.5 && $4+0 <= 2 {
-        print $1, $2, $3, $4
-      }')
-    if [ -n "$svals" ]; then
-      set -- "$@" --temp "${svals%% *}"
-      srest=${svals#* }
-      set -- "$@" --top-p "${srest%% *}"
-      srest=${srest#* }
-      set -- "$@" --min-p "${srest%% *}" --repeat-penalty "${srest#* }"
+    sfirst=$(/usr/bin/head -n 1 "$sfile")
+    if [ "$sfirst" != default ]; then
+      svals=$(printf '%s\n' "$sfirst" | LC_ALL=C awk '
+        function num(v) { return v ~ /^[0-9]+(\.[0-9]+)?$/ }
+        (NF == 4 || NF == 5) && num($1) && num($2) && num($3) && num($4) &&
+        $1+0 >= 0 && $1+0 <= 2 && $2+0 >= 0 && $2+0 <= 1 &&
+        $3+0 >= 0 && $3+0 <= 1 && $4+0 >= 0.5 && $4+0 <= 2 {
+          print $1, $2, $3, $4
+        }')
+      if [ -n "$svals" ]; then
+        set -- "$@" --temp "${svals%% *}"
+        srest=${svals#* }
+        set -- "$@" --top-p "${srest%% *}"
+        srest=${srest#* }
+        set -- "$@" --min-p "${srest%% *}" --repeat-penalty "${srest#* }"
+      fi
     fi
+  elif [ ! -e "$sfile" ]; then
+    salias=$(printf '%s' "${alias:-}" | /usr/bin/tr '[:upper:]' '[:lower:]')
+    case "$salias" in
+      *qwen*) set -- "$@" --temp 0.60 --top-p 0.95 --min-p 0.00 --repeat-penalty 1.00;;
+      *deepseek*) set -- "$@" --temp 0.60 --top-p 0.95 --min-p 0.05 --repeat-penalty 1.00;;
+      *gemma*) set -- "$@" --temp 1.00 --top-p 0.95 --min-p 0.01 --repeat-penalty 1.00;;
+      *llama*) set -- "$@" --temp 0.60 --top-p 0.90 --min-p 0.05 --repeat-penalty 1.05;;
+    esac
   fi
   capfile="$control/caps/$id"
   if [ -f "$capfile" ] && [ ! -L "$capfile" ] && [ -s "$capfile" ]; then

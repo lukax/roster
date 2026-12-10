@@ -107,6 +107,37 @@ class RosterCLITests(unittest.TestCase):
         self.assertEqual(omp.returncode, 0, omp.stderr)
         self.assertIn('ARGS=--model roster/roster/code\n', omp.stdout)
 
+    def test_default_prefers_fastest_measured_or_mlx_when_no_role(self):
+        class FastRouter(BaseHTTPRequestHandler):
+            def log_message(self, *_): pass
+            def do_GET(self):
+                if self.path == '/health':
+                    body = {'status': 'ok', 'models': 2}
+                else:
+                    body = {'object': 'list', 'data': [
+                        {'id': 'hub-gguf', 'roster_name': 'GGUF', 'roster_status': 'ready', 'meta': {'n_ctx': 8192}},
+                        {'id': 'hub-mlx', 'roster_name': 'MLX', 'roster_status': 'ready', 'roster_backend': 'mlx',
+                         'roster_decode_tps': 218.9, 'meta': {'n_ctx': 8192}},
+                    ]}
+                data = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+        srv = ThreadingHTTPServer(('127.0.0.1', 0), FastRouter)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            env = dict(self.env, ROSTER_PORT=str(srv.server_address[1]))
+            res = subprocess.run([str(ROSTER_CLI), 'start', 'claude'], env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn('ANTHROPIC_MODEL=hub-mlx\n', res.stdout)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join()
+
 
 if __name__ == '__main__':
     unittest.main()

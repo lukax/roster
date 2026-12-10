@@ -346,6 +346,11 @@ struct TestModelDelete {
         expect(String(decoding: codexOut, as: UTF8.self) == "\(base)|-m|\(wire)",
                "codex snippet must preserve baseURL and literal model")
 
+        expect(SamplingPreset.effective(id: "hub-unconfigured", modelName: "Qwen3.6-35B-A3B", controlRoot: control) == .qwen3,
+               "unconfigured Qwen model must default to qwen3 sampling preset")
+        try SamplingPreset.write(.runtimeDefault, id: id, controlRoot: control, explicitDefault: true)
+        expect(SamplingPreset.effective(id: id, modelName: "Qwen3.6-35B-A3B", controlRoot: control) == .runtimeDefault,
+               "explicit runtimeDefault opt-out must override family default")
         try SamplingPreset.write(.qwen3, id: id, controlRoot: control)
         expect(SamplingPreset.read(id: id, controlRoot: control) == .qwen3, "sampling preset round-trip failed")
         expect(SamplingPreset.recommended(forName: "Qwen3.6-35B-A3B") == .qwen3, "recommended sampling preset mismatch")

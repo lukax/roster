@@ -54,7 +54,7 @@ struct WorkerConfig: Sendable {
                 guard i + 1 < args.count, let n = Int(args[i + 1]), n > 0 else { return nil }
                 cfg.ctxSize = n; i += 2
             case "--sleep-idle-seconds":
-                guard i + 1 < args.count, let n = Int(args[i + 1]), n >= 0 else { return nil }
+                guard i + 1 < args.count, let n = Int(args[i + 1]), n >= -1 else { return nil }
                 cfg.sleepIdleSeconds = n; i += 2
             case "--temp", "--temperature":
                 guard i + 1 < args.count, let v = Float(args[i + 1]) else { return nil }

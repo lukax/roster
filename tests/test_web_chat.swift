@@ -9,7 +9,8 @@ import WebKit
     host.addSubview(page); defer { page.removeFromSuperview() }
     page.load(URLRequest(url: url))
     func containsAnswer(_ entry: ChatEntry, formatted: Bool) async throws {
-        let end = ContinuousClock.now.advanced(by: .seconds(10))
+        // WebChat.html polls every 12s when document.hidden (e.g. occluded test window).
+        let end = ContinuousClock.now.advanced(by: .seconds(15))
         repeat {
             let ready = try? await page.callAsyncJavaScript("""
                 const row = document.querySelector(`#transcript [data-id="${id}"]`);

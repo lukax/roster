@@ -39,6 +39,8 @@ final class LocalModelRouter: ObservableObject {
         let name: String
         let context: Int
         var status: String = "stopped"
+        var isMLX: Bool = false
+        var decodeTokPerSec: Double? = nil
     }
 
     struct Worker: Hashable, Sendable {
@@ -455,6 +457,8 @@ final class LocalModelRouter: ObservableObject {
                 var row = info?.advertised ?? ["id": id, "object": "model", "owned_by": "roster"]
                 row["roster_name"] = name
                 row["roster_status"] = status
+                if installed[id]?.isMLX == true { row["roster_backend"] = "mlx" }
+                if let tps = installed[id]?.decodeTokPerSec { row["roster_decode_tps"] = tps }
                 if let context, info?.context == nil {
                     var meta = row["meta"] as? [String: Any] ?? [:]
                     meta["n_ctx"] = context

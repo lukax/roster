@@ -572,7 +572,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let context = row.contextTokens ?? model.slotContext
             guard (2...Int(Int32.max)).contains(context) else { return nil }
             let status = row.state == "sleeping" ? "sleep" : row.stopped ? "stopped" : row.state == "ready" ? "ready" : "loading"
-            return .init(id: row.id, name: row.name, context: context, status: status)
+            return .init(id: row.id, name: row.name, context: context, status: status, isMLX: row.isMLX, decodeTokPerSec: row.benchmark?.decodeTokPerSec)
         } : []
         LocalModelRouter.shared.updateInstalled(installed) { [weak self] id in
             guard let self else { throw CancellationError() }

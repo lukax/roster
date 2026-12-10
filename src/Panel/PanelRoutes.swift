@@ -101,6 +101,9 @@ struct ModelPanel: View {
     }
     private var width: CGFloat { size.width }
     private var height: CGFloat { size.height }
+    // At the 320pt minimum the full back label and the app mark leave no room for
+    // the active model's name. Collapse both before the header starts truncating.
+    private var compactHeader: Bool { width < 350 }
     private var headerChat: ChatSession? {
         switch route {
         case .chat: return localChat
@@ -122,7 +125,7 @@ struct ModelPanel: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                if let icon = Self.appIcon {
+                if let icon = Self.appIcon, !compactHeader || route == .dashboard {
                     Image(nsImage: icon)
                         .resizable().interpolation(.high)
                         .frame(width: 22, height: 22)
@@ -131,7 +134,7 @@ struct ModelPanel: View {
                 }
                 if notice != nil || route != .dashboard {
                     Button(action: back) {
-                        if width < 350 {
+                        if compactHeader {
                             Image(systemName: "chevron.backward").frame(width: 16, height: 16)
                         } else {
                             Label("Back", systemImage: "chevron.backward")
@@ -350,43 +353,57 @@ struct ModelPanel: View {
         let controlRoot = capsDirectory.deletingLastPathComponent()
         return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                HStack(alignment: .center, spacing: 12) {
-                    IconTile(symbol: model.icon, color: model.tint, size: 40, corner: 10)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(model.name)
-                            .font(.title3.weight(.semibold))
-                            .lineLimit(2)
-                            .textSelection(.enabled)
-                        HStack(spacing: 6) {
-                            HStack(spacing: 4) {
-                                StatusDot(color: model.tint, size: 6)
-                                Text(model.running ? "Serving" : model.caption)
+                let titleBlock = VStack(alignment: .leading, spacing: 4) {
+                    Text(model.name)
+                        .font(.title3.weight(.semibold))
+                        .lineLimit(2)
+                        .textSelection(.enabled)
+                    HStack(spacing: 6) {
+                        HStack(spacing: 4) {
+                            StatusDot(color: model.tint, size: 6)
+                            Text(model.running ? "Serving" : model.caption)
+                                .lineLimit(1).truncationMode(.tail)
+                        }
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(model.running ? model.tint : Color.secondary)
+                        .padding(.horizontal, 7).padding(.vertical, 2)
+                        .tintedPill(model.tint)
+                        .help(model.caption)
+                        ModelSizeBadge(model: model).fixedSize()
+                        if let ctx = model.contextTokens {
+                            Text(ContextPreference.formatTokens(ctx))
+                                .font(.caption2.weight(.medium)).monospacedDigit().foregroundStyle(.secondary)
+                                .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface().fixedSize()
+                        }
+                        if model.hasVision {
+                            HStack(spacing: 3) {
+                                Image(systemName: "eye")
+                                Text("Vision")
                             }
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(model.running ? model.tint : Color.secondary)
-                            .padding(.horizontal, 7).padding(.vertical, 2)
-                            .tintedPill(model.tint)
-                            ModelSizeBadge(model: model)
-                            if let ctx = model.contextTokens {
-                                Text(ContextPreference.formatTokens(ctx))
-                                    .font(.caption2.weight(.medium)).monospacedDigit().foregroundStyle(.secondary)
-                                    .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface()
-                            }
-                            if model.hasVision {
-                                HStack(spacing: 3) {
-                                    Image(systemName: "eye")
-                                    Text("Vision")
-                                }
-                                .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
-                                .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface()
-                            }
+                            .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+                            .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface().fixedSize()
                         }
                     }
-                    Spacer(minLength: 4)
-                    if model.endpointVerified {
-                        Button { dashboard.act(.chat(index)) } label: {
-                            Label("Chat", systemImage: "bubble.left")
-                        }.buttonStyle(.borderedProminent).controlSize(.small)
+                }
+                let chatButton = Button { dashboard.act(.chat(index)) } label: {
+                    Label("Chat", systemImage: "bubble.left")
+                }.buttonStyle(.borderedProminent).controlSize(.small)
+                if compactHeader {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .center, spacing: 12) {
+                            IconTile(symbol: model.icon, color: model.tint, size: 40, corner: 10)
+                            titleBlock
+                        }
+                        if model.endpointVerified {
+                            HStack(spacing: 0) { Spacer(minLength: 0); chatButton }
+                        }
+                    }
+                } else {
+                    HStack(alignment: .center, spacing: 12) {
+                        IconTile(symbol: model.icon, color: model.tint, size: 40, corner: 10)
+                        titleBlock
+                        Spacer(minLength: 4)
+                        if model.endpointVerified { chatButton }
                     }
                 }
                 Button("App Settings…") { dashboard.act(.settings) }
@@ -538,7 +555,7 @@ struct ModelPanel: View {
                                 }
                                 Spacer(minLength: 8)
                                 Button("Move to Trash…", role: .destructive) { dashboard.act(.deleteModel(model.id)) }
-                                    .controlSize(.small).disabled(dashboard.busy)
+                                    .controlSize(.small).tint(.red).disabled(dashboard.busy)
                             }
                         }
                     }.padding(.horizontal, 12).padding(.vertical, 10).rowSurface()
@@ -1477,7 +1494,7 @@ private struct ModelSamplingEditor: View {
     }
 
     private func load() {
-        let current = SamplingPreset.read(id: model.id, controlRoot: controlRoot)
+        let current = SamplingPreset.effective(id: model.id, modelName: model.originalName ?? model.name, controlRoot: controlRoot)
         draft.saved = current
         draft.selected = current
         draft.feedback = ""
@@ -1485,7 +1502,7 @@ private struct ModelSamplingEditor: View {
 
     private func save(andRestart: Bool) {
         do {
-            try SamplingPreset.write(draft.selected, id: model.id, controlRoot: controlRoot)
+            try SamplingPreset.write(draft.selected, id: model.id, controlRoot: controlRoot, explicitDefault: recommended != nil)
             draft.saved = draft.selected
             draft.feedback = andRestart ? "" : "Saved for next start."
             ModelActivity.shared.record("Saved sampling preset (\(draft.selected.label)).", model: model.name)

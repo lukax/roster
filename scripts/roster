@@ -83,10 +83,25 @@ pick_default_model() {
       for (var i = 0; i < rows.length; i++) {
         if (rows[i].id === "roster/code") return rows[i].id;
       }
-      for (var i = 0; i < rows.length; i++) {
-        if (rows[i].roster_status === "ready") return rows[i].id;
+      if (rows.length === 0) return "";
+      var best = rows[0];
+      function rank(r) {
+        var ready = r.roster_status === "ready" ? 1 : 0;
+        var tps = (typeof r.roster_decode_tps === "number" && r.roster_decode_tps > 0) ? r.roster_decode_tps : 0;
+        var mlx = r.roster_backend === "mlx" ? 1 : 0;
+        return [ready, tps, mlx];
       }
-      return rows.length > 0 ? rows[0].id : "";
+      var bestRank = rank(best);
+      for (var i = 1; i < rows.length; i++) {
+        var cur = rank(rows[i]);
+        if (cur[0] > bestRank[0] ||
+            (cur[0] === bestRank[0] && (cur[1] > bestRank[1] ||
+            (cur[1] === bestRank[1] && cur[2] > bestRank[2])))) {
+          best = rows[i];
+          bestRank = cur;
+        }
+      }
+      return best.id;
     }
   '
 }
