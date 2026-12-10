@@ -207,7 +207,7 @@ struct ModelContextInfo: Equatable, Sendable {
         switch allowsOverrides ? pref : .auto {
         case .auto:
             tokens = defaultTokens
-            effectivePerToken = kvBytesPerToken
+            effectivePerToken = allowsOverrides ? kvBytesPerToken * 0.55 : kvBytesPerToken
         case let .fixed(requested, kvQ8):
             tokens = min(requested, maxSelectableTokens)
             effectivePerToken = kvQ8 ? kvBytesPerToken * 0.55 : kvBytesPerToken

@@ -68,7 +68,7 @@ private let splitName = try! NSRegularExpression(pattern: #"^(.+-)([0-9]+)(-of-(
 private struct InstalledEntry {
     let url: URL, bytes: Double, sourceDevice: dev_t?
     var projector: (url: URL, bytes: Int64)?
-    var backend: String = "gguf"
+    var mlx: MLXMetadata?
 }
 
 // Never return a path until the entire shard set and its grant have been checked.
@@ -97,7 +97,7 @@ private func hubEntry(_ key: String, asDraft: Bool) throws -> InstalledEntry {
         guard let mlx = MLXMetadata.inspect(directory: entry, device: device, expectedSizes: record.sizes) else {
             throw Unavailable("Missing or incomplete installed MLX model files.")
         }
-        return InstalledEntry(url: entry, bytes: Double(mlx.totalWeightBytes), sourceDevice: device, projector: nil, backend: "mlx")
+        return InstalledEntry(url: entry, bytes: Double(mlx.totalWeightBytes), sourceDevice: device, mlx: mlx)
     }
     let entry = URL(fileURLWithPath: path, isDirectory: false)
     guard entry.pathExtension.lowercased() == "gguf", !entry.lastPathComponent.lowercased().contains("mmproj") else { throw invalid }
@@ -203,18 +203,17 @@ private struct LaunchProfile {
         let entry = try installed(id)
         self.entry = entry
         let configurable = id == "qwen" || id.hasPrefix("hub-")
-        if entry.backend == "mlx" {
+        if let mlx = entry.mlx {
             draftID = nil
             draftURL = nil
             cpu = false
             slots = 1
             q8 = false
             yarn = nil
-            let mlx = MLXMetadata.inspect(directory: entry.url, device: entry.sourceDevice)
             let base = ModelFootprint.baseGiB(id: id, weightBytes: entry.bytes)
-            let trained = mlx?.trainedContext ?? baseContext
+            let trained = mlx.trainedContext ?? baseContext
             let defaultTok = min(trained, longContext)
-            let kv = mlx?.kvBytesPerToken ?? 0
+            let kv = mlx.kvBytesPerToken ?? 0
             info = ModelContextInfo(trainedContext: trained, defaultTokens: defaultTok, kvBytesPerToken: kv,
                                     baseGiB: base, budgetGiB: budget, draftKVBytesPerToken: 0, allowsOverrides: kv > 0)
             let pref = info.allowsOverrides ? ContextPreference.read(id: id, controlRoot: controlRoot) : .auto
@@ -250,7 +249,10 @@ private struct LaunchProfile {
                                   targetBase: base, auxiliaryGiB: auxiliary, draftKV: draftKV, budget: budget)
         let pref = info.allowsOverrides ? ContextPreference.read(id: id, controlRoot: controlRoot) : .auto
         slots = info.allowsOverrides ? ParallelSlotsPreference.read(id: id, controlRoot: controlRoot) : 1
-        if case .fixed(_, true) = pref { q8 = true } else { q8 = false }
+        switch pref {
+        case .auto: q8 = info.allowsOverrides && !cpu && (meta?.supportsQ8KV ?? false)
+        case let .fixed(_, flag): q8 = flag
+        }
         let estimate = info.estimate(for: pref, parallel: slots)
         totalTokens = estimate.tokens * slots
         yarn = info.yarnExtension(for: estimate.tokens)
@@ -261,7 +263,7 @@ private struct LaunchProfile {
     // All paths have been validated to contain no control characters; never emit shell syntax.
     var manifest: String {
         let yarnField = yarn.map { "\($0.scale):\($0.origCtx)" } ?? "none"
-        let mode = entry.backend == "mlx" ? "mlx" : (cpu ? "cpu" : "metal")
+        let mode = entry.mlx != nil ? "mlx" : (cpu ? "cpu" : "metal")
         return "\(reservationMiB) \(mode) \(totalTokens) \(slots) \(q8 ? "q8" : "f16") \(draftID ?? "none") \(yarnField)\n\(entry.url.path)\n\(draftURL?.path ?? "-")\n\(entry.projector?.url.path ?? "-")"
     }
 }
@@ -387,6 +389,15 @@ private struct GGUFMetadata {
         guard let key = one(".attention.key_length") ?? width, let value = one(".attention.value_length") ?? width,
               kvHeads > 0, key > 0, value > 0 else { return nil }
         return kvHeads * (Double(key) + Double(value)) * 2
+    }
+
+    var supportsQ8KV: Bool {
+        guard let heads = one(".attention.head_count"), heads > 0 else { return false }
+        let width = one(".embedding_length").map { $0 / heads }
+        guard let key = one(".attention.key_length") ?? width,
+              let value = one(".attention.value_length") ?? width,
+              key > 0, value > 0 else { return false }
+        return key % 32 == 0 && value % 32 == 0
     }
 }
 

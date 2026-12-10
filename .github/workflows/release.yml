@@ -71,7 +71,16 @@ jobs:
           printf '%s  %s\n' 270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d "$weights" | shasum -a 256 -c -
           python3 tests/test_runtime_idle.py "$HOME/Library/Caches/LocalModels-build/$patched_runtime/llama-server" "$weights"
       - name: Build optional native MLX worker
-        run: sh packaging/build-mlx-worker.sh || echo "Skipping optional mlx-worker on this runner." >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          if ! xcrun metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain || true
+          fi
+          if sh packaging/build-mlx-worker.sh; then
+            ver=$("$HOME/Library/Caches/LocalModels-build/mlx-worker-arm64/mlx-worker" --version 2>/dev/null || echo "built")
+            echo "Bundled native MLX worker: $ver" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Skipping optional mlx-worker on this runner." >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Build portable app and verified DMG
         run: |
           test "$(uname -m)" = arm64

@@ -763,6 +763,7 @@ esac''')
         set_ctx('262144')
         argv = start_and_argv()
         self.assertEqual(argv[argv.index('--ctx-size') + 1], '262144')
+        self.assertEqual(argv[argv.index('--cache-reuse') + 1], '256')
         self.assertNotIn('--rope-scaling', argv)
 
         set_ctx('524288 q8')
@@ -1200,15 +1201,15 @@ class AdmissionContext(unittest.TestCase):
 
     def test_recurrent_mask_charges_only_full_attention_heads(self):
         mask = (7, bytes([1, 1, 1, 0] * 10 + [1]))
-        # Each head adds 56K tokens * (256 K + 256 V) * 2 bytes above the base estimate.
-        self.assertEqual(self.profile(mask=mask, interval=2), (65536, 1.09375))  # 10 * 2 heads
+        # Default Q8 KV charges 0.55 * 64K - 8K tokens per head above the base estimate.
+        self.assertEqual(self.profile(mask=mask, interval=2), (65536, 0.53125))  # 10 * 2 heads
         kv = bytes([1, 2, 3, 4] * 10 + [1])
-        self.assertEqual(self.profile(mask=mask, kv=kv), (65536, 2.1875))  # 10 * 4 heads
+        self.assertEqual(self.profile(mask=mask, kv=kv), (65536, 1.0625))  # 10 * 4 heads
 
     def test_no_mask_preserves_legacy_cache_accounting(self):
-        self.assertEqual(self.profile(), (65536, 4.484375))  # all 41 blocks
-        self.assertEqual(self.profile(interval=4), (65536, 1.09375))
-        self.assertEqual(self.profile(kv=bytes([0, 0, 0, 3] * 10 + [0])), (65536, 1.640625))
+        self.assertEqual(self.profile(), (65536, 2.178125))  # all 41 blocks
+        self.assertEqual(self.profile(interval=4), (65536, 0.53125))
+        self.assertEqual(self.profile(kv=bytes([0, 0, 0, 3] * 10 + [0])), (65536, 0.796875))
 
     def test_invalid_recurrent_mask_keeps_base_context(self):
         for mask in [(7, bytes(40)), (7, bytes(40) + b'\x02'), (0, bytes(41))]:
@@ -1227,6 +1228,39 @@ class InstalledFilePreflight(unittest.TestCase):
         cls.home = Path(tmp.name).resolve()  # No /var alias in registered GGUF paths.
         cls.helper = cls.home / 'admission'
         compile_admission(cls.helper)
+
+    def test_mlx_profile_uses_validated_config_and_shards(self):
+        home = self.home / 'mlx-home'
+        model = home / 'Models/Hub/local-mlx'
+        model.mkdir(parents=True)
+        record = home / 'Models/LocalModels/installed/abcd1.json'
+        record.parent.mkdir(parents=True)
+        record.write_text(json.dumps({'path': str(model), 'backend': 'mlx', 'sizes': [17, 23]}))
+        second = model / 'b.SAFETENSORS'
+        second.write_bytes(bytes(23))
+        (model / 'a.safetensors').write_bytes(bytes(17))
+        config = {'model_type': 'test', 'text_config': {'max_position_embeddings': 16384,
+                  'num_hidden_layers': 32, 'num_attention_heads': 16, 'num_key_value_heads': 4, 'hidden_size': 2048}}
+        path = model / 'config.json'
+        path.write_text(json.dumps(config))
+
+        def profile():
+            return subprocess.run([self.helper, '--profile', A], capture_output=True, text=True, timeout=3,
+                                  env={**os.environ, 'CFFIXED_USER_HOME': str(home), 'HOME': str(home)})
+
+        result = profile()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.stdout.splitlines()[0].split()[1:3], ['mlx', '16384'])
+        for bad in (True, 1.5, 1 << 65):
+            with self.subTest(invalid_layer_count=bad):
+                path.write_text(json.dumps({**config, 'text_config': {**config['text_config'], 'num_hidden_layers': bad}}))
+                self.assertNotEqual(profile().returncode, 0)
+        path.write_text(json.dumps(config))
+        second.write_bytes(bytes(17))
+        self.assertNotEqual(profile().returncode, 0)
+        second.write_bytes(bytes(23))
+        os.link(second, home / 'linked-weight')
+        self.assertNotEqual(profile().returncode, 0)
 
     def test_split_and_damaged_records_without_machine_or_network(self):
         hub = self.home / 'Models/Hub'

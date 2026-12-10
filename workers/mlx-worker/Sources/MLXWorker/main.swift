@@ -18,6 +18,8 @@ struct WorkerConfig: Sendable {
     var topP: Float = 0.95
     var minP: Float = 0.0
     var repeatPenalty: Float = 1.0
+    var kvBits: Int? = 8
+    var prefillStepSize: Int = ProcessInfo.processInfo.physicalMemory >= 34_359_738_368 ? 1024 : 512
     var idleSwitchToken: String? = ProcessInfo.processInfo.environment["ROSTER_IDLE_SWITCH_TOKEN"]
 
     static func parse(_ args: [String]) -> WorkerConfig? {
@@ -28,15 +30,16 @@ struct WorkerConfig: Sendable {
             switch arg {
             case "--help", "-h":
                 print("""
-                mlx-worker 1.1.0 (mlx-swift)
+                mlx-worker 1.2.0 (mlx-swift)
                 Usage: mlx-worker --model DIR --port PORT [--alias NAME] [--host 127.0.0.1]
                                   [--ctx-size N] [--sleep-idle-seconds N]
+                                  [--kv-bits 4|8|16] [--prefill-step-size N]
                                   [--temp F] [--top-p F] [--min-p F] [--repeat-penalty F]
                                   [--reasoning-budget N] [--capabilities LIST]
                 """)
                 exit(0)
             case "--version":
-                print("mlx-worker 1.1.0 (mlx-swift)")
+                print("mlx-worker 1.2.0 (mlx-swift)")
                 exit(0)
             case "--model":
                 guard i + 1 < args.count else { return nil }
@@ -68,6 +71,15 @@ struct WorkerConfig: Sendable {
             case "--repeat-penalty":
                 guard i + 1 < args.count, let v = Float(args[i + 1]) else { return nil }
                 cfg.repeatPenalty = v; i += 2
+            case "--kv-bits":
+                guard i + 1 < args.count, let n = Int(args[i + 1]) else { return nil }
+                if n == 0 || n == 16 { cfg.kvBits = nil }
+                else if n == 4 || n == 8 { cfg.kvBits = n }
+                else { return nil }
+                i += 2
+            case "--prefill-step-size":
+                guard i + 1 < args.count, let n = Int(args[i + 1]), n >= 64 else { return nil }
+                cfg.prefillStepSize = n; i += 2
             case "--reasoning-budget", "--capabilities", "--parallel":
                 i += 2
             default:
@@ -159,19 +171,45 @@ private func parseRawMessages(_ raw: [[String: Any]]) -> [RawChatMessage] {
     return out
 }
 
+// ModelContainer.perform serializes access. Release the previous slot before allocating
+// another: admission reserves one live context, including while serving a cache miss.
 private final class PrefixCacheBox: @unchecked Sendable {
-    var caches: [KVCache] = []
-    var promptTokens: [Int32] = []
+    private var slot: (tokens: [Int32], caches: [KVCache])?
+    var hasSlot: Bool { slot != nil }
 
-    func clear() {
-        caches = []
-        promptTokens = []
+    func clear() { slot = nil }
+
+    func takeMatch(for tokens: [Int32]?, keepSuffix: Int) -> (caches: [KVCache], cachedTokens: Int)? {
+        defer { clear() }
+        guard let tokens, let slot else { return nil }
+        let limit = min(tokens.count - keepSuffix, slot.tokens.count, slot.caches.lazy.map(\.offset).min() ?? 0)
+        var common = 0
+        while common < limit && tokens[common] == slot.tokens[common] { common += 1 }
+        guard common > 0 else { return nil }
+        for layer in slot.caches where layer.offset != common {
+            let amount = layer.offset - common
+            guard layer.trim(amount) == amount, layer.offset == common else { return nil }
+        }
+        return (slot.caches, common)
     }
+
+    func store(tokens: @autoclosure () -> [Int32], caches: [KVCache]) {
+        guard !caches.isEmpty, caches.allSatisfy({ $0.isTrimmable && $0.offset > 0 }) else { return }
+        slot = (tokens(), caches)
+    }
+}
+
+private struct WorkerRequestError: LocalizedError {
+    let status: Int
+    let message: String
+    var errorDescription: String? { message }
 }
 
 actor MLXEngine {
     let config: WorkerConfig
     private var container: ModelContainer?
+    private var loading: Task<ModelContainer, Error>?
+    private var shuttingDown = false
     private let prefixCache = PrefixCacheBox()
     private var sleeping = false
     private var activeRequests = 0
@@ -183,23 +221,41 @@ actor MLXEngine {
 
     var isSleeping: Bool { sleeping }
 
-    func loadInitial() async throws {
+    private func loadModel() async throws -> ModelContainer {
         let dir = URL(fileURLWithPath: config.modelPath, isDirectory: true)
         let modelConfig = ModelConfiguration(directory: dir)
-        container = try await LLMModelFactory.shared.loadContainer(configuration: modelConfig)
-        prefixCache.clear()
+        let loaded = try await LLMModelFactory.shared.loadContainer(configuration: modelConfig)
+        // 1-token silent warmup compiles Metal shaders before the first user prompt.
+        let warmupParams = GenerateParameters(
+            maxTokens: 1,
+            kvBits: config.kvBits,
+            kvGroupSize: 64,
+            quantizedKVStart: 512,
+            temperature: 0.0,
+            prefillStepSize: config.prefillStepSize
+        )
+        _ = try? await loaded.perform { context in
+            let input = try await context.processor.prepare(input: UserInput(chat: [.user("Hi")]))
+            let cache = context.model.newCache(parameters: warmupParams)
+            let stream = try MLXLMCommon.generate(input: input, cache: cache, parameters: warmupParams, context: context)
+            for await _ in stream {}
+        }
+        container = loaded
         sleeping = false
         lastActivity = .now
+        return loaded
     }
 
     func ensureLoaded() async throws -> ModelContainer {
-        lastActivity = .now
+        guard !shuttingDown else { throw WorkerRequestError(status: 503, message: "Worker is shutting down") }
         if let container { return container }
-        try await loadInitial()
-        guard let container else {
-            throw NSError(domain: "MLXWorker", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to load MLX model"])
+        if let loading { return try await loading.value }
+        let task = Task {
+            defer { loading = nil }
+            return try await loadModel()
         }
-        return container
+        loading = task
+        return try await task.value
     }
 
     func checkIdleSleep() {
@@ -212,8 +268,10 @@ actor MLXEngine {
         }
     }
 
-    func canShutdownSleeping() -> Bool {
-        sleeping && activeRequests == 0
+    func beginSleepShutdown() -> Bool {
+        guard sleeping, activeRequests == 0, loading == nil else { return false }
+        shuttingDown = true
+        return true
     }
 
     struct GenerationStats: Sendable {
@@ -224,9 +282,17 @@ actor MLXEngine {
         let predictedTokens: Int
         let promptTokPerSec: Double
         let decodeTokPerSec: Double
+        let reachedLimit: Bool
+
+        var finishReason: String { reachedLimit ? "length" : toolCalls.isEmpty ? "stop" : "tool_calls" }
+        var anthropicStopReason: String { reachedLimit ? "max_tokens" : toolCalls.isEmpty ? "end_turn" : "tool_use" }
+        var responseStatus: String { reachedLimit ? "incomplete" : "completed" }
+        var incompleteDetails: Any { reachedLimit ? ["reason": "max_output_tokens"] : NSNull() }
     }
 
     func countTokens(messages: [RawChatMessage], tools: [[String: any Sendable]]?) async throws -> Int {
+        activeRequests += 1
+        defer { activeRequests -= 1; lastActivity = .now }
         let model = try await ensureLoaded()
         return try await model.perform { context -> Int in
             let chatMessages: [Chat.Message] = messages.map { msg in
@@ -245,6 +311,7 @@ actor MLXEngine {
 
     func generate(messages: [RawChatMessage], tools: [[String: any Sendable]]?, maxTokens: Int,
                   temperature: Float?, topP: Float?, cachePrompt: Bool,
+                  retainText: Bool = true, onStart: (@Sendable (Int) async -> Void)? = nil,
                   onChunk: (@Sendable (String) async -> Void)? = nil) async throws -> GenerationStats {
         activeRequests += 1
         defer {
@@ -252,11 +319,16 @@ actor MLXEngine {
             lastActivity = .now
         }
         let model = try await ensureLoaded()
-        let params = GenerateParameters(
-            maxTokens: maxTokens > 0 ? maxTokens : 2048,
+        let contextLimit = config.ctxSize
+        let defaults = GenerateParameters(
+            kvBits: config.kvBits,
+            kvGroupSize: 64,
+            quantizedKVStart: 512,
             temperature: temperature ?? config.temp,
             topP: topP ?? config.topP,
-            repetitionPenalty: config.repeatPenalty > 1.0 ? config.repeatPenalty : nil
+            minP: config.minP,
+            repetitionPenalty: config.repeatPenalty > 1.0 ? config.repeatPenalty : nil,
+            prefillStepSize: config.prefillStepSize
         )
         let cacheBox = prefixCache
         return try await model.perform { context -> GenerationStats in
@@ -269,60 +341,48 @@ actor MLXEngine {
                 }
             }
             let userInput = UserInput(chat: chatMessages, tools: tools)
-            let startTime = ContinuousClock.now
-            var firstTokenTime: ContinuousClock.Instant?
             var fullText = ""
             var capturedCalls: [CapturedToolCall] = []
-            var promptTokens = 0
+            var reachedLimit = false
             var cachedTokens = 0
             var predictedTokens = 0
             var promptTPS = 0.0
             var decodeTPS = 0.0
 
             let lmInput = try await context.processor.prepare(input: userInput)
-            let flatTokens = lmInput.text.tokens.reshaped([-1]).asArray(Int32.self)
-            promptTokens = flatTokens.count
+            let tokens = lmInput.text.tokens
+            let promptTokens = tokens.size
+            guard promptTokens > 0, promptTokens < contextLimit else {
+                throw WorkerRequestError(status: 400, message: "Prompt has \(promptTokens) tokens; expected 1..<\(contextLimit)")
+            }
+            var params = defaults
+            params.maxTokens = min(maxTokens > 0 ? maxTokens : 2048, contextLimit - promptTokens)
+            let flatTokens = cachePrompt && cacheBox.hasSlot ? tokens.asArray(Int32.self) : nil
 
             var activeCache: [KVCache]
             var effectiveInput = lmInput
-            if cachePrompt, !cacheBox.caches.isEmpty, cacheBox.caches.allSatisfy(\.isTrimmable),
-               let firstOffset = cacheBox.caches.first?.offset, firstOffset > 0, flatTokens.count > 1 {
-                let limit = min(cacheBox.promptTokens.count, min(flatTokens.count - 1, firstOffset))
-                var common = 0
-                while common < limit && cacheBox.promptTokens[common] == flatTokens[common] {
-                    common += 1
-                }
-                if common > 0 {
-                    let trimAmount = firstOffset - common
-                    if trimAmount > 0 {
-                        for layer in cacheBox.caches { _ = layer.trim(trimAmount) }
-                    }
-                    if cacheBox.caches.first?.offset == common {
-                        activeCache = cacheBox.caches
-                        effectiveInput = LMInput(tokens: MLXArray(Array(flatTokens[common...])))
-                        cachedTokens = common
-                    } else {
-                        activeCache = context.model.newCache(parameters: params)
-                    }
-                } else {
-                    activeCache = context.model.newCache(parameters: params)
-                }
+            // The logits processor seeds its repeat penalty from the uncached input.
+            let suffix = params.repetitionPenalty == nil ? 1 : params.repetitionContextSize
+            if let match = cacheBox.takeMatch(for: flatTokens, keepSuffix: suffix) {
+                activeCache = match.caches
+                effectiveInput = LMInput(text: lmInput.text[match.cachedTokens...])
+                cachedTokens = match.cachedTokens
             } else {
                 activeCache = context.model.newCache(parameters: params)
             }
 
             let stream = try MLXLMCommon.generate(input: effectiveInput, cache: activeCache, parameters: params, context: context)
+            if let onStart { await onStart(promptTokens) }
             for await event in stream {
                 switch event {
                 case .chunk(let piece):
-                    if firstTokenTime == nil { firstTokenTime = .now }
-                    fullText += piece
+                    if retainText { fullText += piece }
                     if let onChunk { await onChunk(piece) }
                 case .info(let info):
-                    if promptTokens == 0 { promptTokens = info.promptTokenCount }
+                    reachedLimit = info.stopReason == .length
                     predictedTokens = info.generationTokenCount
-                    promptTPS = info.promptTokensPerSecond
-                    decodeTPS = info.tokensPerSecond
+                    promptTPS = info.promptTokensPerSecond.isFinite ? info.promptTokensPerSecond : 0
+                    decodeTPS = info.tokensPerSecond.isFinite ? info.tokensPerSecond : 0
                 case .toolCall(let call):
                     let rawArgs = call.function.arguments.mapValues { $0.anyValue }
                     let argsJSON: String
@@ -339,18 +399,7 @@ actor MLXEngine {
                 }
             }
             if cachePrompt {
-                cacheBox.caches = activeCache
-                cacheBox.promptTokens = flatTokens
-            }
-            if decodeTPS == 0, predictedTokens > 0, let firstTokenTime {
-                let elapsed = Double((ContinuousClock.now - firstTokenTime).components.seconds)
-                    + Double((ContinuousClock.now - firstTokenTime).components.attoseconds) / 1e18
-                if elapsed > 0 { decodeTPS = Double(predictedTokens) / elapsed }
-            }
-            if promptTPS == 0, promptTokens > 0 {
-                let elapsed = Double(((firstTokenTime ?? .now) - startTime).components.seconds)
-                    + Double(((firstTokenTime ?? .now) - startTime).components.attoseconds) / 1e18
-                if elapsed > 0 { promptTPS = Double(promptTokens) / elapsed }
+                cacheBox.store(tokens: flatTokens ?? tokens.asArray(Int32.self), caches: activeCache)
             }
             return GenerationStats(
                 text: fullText,
@@ -359,7 +408,8 @@ actor MLXEngine {
                 cachedTokens: cachedTokens,
                 predictedTokens: predictedTokens,
                 promptTokPerSec: promptTPS,
-                decodeTokPerSec: decodeTPS
+                decodeTokPerSec: decodeTPS,
+                reachedLimit: reachedLimit
             )
         }
     }
@@ -389,38 +439,22 @@ final class LoopbackServer: @unchecked Sendable {
 
     private func handleConnection(_ connection: NWConnection) {
         connection.start(queue: queue)
-        receive(connection: connection, buffer: Data())
+        receive(connection: connection, framer: WorkerHTTPFramer())
     }
 
-    private func receive(connection: NWConnection, buffer: Data) {
+    private func receive(connection: NWConnection, framer: WorkerHTTPFramer) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
             guard let self, error == nil else { connection.cancel(); return }
-            var current = buffer
-            if let data { current.append(data) }
-            let sep = Data("\r\n\r\n".utf8)
-            if let range = current.range(of: sep) {
-                let headerData = current[..<range.lowerBound]
-                let bodyStart = range.upperBound
-                let lines = String(decoding: headerData, as: UTF8.self).components(separatedBy: "\r\n")
-                guard let first = lines.first else { connection.cancel(); return }
-                let parts = first.split(separator: " ")
-                guard parts.count >= 2 else { connection.cancel(); return }
-                let method = String(parts[0]), path = String(parts[1])
-                var headers: [String: String] = [:]
-                for line in lines.dropFirst() {
-                    if let idx = line.firstIndex(of: ":") {
-                        headers[line[..<idx].lowercased()] = line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)
-                    }
-                }
-                let contentLength = Int(headers["content-length"] ?? "0") ?? 0
-                if current.count - bodyStart >= contentLength {
-                    let body = current[bodyStart..<(bodyStart + contentLength)]
-                    Task { await self.dispatch(method: method, path: path, headers: headers, body: Data(body), connection: connection) }
+            do throws(WorkerHTTPFramer.Rejection) {
+                if let data, let (head, body) = try framer.append(data) {
+                    Task { await self.dispatch(method: head.method, path: head.path, headers: head.headers, body: body, connection: connection) }
                     return
                 }
+                guard !isComplete, data?.isEmpty == false else { throw .malformed }
+                self.receive(connection: connection, framer: framer)
+            } catch {
+                Task { await self.sendJSON(error.rawValue, ["error": ["message": error.message]], on: connection) }
             }
-            if isComplete { connection.cancel(); return }
-            self.receive(connection: connection, buffer: current)
         }
     }
 
@@ -445,6 +479,23 @@ final class LoopbackServer: @unchecked Sendable {
         let header = "HTTP/1.1 \(status) OK\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
         await send(Data(header.utf8) + body, on: connection)
         connection.cancel()
+    }
+
+    private func startStream(path: String, promptTokens: Int, on connection: NWConnection) async {
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+        await send(Data(head.utf8), on: connection)
+        if path == "/v1/messages" {
+            await sendSSE(event: "message_start", object: [
+                "type": "message_start",
+                "message": [
+                    "id": "msg_mlx", "type": "message", "role": "assistant", "model": config.alias,
+                    "content": [], "stop_reason": NSNull(), "usage": ["input_tokens": promptTokens, "output_tokens": 0]
+                ]
+            ], on: connection)
+            await sendSSE(event: "content_block_start", object: [
+                "type": "content_block_start", "index": 0, "content_block": ["type": "text", "text": ""]
+            ], on: connection)
+        }
     }
 
     private func extractMessages(path: String, payload: [String: Any]) -> [RawChatMessage] {
@@ -481,6 +532,9 @@ final class LoopbackServer: @unchecked Sendable {
             await sendJSON(200, [
                 "is_sleeping": sleeping,
                 "modalities": ["vision": false],
+                "kv_bits": config.kvBits ?? 16,
+                "prefill_step_size": config.prefillStepSize,
+                "prefix_cache_slots": 1,
                 "default_generation_settings": ["n_ctx": config.ctxSize]
             ], on: connection)
             return
@@ -504,7 +558,7 @@ final class LoopbackServer: @unchecked Sendable {
                 await sendJSON(403, ["error": ["message": "Invalid idle token"]], on: connection)
                 return
             }
-            if await engine.canShutdownSleeping() {
+            if await engine.beginSleepShutdown() {
                 await sendJSON(200, ["status": "shutting_down"], on: connection)
                 exit(0)
             } else {
@@ -523,7 +577,7 @@ final class LoopbackServer: @unchecked Sendable {
                 let count = try await engine.countTokens(messages: messages, tools: tools)
                 await sendJSON(200, ["input_tokens": count], on: connection)
             } catch {
-                await sendJSON(500, ["error": ["message": error.localizedDescription]], on: connection)
+                await sendJSON((error as? WorkerRequestError)?.status ?? 500, ["error": ["message": error.localizedDescription]], on: connection)
             }
             return
         }
@@ -539,13 +593,14 @@ final class LoopbackServer: @unchecked Sendable {
             let cachePrompt = (payload["cache_prompt"] as? Bool) ?? true
             let messages = extractMessages(path: path, payload: payload)
             let tools = normalizeToolSpecs(payload["tools"] as? [[String: Any]])
+            let start: @Sendable (Int) async -> Void = { count in
+                await self.startStream(path: path, promptTokens: count, on: connection)
+            }
 
             do {
                 if stream && path == "/v1/chat/completions" {
-                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
-                    await send(Data(head.utf8), on: connection)
                     let alias = config.alias
-                    let stats = try await engine.generate(messages: messages, tools: tools, maxTokens: maxTokens, temperature: temp, topP: topP, cachePrompt: cachePrompt) { piece in
+                    let stats = try await engine.generate(messages: messages, tools: tools, maxTokens: maxTokens, temperature: temp, topP: topP, cachePrompt: cachePrompt, retainText: false, onStart: start) { piece in
                         await self.sendSSE(event: nil, object: [
                             "id": "chatcmpl-mlx",
                             "object": "chat.completion.chunk",
@@ -564,12 +619,11 @@ final class LoopbackServer: @unchecked Sendable {
                             "choices": [["index": 0, "delta": ["tool_calls": tcDeltas], "finish_reason": NSNull()]]
                         ], on: connection)
                     }
-                    let finishReason = stats.toolCalls.isEmpty ? "stop" : "tool_calls"
                     await sendSSE(event: nil, object: [
                         "id": "chatcmpl-mlx",
                         "object": "chat.completion.chunk",
                         "model": alias,
-                        "choices": [["index": 0, "delta": [:], "finish_reason": finishReason]],
+                        "choices": [["index": 0, "delta": [:], "finish_reason": stats.finishReason]],
                         "timings": [
                             "prompt_n": stats.promptTokens,
                             "predicted_n": stats.predictedTokens,
@@ -584,19 +638,7 @@ final class LoopbackServer: @unchecked Sendable {
                 }
 
                 if stream && path == "/v1/messages" {
-                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
-                    await send(Data(head.utf8), on: connection)
-                    await sendSSE(event: "message_start", object: [
-                        "type": "message_start",
-                        "message": [
-                            "id": "msg_mlx", "type": "message", "role": "assistant", "model": config.alias,
-                            "content": [], "stop_reason": NSNull(), "usage": ["input_tokens": 0, "output_tokens": 0]
-                        ]
-                    ], on: connection)
-                    await sendSSE(event: "content_block_start", object: [
-                        "type": "content_block_start", "index": 0, "content_block": ["type": "text", "text": ""]
-                    ], on: connection)
-                    let stats = try await engine.generate(messages: messages, tools: tools, maxTokens: maxTokens, temperature: temp, topP: topP, cachePrompt: cachePrompt) { piece in
+                    let stats = try await engine.generate(messages: messages, tools: tools, maxTokens: maxTokens, temperature: temp, topP: topP, cachePrompt: cachePrompt, retainText: false, onStart: start) { piece in
                         await self.sendSSE(event: "content_block_delta", object: [
                             "type": "content_block_delta", "index": 0, "delta": ["type": "text_delta", "text": piece]
                         ], on: connection)
@@ -614,10 +656,9 @@ final class LoopbackServer: @unchecked Sendable {
                         ], on: connection)
                         await sendSSE(event: "content_block_stop", object: ["type": "content_block_stop", "index": blockIdx], on: connection)
                     }
-                    let stopReason = stats.toolCalls.isEmpty ? "end_turn" : "tool_use"
                     await sendSSE(event: "message_delta", object: [
                         "type": "message_delta",
-                        "delta": ["stop_reason": stopReason],
+                        "delta": ["stop_reason": stats.anthropicStopReason],
                         "usage": ["output_tokens": stats.predictedTokens]
                     ], on: connection)
                     await sendSSE(event: "message_stop", object: ["type": "message_stop"], on: connection)
@@ -626,17 +667,17 @@ final class LoopbackServer: @unchecked Sendable {
                 }
 
                 if stream && path == "/v1/responses" {
-                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
-                    await send(Data(head.utf8), on: connection)
-                    let stats = try await engine.generate(messages: messages, tools: tools, maxTokens: maxTokens, temperature: temp, topP: topP, cachePrompt: cachePrompt) { piece in
+                    let stats = try await engine.generate(messages: messages, tools: tools, maxTokens: maxTokens, temperature: temp, topP: topP, cachePrompt: cachePrompt, onStart: start) { piece in
                         await self.sendSSE(event: "response.output_text.delta", object: [
                             "type": "response.output_text.delta", "delta": piece
                         ], on: connection)
                     }
-                    await sendSSE(event: "response.completed", object: [
-                        "type": "response.completed",
+                    let event = "response.\(stats.responseStatus)"
+                    await sendSSE(event: event, object: [
+                        "type": event,
                         "response": [
-                            "id": "resp_mlx", "object": "response", "model": config.alias, "status": "completed",
+                            "id": "resp_mlx", "object": "response", "model": config.alias, "status": stats.responseStatus,
+                            "incomplete_details": stats.incompleteDetails,
                             "output_text": stats.text,
                             "usage": ["input_tokens": stats.promptTokens, "output_tokens": stats.predictedTokens]
                         ]
@@ -668,7 +709,7 @@ final class LoopbackServer: @unchecked Sendable {
                         "role": "assistant",
                         "model": config.alias,
                         "content": blocks,
-                        "stop_reason": stats.toolCalls.isEmpty ? "end_turn" : "tool_use",
+                        "stop_reason": stats.anthropicStopReason,
                         "usage": ["input_tokens": stats.promptTokens, "output_tokens": stats.predictedTokens]
                     ], on: connection)
                 } else if path == "/v1/responses" {
@@ -676,9 +717,9 @@ final class LoopbackServer: @unchecked Sendable {
                         "id": "resp_mlx",
                         "object": "response",
                         "model": config.alias,
-                        "status": "completed",
+                        "status": stats.responseStatus, "incomplete_details": stats.incompleteDetails,
                         "output": [[
-                            "id": "msg_mlx", "type": "message", "role": "assistant", "status": "completed",
+                            "id": "msg_mlx", "type": "message", "role": "assistant", "status": stats.responseStatus,
                             "content": [["type": "output_text", "text": stats.text]]
                         ]],
                         "output_text": stats.text,
@@ -688,7 +729,7 @@ final class LoopbackServer: @unchecked Sendable {
                     await sendJSON(200, [
                         "object": "text_completion",
                         "model": config.alias,
-                        "choices": [["text": stats.text, "finish_reason": "stop"]],
+                        "choices": [["text": stats.text, "finish_reason": stats.reachedLimit ? "length" : "stop"]],
                         "timings": timings
                     ], on: connection)
                 } else {
@@ -702,12 +743,12 @@ final class LoopbackServer: @unchecked Sendable {
                         "id": "chatcmpl-mlx",
                         "object": "chat.completion",
                         "model": config.alias,
-                        "choices": [["index": 0, "message": message, "finish_reason": stats.toolCalls.isEmpty ? "stop" : "tool_calls"]],
+                        "choices": [["index": 0, "message": message, "finish_reason": stats.finishReason]],
                         "timings": timings
                     ], on: connection)
                 }
             } catch {
-                await sendJSON(500, ["error": ["message": error.localizedDescription]], on: connection)
+                await sendJSON((error as? WorkerRequestError)?.status ?? 500, ["error": ["message": error.localizedDescription]], on: connection)
             }
             return
         }
@@ -724,7 +765,7 @@ struct MLXWorkerMain {
         }
         let engine = MLXEngine(config: config)
         do {
-            try await engine.loadInitial()
+            _ = try await engine.ensureLoaded()
             let server = LoopbackServer(engine: engine, config: config)
             try server.start()
             while true {

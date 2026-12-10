@@ -27,6 +27,7 @@ final class LocalModelRouter: ObservableObject {
         var promptTokens = 0
         var cachedTokens = 0
         var toolRepairs = 0
+        var lastDecodeTokPerSec: Double? = nil
 
         var cacheHitPercent: Int? {
             guard promptTokens > 0 else { return nil }
@@ -137,12 +138,16 @@ final class LocalModelRouter: ObservableObject {
 
     func stats(for id: String) -> ModelStats? { stats[id] }
 
-    private func recordStats(modelID: String, promptTokens: Int, cachedTokens: Int, toolRepairs: Int) {
+    private func recordStats(modelID: String, promptTokens: Int, cachedTokens: Int, toolRepairs: Int, decodeTokPerSec: Double? = nil) {
         var entry = stats[modelID] ?? ModelStats()
         entry.requests += 1
         entry.promptTokens += max(0, promptTokens)
         entry.cachedTokens += max(0, cachedTokens)
         entry.toolRepairs += max(0, toolRepairs)
+        if let tps = decodeTokPerSec, tps.isFinite, tps > 0 {
+            let smoothed = entry.lastDecodeTokPerSec.map { $0 * 0.7 + tps * 0.3 } ?? tps
+            entry.lastDecodeTokPerSec = (smoothed * 10.0).rounded() / 10.0
+        }
         stats[modelID] = entry
     }
 
@@ -458,7 +463,7 @@ final class LocalModelRouter: ObservableObject {
                 row["roster_name"] = name
                 row["roster_status"] = status
                 if installed[id]?.isMLX == true { row["roster_backend"] = "mlx" }
-                if let tps = installed[id]?.decodeTokPerSec { row["roster_decode_tps"] = tps }
+                if let tps = installed[id]?.decodeTokPerSec ?? stats[id]?.lastDecodeTokPerSec { row["roster_decode_tps"] = tps }
                 if let context, info?.context == nil {
                     var meta = row["meta"] as? [String: Any] ?? [:]
                     meta["n_ctx"] = context
@@ -497,14 +502,15 @@ final class LocalModelRouter: ObservableObject {
                 sendJSON(to: client, status: 404, object: ["error": ["message": "Unknown or ambiguous model. Use an ID from /v1/models."]])
                 return
             }
+            let isFastRole = requested == ModelRole.fast.aliasID
             let matches = routes.lazy.filter { $0.id == id }.prefix(2)
             if matches.count > 1 {
                 sendJSON(to: client, status: 503, object: ["error": ["message": "Multiple workers claim this model ID"]])
             } else if startups[id] == nil, let route = matches.first, let info = metadata[route.worker] {
-                forward(payload, path: head.path, extraHeaders: head.extraHeaders, client: client, route: route, info: info)
+                forward(payload, path: head.path, extraHeaders: head.extraHeaders, client: client, route: route, info: info, disableThinkingByDefault: isFastRole)
             } else if installed[id] != nil, let startInstalled {
                 awaitStartup(id: id, start: matches.isEmpty ? startInstalled : nil,
-                             payload: payload, path: head.path, extraHeaders: head.extraHeaders, client: client)
+                             payload: payload, path: head.path, extraHeaders: head.extraHeaders, client: client, disableThinkingByDefault: isFastRole)
             } else {
                 sendJSON(to: client, status: 503, object: ["error": ["message": "Model metadata is not available"]])
             }
@@ -529,7 +535,8 @@ final class LocalModelRouter: ObservableObject {
     }
 
     private func awaitStartup(id: String, start: (@MainActor (String) async throws -> Void)?,
-                              payload: [String: Any], path: String, extraHeaders: [(String, String)], client: Client) {
+                              payload: [String: Any], path: String, extraHeaders: [(String, String)], client: Client,
+                              disableThinkingByDefault: Bool = false) {
         let startup = startups[id] ?? Startup()
         client.pendingID = id
         client.deadline?.cancel()
@@ -538,7 +545,8 @@ final class LocalModelRouter: ObservableObject {
             client.pendingID = nil
             switch readiness {
             case .ready(let route, let info):
-                self.forward(payload, path: path, extraHeaders: extraHeaders, client: client, route: route, info: info)
+                self.forward(payload, path: path, extraHeaders: extraHeaders, client: client, route: route, info: info,
+                             disableThinkingByDefault: disableThinkingByDefault)
             case .unavailable(let message):
                 self.setDeadline(client, seconds: 15)
                 self.sendJSON(to: client, status: 503, object: ["error": ["message": message]])
@@ -590,8 +598,15 @@ final class LocalModelRouter: ObservableObject {
         for respond in startup.waiters.values { respond(result) }
     }
 
-    private func forward(_ payload: [String: Any], path: String, extraHeaders: [(String, String)], client: Client, route: Route, info: ModelInfo) {
-        guard let body = try? JSONSerialization.data(withJSONObject: info.forwarding(payload, budget: route.reasoningBudget, path: path)) else {
+    private func forward(_ payload: [String: Any], path: String, extraHeaders: [(String, String)], client: Client, route: Route, info: ModelInfo,
+                         disableThinkingByDefault: Bool = false) {
+        let callerSetThinking = payload["enable_thinking"] != nil ||
+            payload["reasoning_budget_tokens"] != nil ||
+            payload["thinking_budget_tokens"] != nil ||
+            (payload["chat_template_kwargs"] as? [String: Any])?["enable_thinking"] != nil
+        let effectiveBudget: ReasoningBudget = (disableThinkingByDefault && route.reasoningBudget == .runtimeDefault && !callerSetThinking)
+            ? .off : route.reasoningBudget
+        guard let body = try? JSONSerialization.data(withJSONObject: info.forwarding(payload, budget: effectiveBudget, path: path)) else {
             sendJSON(to: client, status: 500, object: ["error": ["message": "Failed to encode routed request"]])
             return
         }
@@ -607,7 +622,8 @@ final class LocalModelRouter: ObservableObject {
             guard let self, let client else { return }
             if let metrics {
                 self.recordStats(modelID: modelID, promptTokens: metrics.promptTokens,
-                                 cachedTokens: metrics.cachedTokens, toolRepairs: metrics.toolRepairs)
+                                 cachedTokens: metrics.cachedTokens, toolRepairs: metrics.toolRepairs,
+                                 decodeTokPerSec: metrics.decodeTokPerSec)
             }
             self.close(client)
         }
@@ -647,15 +663,17 @@ final class LocalModelRouter: ObservableObject {
         payload[key] = cap
     }
 
-    nonisolated static func repairChatResponse(_ data: Data, hadTools: Bool, repairEnabled: Bool = true) -> (data: Data, repaired: Int, promptTokens: Int, cachedTokens: Int) {
+    nonisolated static func repairChatResponse(_ data: Data, hadTools: Bool, repairEnabled: Bool = true) -> (data: Data, repaired: Int, promptTokens: Int, cachedTokens: Int, decodeTokPerSec: Double?) {
         guard var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            return (data, 0, 0, 0)
+            return (data, 0, 0, 0, nil)
         }
         let timings = object["timings"] as? [String: Any]
         let promptTokens = max(0, (timings?["prompt_n"] as? NSNumber)?.intValue ?? 0)
         let cachedTokens = max(0, (timings?["cache_n"] as? NSNumber)?.intValue ?? 0)
+        let rawTPS = (timings?["predicted_per_second"] as? NSNumber)?.doubleValue
+        let decodeTokPerSec = rawTPS.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
         guard repairEnabled, hadTools, var choices = object["choices"] as? [[String: Any]] else {
-            return (data, 0, promptTokens, cachedTokens)
+            return (data, 0, promptTokens, cachedTokens, decodeTokPerSec)
         }
         var repaired = 0
         for index in choices.indices {
@@ -687,10 +705,10 @@ final class LocalModelRouter: ObservableObject {
                 }
             }
         }
-        guard repaired > 0 else { return (data, 0, promptTokens, cachedTokens) }
+        guard repaired > 0 else { return (data, 0, promptTokens, cachedTokens, decodeTokPerSec) }
         object["choices"] = choices
         let encoded = (try? JSONSerialization.data(withJSONObject: object)) ?? data
-        return (encoded, repaired, promptTokens, cachedTokens)
+        return (encoded, repaired, promptTokens, cachedTokens, decodeTokPerSec)
     }
 
     private nonisolated static func repairJSONString(_ raw: String) -> String? {
@@ -751,7 +769,7 @@ final class LocalModelRouter: ObservableObject {
         return (calls, cleaned.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    nonisolated static func extractSSECacheStats(from data: Data) -> (promptTokens: Int, cachedTokens: Int)? {
+    nonisolated static func extractSSECacheStats(from data: Data) -> (promptTokens: Int, cachedTokens: Int, decodeTokPerSec: Double?)? {
         guard data.range(of: Data("\"timings\"".utf8)) != nil else { return nil }
         let text = String(decoding: data, as: UTF8.self)
         for line in text.split(separator: "\n") {
@@ -762,13 +780,15 @@ final class LocalModelRouter: ObservableObject {
                   let timings = obj["timings"] as? [String: Any] else { continue }
             let promptN = max(0, (timings["prompt_n"] as? NSNumber)?.intValue ?? 0)
             let cacheN = max(0, (timings["cache_n"] as? NSNumber)?.intValue ?? 0)
-            if promptN > 0 || cacheN > 0 { return (promptN, cacheN) }
+            let rawTPS = (timings["predicted_per_second"] as? NSNumber)?.doubleValue
+            let tps = rawTPS.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+            if promptN > 0 || cacheN > 0 || tps != nil { return (promptN, cacheN, tps) }
         }
         return nil
     }
 
     private nonisolated static func proxy(path: String, body: Data, extraHeaders: [(String, String)], to targetPort: Int,
-                                          hadTools: Bool, repairEnabled: Bool, connection: NWConnection?) async -> (promptTokens: Int, cachedTokens: Int, toolRepairs: Int)? {
+                                          hadTools: Bool, repairEnabled: Bool, connection: NWConnection?) async -> (promptTokens: Int, cachedTokens: Int, toolRepairs: Int, decodeTokPerSec: Double?)? {
         guard !Task.isCancelled, let connection, let url = URL(string: "http://127.0.0.1:\(targetPort)\(path)") else { return nil }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -800,12 +820,13 @@ final class LocalModelRouter: ObservableObject {
                 let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(result.data.count)\r\nConnection: close\r\n\r\n"
                 sentHeaders = true
                 try await sendRaw(Data(header.utf8) + result.data, on: connection)
-                return (result.promptTokens, result.cachedTokens, result.repaired)
+                return (result.promptTokens, result.cachedTokens, result.repaired, result.decodeTokPerSec)
             }
             let header = "HTTP/1.1 \(http.statusCode) Response\r\nContent-Type: \(contentType)\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
             sentHeaders = true
             try await sendRaw(Data(header.utf8), on: connection)
             var ssePrompt = 0, sseCached = 0
+            var sseTPS: Double? = nil
             try await withTaskCancellationHandler {
                 var count = 0, chunk = Data()
                 chunk.reserveCapacity(4096)
@@ -817,6 +838,7 @@ final class LocalModelRouter: ObservableObject {
                         if contentType == "text/event-stream", let stats = extractSSECacheStats(from: chunk) {
                             ssePrompt = stats.promptTokens
                             sseCached = stats.cachedTokens
+                            if let t = stats.decodeTokPerSec { sseTPS = t }
                         }
                         try await sendChunk(chunk, on: connection)
                         chunk.removeAll(keepingCapacity: true)
@@ -826,12 +848,13 @@ final class LocalModelRouter: ObservableObject {
                     if contentType == "text/event-stream", let stats = extractSSECacheStats(from: chunk) {
                         ssePrompt = stats.promptTokens
                         sseCached = stats.cachedTokens
+                        if let t = stats.decodeTokPerSec { sseTPS = t }
                     }
                     try await sendChunk(chunk, on: connection)
                 }
                 try await sendRaw(Data("0\r\n\r\n".utf8), on: connection)
             } onCancel: { bytes.task.cancel() }
-            return http.statusCode == 200 ? (ssePrompt, sseCached, 0) : nil
+            return http.statusCode == 200 ? (ssePrompt, sseCached, 0, sseTPS) : nil
         } catch {
             // Once streaming started, close the incomplete chunked message.
             // Sending a second HTTP response would corrupt the first one.

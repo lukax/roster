@@ -628,7 +628,13 @@ submit_job() {
         # The helper has already admitted this exact total pool, not a per-slot window.
         case "$mode_kind" in
           cpu) set -- --ctx-size "$ctx" --parallel "$slots" --gpu-layers 0 --batch-size 128 --ubatch-size 64;;
-          metal) set -- --ctx-size "$ctx" --parallel "$slots" --gpu-layers all;;
+          metal)
+            set -- --ctx-size "$ctx" --parallel "$slots" --gpu-layers all --cache-reuse 256
+            phys_bytes=$(/usr/sbin/sysctl -n hw.memsize 2>/dev/null || printf '0')
+            case "$phys_bytes" in
+              ''|*[!0-9]*) ;;
+              *) if [ "$phys_bytes" -ge 34359738368 ]; then set -- "$@" --ubatch-size 1024; fi;;
+            esac;;
         esac
         if [ "$cache_type" = q8 ]; then set -- "$@" --cache-type-k q8_0 --cache-type-v q8_0; fi
         if [ -n "$yarn_scale" ]; then

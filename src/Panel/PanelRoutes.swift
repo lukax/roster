@@ -954,7 +954,7 @@ private struct ModelBenchmarkRow: View {
         let ctxPref = ContextPreference.read(id: model.id, controlRoot: controlRoot)
         let kvQ8: Bool = {
             if case .fixed(_, let q8) = ctxPref { return q8 }
-            return false
+            return true
         }()
         let parallel = ParallelSlotsPreference.read(id: model.id, controlRoot: controlRoot)
         let draftID = DraftModelPreference.read(id: model.id, controlRoot: controlRoot)
@@ -1298,7 +1298,7 @@ private struct ModelContextEditor: View {
     private final class Draft: ObservableObject {
         @Published var saved: ContextPreference = .auto
         @Published var selectedTokens: Int = 0 // 0 = auto
-        @Published var kvQ8 = false
+        @Published var kvQ8 = true
         @Published var feedback = ""
     }
     @StateObject private var draft = Draft()
@@ -1326,7 +1326,7 @@ private struct ModelContextEditor: View {
         switch current {
         case .auto:
             draft.selectedTokens = 0
-            draft.kvQ8 = false
+            draft.kvQ8 = true
         case let .fixed(tokens, kvQ8):
             draft.selectedTokens = tokens
             draft.kvQ8 = kvQ8

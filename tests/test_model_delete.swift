@@ -418,14 +418,14 @@ struct TestModelDelete {
 
         let mlxDir = control.appendingPathComponent("mlx-test-model", isDirectory: true)
         try fm.createDirectory(at: mlxDir, withIntermediateDirectories: true)
-        let mlxConfig = #"{"model_type":"qwen3","max_position_embeddings":131072,"num_hidden_layers":36,"num_attention_heads":32,"num_key_value_heads":8,"hidden_size":4096,"quantization":{"bits":4,"group_size":64}}"#
+        let mlxConfig = #"{"model_type":"qwen3","max_position_embeddings":131072,"num_hidden_layers":36,"num_attention_heads":32,"num_key_value_heads":8,"hidden_size":4096,"quantization":{"bits":4,"group_size":64},"vision_config":null}"#
         try Data(mlxConfig.utf8).write(to: mlxDir.appendingPathComponent("config.json"))
         try Data(repeating: 0x42, count: 4096).write(to: mlxDir.appendingPathComponent("model-00001-of-00001.safetensors"))
         guard let mlxMeta = MLXMetadata.inspect(directory: mlxDir, expectedSizes: [4096]) else {
             fail("valid MLX directory rejected")
         }
         expect(mlxMeta.modelType == "qwen3" && mlxMeta.trainedContext == 131_072 && mlxMeta.quantizationBits == 4 &&
-               mlxMeta.totalWeightBytes == 4096 && !mlxMeta.hasVision && (mlxMeta.kvBytesPerToken ?? 0) > 0,
+               mlxMeta.totalWeightBytes == 4096 && !mlxMeta.hasVision && mlxMeta.kvBytesPerToken == 147_456,
                "MLXMetadata fields mismatch")
         expect(MLXMetadata.inspect(directory: mlxDir, expectedSizes: [1234]) == nil,
                "MLXMetadata must reject mismatched safetensors shard sizes")
@@ -458,6 +458,24 @@ struct TestModelDelete {
             .write(to: mlxReceipt)
         let mlxPlan = try Hub.removalPlan(for: "hub-" + mlxKey, weightsPath: managedMLX.path, sourceRoot: nil, root: modelsRoot)
         expect(mlxPlan.weightCount == 2 && mlxPlan.totalBytes > 4096, "Hub.removalPlan must collect managed MLX files")
+
+        // Round 42: MLX search boost & passive decode tok/s extraction
+        let mixed = ["unsloth/Qwen3-8B-GGUF", "mlx-community/Qwen3-8B-4bit", "bartowski/Qwen3-8B-GGUF"]
+        expect(CatalogModel.prioritizeMLX(mixed, query: "qwen3", mlxAvailable: true) ==
+               ["mlx-community/Qwen3-8B-4bit", "unsloth/Qwen3-8B-GGUF", "bartowski/Qwen3-8B-GGUF"],
+               "prioritizeMLX must float MLX repos first when available")
+        expect(CatalogModel.prioritizeMLX(mixed, query: "qwen3 gguf", mlxAvailable: true) == mixed,
+               "prioritizeMLX must not reorder explicit GGUF searches")
+        expect(CatalogModel.prioritizeMLX(mixed, query: "qwen3", mlxAvailable: false) == mixed,
+               "prioritizeMLX must not reorder when mlx-worker is absent")
+        let timingPayload = Data(#"{"choices":[{"message":{"content":"ok"}}],"timings":{"prompt_n":40,"cache_n":20,"predicted_per_second":218.9}}"#.utf8)
+        let repaired = LocalModelRouter.repairChatResponse(timingPayload, hadTools: false, repairEnabled: true)
+        expect(repaired.promptTokens == 40 && repaired.cachedTokens == 20 && abs((repaired.decodeTokPerSec ?? 0) - 218.9) < 0.01,
+               "repairChatResponse must extract passive decodeTokPerSec")
+        let sseChunk = Data("data: {\"timings\":{\"prompt_n\":50,\"cache_n\":30,\"predicted_per_second\":160.5}}\n\n".utf8)
+        let sse = LocalModelRouter.extractSSECacheStats(from: sseChunk)
+        expect(sse?.promptTokens == 50 && sse?.cachedTokens == 30 && abs((sse?.decodeTokPerSec ?? 0) - 160.5) < 0.01,
+               "extractSSECacheStats must extract passive decodeTokPerSec")
 
         try await checkLoopbackTransport()
         let first = LocalModelRouter.Route(worker: .init(id: "hub-one", port: 8001, pid: 10),

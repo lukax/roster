@@ -298,6 +298,20 @@ final class CatalogModel: ObservableObject {
         search()
     }
 
+    static func isMLXRepo(_ id: String) -> Bool {
+        let lower = id.lowercased()
+        if lower.hasPrefix("mlx-community/") { return true }
+        return lower.contains("-mlx") || lower.contains("_mlx") || lower.contains("/mlx-")
+    }
+
+    static func prioritizeMLX(_ repos: [String], query: String, mlxAvailable: Bool) -> [String] {
+        guard mlxAvailable, !query.localizedCaseInsensitiveContains("gguf"), !query.contains("/") else { return repos }
+        let mlx = repos.filter { isMLXRepo($0) }
+        guard !mlx.isEmpty else { return repos }
+        let rest = repos.filter { !isMLXRepo($0) }
+        return mlx + rest
+    }
+
     func search(openExactMatch: Bool = true) {
         cancelPendingSearch()
         let direct = Hub.repositoryID(from: query, allowBareID: true)
@@ -327,7 +341,7 @@ final class CatalogModel: ObservableObject {
             do {
                 let matches = try await searchRepositories(term)
                 guard !Task.isCancelled else { return }
-                repos = matches
+                repos = Self.prioritizeMLX(matches, query: term, mlxAvailable: StarterSetup.hasMLXWorker)
             } catch {
                 guard !Task.isCancelled else { return }
                 searchError = .request(error.localizedDescription)
@@ -984,6 +998,13 @@ private final class RowHover: ObservableObject {
                     }
                 }.truncationMode(.middle)
                 Spacer(minLength: 4)
+                if CatalogModel.isMLXRepo(id) && StarterSetup.hasMLXWorker {
+                    Text("Fastest · MLX")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.green)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .tintedPill(.green)
+                }
                 if let job = downloads.items.first(where: { $0.belongs(to: id) }) {
                     Label(job.catalogStatus, systemImage: job.state.symbol).font(.caption)
                         .padding(.horizontal, 7).padding(.vertical, 2).pillSurface()
