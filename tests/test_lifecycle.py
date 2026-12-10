@@ -40,7 +40,7 @@ def compile_admission(output, *flags):
                    cwd=SCRIPT.parent.parent, check=True)
 
 
-def profile_gguf(architecture, heads=1, token=b'x', context_length=131072, expert_count=None, expert_used_count=None):
+def profile_gguf(architecture, heads=1, token=b'x', context_length=131072, expert_count=None, expert_used_count=None, extra_uint32=None):
     def string(data):
         return struct.pack('<Q', len(data)) + data
 
@@ -53,6 +53,9 @@ def profile_gguf(architecture, heads=1, token=b'x', context_length=131072, exper
             fields[architecture + '.expert_count'] = struct.pack('<II', 4, expert_count)
         if expert_used_count is not None:
             fields[architecture + '.expert_used_count'] = struct.pack('<II', 4, expert_used_count)
+        if extra_uint32:
+            for key, value in extra_uint32.items():
+                fields[architecture + '.' + key] = struct.pack('<II', 4, value)
         fields['tokenizer.ggml.model'] = struct.pack('<I', 8) + string(b'gpt2')
         fields['tokenizer.ggml.tokens'] = struct.pack('<IIQ', 9, 8, 1) + string(token)
     return (struct.pack('<4sIQQ', b'GGUF', 3, 1, len(fields))
@@ -744,6 +747,43 @@ esac''')
 
         self.assertTrue(self.job(target).exists())
         self.assertNotIn('remove ', self.events.read_text())
+
+    def test_specialized_draft_architectures_emit_matching_spec_type(self):
+        helper = self.production_helper()
+        self.env.update(CFFIXED_USER_HOME=str(self.home), FILE_ADMISSION=str(helper))
+        folder = self.home / 'Models/Hub'
+        target_path = folder / 'Target-Q8.gguf'
+        draft_path = folder / 'Draft-DFlash.gguf'
+        target_path.write_bytes(profile_gguf('qwen', 2))
+        target = 'hub-' + hashlib.sha256(os.fsencode(target_path)).hexdigest()
+        draft_id = 'hub-' + hashlib.sha256(os.fsencode(draft_path)).hexdigest()
+        self.record(target).write_text(json.dumps({'path': str(target_path), 'sizes': [target_path.stat().st_size]}))
+        (self.control / 'draft').mkdir(exist_ok=True)
+        (self.control / 'draft' / target).write_text(draft_id + '\n')
+
+        def write_draft(data):
+            draft_path.write_bytes(data)
+            self.record(draft_id).write_text(json.dumps({'path': str(draft_path), 'sizes': [draft_path.stat().st_size]}))
+
+        write_draft(profile_gguf('dflash', 1, extra_uint32={'conv_kernel_size': 2, 'selector_rank': 256}))
+        self.assert_command('start', target)
+        argv = (self.home / 'job-argv' / (PREFIX + target)).read_text().splitlines()
+        self.assertEqual(argv[argv.index('--spec-type') + 1], 'ngram-simple,draft-dflash2')
+        self.assertEqual(argv[argv.index('--spec-draft-p-min') + 1], '0.4')
+        self.assertEqual(argv[argv.index('--model-draft') + 1], str(draft_path))
+        self.assert_command('stop', target)
+
+        write_draft(profile_gguf('dflash', 1))
+        self.assert_command('start', target)
+        argv = (self.home / 'job-argv' / (PREFIX + target)).read_text().splitlines()
+        self.assertEqual(argv[argv.index('--spec-type') + 1], 'draft-dflash')
+        self.assert_command('stop', target)
+
+        write_draft(profile_gguf('dflash', 1, token=b'y', extra_uint32={'conv_kernel_size': 2}))
+        self.assertIn('tokenizers', self.assert_command('start', target, code=1))
+
+        write_draft(profile_gguf('clip'))
+        self.assert_command('start', target, code=1)
 
     def test_extended_context_enables_yarn_rope_scaling(self):
         helper = self.production_helper()

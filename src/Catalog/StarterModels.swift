@@ -33,7 +33,7 @@ final class StarterSetup: ObservableObject {
         guard let url = Bundle.main.executableURL?.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Helpers/llama-server") else { return false }
         return FileManager.default.isExecutableFile(atPath: url.path)
     }
-    static var hasMLXWorker: Bool {
+    nonisolated static var hasMLXWorker: Bool {
         guard let url = Bundle.main.executableURL?.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Helpers/mlx-worker") else { return false }
         return FileManager.default.isExecutableFile(atPath: url.path)
     }
@@ -63,13 +63,84 @@ final class StarterSetup: ObservableObject {
     }
 }
 
+struct InstalledRecommendation {
+    struct Input: Equatable {
+        let id: String, path: String, port: Int, pid: Int, measuredAt: Date?
+    }
+
+    let id: String, path: String, info: ModelContextInfo, kv: KVCacheQuantization, slots: Int
+    let plannedTokens: Int, backend: String, draftPath: String?, mtp: Bool?
+    let evidence: [ModelBenchmarkResult], artifact: String?, live: ModelBenchmarkResult.Config?
+
+    static func read(_ input: Input, root: URL) -> Self? {
+        let (ok, text) = control("recommendation-info", LocalModel(id: input.id, name: input.id, logPath: ""))
+        let lines = text.components(separatedBy: "\n")
+        guard ok, lines.count == 6, let info = ModelContextInfo.parse(lines[0]), lines[2] == input.path else { return nil }
+        let profile = lines[1].split(separator: " ")
+        guard (7...8).contains(profile.count), let pool = Int(profile[2]), let slots = Int(profile[3]),
+              ParallelSlotsPreference.options.contains(slots), pool > 0, pool % slots == 0,
+              let kv = KVCacheQuantization(rawValue: String(profile[4])) else { return nil }
+        let backend = String(profile[1])
+        guard backend == "metal" || backend == "cpu" || (backend == "mlx" && StarterSetup.hasMLXWorker) else { return nil }
+        let evidence = ModelBenchmarkResult.load(id: input.id, controlRoot: root)
+        let live = !evidence.isEmpty && lines[5] == "runtime"
+            ? ModelBenchmark.Worker.inspect(id: input.id, path: input.path, port: input.port, pid: input.pid)?.config : nil
+        let draft = lines[3] == "-" ? nil : lines[3], projector = lines[4] == "-" ? nil : lines[4]
+        let artifact = live?.artifact ?? (evidence.isEmpty ? nil : Hub.benchmarkIdentity(path: input.path, mlx: backend == "mlx", draft: draft, projector: projector))
+        return Self(id: input.id, path: input.path, info: info, kv: kv, slots: slots, plannedTokens: pool / slots,
+                    backend: backend, draftPath: draft,
+                    mtp: lines[5] == "runtime" ? nil : lines[5] == "on",
+                    evidence: evidence, artifact: artifact, live: live)
+    }
+
+    struct Fit {
+        let profile: InstalledRecommendation, need: Double, benchmark: ModelBenchmarkResult?
+    }
+
+    func fit(_ workload: ModelWorkload) -> Fit? {
+        // Respect native context; don't silently recommend a RoPE extension, a
+        // fixed 4K profile, or an 8K fallback for missing context metadata.
+        guard info.allowsOverrides, info.kvBytesPerToken > 0, info.trainedContext >= workload.tokens else { return nil }
+        let estimate = info.estimate(for: .fixed(tokens: workload.tokens, kv: kv), parallel: slots)
+        let reserved = ceil(estimate.totalGiB * 1024) / 1024
+        guard estimate.tokens == workload.tokens, reserved <= info.budgetGiB else { return nil }
+        let benchmark = artifact.flatMap { artifact in
+            let config = ModelBenchmarkResult.Config(modelID: id, artifact: artifact, backend: backend,
+                contextTokens: workload.tokens, kvCache: kv.rawValue, parallelSlots: slots, draftPath: draftPath,
+                mtp: mtp, generation: live?.generation)
+            return evidence.first { $0.matches(config) }
+        }
+        return Fit(profile: self, need: reserved, benchmark: benchmark)
+    }
+
+    static func preferred(_ profiles: [Self], workload: ModelWorkload) -> Fit? {
+        var first: Fit?
+        for profile in profiles {
+            guard let fit = profile.fit(workload) else { continue }
+            if fit.benchmark != nil { return fit }
+            if first == nil { first = fit }
+        }
+        return first
+    }
+}
+
 struct RecommendedModels: View {
     @ObservedObject var setup: StarterSetup
+    @ObservedObject var catalog: CatalogModel
+    let installed: [PanelModel]
+    let review: (String) -> Void
     let settings: () -> SettingsStatus
     let browse: (String, String) -> Void
     @ObservedObject private var downloads = Downloads.shared
     private static let physicalGiB = Double(ProcessInfo.processInfo.physicalMemory) / ModelFootprint.gib
     private static let device = MTLCreateSystemDefaultDevice()
+    private struct LibraryKey: Equatable {
+        let inputs: [InstalledRecommendation.Input], gpu: Double
+    }
+    private final class LibraryScan: ObservableObject {
+        @Published var snapshot: (key: LibraryKey, profiles: [InstalledRecommendation], mlx: Bool)?
+    }
+    @StateObject private var scanState = LibraryScan()
 
     private var gpuGiB: Double {
         let wired = settings().wiredMB ?? 0
@@ -81,82 +152,85 @@ struct RecommendedModels: View {
         return gpu > 0 ? ModelFootprint.budgetGiB(physical: Self.physicalGiB, metal: gpu) : nil
     }
 
-    // Same F16 KV allowance above the base 8K context as packaging/admission.swift.
-    // Cache dimensions are from the curated models' configs; launch reads the actual GGUF.
-    private static func extraKV(tokens: Int, layers: Int, kvHeads: Int, headWidth: Int) -> Double {
-        Double((tokens - 8192) * layers * kvHeads * headWidth * 4) / ModelFootprint.gib
-    }
+    // Curated architecture dimensions, not a measurement of the remote files.
+    struct DownloadPick: Identifiable {
+        let name: String, id: String, file: String, bytes: Int64, nativeContext: Int
+        let layers: Int, kvHeads: Int, width: Int
+        var sparse = false
 
-    private struct CatalogPick: Identifiable {
-        let id: String, name: String, file: String, bytes: Int64, standardNeed: Double, compactCacheGiB: Double?
-        var need: Double { need(on: RecommendedModels.physicalGiB) }
-        func need(on physical: Double) -> Double {
-            guard let compactCacheGiB, ModelFootprint.compactCandidate(bytes: Double(bytes), physicalGiB: physical) else { return standardNeed }
-            return ModelFootprint.compactGiB(bytes: Double(bytes), cacheGiB: compactCacheGiB)
-        }
-        init(name: String, owner: String, bytes: Int64, extraGiB: Double, compactCacheGiB: Double? = nil) {
-            self.name = name
-            self.bytes = bytes
-            self.id = "\(owner)/\(name)-GGUF"
-            self.file = "\(name)-Q4_K_M.gguf"
-            self.standardNeed = ModelFootprint.baseGiB(weightBytes: Double(bytes)) + extraGiB
-            self.compactCacheGiB = compactCacheGiB
+        func need(_ workload: ModelWorkload, physical: Double) -> Double? {
+            guard nativeContext >= workload.tokens,
+                  !ModelFootprint.compactCandidate(bytes: Double(bytes), physicalGiB: physical) else { return nil }
+            let perToken = Double(layers * kvHeads * width * 4)
+            let base = sparse
+                ? ModelFootprint.sparseMoEBaseGiB(weightBytes: Double(bytes), baseKVGiB: perToken * 8192 / ModelFootprint.gib)
+                : ModelFootprint.baseGiB(weightBytes: Double(bytes))
+            return base + Double(workload.tokens - 8192) * perToken / ModelFootprint.gib
         }
     }
-    // Largest to smallest launch footprint. Bytes are for the single Q4_K_M file in each HF repo.
-    private static let smaller = [
-        CatalogPick(name: "Qwen3-14B", owner: "unsloth", bytes: 9_001_753_984, extraGiB: extraKV(tokens: 40_960, layers: 40, kvHeads: 8, headWidth: 128)),
-        CatalogPick(name: "Qwen3-8B", owner: "unsloth", bytes: 5_027_784_512, extraGiB: extraKV(tokens: 40_960, layers: 36, kvHeads: 8, headWidth: 128)),
-        CatalogPick(name: "Qwen2.5-3B-Instruct", owner: "bartowski", bytes: 1_929_903_264, extraGiB: extraKV(tokens: 32_768, layers: 36, kvHeads: 2, headWidth: 128)),
-        CatalogPick(name: "SmolLM2-1.7B-Instruct", owner: "bartowski", bytes: 1_055_609_824, extraGiB: 0),
-        CatalogPick(name: "SmolLM2-360M-Instruct", owner: "bartowski", bytes: 270_590_880, extraGiB: 0),
-        CatalogPick(name: "SmolLM2-135M-Instruct", owner: "bartowski", bytes: 105_454_432, extraGiB: 0,
-                    compactCacheGiB: Double(ModelFootprint.compactContext * 30 * 3 * 64 * 4) / ModelFootprint.gib)
-    ]
 
-    init(setup: StarterSetup, settings: @escaping () -> SettingsStatus, browse: @escaping (String, String) -> Void) {
-        self.setup = setup
-        self.settings = settings
-        self.browse = browse
+    private static let smaller: [DownloadPick] = [
+        ("Qwen3-14B", "unsloth", 9_001_753_984, 40_960, 40, 8, 128),
+        ("Qwen3-8B", "unsloth", 5_027_784_512, 40_960, 36, 8, 128),
+        ("Qwen2.5-3B-Instruct", "bartowski", 1_929_903_264, 32_768, 36, 2, 128),
+        ("SmolLM2-1.7B-Instruct", "bartowski", 1_055_609_824, 8192, 24, 32, 64),
+        ("SmolLM2-360M-Instruct", "bartowski", 270_590_880, 8192, 32, 5, 64),
+        ("SmolLM2-135M-Instruct", "bartowski", 105_454_432, 8192, 30, 3, 64)
+    ].map { (name, owner, bytes, native, layers, heads, width) in
+        DownloadPick(name: name, id: "\(owner)/\(name)-GGUF", file: "\(name)-Q4_K_M.gguf", bytes: Int64(bytes),
+                     nativeContext: native, layers: layers, kvHeads: heads, width: width)
+    }
+    private static let mlxPicks: [DownloadPick] = [
+        DownloadPick(name: "Qwen3-30B-A3B (MLX 4-bit)", id: "mlx-community/Qwen3-30B-A3B-4bit", file: "config.json", bytes: 18_468_359_372, nativeContext: 40_960, layers: 48, kvHeads: 4, width: 128, sparse: true),
+        DownloadPick(name: "Qwen3-30B-A3B (MLX 3-bit)", id: "mlx-community/Qwen3-30B-A3B-3bit", file: "config.json", bytes: 14_500_000_000, nativeContext: 40_960, layers: 48, kvHeads: 4, width: 128, sparse: true)
+    ] + zip(smaller, [Int64(9_019_431_321), 4_939_212_390, 1_825_361_100]).map { gguf, bytes in
+        return DownloadPick(name: gguf.name + " (MLX 4-bit)", id: "mlx-community/\(gguf.name)-4bit", file: "config.json", bytes: bytes,
+                            nativeContext: gguf.nativeContext, layers: gguf.layers, kvHeads: gguf.kvHeads, width: gguf.width)
+    }
+    private static let compactPicks = [
+        ("UD-Q3_K_XL", 16_800_000_000), ("UD-Q2_K_XL", 12_300_000_000)
+    ].map { quant, bytes in
+        DownloadPick(name: "Qwen3.6-35B-A3B (\(quant))", id: "unsloth/Qwen3.6-35B-A3B-GGUF", file: quant, bytes: Int64(bytes),
+                     nativeContext: 65_536, layers: 10, kvHeads: 2, width: 256, sparse: true)
     }
 
-    private static func need(_ starter: StarterModel) -> Double {
-        // The Qwen hybrid uses full attention on 10 of its 40 layers; Flash uses its compact 4K profile.
-        let extra = starter.id == "qwen" ? extraKV(tokens: 65_536, layers: 10, kvHeads: 2, headWidth: 256) : 0
-        return ModelFootprint.baseGiB(id: starter.id, weightBytes: Double(starter.bytes)) + extra
+    static func starterNeed(_ starter: StarterModel, workload: ModelWorkload) -> Double? {
+        // The pinned Flash launches at a fixed 4K. Qwen uses full attention on ten layers.
+        guard starter.id == "qwen" else { return nil }
+        return DownloadPick(name: starter.name, id: starter.repo, file: "", bytes: starter.bytes, nativeContext: 65_536,
+                            layers: 10, kvHeads: 2, width: 256, sparse: true).need(workload, physical: physicalGiB)
     }
 
-    static func bestDefault(physicalGiB: Double, gpuGiB: Double) -> (budget: Double, id: String?) {
-        let budget = ModelFootprint.budgetGiB(physical: physicalGiB, metal: gpuGiB)
-        let id = StarterModel.defaults.first { need($0) <= budget }?.id
-            ?? smaller.first { $0.need(on: physicalGiB) <= budget }?.id
-        return (budget, id)
+    private func suggested(_ picks: [DownloadPick], workload: ModelWorkload, budget: Double) -> [(DownloadPick, Double)] {
+        picks.compactMap { pick in
+            guard let need = pick.need(workload, physical: Self.physicalGiB), need <= budget else { return nil }
+            return (pick, need)
+        }
     }
 
-    private struct MLXPick: Identifiable {
-        let id: String, name: String, bytes: Int64, need: Double
+    init(setup: StarterSetup, catalog: CatalogModel, installed: [PanelModel], settings: @escaping () -> SettingsStatus,
+         review: @escaping (String) -> Void, browse: @escaping (String, String) -> Void) {
+        self.setup = setup; self.catalog = catalog; self.installed = installed
+        self.settings = settings; self.review = review; self.browse = browse
     }
-    private static let mlxPicks: [MLXPick] = [
-        MLXPick(id: "mlx-community/Qwen4-35B-A3B-oQ4e-mtp", name: "Qwen4-35B-A3B (MLX MTP)", bytes: 35_220_000_000, need: 39.0),
-        MLXPick(id: "mlx-community/Qwen3-30B-A3B-4bit", name: "Qwen3-30B-A3B (MLX 4-bit)", bytes: 18_468_359_372, need: 20.5),
-        MLXPick(id: "mlx-community/Qwen3-30B-A3B-3bit", name: "Qwen3-30B-A3B (MLX 3-bit MoE)", bytes: 14_500_000_000, need: 16.5),
-        MLXPick(id: "mlx-community/Qwen3-14B-4bit", name: "Qwen3-14B (MLX 4-bit)", bytes: 9_019_431_321, need: 11.5),
-        MLXPick(id: "mlx-community/Qwen3-8B-4bit", name: "Qwen3-8B (MLX 4-bit)", bytes: 4_939_212_390, need: 7.0),
-        MLXPick(id: "mlx-community/Qwen2.5-3B-Instruct-4bit", name: "Qwen2.5-3B-Instruct (MLX 4-bit)", bytes: 1_825_361_100, need: 3.0)
-    ]
 
-    private struct CompactMoEPick: Identifiable {
-        let id: String, repo: String, name: String, quant: String, bytes: Int64, need: Double
+    private func downloadCard(_ pick: DownloadPick, need: Double, action: String) -> some View {
+        RecommendationCard(eyebrow: "Download option · \(catalog.workload.contextLabel) estimate", tint: .secondary, title: pick.name,
+                           detail: "\(SizeText.gib(Double(pick.bytes) / ModelFootprint.gib)) download · about \(SizeText.gib(need)) to run. Fit unverified until installed. Speed unmeasured.",
+                           action: action, perform: { browse(pick.id, pick.file) })
     }
-    private static let compactMoEPicks: [CompactMoEPick] = [
-        CompactMoEPick(id: "qwen36-ud-q3-k-xl", repo: "unsloth/Qwen3.6-35B-A3B-GGUF", name: "Qwen3.6-35B-A3B (UD-Q3_K_XL)", quant: "UD-Q3_K_XL", bytes: 16_800_000_000, need: 19.5),
-        CompactMoEPick(id: "qwen36-ud-q2-k-xl", repo: "unsloth/Qwen3.6-35B-A3B-GGUF", name: "Qwen3.6-35B-A3B (UD-Q2_K_XL)", quant: "UD-Q2_K_XL", bytes: 12_300_000_000, need: 15.0)
-    ]
 
     var body: some View {
         let gpu = gpuGiB
-        let (budget, preferred) = Self.bestDefault(physicalGiB: Self.physicalGiB, gpuGiB: gpu)
-        let fitsStarter = StarterModel.defaults.contains { $0.id == preferred }
+        let workload = catalog.workload
+        let budget = ModelFootprint.budgetGiB(physical: Self.physicalGiB, metal: gpu)
+        let inputs = installed.compactMap { model -> InstalledRecommendation.Input? in
+            guard !model.needsSetup, model.stopped || model.endpointVerified, let path = model.weightsPath else { return nil }
+            return .init(id: model.id, path: path, port: model.port, pid: model.workerPID, measuredAt: model.benchmark?.timestamp)
+        }
+        let key = LibraryKey(inputs: inputs, gpu: gpu)
+        let current = scanState.snapshot.flatMap { $0.key == key ? $0 : nil }
+        let fitsStarter = StarterModel.defaults.contains { Self.starterNeed($0, workload: workload).map { $0 <= budget } == true }
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Recommended models").font(.headline).accessibilityAddTraits(.isHeader)
@@ -165,56 +239,63 @@ struct RecommendedModels: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            if StarterSetup.hasMLXWorker && gpu > 0, let mlxPick = Self.mlxPicks.first(where: { $0.need <= budget }) {
-                RecommendationCard(eyebrow: "Fastest on Apple Silicon · Native MLX", tint: .teal,
-                                   title: mlxPick.name,
-                                   detail: "\(SizeText.gib(Double(mlxPick.bytes) / ModelFootprint.gib)) download · about \(SizeText.gib(mlxPick.need)) to run",
-                                   action: "Browse MLX",
-                                   perform: { browse(mlxPick.id, "config.json") })
-                    .accessibilityLabel("Browse MLX for \(mlxPick.name)")
+            if let fit = current.flatMap({ InstalledRecommendation.preferred($0.profiles, workload: workload) }),
+               let model = installed.first(where: { $0.id == fit.profile.id }) {
+                let profile = fit.profile
+                let measured = fit.benchmark.map { "\($0.summary) · \($0.configSummary ?? "")" } ?? "Speed unmeasured for this configuration."
+                let setting = profile.plannedTokens == workload.tokens ? "" : " Next launch is set to \(ContextPreference.formatTokens(profile.plannedTokens)); review context in Model settings."
+                RecommendationCard(eyebrow: "Keep installed", tint: .green,
+                                   title: model.name,
+                                   detail: "\((profile.path as NSString).lastPathComponent)\nLaunch estimate at \(workload.contextLabel): \(SizeText.gib(fit.need)) of \(SizeText.gib(profile.info.budgetGiB)) usable memory (\(profile.kv.shortLabel) KV, \(profile.slots) slot\(profile.slots == 1 ? "" : "s")).\(setting)\n\(measured)",
+                                   action: "Model settings", perform: { review(model.id) })
+            } else if current == nil && !inputs.isEmpty {
+                Text("Checking installed models for \(workload.contextLabel)…").font(.caption).foregroundStyle(.secondary)
+            }
+            if current?.mlx == true, let (pick, need) = suggested(Self.mlxPicks, workload: workload, budget: budget).first {
+                downloadCard(pick, need: need, action: "Browse MLX")
             }
             if !fitsStarter && gpu > 0 {
-                if let moePick = Self.compactMoEPicks.first(where: { $0.need <= budget }) {
-                    RecommendationCard(eyebrow: "Compact MoE · Dynamic quant", tint: .indigo,
-                                       title: moePick.name,
-                                       detail: "\(SizeText.gib(Double(moePick.bytes) / ModelFootprint.gib)) download · about \(SizeText.gib(moePick.need)) to run",
-                                       action: "Browse \(moePick.quant)",
-                                       perform: { browse(moePick.repo, moePick.quant) })
-                        .accessibilityLabel("Browse \(moePick.quant) for \(moePick.name)")
+                let compact = suggested(Self.compactPicks, workload: workload, budget: budget).first
+                if let (pick, need) = compact {
+                    downloadCard(pick, need: need, action: "Browse \(pick.file)")
                 }
-                let picks = Self.smaller.drop(while: { $0.need > budget }).prefix(2)
-                if picks.isEmpty, let smallest = Self.smaller.last {
-                    Text("No curated model fits this budget. The smallest needs about \(SizeText.gib(smallest.need)).")
-                        .font(.callout)
-                }
-                ForEach(picks) { pick in
-                    let best = pick.id == picks.first?.id
-                    RecommendationCard(eyebrow: best ? "Best default for this Mac" : "Smaller alternative",
-                                       tint: best ? .accentColor : .secondary,
-                                       title: pick.name,
-                                       detail: "\(SizeText.gib(Double(pick.bytes) / ModelFootprint.gib)) download · about \(SizeText.gib(pick.need)) to run",
-                                       action: "Browse Q4_K_M",
-                                       perform: { browse(pick.id, pick.file) })
-                        .accessibilityLabel("Browse Q4_K_M for \(pick.name)")
+                let picks = suggested(Self.smaller, workload: workload, budget: budget).prefix(2)
+                ForEach(picks, id: \.0.id) { pick, need in downloadCard(pick, need: need, action: "Browse Q4_K_M") }
+                if picks.isEmpty && compact == nil {
+                    Text("No curated GGUF download estimate fits this budget at \(workload.contextLabel).").font(.callout)
                 }
             }
-            if !fitsStarter {
-                Text("Other downloads").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
-                    .padding(.top, 6).padding(.leading, 4).accessibilityAddTraits(.isHeader)
+            Text("Other downloads").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+                .padding(.top, 6).padding(.leading, 4).accessibilityAddTraits(.isHeader)
+            let mlxBytes: Int64 = 35_220_000_000
+            let base = CatalogFit(bytes: mlxBytes, budget: budget, workload: workload)
+            if current?.mlx == true, let remaining = base.remaining, remaining >= 0 {
+                RecommendationCard(eyebrow: "Other MLX download", tint: .secondary,
+                                   title: "Qwen4-35B-A3B (MLX MTP)", detail: "\(SizeText.gib(Double(mlxBytes) / ModelFootprint.gib)) download · \(base.caption()). Speed unmeasured.",
+                                   action: "Browse MLX", perform: { browse("mlx-community/Qwen4-35B-A3B-oQ4e-mtp", "config.json") })
             }
             ForEach(StarterModel.defaults) { m in
                 starterRow(m, budget: budget, knownLimit: gpu > 0)
             }
             if let error = downloads.storageError { Text(error).font(.caption).foregroundStyle(.red) }
             if !setup.status.isEmpty { Text(setup.status).font(.callout).textSelection(.enabled) }
+        }.task(id: key) {
+            let root = setup.root.appendingPathComponent("LocalModels")
+            let scan = Task.detached(priority: .utility) {
+                let profiles = key.inputs.compactMap { input in
+                    Task.isCancelled ? nil : InstalledRecommendation.read(input, root: root)
+                }
+                return (profiles, StarterSetup.hasMLXWorker)
+            }
+            let result = await withTaskCancellationHandler(operation: { await scan.value }, onCancel: { scan.cancel() })
+            if !Task.isCancelled { scanState.snapshot = (key, result.0, result.1) }
         }
     }
 
     private func starterRow(_ m: StarterModel, budget: Double, knownLimit: Bool) -> some View {
-        let installed = m.installed(in: setup.root)
-        let footprint = Self.need(m)
-        let fits = footprint <= budget
-        let best = m.id == "qwen"
+        let installed = self.installed.contains { $0.id == m.id && !$0.needsSetup }
+        let footprint = Self.starterNeed(m, workload: catalog.workload)
+        let fits = footprint.map { $0 <= budget } == true
         return VStack(alignment: .leading, spacing: 8) {
             ModelInstallRow(m, restart: { setup.install(m) }) {
                 HStack(spacing: 10) {
@@ -232,16 +313,8 @@ struct RecommendedModels: View {
                                 Text("· Not installed").foregroundStyle(.secondary)
                             }
                         }.font(.caption)
-                        if fits {
-                            Text(best ? "Best default for chat and coding" : "Larger alternative · 4K context")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(best ? Color.accentColor : Color.secondary)
-                                .padding(.horizontal, 7).padding(.vertical, 2)
-                                .background {
-                                    if best { Capsule().fill(Color.accentColor.opacity(0.13)) }
-                                    else { Capsule().fill(.quaternary.opacity(0.55)) }
-                                }
-                                .fixedSize()
+                        if !installed && fits {
+                            Text("\(catalog.workload.contextLabel) fit estimated · Speed unmeasured").font(.caption2).foregroundStyle(.secondary)
                         }
                     }
                     Spacer(minLength: 4)
@@ -250,12 +323,14 @@ struct RecommendedModels: View {
                             .controlSize(.small).accessibilityLabel("Review download of \(m.name)")
                     }
                 }
-                if knownLimit {
+                if let footprint, knownLimit, !installed {
                     Label(fits
-                          ? "About \(SizeText.gib(footprint)) to run · \(SizeText.gib(budget - footprint)) left in budget"
-                          : "Not a fit: needs about \(SizeText.gib(footprint)), over this Mac’s model budget.",
+                          ? "Estimated \(SizeText.gib(footprint)) to run at \(catalog.workload.contextLabel) · fit unverified until checked locally."
+                          : "Estimated \(SizeText.gib(footprint)) to run at \(catalog.workload.contextLabel), over this Mac’s model budget.",
                           systemImage: fits ? "memorychip" : "exclamationmark.triangle")
                         .font(.caption).foregroundStyle(fits ? Color.secondary : Color.orange)
+                } else if footprint == nil {
+                    Text("Fixed 4K launch profile · below the \(catalog.workload.contextLabel) goal.").font(.caption).foregroundStyle(.secondary)
                 }
             }
             if let pending = setup.pending, pending.model.id == m.id {
@@ -299,7 +374,7 @@ private struct RecommendationCard: View {
                     }
                 }
                 .buttonStyle(.bordered).controlSize(.small)
-                .help("\(action) in the catalog")
+                .help(action)
             }
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(.headline).lineLimit(2)

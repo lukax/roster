@@ -596,7 +596,7 @@ enum Hub {
         let name = basename.lowercased()
         return name.hasSuffix(".gguf") && !name.contains("mmproj")
             && !name.hasSuffix("-lora.gguf") && name != "adapter_model.gguf" && name != "imatrix.gguf"
-            && !name.hasPrefix("mtp-") && !name.hasPrefix("ggml-vocab-")
+            && !name.hasPrefix("mtp-") && !name.hasPrefix("dflash-") && !name.hasPrefix("ggml-vocab-")
     }
 
     static func pairedProjector(for path: String, in revision: HubRevision) -> HubFile? {
@@ -1173,6 +1173,36 @@ enum Hub {
         guard piece.index == 1, piece.width <= 8, piece.total <= 65535 else { throw HubError("Invalid GGUF shard family.") }
         let folder = entry.deletingLastPathComponent()
         return (1...piece.total).map { folder.appendingPathComponent(piece.member($0, width: piece.width), isDirectory: false) }
+    }
+
+    // Stat only: do not read or hash multi-GiB weights for a speed measurement.
+    // Include every shard so replacing a same-named local quant invalidates it.
+    static func benchmarkIdentity(path: String, mlx: Bool, draft: String? = nil, projector: String? = nil,
+                                  unchangedSince started: Double? = nil) -> String? {
+        let entry = URL(fileURLWithPath: path, isDirectory: mlx)
+        var files: [URL]
+        if mlx {
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: path), names.count <= 10_000 else { return nil }
+            files = names.filter { $0.lowercased().hasSuffix(".safetensors") || $0.hasSuffix(".json") }.sorted().map { entry.appendingPathComponent($0) }
+            guard files.contains(where: { $0.pathExtension.lowercased() == "safetensors" }) else { return nil }
+        } else {
+            guard let family = try? weightFamily(entry) else { return nil }
+            files = family
+        }
+        if let draft {
+            guard let family = try? weightFamily(URL(fileURLWithPath: draft)) else { return nil }
+            files += family
+        }
+        if let projector { files.append(URL(fileURLWithPath: projector)) }
+        var hash = SHA256()
+        for file in files {
+            var s = stat()
+            guard lstat(file.path, &s) == 0, s.st_mode & S_IFMT == S_IFREG else { return nil }
+            let change = s.st_ctimespec
+            if let started, Double(change.tv_sec) + Double(change.tv_nsec) / 1e9 >= started { return nil }
+            hash.update(data: Data("\(file.path)\0\(s.st_dev):\(s.st_ino):\(s.st_size):\(change.tv_sec):\(change.tv_nsec)\n".utf8))
+        }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     private static func managedWeights(_ id: String, path: String?, root: URL) throws -> (files: [URL], folder: URL, receipt: URL?) {

@@ -300,7 +300,8 @@ struct ModelPanel: View {
                     }
                 case .workspace: if let workspace { NativeChatView(chat: workspace, presentFilePanel: presentFilePanel, model: chatModel) }
                 case .catalog:
-                    let recommendations = RecommendedModels(setup: guide.setup, settings: guide.settings) { repo, file in
+                    let recommendations = RecommendedModels(setup: guide.setup, catalog: catalog, installed: dashboard.models,
+                        settings: guide.settings, review: { dashboard.act(.modelSettings($0)) }) { repo, file in
                         catalog.select(repo); catalog.filter = file
                     }
                     CatalogBrowser(model: catalog, budget: { recommendations.budgetGiB }, recommendations: recommendations)
@@ -405,6 +406,19 @@ struct ModelPanel: View {
                         .tintedPill(model.tint)
                         .help(model.caption)
                         ModelSizeBadge(model: model).fixedSize()
+                        if let quant = model.quantTag {
+                            Text(quant)
+                                .font(.caption2.weight(.medium)).monospacedDigit().foregroundStyle(.secondary)
+                                .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface().fixedSize()
+                        }
+                        if model.isDraftHelper {
+                            Text("Draft")
+                                .font(.caption2.weight(.semibold)).foregroundStyle(.indigo)
+                                .padding(.horizontal, 6).padding(.vertical, 1.5)
+                                .tintedPill(.indigo)
+                                .fixedSize()
+                                .help("Speculative draft model — pair it under a target model’s settings")
+                        }
                         if let ctx = model.contextTokens {
                             Text(ContextPreference.formatTokens(ctx))
                                 .font(.caption2.weight(.medium)).monospacedDigit().foregroundStyle(.secondary)
@@ -1006,7 +1020,6 @@ private struct ModelSizeBadge: View {
 
 private struct ModelBenchmarkRow: View {
     private final class State: ObservableObject {
-        @Published var result: ModelBenchmarkResult?
         @Published var running = false
         @Published var error = ""
         @Published var showComparison = false
@@ -1016,32 +1029,20 @@ private struct ModelBenchmarkRow: View {
     let allModels: [PanelModel]
     let controlRoot: URL
 
-    private var currentConfig: ModelBenchmarkResult.Config {
-        let ctxPref = ContextPreference.read(id: model.id, controlRoot: controlRoot)
-        let kvCache: KVCacheQuantization = {
-            if case .fixed(_, let kv) = ctxPref { return kv }
-            return .q8
-        }()
-        let parallel = ParallelSlotsPreference.read(id: model.id, controlRoot: controlRoot)
-        let draftID = DraftModelPreference.read(id: model.id, controlRoot: controlRoot)
-        return ModelBenchmarkResult.Config(contextTokens: model.contextTokens, kvCache: kvCache, parallelSlots: parallel, draftModelID: draftID)
-    }
-
     private func measuredModels(current: ModelBenchmarkResult) -> [(id: String, name: String, result: ModelBenchmarkResult)] {
         allModels.compactMap { m in
             if m.id == model.id { return (m.id, m.name, current) }
-            guard let b = m.benchmark else { return nil }
+            guard let b = m.benchmark, let config = current.config, b.config?.contextTokens == config.contextTokens else { return nil }
             return (m.id, m.name, b)
         }.sorted { $0.result.decodeTokPerSec > $1.result.decodeTokPerSec }
     }
 
     private func rankLabel(for measured: [(id: String, name: String, result: ModelBenchmarkResult)]) -> String? {
         guard measured.count >= 2, let idx = measured.firstIndex(where: { $0.id == model.id }) else { return nil }
-        return "#\(idx + 1) of \(measured.count) measured on this Mac"
+        return "Output #\(idx + 1) of \(measured.count) measured at this context"
     }
 
     var body: some View {
-        let config = currentConfig
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Image(systemName: "gauge.with.dots.needle.67percent").frame(width: 20).foregroundStyle(.secondary)
@@ -1050,29 +1051,24 @@ private struct ModelBenchmarkRow: View {
                 if state.running {
                     ProgressView().controlSize(.small)
                 } else {
-                    Button(state.result == nil && model.benchmark == nil ? "Measure" : "Re-run") {
+                    Button(model.benchmark == nil ? "Measure" : "Re-run") {
                         state.running = true
                         state.error = ""
                     }.controlSize(.small)
                 }
             }
-            if let result = state.result ?? model.benchmark {
+            if let result = model.benchmark {
                 let measured = measuredModels(current: result)
-                let stale = !result.isLegacyConfig && !result.matches(config)
                 HStack(spacing: 16) {
-                    metricStat("Prefill", String(format: "%.0f tok/s", result.prefillTokPerSec))
-                    metricStat("Decode", String(format: "%.1f tok/s", result.decodeTokPerSec))
+                    metricStat("Prompt processing", String(format: "%.0f tok/s", result.prefillTokPerSec))
+                    metricStat("Output", String(format: "%.1f tok/s", result.decodeTokPerSec))
                     if let rss = result.rssGiB {
                         metricStat("Memory", String(format: "%.1f GiB", rss))
                     }
                 }.padding(.leading, 28)
-                if stale {
-                    Text("Measured under different settings (\(result.configSummary ?? "previous")) — re-run to update.")
-                        .font(.caption2).foregroundStyle(.orange).padding(.leading, 28)
-                }
                 if let rank = rankLabel(for: measured) {
                     HStack(spacing: 8) {
-                        Text(stale ? rank : [rank, result.configSummary].compactMap { $0 }.joined(separator: " · "))
+                        Text([rank, result.configSummary].compactMap { $0 }.joined(separator: " · "))
                             .font(.caption2).foregroundStyle(.tertiary)
                         Spacer(minLength: 4)
                         Button(state.showComparison ? "Hide" : "Compare (\(measured.count))") {
@@ -1088,20 +1084,23 @@ private struct ModelBenchmarkRow: View {
                                         .foregroundStyle(entry.id == model.id ? .primary : .secondary)
                                         .lineLimit(1).truncationMode(.middle)
                                     Spacer(minLength: 4)
-                                    Text(String(format: "%.1f tok/s", entry.result.decodeTokPerSec))
+                                    Text(String(format: "%.1f output tok/s", entry.result.decodeTokPerSec))
                                         .font(.caption2.monospacedDigit().weight(entry.id == model.id ? .semibold : .regular))
-                                    Text(String(format: "· %.0f pp", entry.result.prefillTokPerSec))
+                                    Text(String(format: "· %.0f prompt tok/s", entry.result.prefillTokPerSec))
                                         .font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
                                     if let rss = entry.result.rssGiB {
                                         Text(String(format: "· %.1fG", rss))
                                             .font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
                                     }
                                 }
+                                if let summary = entry.result.configSummary {
+                                    Text(summary).font(.caption2).foregroundStyle(.tertiary)
+                                }
                             }
                         }
                         .padding(8).codeWellSurface().padding(.leading, 28)
                     }
-                } else if !stale, let cfg = result.configSummary {
+                } else if let cfg = result.configSummary {
                     Text(cfg).font(.caption2).foregroundStyle(.tertiary).padding(.leading, 28)
                 }
             }
@@ -1113,9 +1112,8 @@ private struct ModelBenchmarkRow: View {
                 guard state.running else { return }
                 defer { state.running = false }
                 do {
-                    let result = try await ModelBenchmark.run(port: model.port, workerPID: model.workerPID, config: currentConfig)
+                    let result = try await ModelBenchmark.run(model: model)
                     try Task.checkCancellation()
-                    state.result = result
                     do {
                         try ModelBenchmarkResult.save(result, id: model.id, controlRoot: controlRoot)
                         ModelActivity.shared.record("Measured local speed: \(result.shortDecode).", model: model.name)

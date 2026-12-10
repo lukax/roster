@@ -343,6 +343,14 @@ import WebKit
             let ui = PanelControls(view: host.view)
             dashboard.act(.addModel)
             let catalog = content.catalog
+            await ui.press("Coding")
+            guard catalog.workload == .coding else { print("Could not choose a 64K workload"); exit(1) }
+            if ProcessInfo.processInfo.environment["PANEL_TEST_INSTALLED_FIT"] == "1" {
+                await ui.expect("installed model fits coding workload", scrolling: true) { rows in
+                    let text = rows.joined(separator: " ")
+                    return text.contains("Keep installed") && text.contains("Launch estimate at 64K")
+                }
+            }
             catalog.select(repo)
             for _ in 0..<200 where catalog.loading { try? await Task.sleep(for: .milliseconds(100)) }
             guard catalog.revision != nil, catalog.chosen.isEmpty else {
@@ -355,21 +363,14 @@ import WebKit
                 }
                 catalog.filter = ""
             }
-            if let speed = ProcessInfo.processInfo.environment["PANEL_TEST_QUANT_SPEED"] {
-                catalog.filter = speed
-                await ui.expect("speed candidate", scrolling: true) { rows in
-                    rows.contains { $0.contains("Speed candidate") }
-                }
-                catalog.filter = ""
-            }
             await ui.expect("catalog recommendation and fit estimate", scrolling: true) { rows in
-                rows.contains { $0.contains("Largest that fits") } && rows.contains { $0.contains("needs about") }
+                rows.contains { $0.contains("Largest in base budget") } && rows.contains { $0.contains("64K fit unverified") }
             }
-            await ui.press("Largest that fits")
+            await ui.press("Largest in base budget")
             guard catalog.chosen.count == 1 else { print("Could not select the recommended family"); exit(1) }
             await ui.press("Review Install")
             await ui.expect("selected model's budget headroom", scrolling: true) { rows in
-                rows.contains { $0.contains("left in budget") }
+                rows.joined(separator: " ").contains("left in budget")
             }
             guard panel.isShown, panel.contentSize == size else { print("Catalog navigation resized the panel"); exit(1) }
             print("Verified catalog recommendation, review headroom and unchanged panel size: \(catalog.chosen)")
@@ -749,18 +750,6 @@ import WebKit
             guard host.rootView.route == .settings else { print("Activity did not return to Settings"); exit(1) }
             await ui.press("Back")
             ui.scrollToLastRow()
-            let tiers: [(Double, Double, String?)] = [
-                (8, 5.4, "bartowski/SmolLM2-360M-Instruct-GGUF"), (8, 6, "bartowski/SmolLM2-1.7B-Instruct-GGUF"),
-                (16, 10, "bartowski/Qwen2.5-3B-Instruct-GGUF"), (24, 16, "unsloth/Qwen3-8B-GGUF"),
-                (32, 24, "unsloth/Qwen3-14B-GGUF"), (48, 32, "qwen"), (64, 48, "qwen"), (128, 96, "qwen"),
-                (192, 144, "qwen"), (512, 384, "qwen"), (128, 6, "bartowski/SmolLM2-1.7B-Instruct-GGUF"),
-                (6, 4, "bartowski/SmolLM2-135M-Instruct-GGUF"), (8, 4, "bartowski/SmolLM2-135M-Instruct-GGUF")
-            ]
-            for (ram, gpu, expected) in tiers {
-                guard RecommendedModels.bestDefault(physicalGiB: ram, gpuGiB: gpu).id == expected else {
-                    print("Unexpected recommendation for \(ram) GiB RAM / \(gpu) GiB GPU"); exit(1)
-                }
-            }
             await ui.press("Add model")
             await ui.expect("catalog recommendations") { rows in
                 rows.contains { $0.contains("Recommended models") } &&

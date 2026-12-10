@@ -128,7 +128,8 @@ import Foundation
     @MainActor private static func checkCatalogSelection() async {
         let metadata = [".gitignore", ".gitattributes", "README.md", "config.json", "mmproj-f16.gguf",
                         "Qwen4-Uncensored-LoRA.gguf", "adapter_model.gguf", "imatrix.gguf",
-                        "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", "ggml-vocab-llama.gguf"].map { HubFile(path: $0, bytes: 12) }
+                        "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", "MTP/dflash-Qwen4-Q4_K_M.gguf",
+                        "ggml-vocab-llama.gguf"].map { HubFile(path: $0, bytes: 12) }
         let first = "split/model-00001-of-00002.gguf"
         let second = "split/model-00002-of-00002.gguf"
         let broken = [
@@ -168,6 +169,27 @@ import Foundation
         while catalog.loading { await Task.yield() }
         catalog.selectAll()
         precondition(catalog.modelFiles.isEmpty && catalog.visibleFiles.isEmpty && catalog.chosen.isEmpty)
+
+        var q8Row = PanelModel(id: "q8", name: "Qwen4-35B-A3B-Uncensored", state: "stopped", port: 0)
+        q8Row.weightsPath = "/Models/Qwen4-35B-A3B-Uncensored-Q8_0-00001-of-00002.gguf"
+        precondition(q8Row.quantTag == "Q8_0" && !q8Row.isDraftHelper)
+
+        var iq4Row = PanelModel(id: "iq4", name: "Qwen4-35B-A3B-Uncensored", state: "stopped", port: 0)
+        iq4Row.weightsPath = "/Models/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf"
+        precondition(iq4Row.quantTag == "IQ4_XS" && !iq4Row.isDraftHelper)
+
+        var dupRow = PanelModel(id: "dup", name: "Qwen4 (Q4_K_M)", state: "stopped", port: 0)
+        dupRow.weightsPath = "/Models/Qwen4-UD-Q4_K_M.gguf"
+        precondition(dupRow.quantTag == nil)
+
+        var mlxRow = PanelModel(id: "mlx", name: "Qwen4-35B-A3B", state: "stopped", port: 0, isMLX: true)
+        mlxRow.weightsPath = "/Models/Qwen4-35B-A3B-oQ4e-mtp"
+        precondition(mlxRow.quantTag == "oQ4e" && !mlxRow.isDraftHelper)
+
+        var draftRow = PanelModel(id: "df", name: "dflash-Qwen4-35B-A3B", state: "stopped", port: 0)
+        draftRow.weightsPath = "/Models/dflash-Qwen4-35B-A3B-Q4_K_M.gguf"
+        precondition(draftRow.quantTag == "Q4_K_M" && draftRow.isDraftHelper)
+
         print("Verified model-only catalog selection and repositories without weights.")
     }
 }

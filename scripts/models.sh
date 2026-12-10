@@ -318,7 +318,7 @@ $profile
 EOF
   case "$reservation:$ctx" in *[!0-9:]*|0*|*:0*|:*|*:) return 1;; esac
   case "$mode_kind:$slots:$cache_type" in metal:[124]:q4|metal:[124]:q8|metal:[124]:f16|cpu:1:f16|mlx:1:q4|mlx:1:q8|mlx:1:f16) ;; *) return 1;; esac
-  case "$spec_hint" in ""|mtp) ;; *) return 1;; esac
+  case "$spec_hint" in ""|mtp|draft-dflash|draft-dflash2|draft-eagle3|draft-dspark) ;; *) return 1;; esac
   case "$yarn" in
     none) yarn_scale=; yarn_orig=;;
     *:*)
@@ -670,10 +670,17 @@ submit_job() {
     fi
   fi
   if [ "$draft_weights" != - ]; then
-    set -- "$@" --spec-type draft-simple --model-draft "$draft_weights"
+    case "$spec_hint" in
+      draft-dflash2)
+        set -- "$@" --spec-type ngram-simple,draft-dflash2 --spec-draft-p-min 0.4 --model-draft "$draft_weights";;
+      draft-dflash|draft-eagle3|draft-dspark)
+        set -- "$@" --spec-type "$spec_hint" --model-draft "$draft_weights";;
+      *)
+        set -- "$@" --spec-type draft-simple --model-draft "$draft_weights";;
+    esac
   elif [ "$mode_kind" = metal ] && [ "$id" != deepseek41-coder ]; then
     if [ "$spec_hint" = mtp ]; then
-      set -- "$@" --spec-type draft-mtp,ngram-simple
+      set -- "$@" --spec-type draft-mtp,ngram-simple --spec-draft-sampling probabilistic --spec-draft-n-max 2
     else
       set -- "$@" --spec-type ngram-simple
     fi
@@ -813,7 +820,7 @@ if [ "$#" -gt 0 ]; then
     inspect-port) status; mode=$(read_port "$control/ports" auto) || mode=invalid; printf '%s %s %s %s\n' "$worker" "$actual" "$mode" "$state";;
     inspect-library) status; mode=$(read_port "$control/ports" auto) || mode=invalid; printf '%s %s %s %s %s\n' "$worker" "$actual" "$mode" "$slot_ctx" "$state";;
     endpoint) status; printf '%s %s\n' "$actual" "$state";;
-    context-info) runtime_available >/dev/null 2>&1 && "$helpers/model-admission" --context-info "$id";;
+    context-info|recommendation-info) runtime_available >/dev/null 2>&1 && "$helpers/model-admission" "--$1" "$id";;
     plan) plan; printf '%s\n' "$verdict";;
     plan-slot)
       profile_slot=0

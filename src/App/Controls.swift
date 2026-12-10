@@ -1117,8 +1117,11 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 if m.needsSetup {
                     guard PanelModel.registered(state) else { return nil }
                 }
-                if PanelModel.verifiedEndpointState(state) {
-                    m.benchmark = ModelBenchmarkResult.load(id: m.id, controlRoot: root.appendingPathComponent("LocalModels"))
+                if PanelModel.verifiedEndpointState(state), !m.needsSetup, let path = m.weightsPath {
+                    let records = ModelBenchmarkResult.load(id: m.id, controlRoot: root.appendingPathComponent("LocalModels"))
+                    if !records.isEmpty, let worker = ModelBenchmark.Worker.inspect(id: m.id, path: path, port: port, pid: m.workerPID) {
+                        m.benchmark = records.first { $0.matches(worker.config) }
+                    }
                 }
                 if state == "ready" {
                     let (overflows, truncations) = LiveModelHealth.scanLog(root.appendingPathComponent(m.logPath))

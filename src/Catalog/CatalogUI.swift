@@ -2,38 +2,50 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+enum ModelWorkload: String, CaseIterable {
+    case chat, coding
+
+    var tokens: Int { self == .chat ? 8192 : 65536 }
+    var contextLabel: String { ContextPreference.formatTokens(tokens) }
+    var label: String { "\(self == .chat ? "Chat" : "Coding") · \(contextLabel)" }
+}
+
 /// A pre-download estimate for one runnable family, not a plan for a particular context.
 struct CatalogFit {
     let need: Double?
     let remaining: Double?
+    let workload: ModelWorkload
 
-    init(bytes: Int64, budget: Double?) {
+    init(bytes: Int64, budget: Double?, workload: ModelWorkload) {
+        self.workload = workload
         need = bytes > 0 ? ModelFootprint.baseGiB(weightBytes: Double(bytes)) : nil
         if let need, let budget { remaining = budget - need }
         else { remaining = nil }
     }
 
     func caption(showHeadroom: Bool = false) -> String {
-        guard let need else { return "Base estimate unavailable · unknown weight size" }
+        let context = "\(workload.contextLabel) fit unverified"
+        guard let need else { return "Base estimate unavailable · \(context)" }
         let estimate = "Base estimate: needs about \(SizeText.gib(need))"
-        guard let remaining else { return "\(estimate) · budget unknown" }
-        guard showHeadroom else { return "\(estimate) · \(remaining >= 0 ? "fits" : "over budget")" }
+        guard let remaining else { return "\(estimate) · budget unknown · \(context)" }
+        if !showHeadroom {
+            return "\(estimate) · \(remaining >= 0 ? "within base budget" : "over budget") · \(context)"
+        }
         let amount = abs(remaining)
         let headroom = amount > 0 && amount < 0.1 ? "<\(SizeText.gib(0.1))" : SizeText.gib(amount)
-        return "\(estimate) · \(headroom) \(remaining >= 0 ? "left in budget" : "over budget")"
+        let budget = "\(headroom) \(remaining >= 0 ? "left in budget" : "over budget")"
+        return "\(estimate) · \(budget) · \(context)"
     }
 }
 
 enum CatalogPick: String, CaseIterable {
-    case largest = "Largest that fits"
+    case largest = "Largest in base budget"
     case smaller = "More memory headroom"
-    case speed = "Speed candidate"
 
     var reason: String {
         switch self {
         case .largest: return "Largest model whose base estimate fits this budget."
-        case .smaller: return "Next smaller quant of the same model; leaves more memory for other work."
-        case .speed: return "Try a compact 4-bit or Dynamic 2–4 bit quant for decode speed: smaller weights reduce memory traffic. Speed on this Mac is unmeasured."
+        case .smaller: return "Next smaller download of the same model; speed on this Mac is unmeasured."
         }
     }
 }
@@ -41,6 +53,7 @@ enum CatalogPick: String, CaseIterable {
 @MainActor
 final class CatalogModel: ObservableObject {
     @Published var query = ""
+    @Published var workload: ModelWorkload = .chat
     @Published var showingLocalImport = false
     @Published var localPath = "~/Models" {
         didSet { if oldValue != localPath { localEntries = []; localMessage = nil; detectedFolder = nil } }
@@ -172,11 +185,13 @@ final class CatalogModel: ObservableObject {
     @Published private(set) var revision: HubRevision? {
         didSet {
             modelFiles = revision.map(Hub.modelFiles) ?? []
+            qualityCaptions = revision.map { CatalogQuality.captions(for: $0, files: modelFiles) } ?? [:]
             cachedBestFit = nil
             updateVisibleFiles()
         }
     }
     private(set) var modelFiles: [HubFile] = []
+    private(set) var qualityCaptions: [String: String] = [:]
     private(set) var visibleFiles: [HubFile] = []
     private var cachedBestFit: (budget: Double, paths: [CatalogPick: String])?
     @Published private(set) var searching = false
@@ -403,23 +418,14 @@ final class CatalogModel: ObservableObject {
     // contain unrelated weights; a cheaper file alone doesn't make it an alternative.
     private static let quantName = #/(?i)(.+?)[.-]((?:(?:AD|UD)-)?(?:I?Q[1-8][A-Z0-9_]*|BF16|F16|F32))(?:-\d+-of-\d+)?\.gguf/#
 
-    private static func speedRank(_ quant: String) -> Int? {
-        switch quant.uppercased() {
-        case "UD-Q4_K_XL", "AD-Q4_K_XL": return 0
-        case "UD-Q4_K_M", "AD-Q4_K_M": return 1
-        case "UD-IQ4_XS", "AD-IQ4_XS": return 2
-        case "Q4_K_M": return 3
-        case "IQ4_XS": return 4
-        case "UD-Q3_K_XL", "AD-Q3_K_XL": return 5
-        case "UD-IQ3_XXS", "AD-IQ3_XXS": return 6
-        case "UD-Q2_K_XL", "AD-Q2_K_XL": return 7
-        case "UD-IQ2_M", "AD-IQ2_M": return 8
-        case "UD-IQ2_XXS", "AD-IQ2_XXS": return 9
-        case "IQ3_XXS": return 10
-        case "IQ2_M": return 11
-        case "IQ2_XXS": return 12
-        default: return nil
+    private static func quantFamily(_ path: String) -> String? {
+        guard let m = path.wholeMatch(of: quantName) else { return nil }
+        // Split sets often live under a directory named for the quant itself.
+        var components = m.1.split(separator: "/")
+        if components.count > 1, components[components.count - 2].lowercased() == m.2.lowercased() {
+            components.remove(at: components.count - 2)
         }
+        return components.joined(separator: "/")
     }
 
     private func recommendations(budget: Double?) -> [CatalogPick: String] {
@@ -429,24 +435,18 @@ final class CatalogModel: ObservableObject {
             guard let other else { return true }
             return file.bytes > other.bytes || (file.bytes == other.bytes && file.path < other.path)
         }
-        var best: HubFile?, smaller: HubFile?, speed: (rank: Int, file: HubFile)?
+        var best: HubFile?, smaller: HubFile?
         for file in modelFiles where preferred(file, over: best) {
-            if let remaining = CatalogFit(bytes: file.bytes, budget: budget).remaining, remaining >= 0 { best = file }
+            if let remaining = CatalogFit(bytes: file.bytes, budget: budget, workload: workload).remaining, remaining >= 0 { best = file }
         }
-        if let best, let winner = best.path.wholeMatch(of: Self.quantName) {
-            for file in modelFiles where file.bytes <= best.bytes {
-                guard let quant = file.path.wholeMatch(of: Self.quantName), quant.1 == winner.1 else { continue }
-                if file.bytes < best.bytes && preferred(file, over: smaller) { smaller = file }
-                if let rank = Self.speedRank(String(quant.2)),
-                   speed.map({ (rank, file.bytes, file.path) < ($0.rank, $0.file.bytes, $0.file.path) }) ?? true {
-                    speed = (rank, file)
-                }
+        if let best, let family = Self.quantFamily(best.path) {
+            for file in modelFiles where file.bytes > 0 && file.bytes < best.bytes && preferred(file, over: smaller) {
+                if Self.quantFamily(file.path) == family { smaller = file }
             }
         }
         var paths = [CatalogPick: String]()
         paths[.largest] = best?.path
         paths[.smaller] = smaller?.path
-        paths[.speed] = speed?.file.path
         cachedBestFit = (budget, paths)
         return paths
     }
@@ -646,6 +646,15 @@ struct CatalogBrowser: View {
         }
     }
 
+    private var workloadPicker: some View {
+        Picker("Plan for", selection: $model.workload) {
+            ForEach(ModelWorkload.allCases, id: \.self) { workload in
+                Text(workload.label).tag(workload)
+            }
+        }.pickerStyle(.segmented).controlSize(.small)
+            .help("Compare model fit at this context. This does not change launch settings.")
+    }
+
     private var localImport: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: 12) {
@@ -783,6 +792,7 @@ struct CatalogBrowser: View {
                     .help("Find GGUF models in a folder without copying them.")
             }.buttonStyle(.bordered).controlSize(.small)
                 .padding(.horizontal, 14).padding(.bottom, 10)
+            workloadPicker.padding(.horizontal, 14).padding(.bottom, 8)
             Divider()
             if model.searching {
                 loading("Searching for “\(model.submitted)”…").padding()
@@ -858,6 +868,7 @@ struct CatalogBrowser: View {
                             Button("Find similar GGUF models") { model.findGGUFs(for: repo) }
                         }
                     } else {
+                        workloadPicker
                         fileControls(model.modelFiles.count)
                         if model.visibleFiles.isEmpty {
                             message("line.3.horizontal.decrease.circle", "No matching files",
@@ -866,9 +877,10 @@ struct CatalogBrowser: View {
                             }
                         } else {
                             ForEach(model.rankedVisibleFiles(budget: budget), id: \.path) { file in
-                                CatalogFileRow(file: file, fit: CatalogFit(bytes: file.bytes, budget: budget),
+                                CatalogFileRow(file: file, fit: CatalogFit(bytes: file.bytes, budget: budget, workload: model.workload),
                                                badges: model.badges(for: file.path, budget: budget),
                                                projector: model.revision.flatMap { Hub.pairedProjector(for: file.path, in: $0) },
+                                               quality: model.qualityCaptions[file.path],
                                                selected: model.chosen.contains(file.path)) {
                                     model.set(file, selected: $0)
                                 }
@@ -944,8 +956,11 @@ struct CatalogBrowser: View {
                                     Text(SizeText.bytes(file.bytes)).font(.caption.monospacedDigit())
                                         .foregroundStyle(.secondary).fixedSize()
                                 }
-                                Text(CatalogFit(bytes: file.bytes, budget: budget).caption(showHeadroom: true))
+                                Text(CatalogFit(bytes: file.bytes, budget: budget, workload: model.workload).caption(showHeadroom: true))
                                     .font(.caption).foregroundStyle(.secondary)
+                                if let quality = model.qualityCaptions[file.path] {
+                                    Text(quality).font(.caption).foregroundStyle(.secondary)
+                                }
                                 if let projector = Hub.pairedProjector(for: file.path, in: revision) {
                                     Label("Includes vision projector: \(projector.path) (\(SizeText.bytes(projector.bytes)))", systemImage: "eye")
                                         .font(.caption).foregroundStyle(.secondary)
@@ -1025,7 +1040,7 @@ private final class RowHover: ObservableObject {
                 }.truncationMode(.middle)
                 Spacer(minLength: 4)
                 if CatalogModel.isMLXRepo(id) && StarterSetup.hasMLXWorker {
-                    Text("Fastest · MLX")
+                    Text("Native MLX")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.green)
                         .padding(.horizontal, 6).padding(.vertical, 2)
@@ -1048,6 +1063,7 @@ private final class RowHover: ObservableObject {
     let fit: CatalogFit
     let badges: [CatalogPick]
     let projector: HubFile?
+    let quality: String?
     let selected: Bool
     let setSelected: (Bool) -> Void
     @StateObject private var hover = RowHover()
@@ -1056,7 +1072,6 @@ private final class RowHover: ObservableObject {
         switch pick {
         case .largest: return .accentColor
         case .smaller: return .blue
-        case .speed: return .purple
         }
     }
 
@@ -1091,6 +1106,7 @@ private final class RowHover: ObservableObject {
                     Text(size).font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
                 }
                 Text(caption).font(.caption).foregroundStyle((fit.remaining ?? 0) < 0 ? Color.orange : Color.secondary)
+                if let quality { Text(quality).font(.caption).foregroundStyle(.secondary) }
                 if !badges.isEmpty {
                     HStack(spacing: 6) {
                         ForEach(badges, id: \.self) { badge in
@@ -1117,7 +1133,7 @@ private final class RowHover: ObservableObject {
             .onHover { hover.over = $0 }
             .onDisappear { hover.over = false }
             .help(file.path)
-            .accessibilityLabel("\(file.path), \(size), \(caption)\(badges.map { ", \($0.rawValue). \($0.reason)" }.joined())")
+            .accessibilityLabel("\(file.path), \(size), \(caption)\(quality.map { ". \($0)" } ?? "")\(badges.map { ", \($0.rawValue). \($0.reason)" }.joined())")
     }
 }
 

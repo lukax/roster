@@ -198,7 +198,7 @@ private struct LaunchProfile {
     let draftID: String?, draftURL: URL?
     let totalTokens: Int, slots: Int, kvCache: KVCacheQuantization, reservationMiB: Int
     let yarn: (scale: String, origCtx: Int)?
-    let hasMTP: Bool
+    let specHint: String?
 
     init(_ id: String, budget: Double = 0) throws {
         let entry = try installed(id)
@@ -210,7 +210,7 @@ private struct LaunchProfile {
             cpu = false
             slots = 1
             yarn = nil
-            hasMTP = false
+            specHint = nil
             let base: Double
             if mlx.isSparseMoE, let kvPerToken = mlx.kvBytesPerToken {
                 base = ModelFootprint.sparseMoEBaseGiB(weightBytes: entry.bytes, baseKVGiB: kvPerToken * Double(baseContext) / gib)
@@ -239,18 +239,32 @@ private struct LaunchProfile {
         let meta = configurable ? GGUFMetadata(entry.url, device: entry.sourceDevice, allowLinkedDirectories: id == "qwen", tokenizer: draftID != nil) : nil
         var auxiliary = entry.projector.map { ModelFootprint.baseGiB(weightBytes: Double($0.bytes)) } ?? 0
         var draftKV = 0.0
+        var selectedDraftSpec: String? = nil
         if let draftID {
             guard configurable, draftID == "qwen" || draftID.hasPrefix("hub-") else { throw Unavailable("Unsupported draft model.") }
             let draft = try installed(draftID, asDraft: true)
             guard draft.url != entry.url, let draftMeta = GGUFMetadata(draft.url, device: draft.sourceDevice, allowLinkedDirectories: draftID == "qwen", tokenizer: true),
-                  let perToken = draftMeta.kvBytesPerToken, draftMeta.ordinaryDraft else {
-                throw Unavailable("Cannot size an ordinary speculative draft model. Choose a different draft or turn it off.")
+                  let draftSpec = draftMeta.draftSpecType else {
+                throw Unavailable("Cannot size a speculative draft model. Choose a different draft or turn it off.")
             }
-            guard let meta, meta.compatibleTokenizer(with: draftMeta) else {
-                throw Unavailable("The target and draft must have matching tokenizers.")
+            let perToken: Double
+            if draftSpec == "draft-simple" {
+                guard let kv = draftMeta.kvBytesPerToken else {
+                    throw Unavailable("Cannot size an ordinary speculative draft model. Choose a different draft or turn it off.")
+                }
+                guard let meta, meta.compatibleTokenizer(with: draftMeta) else {
+                    throw Unavailable("The target and draft must have matching tokenizers.")
+                }
+                perToken = kv
+            } else {
+                guard let meta, meta.compatibleSpecializedDraftTokenizer(with: draftMeta) else {
+                    throw Unavailable("The target and draft must have matching tokenizers.")
+                }
+                perToken = draftMeta.kvBytesPerToken ?? 0
             }
             draftURL = draft.url
             draftKV = perToken
+            selectedDraftSpec = draftSpec
             auxiliary += ModelFootprint.baseGiB(weightBytes: draft.bytes)
         } else { draftURL = nil }
         let compact = id.hasPrefix("hub-") && ModelFootprint.compactCandidate(bytes: entry.bytes, physicalGiB: Double(ProcessInfo.processInfo.physicalMemory) / gib)
@@ -267,14 +281,21 @@ private struct LaunchProfile {
         let pref = info.allowsOverrides ? ContextPreference.read(id: id, controlRoot: controlRoot) : .auto
         slots = info.allowsOverrides ? ParallelSlotsPreference.read(id: id, controlRoot: controlRoot) : 1
         let canQuantizeKV = info.allowsOverrides && !cpu && (meta?.supportsQ8KV ?? false)
+        let perSlot: Int
         switch pref {
-        case .auto: kvCache = canQuantizeKV ? .q8 : .f16
-        case let .fixed(_, mode): kvCache = canQuantizeKV ? mode : .f16
+        case .auto: kvCache = canQuantizeKV ? .q8 : .f16; perSlot = info.defaultTokens
+        case let .fixed(tokens, mode): kvCache = canQuantizeKV ? mode : .f16; perSlot = tokens
         }
-        let estimate = info.estimate(for: pref, parallel: slots)
+        let estimate = info.estimate(for: .fixed(tokens: perSlot, kv: kvCache), parallel: slots)
         totalTokens = estimate.tokens * slots
         yarn = info.yarnExtension(for: estimate.tokens)
-        hasMTP = id != CoderModel.id && (meta?.hasMTP ?? false)
+        if let selectedDraftSpec, selectedDraftSpec != "draft-simple" {
+            specHint = selectedDraftSpec
+        } else if draftID == nil && id != CoderModel.id && (meta?.hasMTP ?? false) {
+            specHint = "mtp"
+        } else {
+            specHint = nil
+        }
         guard let reservation = Int(exactly: ceil(estimate.totalGiB * 1024)), reservation > 0 else { throw Unavailable("Invalid model memory estimate.") }
         reservationMiB = reservation
     }
@@ -283,7 +304,7 @@ private struct LaunchProfile {
     var manifest: String {
         let yarnField = yarn.map { "\($0.scale):\($0.origCtx)" } ?? "none"
         let mode = entry.mlx != nil ? "mlx" : (cpu ? "cpu" : "metal")
-        let specField = hasMTP ? " mtp" : ""
+        let specField = specHint.map { " \($0)" } ?? ""
         return "\(reservationMiB) \(mode) \(totalTokens) \(slots) \(kvCache.rawValue) \(draftID ?? "none") \(yarnField)\(specField)\n\(entry.url.path)\n\(draftURL?.path ?? "-")\n\(entry.projector?.url.path ?? "-")"
     }
 }
@@ -294,15 +315,30 @@ private struct GGUFMetadata {
     private static let recurrentLayers = ".attention.recurrent_layers"
     private static let wanted = [".block_count", ".context_length", ".embedding_length", ".attention.head_count",
                                  ".attention.head_count_kv", ".attention.key_length", ".attention.value_length", ".full_attention_interval",
-                                 ".expert_count", ".expert_used_count", ".nextn_predict_layers", recurrentLayers]
+                                 ".expert_count", ".expert_used_count", ".nextn_predict_layers", ".conv_kernel_size", ".selector_rank", recurrentLayers]
     private var architecture = "", numbers: [String: [Int]] = [:]
     private var recurrentMasks: [String: Data] = [:]
 
     private var tokenizerFields = [String: SHA256.Digest]()
 
-    var ordinaryDraft: Bool { !["clip", "llava", "dflash", "eagle3", "dspark"].contains(architecture) }
+    var draftSpecType: String? {
+        switch architecture {
+        case "clip", "llava": return nil
+        case "dflash":
+            return ((one(".conv_kernel_size") ?? 0) > 0 || (one(".selector_rank") ?? 0) > 0)
+                ? "draft-dflash2" : "draft-dflash"
+        case "dflash2": return "draft-dflash2"
+        case "eagle3": return "draft-eagle3"
+        case "dspark": return "draft-dspark"
+        default: return "draft-simple"
+        }
+    }
     func compatibleTokenizer(with other: Self) -> Bool {
         tokenizerFields["tokenizer.ggml.model"] != nil && tokenizerFields["tokenizer.ggml.tokens"] != nil && tokenizerFields == other.tokenizerFields
+    }
+    func compatibleSpecializedDraftTokenizer(with draft: Self) -> Bool {
+        guard let draftTokens = draft.tokenizerFields["tokenizer.ggml.tokens"] else { return true }
+        return tokenizerFields["tokenizer.ggml.tokens"] == draftTokens
     }
     init?(_ url: URL, device: dev_t?, allowLinkedDirectories: Bool, tokenizer: Bool = false) {
         let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY | (allowLinkedDirectories ? O_NOFOLLOW : O_NOFOLLOW_ANY))
@@ -451,14 +487,24 @@ struct AdmissionMain {
             guard let mib = Int(text), mib > 0 else { throw Unavailable("Cannot verify a registered memory reservation.") }
             return Double(mib) / 1024
         }
-        if (args.count == 2 && ["--profile", "--context-info", "--check-files"].contains(args[0])) ||
+        if (args.count == 2 && ["--profile", "--context-info", "--recommendation-info", "--check-files"].contains(args[0])) ||
             (args.count >= 2 && args[0] == "--preflight") {
             do {
-                if args[0] == "--context-info" {
+                if args[0] == "--context-info" || args[0] == "--recommendation-info" {
                     let machine = try snapshot()
-                    let info = try LaunchProfile(args[1], budget: ModelFootprint.budgetGiB(physical: machine.physical, metal: machine.metal)).info
+                    let profile = try LaunchProfile(args[1], budget: ModelFootprint.budgetGiB(physical: machine.physical, metal: machine.metal))
+                    let info = profile.info
                     print(info.trainedContext, info.defaultTokens, info.kvBytesPerToken, info.baseGiB, info.budgetGiB,
                           info.draftKVBytesPerToken, info.allowsOverrides ? "adjustable" : "fixed")
+                    if args[0] == "--recommendation-info" {
+                        guard info.allowsOverrides, profile.entry.mlx == nil || profile.entry.mlx?.trainedContext != nil else {
+                            throw Unavailable("No metadata-backed adjustable context.")
+                        }
+                        print(profile.manifest)
+                        // MLX Qwen4 selects MTP from the loaded checkpoint and worker environment.
+                        if let mlx = profile.entry.mlx { print(["qwen4_moe", "qwen4_moe_text"].contains(mlx.modelType) ? "runtime" : "off") }
+                        else { print(profile.specHint == "mtp" && !profile.cpu ? "on" : "off") }
+                    }
                 } else {
                     let profile = try LaunchProfile(args[1])
                     if args[0] == "--preflight" {

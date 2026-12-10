@@ -408,26 +408,65 @@ struct TestModelDelete {
         expect(try JSONDecoder().decode(String.self, from: Data(modelLine[prefix.upperBound...].utf8)) == wire &&
                omp.contains("contextWindow: 4096") && omp.contains("maxTokens: 2048"), "omp must use a quoted YAML scalar and reported slot size")
 
-        let benchCfg = ModelBenchmarkResult.Config(contextTokens: 65_536, kvQ8: true, parallelSlots: 2, draftModelID: "hub-draft")
-        let bench = ModelBenchmarkResult(timestamp: Date(), prefillTokPerSec: 420.0, decodeTokPerSec: 52.5, rssGiB: 21.4,
-                                         promptTokens: 256, predictedTokens: 96, contextTokens: 65_536, kvQ8: true,
-                                         parallelSlots: 2, draftModelID: "hub-draft")
+        func benchmarkConfig(model: String? = nil, artifact: String = "weights-A", backend: String = "metal",
+                             tokens: Int = 65_536, kv: String = "q4", mtp: Bool? = true,
+                             generation: String? = nil) -> ModelBenchmarkResult.Config {
+            .init(modelID: model ?? id, artifact: artifact, backend: backend, contextTokens: tokens, kvCache: kv,
+                  parallelSlots: 2, draftPath: nil, mtp: mtp, generation: generation)
+        }
+        let benchCfg = benchmarkConfig()
+        let bench = ModelBenchmarkResult(timestamp: Date(), prefillTokPerSec: 420, decodeTokPerSec: 52.5, rssGiB: 21.4,
+                                         promptTokens: 256, predictedTokens: 96, config: benchCfg)
         try ModelBenchmarkResult.save(bench, id: id, controlRoot: control)
-        let loadedBench = ModelBenchmarkResult.load(id: id, controlRoot: control)
-        expect(loadedBench?.decodeTokPerSec == 52.5 && loadedBench?.promptTokens == 256 && loadedBench?.matches(benchCfg) == true,
-               "benchmark config round-trip failed")
-        expect(loadedBench?.matches(.init(contextTokens: 32_768, kvQ8: true, parallelSlots: 2, draftModelID: "hub-draft")) == false,
-               "benchmark must detect changed context config")
-        let benchQ4 = ModelBenchmarkResult(timestamp: Date(), prefillTokPerSec: 400.0, decodeTokPerSec: 55.0, rssGiB: 19.2,
-                                           promptTokens: 256, predictedTokens: 96, contextTokens: 65_536, kvQ8: false,
-                                           kvCache: "q4", parallelSlots: 2, draftModelID: "hub-draft")
-        expect(benchQ4.configSummary?.contains("Q4 KV") == true, "Q4 benchmark summary must label Q4 KV")
-        expect(benchQ4.matches(.init(contextTokens: 65_536, kvCache: .q4, parallelSlots: 2, draftModelID: "hub-draft")) == true,
-               "Q4 benchmark must match Q4 config")
-        expect(benchQ4.matches(benchCfg) == false, "Q4 benchmark must not match Q8 config")
-        let legacyJSON = Data(#"{"timestamp":0,"prefillTokPerSec":100,"decodeTokPerSec":20,"promptTokens":64,"predictedTokens":32}"#.utf8)
-        let decodedLegacy = try JSONDecoder().decode(ModelBenchmarkResult.self, from: legacyJSON)
-        expect(decodedLegacy.isLegacyConfig && decodedLegacy.matches(benchCfg), "legacy benchmark JSON must remain readable")
+        var chatBench = bench; chatBench.config = benchmarkConfig(tokens: 8192)
+        try ModelBenchmarkResult.save(chatBench, id: id, controlRoot: control)
+        let records = ModelBenchmarkResult.load(id: id, controlRoot: control)
+        expect(records.first(where: { $0.matches(benchCfg) }) == bench && records.first == chatBench,
+               "measuring chat must not displace the exact coding benchmark")
+        for other in [benchmarkConfig(model: "other"), benchmarkConfig(artifact: "weights-B"), benchmarkConfig(backend: "mlx"),
+                      benchmarkConfig(kv: "q8"), benchmarkConfig(mtp: false), benchmarkConfig(mtp: nil)] {
+            expect(!bench.matches(other), "benchmark was reused for different weights or launch settings")
+        }
+        var mlxBench = bench; mlxBench.config = benchmarkConfig(backend: "mlx", generation: "17")
+        expect(mlxBench.matches(benchmarkConfig(backend: "mlx", mtp: nil, generation: "17")) &&
+               !mlxBench.matches(benchmarkConfig(backend: "mlx", mtp: nil, generation: "18")),
+               "a dynamically chosen MTP mode is only attributable to the measured worker")
+        let legacy = try JSONDecoder().decode(ModelBenchmarkResult.self, from: Data(#"{"timestamp":0,"prefillTokPerSec":100,"decodeTokPerSec":20,"promptTokens":64,"predictedTokens":32}"#.utf8))
+        expect(!legacy.matches(benchCfg), "untagged timings must not be offered as a speed prediction")
+        let pieceOne = control.appendingPathComponent("bench-00001-of-00002.gguf")
+        let pieceTwo = control.appendingPathComponent("bench-00002-of-00002.gguf")
+        try Data([1]).write(to: pieceOne); try Data([2]).write(to: pieceTwo)
+        guard let identity = Hub.benchmarkIdentity(path: pieceOne.path, mlx: false) else { fail("missing shard signature") }
+        try Data([3]).write(to: pieceTwo, options: .atomic)
+        expect(Hub.benchmarkIdentity(path: pieceOne.path, mlx: false) != identity,
+               "replacing a same-size non-entry shard must invalidate the old speed measurement")
+        try fm.removeItem(at: pieceTwo)
+        expect(Hub.benchmarkIdentity(path: pieceOne.path, mlx: false) == nil,
+               "partial shard families must not get benchmark evidence")
+
+        func installedFit(_ modelID: String, trained: Int = 65_536, budget: Double = 32, records: [ModelBenchmarkResult] = []) -> InstalledRecommendation {
+            let info = ModelContextInfo(trainedContext: trained, defaultTokens: 32_768, kvBytesPerToken: 524_288,
+                                        baseGiB: 18, budgetGiB: budget, draftKVBytesPerToken: 0, allowsOverrides: true)
+            return .init(id: modelID, path: "weights", info: info, kv: .q4, slots: 2, plannedTokens: 32_768, backend: "metal",
+                         draftPath: nil, mtp: true, evidence: records, artifact: "weights-A", live: nil)
+        }
+        let tight = installedFit("tight")
+        expect(tight.fit(.chat) != nil && tight.fit(.coding) == nil, "weights alone must not establish fit at 64K")
+        expect(installedFit("short", trained: 32_768, budget: 128).fit(.coding) == nil,
+               "a 32K trained context is not verified native 64K even if memory permits an extension")
+        let withEvidence = installedFit(id, budget: 64, records: records)
+        let firstFit = installedFit("other", budget: 64)
+        expect(InstalledRecommendation.preferred([tight, firstFit, withEvidence], workload: .coding)?.benchmark == bench &&
+               withEvidence.fit(.chat)?.benchmark == chatBench, "prefer matching local evidence without mixing workloads")
+        expect(InstalledRecommendation.preferred([tight, firstFit], workload: .coding)?.profile.id == "other",
+               "an eligible unmeasured installation must still precede a download")
+        let deepseek = StarterModel.defaults.first { $0.id == "deepseek" }!
+        expect(RecommendedModels.starterNeed(deepseek, workload: .chat) == nil &&
+               RecommendedModels.starterNeed(deepseek, workload: .coding) == nil, "4K fixed starter is not an 8K or 64K recommendation")
+        let shortDownload = RecommendedModels.DownloadPick(name: "Dense", id: "repo", file: "model", bytes: 8_000_000_000,
+                                                          nativeContext: 32_768, layers: 32, kvHeads: 4, width: 128)
+        expect(shortDownload.need(.chat, physical: 128) != nil && shortDownload.need(.coding, physical: 128) == nil,
+               "a short-context download must not be recommended for coding on a roomy Mac")
 
         let mlxDir = control.appendingPathComponent("mlx-test-model", isDirectory: true)
         try fm.createDirectory(at: mlxDir, withIntermediateDirectories: true)

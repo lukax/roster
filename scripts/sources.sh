@@ -23,7 +23,7 @@ app_library_sources() {
         src/Integrations/OmpPluginSetup.swift src/Integrations/OmpPluginConnection.swift src/Integrations/ClientSnippets.swift \
         src/Integrations/OpenCodeSetup.swift src/Integrations/RosterCLISetup.swift \
         src/Catalog/DownloadQueue.swift src/Catalog/Downloads.swift src/Catalog/ExternalTransfer.swift \
-        src/Catalog/StarterModels.swift src/Catalog/CatalogUI.swift src/Catalog/Hub.swift \
+        src/Catalog/StarterModels.swift src/Catalog/CatalogUI.swift src/Catalog/CatalogQuality.swift src/Catalog/Hub.swift \
         src/Chat/ChatHistory.swift src/Chat/ChatSession.swift src/Chat/ChatView.swift src/Chat/LocalChatAPI.swift src/Chat/FetchGate.swift \
         src/Chat/ChatMarkdown.swift src/Chat/ChatAttachment.swift src/Chat/WorkspaceFolder.swift \
         src/Chat/SharedWebChat.swift src/Chat/WebChatHTTP.swift

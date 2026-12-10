@@ -93,7 +93,7 @@ enum ContextPreference: Equatable, Sendable {
 
     static let minTokens = 4_096
     static let maxTokens = 1_048_576
-    static let presets: [Int] = [32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]
+    static let presets: [Int] = [8_192, 32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]
 
     static func formatTokens(_ tokens: Int) -> String {
         if tokens >= 1_048_576 && tokens % 1_048_576 == 0 { return "\(tokens / 1_048_576)M" }

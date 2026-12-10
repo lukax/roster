@@ -132,6 +132,7 @@ Installed models, native chat, Workspace and the loopback web chat can run witho
 
 ## Hardware recommendations and optional hosted troubleshooting
 - Add model ranks curated GGUFs against the Mac’s GPU limit and macOS reserve, including a context estimate. Recommendations require no network; loading catalog files or downloading weights does.
+- Add model separates 8K chat and 64K coding recommendations from launch settings. An installed fit takes precedence over another download. Model speed is local measurement, not a quant-name heuristic; publisher quality evidence belongs to a specific repository, revision and quant.
 - Local services → Repair assistant is off by default. OpenRouter sign-in opens macOS web authentication and returns a one-time code; direct Anthropic and OpenAI connections require developer API keys. The assistant freezes the diagnostic for one explicit send. It includes the user-entered symptom, checklist flags, memory limits and model counts, not logs, names, paths or chat history. Credentials and advice are not saved by the app. Hosted inference requires internet and may be billed.
 - The provider returns text only. A local checklist or restart uses app-owned controls and explicit approval; cloud advice is never interpreted as a command. The startup checklist never contacts a hosted provider.
 

@@ -120,7 +120,10 @@ func runQwen4SpeculativeGeneration(
     let prefillStep = max(64, parameters.prefillStepSize ?? 2048)
 
     let env = ProcessInfo.processInfo.environment
-    let mtpDraftCount = max(1, min(6, Int(env["ROSTER_MTP_DRAFT_TOKENS"] ?? "") ?? 3))
+    let fixedMTPDraft = env["ROSTER_MTP_DRAFT_TOKENS"].flatMap(Int.init).map { max(1, min(6, $0)) }
+    var adaptiveK = fixedMTPDraft ?? 3
+    var fullAcceptStreak = 0
+    var zeroAcceptStreak = 0
     let ngramMaxDraft = max(0, min(8, Int(env["ROSTER_NGRAM_MAX_DRAFT"] ?? "") ?? 5))
 
     var eosIds = context.configuration.eosTokenIds
@@ -254,7 +257,7 @@ func runQwen4SpeculativeGeneration(
                 text: fullText, toolCalls: capturedCalls, promptTokens: totalPromptTokens,
                 cachedTokens: cachedTokens, predictedTokens: generatedTokens.count,
                 promptTokPerSec: promptTPS, decodeTokPerSec: 0,
-                reachedLimit: generatedTokens.count >= maxTokens),
+                reachedLimit: generatedTokens.count >= maxTokens, mtpEnabled: useMTP),
             allToks,
             nil
         )
@@ -328,7 +331,7 @@ func runQwen4SpeculativeGeneration(
 
         // 3b. Fall back to native Qwen4 MTP drafter — 100% lazy on GPU, ZERO intermediate eval()!
         if ngramDrafts.isEmpty, useMTP, let mtp = model.mtp, let mCache = mtpCache, remaining >= 2 {
-            let k = min(mtpDraftCount, remaining - 1)
+            let k = min(fixedMTPDraft ?? adaptiveK, remaining - 1)
             if !pendingMTPTokens.isEmpty {
                 let pendIds = MLXArray(pendingMTPTokens).reshaped([1, pendingMTPTokens.count])
                 let pendHyp = pendingMTPHypers.count == 1
@@ -488,6 +491,26 @@ func runQwen4SpeculativeGeneration(
         }
 
         totalAccepted += accepted
+        if fixedMTPDraft == nil && ngramDrafts.isEmpty && numDrafts > 0 {
+            if accepted == numDrafts {
+                fullAcceptStreak += 1
+                zeroAcceptStreak = 0
+                if fullAcceptStreak >= 2 && adaptiveK < 5 {
+                    adaptiveK += 1
+                    fullAcceptStreak = 0
+                }
+            } else if accepted == 0 {
+                zeroAcceptStreak += 1
+                fullAcceptStreak = 0
+                if zeroAcceptStreak >= 2 && adaptiveK > 2 {
+                    adaptiveK -= 1
+                    zeroAcceptStreak = 0
+                }
+            } else {
+                fullAcceptStreak = 0
+                zeroAcceptStreak = 0
+            }
+        }
         cp.rollback(cache: cache, keepCount: accepted + 1, totalCount: numDrafts + 1)
         lastBoundaryHyper = verifyHyper[0..., accepted ..< (accepted + 1), 0...]
 
@@ -552,7 +575,7 @@ func runQwen4SpeculativeGeneration(
             predictedTokens: generatedTokens.count,
             promptTokPerSec: promptTPS,
             decodeTokPerSec: decodeTPS,
-            reachedLimit: generatedTokens.count >= maxTokens
+            reachedLimit: generatedTokens.count >= maxTokens, mtpEnabled: useMTP
         ),
         allTokens,
         nextContinuation

@@ -266,6 +266,7 @@ actor MLXEngine {
         let promptTokPerSec: Double
         let decodeTokPerSec: Double
         let reachedLimit: Bool
+        var mtpEnabled = false
 
         var finishReason: String { reachedLimit ? "length" : toolCalls.isEmpty ? "stop" : "tool_calls" }
         var anthropicStopReason: String { reachedLimit ? "max_tokens" : toolCalls.isEmpty ? "end_turn" : "tool_use" }
@@ -729,6 +730,7 @@ final class LoopbackServer: @unchecked Sendable {
                     "predicted_n": stats.predictedTokens,
                     "prompt_per_second": stats.promptTokPerSec,
                     "predicted_per_second": stats.decodeTokPerSec,
+                    "roster_mtp_enabled": stats.mtpEnabled,
                     "cache_n": stats.cachedTokens
                 ]
                 if path == "/v1/messages" {

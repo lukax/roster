@@ -7,6 +7,7 @@ import SwiftUI
         app.setActivationPolicy(.accessory)
         Task { @MainActor in
             checkLinks()
+            checkQualityEvidence()
             await checkNavigation()
             await checkCatalogFit()
             await checkNativeInput()
@@ -14,6 +15,28 @@ import SwiftUI
             exit(0)
         }
         app.run()
+    }
+
+    private static func checkQualityEvidence() {
+        let stockRepo = "unsloth/Qwen4-35B-A3B-GGUF", stockSHA = "3260a77d6f04ad2a5b227b1915b6a1d148140fad"
+        let iq = "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+        let xl = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+        let stockFiles = [HubFile(path: iq, bytes: 32_000_000_000), HubFile(path: xl, bytes: 36_200_000_000)]
+        func captions(_ repo: String, _ sha: String, _ files: [HubFile]) -> [String: String] {
+            CatalogQuality.captions(for: HubRevision(repo: repo, sha: sha, files: files), files: files)
+        }
+        let stock = captions(stockRepo, stockSHA, stockFiles)
+        precondition(stock[iq]!.contains("95.2% vs 95.0%") && stock[iq]!.contains("smaller"))
+        precondition(stock[xl]!.contains("95.0% vs 95.2%") && stock[xl]!.contains("larger"))
+        for unverified in [captions(stockRepo, "main", stockFiles), captions("fork/Qwen4-35B-A3B-GGUF", stockSHA, stockFiles)] {
+            precondition(unverified[xl]!.contains("No verified quality advantage") && !unverified[xl]!.contains("%"))
+        }
+        let root = "Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf"
+        let nested = "recompute-20261205/gguf/" + root
+        let atomic = captions("AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "220263cd4e7087d6f95292b1facd6445b2326a07",
+                              [HubFile(path: root, bytes: 32_000_000_000), HubFile(path: nested, bytes: 31_000_000_000)])
+        precondition(atomic[root]!.contains("top-1 agreement") && atomic[root]!.contains("88.029%"))
+        precondition(atomic[nested]!.contains("No verified quality advantage") && !atomic[nested]!.contains("%"))
     }
 
     private static func checkLinks() {
@@ -71,56 +94,45 @@ import SwiftUI
         precondition(model.rankedVisibleFiles(budget: 11).map(\.path) == ["small.gguf"])
 
         let split = model.modelFiles.first { $0.path == firstShard }!
-        let fit = CatalogFit(bytes: split.bytes, budget: 11)
-        precondition(fit.caption().contains("needs about \(SizeText.gib(11)) · fits") &&
+        let fit = CatalogFit(bytes: split.bytes, budget: 11, workload: .chat)
+        precondition(fit.caption().contains("needs about \(SizeText.gib(11)) · within base budget · 8K fit unverified") &&
                      fit.caption(showHeadroom: true).contains("\(SizeText.gib(0)) left in budget"),
                      "Base estimate and headroom must use the bytes of every shard")
         let smaller = model.visibleFiles[0]
-        precondition(CatalogFit(bytes: smaller.bytes, budget: 11).caption(showHeadroom: true)
+        precondition(CatalogFit(bytes: smaller.bytes, budget: 11, workload: .coding).caption(showHeadroom: true)
             .contains("\(SizeText.gib(3)) left in budget"), "Review should show the unused base budget")
         let large = model.modelFiles.first { $0.path == "large.gguf" }!
         model.set(large, selected: true)
         model.set(split, selected: true)
         precondition(model.chosen == [large.path, split.path], "Fit advice must not prevent an over-budget selection")
-        let over = CatalogFit(bytes: large.bytes, budget: 11)
+        let over = CatalogFit(bytes: large.bytes, budget: 11, workload: .coding)
         precondition(over.caption().contains("needs about \(SizeText.gib(12)) · over budget") &&
                      over.caption(showHeadroom: true).contains("\(SizeText.gib(1)) over budget"))
-        let unknown = CatalogFit(bytes: split.bytes, budget: nil)
+        let unknown = CatalogFit(bytes: split.bytes, budget: nil, workload: .coding)
         precondition(unknown.caption().contains("needs about \(SizeText.gib(11)) · budget unknown") &&
                      unknown.caption(showHeadroom: true) == unknown.caption())
-        precondition(CatalogFit(bytes: 0, budget: 11).caption().contains("estimate unavailable"))
+        precondition(unknown.caption().contains("64K fit unverified"))
+        precondition(CatalogFit(bytes: 0, budget: 11, workload: .chat).caption().contains("estimate unavailable"))
         model.select("org/next")
         await until("Second ladder did not load") { !model.loading }
         precondition(winners(11) == ["other.gguf"], "A new revision must discard the previous best-fit pick")
 
-        let names = ["other-Q4_K_M.gguf", "model-AD-Q5_K_M.gguf", "model-AD-Q6_K.gguf", "model-Q8_0.gguf", "model-AD-Q4_K_M.gguf"]
+        let names = ["other-Q4_K_M.gguf", "model-AD-Q5_K_M.gguf", "nested/AD-Q6_K/model-AD-Q6_K.gguf",
+                     "nested/Q8_0/model-Q8_0.gguf", "model-AD-Q4_K_M.gguf"]
         let ladder = CatalogModel(loadRevision: { id in
             HubRevision(repo: id, sha: String(repeating: "b", count: 40), files:
                 zip(names, [9, 5, 7, 10, 4]).map { HubFile(path: $0.0, bytes: Int64($0.1) * gib) })
         }, onInstall: {}, requestScanFolder: {})
         ladder.select("org/quants")
         await until("Quant scenarios did not load") { !ladder.loading }
-        precondition(ladder.rankedVisibleFiles(budget: 16).prefix(3).map(\.path) == [names[3], names[2], names[4]])
+        precondition(ladder.rankedVisibleFiles(budget: 16).prefix(2).map(\.path) == [names[3], names[2]])
         precondition(ladder.badges(for: names[2], budget: 16) == [.smaller])
         precondition(ladder.badges(for: names[0], budget: 16).isEmpty)
         precondition(ladder.badges(for: names[1], budget: 10) == [.largest])
-        precondition(ladder.badges(for: names[4], budget: 10) == [.smaller, .speed])
-        precondition(ladder.badges(for: names[4], budget: 9) == [.largest, .speed])
+        precondition(ladder.badges(for: names[4], budget: 10) == [.smaller])
+        precondition(ladder.badges(for: names[4], budget: 9) == [.largest])
         precondition(ladder.badges(for: names[4], budget: 8).isEmpty)
         precondition(ladder.rankedVisibleFiles(budget: 9).map(\.path).filter { $0 == names[4] }.count == 1)
-
-        // When 4-bit quants exceed budget, Dynamic 2–3 bit quants should receive the Speed candidate badge.
-        let moeNames = ["moe-UD-Q4_K_M.gguf", "moe-UD-Q3_K_XL.gguf", "moe-UD-Q2_K_XL.gguf"]
-        let moeLadder = CatalogModel(loadRevision: { id in
-            HubRevision(repo: id, sha: String(repeating: "c", count: 40), files:
-                zip(moeNames, [20, 14, 11]).map { HubFile(path: $0.0, bytes: Int64($0.1) * gib) })
-        }, onInstall: {}, requestScanFolder: {})
-        moeLadder.select("org/moe-quants")
-        await until("MoE quant ladder did not load") { !moeLadder.loading }
-        precondition(moeLadder.badges(for: moeNames[1], budget: 20) == [.largest, .speed],
-                     "UD-Q3_K_XL must win Speed candidate when 4-bit is over budget")
-        precondition(moeLadder.badges(for: moeNames[2], budget: 17) == [.largest, .speed],
-                     "UD-Q2_K_XL must win Speed candidate when 3-bit is over budget")
     }
 
     private static func until(_ reason: String, _ condition: () -> Bool) async {

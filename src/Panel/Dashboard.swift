@@ -27,6 +27,31 @@ struct PanelModel: Identifiable {
     var isMLX = false
     var roles: [ModelRole] = []
     var routerStats: LocalModelRouter.ModelStats? = nil
+
+    private static let ggufQuantRegex = #/(?i)[._-](?:(?:AD|UD)-)?(I?Q[1-8][A-Z0-9_]*|BF16|F16|F32)(?:-\d+-of-\d+)?\.gguf$/#
+    private static let mlxQuantRegex = #/(?i)(?:^|[._-])(oQ[2-8][a-z0-9]*|[2-8]bit|mxfp4|nvfp4|bf16|fp16)(?:$|[._-])/#
+    private static let draftHelperRegex = #/(?:^|[._-])(dflash2?|eagle3|dspark)(?:$|[._-])/#
+
+    var quantTag: String? {
+        guard let weightsPath else { return nil }
+        let file = URL(fileURLWithPath: weightsPath).lastPathComponent
+        let tag: String?
+        if file.lowercased().hasSuffix(".gguf") {
+            tag = file.firstMatch(of: Self.ggufQuantRegex).map { String($0.1).uppercased() }
+        } else if isMLX {
+            tag = file.firstMatch(of: Self.mlxQuantRegex).map { String($0.1) }
+        } else {
+            tag = nil
+        }
+        guard let tag, !name.localizedCaseInsensitiveContains(tag) else { return nil }
+        return tag
+    }
+
+    var isDraftHelper: Bool {
+        guard let weightsPath else { return false }
+        let file = URL(fileURLWithPath: weightsPath).lastPathComponent.lowercased()
+        return file.firstMatch(of: Self.draftHelperRegex) != nil
+    }
     var decision: String { String(plan.prefix { !$0.isWhitespace }) }
     var canRequestStart: Bool {
         stopped && !needsSetup && ["start", "switch", "trial", "start-anyway"].contains(decision)
@@ -324,17 +349,32 @@ struct Dashboard: View {
         let transitioning = !m.stopped && !m.endpointVerified && !m.failed && !m.unavailable
         let lowMemory = m.stopped && (m.decision == "trial" || m.decision == "start-anyway")
         let ctxTag = m.contextTokens.map { ContextPreference.formatTokens($0) }
-        let benchTag = m.benchmark?.shortDecode
+        let compactBench = m.benchmark?.compactDecode
         let stoppedReason = PlanContract.detail(m.plan).split(separator: ";", maxSplits: 1).first.map(String.init)
         let highlighted = hover.modelID == m.id
         let rowContent = HStack(spacing: 10) {
             statusTile(m, i)
             VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Text(verbatim: m.name).font(.headline)
                         .lineLimit(compact ? 2 : 1).truncationMode(.middle)
                         .fixedSize(horizontal: false, vertical: compact)
                         .help(m.name)
+                    if let quant = m.quantTag {
+                        Text(quant)
+                            .font(.caption2.weight(.medium)).monospacedDigit().foregroundStyle(.secondary)
+                            .padding(.horizontal, 5.5).padding(.vertical, 1.5).pillSurface()
+                            .fixedSize()
+                            .help("Quantization \(quant)")
+                    }
+                    if m.isDraftHelper {
+                        Text("Draft")
+                            .font(.caption2.weight(.semibold)).foregroundStyle(.indigo)
+                            .padding(.horizontal, 5.5).padding(.vertical, 1.5)
+                            .tintedPill(.indigo)
+                            .fixedSize()
+                            .help("Speculative draft model — pair it under a target model’s settings")
+                    }
                     if m.isMLX {
                         Text("MLX")
                             .font(.caption2.weight(.semibold)).foregroundStyle(.teal)
@@ -346,7 +386,7 @@ struct Dashboard: View {
                     if m.hasVision {
                         HStack(spacing: 3) {
                             Image(systemName: "eye")
-                            Text("Vision")
+                            if !compact { Text("Vision") }
                         }
                         .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
                         .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface()
@@ -361,6 +401,16 @@ struct Dashboard: View {
                             .fixedSize()
                             .help("Role alias \(role.aliasID)")
                     }
+                    if !compact, let bench = m.benchmark {
+                        HStack(spacing: 2.5) {
+                            Image(systemName: "bolt.fill").imageScale(.small)
+                            Text(bench.compactDecode).monospacedDigit()
+                        }
+                        .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+                        .padding(.horizontal, 5.5).padding(.vertical, 1.5).pillSurface()
+                        .fixedSize()
+                        .help("Measured speed: \(bench.shortDecode)")
+                    }
                 }
                 if m.endpointVerified {
                     let cacheTag = m.routerStats?.cacheHitPercent.map { " · cache \($0)%" } ?? ""
@@ -370,9 +420,10 @@ struct Dashboard: View {
                         let repairPart = stats.toolRepairs > 0 ? " · \(stats.toolRepairs) tool repair\(stats.toolRepairs == 1 ? "" : "s")" : ""
                         return "\(stats.requests) routed request\(stats.requests == 1 ? "" : "s")\(cachePart)\(repairPart)"
                     }()
+                    let inlineBench = compact ? compactBench.map { " · \($0)" } ?? "" : ""
                     HStack(spacing: 5) {
                         StatusDot(color: m.tint, size: 6)
-                        Text("\(m.chatReadiness) · \(compact ? ":" : "localhost:")\(String(m.port))\(ctxTag.map { " · \($0) ctx" } ?? "")\(benchTag.map { " · \($0)" } ?? "")\(cacheTag)")
+                        Text("\(m.chatReadiness) · \(compact ? ":" : "localhost:")\(String(m.port))\(ctxTag.map { " · \($0) ctx" } ?? "")\(inlineBench)\(cacheTag)")
                             .monospacedDigit().lineLimit(1)
                     }.font(.caption).foregroundStyle(.secondary)
                         .help(statsHelp)
@@ -383,9 +434,10 @@ struct Dashboard: View {
                         Text(verbatim: m.caption).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
                 } else if m.stopped {
-                    let detail = m.decision == "start"
+                    let baseDetail = m.decision == "start"
                         ? (stoppedReason.map { "Ready to start · \($0)" } ?? "Ready to start")
                         : m.caption
+                    let detail = compact && compactBench != nil ? "\(baseDetail) · \(compactBench!)" : baseDetail
                     Text(verbatim: detail).font(.caption)
                         .foregroundStyle(lowMemory ? Color.orange : Color.secondary)
                         .lineLimit(lowMemory ? 2 : 1)
