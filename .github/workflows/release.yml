@@ -60,7 +60,14 @@ jobs:
           else
             echo 'Not notarized; Gatekeeper may warn on first launch.' >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Cache patched llama.cpp runtime
+        id: cache-llama
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/LocalModels-build/llama-*-patched-*
+          key: llama-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packaging/runtime.sh', 'packaging/llama-idle.patch', 'packaging/build-llama-patched.sh') }}
       - name: Build required capability-enabled runtime
+        if: steps.cache-llama.outputs.cache-hit != 'true'
         run: sh packaging/build-llama-patched.sh online
       - name: Exercise worker sleep and atomic shutdown
         run: |
@@ -70,16 +77,24 @@ jobs:
             'https://huggingface.co/ggml-org/models-moved/resolve/499bc8821c6b12b4e53c5bffcb21ec206f212d81/tinyllamas/stories260K.gguf' -o "$weights"
           printf '%s  %s\n' 270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d "$weights" | shasum -a 256 -c -
           python3 tests/test_runtime_idle.py "$HOME/Library/Caches/LocalModels-build/$patched_runtime/llama-server" "$weights"
+      - name: Cache native MLX worker
+        id: cache-mlx
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/LocalModels-build/mlx-worker-arm64
+          key: mlx-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('workers/mlx-worker/Package.swift', 'workers/mlx-worker/Sources/**', 'packaging/build-mlx-worker.sh') }}
       - name: Build native MLX worker
         run: |
-          if ! xcrun metal --version >/dev/null 2>&1; then
-            xcodebuild -downloadComponent MetalToolchain || true
+          if [ "${{ steps.cache-mlx.outputs.cache-hit }}" != "true" ]; then
+            if ! xcrun metal --version >/dev/null 2>&1; then
+              xcodebuild -downloadComponent MetalToolchain || true
+            fi
+            if ! xcrun metal --version >/dev/null 2>&1; then
+              echo "Skipping optional mlx-worker: Metal Toolchain unavailable on this runner." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sh packaging/build-mlx-worker.sh
           fi
-          if ! xcrun metal --version >/dev/null 2>&1; then
-            echo "Skipping optional mlx-worker: Metal Toolchain unavailable on this runner." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          sh packaging/build-mlx-worker.sh
           mlx="$HOME/Library/Caches/LocalModels-build/mlx-worker-arm64/mlx-worker"
           ver=$("$mlx" --version)
           "$mlx" --help >/dev/null

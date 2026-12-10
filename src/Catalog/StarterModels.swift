@@ -137,6 +137,7 @@ struct RecommendedModels: View {
         let id: String, name: String, bytes: Int64, need: Double
     }
     private static let mlxPicks: [MLXPick] = [
+        MLXPick(id: "mlx-community/Qwen4-35B-A3B-oQ4e-mtp", name: "Qwen4-35B-A3B (MLX MTP)", bytes: 35_220_000_000, need: 39.0),
         MLXPick(id: "mlx-community/Qwen3-30B-A3B-4bit", name: "Qwen3-30B-A3B (MLX 4-bit)", bytes: 18_468_359_372, need: 20.5),
         MLXPick(id: "mlx-community/Qwen3-30B-A3B-3bit", name: "Qwen3-30B-A3B (MLX 3-bit MoE)", bytes: 14_500_000_000, need: 16.5),
         MLXPick(id: "mlx-community/Qwen3-14B-4bit", name: "Qwen3-14B (MLX 4-bit)", bytes: 9_019_431_321, need: 11.5),

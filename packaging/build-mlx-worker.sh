@@ -13,17 +13,20 @@ xcrun metal --version >/dev/null 2>&1 || {
 }
 
 cache="$HOME/Library/Caches/LocalModels-build/mlx-worker-arm64"
-work=$(mktemp -d "${TMPDIR:-/tmp}/mlx-worker-build.XXXXXXXX")
-trap 'rm -rf "$work"' EXIT
+derived="$HOME/Library/Caches/LocalModels-build/mlx-derived-data"
+if [ "${1:-}" = "--clean" ]; then
+  rm -rf "$derived"
+fi
+mkdir -p "$HOME/Library/Caches/LocalModels-build"
 
 cd workers/mlx-worker
 xcodebuild -scheme mlx-worker -configuration Release \
   -destination 'platform=macOS,arch=arm64' \
-  -derivedDataPath "$work/DerivedData" \
+  -derivedDataPath "$derived" \
   -skipPackagePluginValidation \
   build
 
-products="$work/DerivedData/Build/Products/Release"
+products="$derived/Build/Products/Release"
 [ -x "$products/mlx-worker" ] || { echo "Build did not produce mlx-worker binary." >&2; exit 1; }
 
 stage=$(mktemp -d "$HOME/Library/Caches/LocalModels-build/.mlx-stage.XXXXXXXX")

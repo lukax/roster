@@ -607,7 +607,7 @@ enum Hub {
         "config.json", "model.safetensors.index.json", "tokenizer.json",
         "tokenizer_config.json", "generation_config.json", "vocab.json",
         "merges.txt", "special_tokens_map.json", "preprocessor_config.json",
-        "chat_template.jinja"
+        "chat_template.jinja", "tiktoken.model"
     ]
 
     private static func mlxRepoFiles(_ revision: HubRevision) -> (files: [HubFile], safetensorsSizes: [Int64], totalBytes: Int64)? {

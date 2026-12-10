@@ -122,15 +122,26 @@ private func normalizeToolSpecs(_ rawTools: [[String: Any]]?) -> [[String: any S
 // ModelContainer.perform serializes access. Release the previous slot before allocating
 // another: admission reserves one live context, including while serving a cache miss.
 private final class PrefixCacheBox: @unchecked Sendable {
-    private var slot: (tokens: [Int32], caches: [KVCache])?
+    private var slot: (tokens: [Int32], caches: [KVCache], allTrimmable: Bool, mtpContinuation: Qwen4MTPContinuation?)?
     var hasSlot: Bool { slot != nil }
 
     func clear() { slot = nil }
 
-    func takeMatch(for tokens: [Int32]?, keepSuffix: Int) -> (caches: [KVCache], cachedTokens: Int)? {
+    func takeMatch(for tokens: [Int32]?, keepSuffix: Int) -> (caches: [KVCache], cachedTokens: Int, mtpContinuation: Qwen4MTPContinuation?)? {
         defer { clear() }
         guard let tokens, let slot else { return nil }
-        let limit = min(tokens.count - keepSuffix, slot.tokens.count, slot.caches.lazy.map(\.offset).min() ?? 0)
+        let minOffset = slot.caches.lazy.map(\.offset).min() ?? 0
+        let maxOffset = slot.caches.lazy.map(\.offset).max() ?? 0
+        if !slot.allTrimmable {
+            // Hybrid recurrent/DeltaNet caches cannot be rewound, but an exact
+            // prefix match (trim == 0) reuses the entire prior turn cleanly.
+            guard minOffset > 0, minOffset == maxOffset,
+                  slot.tokens.count >= minOffset,
+                  tokens.count - keepSuffix >= minOffset else { return nil }
+            for i in 0..<minOffset where tokens[i] != slot.tokens[i] { return nil }
+            return (slot.caches, minOffset, slot.mtpContinuation)
+        }
+        let limit = min(tokens.count - keepSuffix, slot.tokens.count, minOffset)
         var common = 0
         while common < limit && tokens[common] == slot.tokens[common] { common += 1 }
         guard common > 0 else { return nil }
@@ -138,12 +149,13 @@ private final class PrefixCacheBox: @unchecked Sendable {
             let amount = layer.offset - common
             guard layer.trim(amount) == amount, layer.offset == common else { return nil }
         }
-        return (slot.caches, common)
+        return (slot.caches, common, nil)
     }
 
-    func store(tokens: @autoclosure () -> [Int32], caches: [KVCache]) {
-        guard !caches.isEmpty, caches.allSatisfy({ $0.isTrimmable && $0.offset > 0 }) else { return }
-        slot = (tokens(), caches)
+    func store(tokens: @autoclosure () -> [Int32], caches: [KVCache], mtpContinuation: Qwen4MTPContinuation? = nil) {
+        guard !caches.isEmpty, caches.allSatisfy({ $0.offset > 0 }) else { return }
+        let allTrimmable = caches.allSatisfy(\.isTrimmable)
+        slot = (tokens(), caches, allTrimmable, mtpContinuation)
     }
 }
 
@@ -156,6 +168,7 @@ struct WorkerRequestError: LocalizedError {
 actor MLXEngine {
     let config: WorkerConfig
     private var container: ModelContainer?
+    private var wiredTicket: WiredMemoryTicket?
     private var loading: Task<ModelContainer, Error>?
     private var shuttingDown = false
     private let prefixCache = PrefixCacheBox()
@@ -170,11 +183,32 @@ actor MLXEngine {
     var isSleeping: Bool { sleeping }
 
     private func loadModel() async throws -> ModelContainer {
+        for alias in ["qwen4_moe", "qwen4_moe_text"] {
+            await LLMTypeRegistry.shared.registerModelType(alias) { data in
+                let configuration = try JSONDecoder().decode(Qwen4MoEConfiguration.self, from: data)
+                try configuration.validateModelConfiguration()
+                return Qwen4MoEModel(configuration)
+            }
+        }
         let dir = URL(fileURLWithPath: config.modelPath, isDirectory: true)
         let loaded = try await LLMModelFactory.shared.loadContainer(from: dir, using: LocalTokenizerLoader())
-        // 1-token silent warmup compiles Metal shaders before the first user prompt.
+        await loaded.perform { context in
+            if let qwen4 = context.model as? Qwen4MoEModel {
+                let fused = qwen4.prepareFusedProjections()
+                fputs("Qwen4MoEModel: fused GDN=\(fused.gdn) attn=\(fused.attn) mlp=\(fused.mlp) mtp=\(fused.mtp)\n", stderr)
+            }
+        }
+        let modelBytes = (try? await loaded.memory())?.total ?? 0
+        let reservationMiB = Int(ProcessInfo.processInfo.environment["ROSTER_RESERVATION_MIB"] ?? "") ?? 0
+        let wiredCap = reservationMiB > 0 ? reservationMiB * 1024 * 1024 : nil
+        let policy = WiredSumPolicy(cap: wiredCap)
+        let ticketSize = max(modelBytes + 512 * 1024 * 1024, (wiredCap ?? 0) / 2)
+        let ticket = policy.ticket(size: ticketSize, kind: .active)
+        wiredTicket = ticket
+        Memory.cacheLimit = min(512 * 1024 * 1024, max(128 * 1024 * 1024, modelBytes / 8))
+        // Warm up both prefill and decode Metal kernels before serving the first user request.
         let warmupParams = GenerateParameters(
-            maxTokens: 1,
+            maxTokens: 2,
             kvBits: config.kvBits,
             kvGroupSize: 64,
             quantizedKVStart: 512,
@@ -182,9 +216,10 @@ actor MLXEngine {
             prefillStepSize: config.prefillStepSize
         )
         _ = try? await loaded.perform { context in
-            let input = try await context.processor.prepare(input: UserInput(chat: [.user("Hi")]))
+            let warmupPrompt = String(repeating: "hello ", count: 32)
+            let input = try await context.processor.prepare(input: UserInput(chat: [.user(warmupPrompt)]))
             let cache = try context.model.newCache(parameters: warmupParams)
-            let stream = try MLXLMCommon.generate(input: input, cache: cache, parameters: warmupParams, context: context)
+            let stream = try MLXLMCommon.generate(input: input, cache: cache, parameters: warmupParams, context: context, wiredMemoryTicket: ticket)
             for await _ in stream {}
         }
         container = loaded
@@ -209,6 +244,7 @@ actor MLXEngine {
         guard config.sleepIdleSeconds > 0, activeRequests == 0, !sleeping, container != nil else { return }
         if ContinuousClock.now - lastActivity >= .seconds(config.sleepIdleSeconds) {
             container = nil
+            wiredTicket = nil
             prefixCache.clear()
             Memory.clearCache()
             sleeping = true
@@ -269,6 +305,7 @@ actor MLXEngine {
             prefillStepSize: config.prefillStepSize
         )
         let cacheBox = prefixCache
+        let ticket = wiredTicket
         return try await model.perform { context -> GenerationStats in
             var fullText = ""
             var capturedCalls: [CapturedToolCall] = []
@@ -291,22 +328,78 @@ actor MLXEngine {
 
             var activeCache: [KVCache]
             var effectiveInput = lmInput
+            var mtpCont: Qwen4MTPContinuation? = nil
             // The logits processor seeds its repeat penalty from the uncached input.
             let suffix = params.repetitionPenalty == nil ? 1 : params.repetitionContextSize
             if let match = cacheBox.takeMatch(for: flatTokens, keepSuffix: suffix) {
                 activeCache = match.caches
                 effectiveInput = LMInput(text: lmInput.text[match.cachedTokens...])
                 cachedTokens = match.cachedTokens
+                mtpCont = match.mtpContinuation
             } else {
                 activeCache = try context.model.newCache(parameters: params)
             }
 
-            let stream = try MLXLMCommon.generate(input: effectiveInput, cache: activeCache, parameters: params, context: context)
+            if let qwen4 = context.model as? Qwen4MoEModel,
+               params.repetitionPenalty == nil,
+               ProcessInfo.processInfo.environment["ROSTER_SPECULATIVE"] != "0"
+            {
+                let cachedPrefix: [Int32] = cachedTokens > 0
+                    ? Array((flatTokens ?? tokens.asArray(Int32.self)).prefix(cachedTokens))
+                    : []
+                let result: (stats: GenerationStats, allTokens: [Int32], mtpContinuation: Qwen4MTPContinuation?)
+                if let ticket {
+                    result = try await WiredMemoryTicket.withWiredLimit(ticket) {
+                        try await runQwen4SpeculativeGeneration(
+                            model: qwen4,
+                            input: effectiveInput,
+                            cache: activeCache,
+                            parameters: params,
+                            context: context,
+                            tools: tools,
+                            cachedPrefixTokens: cachedPrefix,
+                            cachedTokens: cachedTokens,
+                            mtpContinuation: mtpCont,
+                            retainText: retainText,
+                            onStart: onStart,
+                            onChunk: onChunk
+                        )
+                    }
+                } else {
+                    result = try await runQwen4SpeculativeGeneration(
+                        model: qwen4,
+                        input: effectiveInput,
+                        cache: activeCache,
+                        parameters: params,
+                        context: context,
+                        tools: tools,
+                        cachedPrefixTokens: cachedPrefix,
+                        cachedTokens: cachedTokens,
+                        mtpContinuation: mtpCont,
+                        retainText: retainText,
+                        onStart: onStart,
+                        onChunk: onChunk
+                    )
+                }
+                if cachePrompt, let minOffset = activeCache.lazy.map(\.offset).min(), minOffset > 0,
+                   result.allTokens.count >= minOffset
+                {
+                    cacheBox.store(
+                        tokens: Array(result.allTokens.prefix(minOffset)),
+                        caches: activeCache,
+                        mtpContinuation: result.mtpContinuation
+                    )
+                }
+                return result.stats
+            }
+
+            let stream = try MLXLMCommon.generate(input: effectiveInput, cache: activeCache, parameters: params, context: context, wiredMemoryTicket: ticket)
+            let needTextForHybridCache = cachePrompt && !activeCache.allSatisfy(\.isTrimmable)
             if let onStart { await onStart(promptTokens) }
             for await event in stream {
                 switch event {
                 case .chunk(let piece):
-                    if retainText { fullText += piece }
+                    if retainText || needTextForHybridCache { fullText += piece }
                     if let onChunk { await onChunk(piece) }
                 case .info(let info):
                     predictedTokens = info.generationTokenCount
@@ -332,7 +425,18 @@ actor MLXEngine {
                 }
             }
             if cachePrompt {
-                cacheBox.store(tokens: flatTokens ?? tokens.asArray(Int32.self), caches: activeCache)
+                let promptVec = flatTokens ?? tokens.asArray(Int32.self)
+                if activeCache.allSatisfy(\.isTrimmable) {
+                    cacheBox.store(tokens: promptVec, caches: activeCache)
+                } else if let minOffset = activeCache.lazy.map(\.offset).min(), minOffset > 0 {
+                    var fullVec = promptVec
+                    if !fullText.isEmpty {
+                        fullVec.append(contentsOf: context.tokenizer.encode(text: fullText, addSpecialTokens: false).map(Int32.init))
+                    }
+                    if fullVec.count >= minOffset {
+                        cacheBox.store(tokens: Array(fullVec.prefix(minOffset)), caches: activeCache)
+                    }
+                }
             }
             return GenerationStats(
                 text: fullText,
