@@ -57,7 +57,10 @@ class Daemon(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
-        for delta, reason in [({'role': 'assistant', 'content': self.server.reply}, None), ({}, 'stop')]:
+        deltas = [({'role': 'assistant', 'content': self.server.reply}, None), ({}, 'stop')]
+        if reasoning := getattr(self.server, 'reasoning', None):
+            deltas.insert(0, ({'role': 'assistant', 'reasoning_content': reasoning}, None))
+        for delta, reason in deltas:
             chunk = dict(id='completion-test', object='chat.completion.chunk', created=1,
                          model=payload['model'], choices=[dict(index=0, delta=delta, finish_reason=reason)])
             self.wfile.write(f'data: {json.dumps(chunk)}\n\n'.encode())
@@ -263,6 +266,26 @@ fi''')
         body, = self.hub.chats
         self.assertFalse(body.get('tools'), 'A text-only session must not offer report_issue or other tools')
 
+    async def test_thinking_follows_omp_and_reasoning_returns_with_history(self):
+        await self.start_host(tools='')
+        self.hub.reasoning = 'The folder was already checked.'
+        await self.request('set_model', provider='roster', modelId=HUB_PICKER_ID)
+        await self.request('set_thinking_level', level='high')
+        self.assertEqual((await self.prompt('First turn.'))['status'], 'completed')
+        self.assertEqual((await self.request('get_last_assistant_text'))['text'], self.hub.reply)
+        self.assertEqual((await self.prompt('Second turn.'))['status'], 'completed')
+        await self.request('set_thinking_level', level='off')
+        self.assertEqual((await self.prompt('Third turn.'))['status'], 'completed')
+        first, second, third = self.hub.chats
+        for body, thinking in [(first, True), (second, True), (third, False)]:
+            self.assertIs(body['enable_thinking'], thinking)
+            self.assertIs(body['chat_template_kwargs']['enable_thinking'], thinking)
+        # A model that cannot read why it acted repeats the action: each turn's reasoning goes back.
+        self.assertEqual([m.get('reasoning_content') for m in second['messages'] if m['role'] == 'assistant'],
+                         [self.hub.reasoning])
+        self.assertEqual([m.get('reasoning_content') for m in third['messages'] if m['role'] == 'assistant'],
+                         [self.hub.reasoning] * 2)
+
     async def test_matching_model_names_and_short_keys(self):
         await self.start_host()
         second = 'hub-cafe1234' + 'b' * 56
@@ -289,8 +312,6 @@ fi''')
         self.assertEqual(body['model'], 'Importer/Long-Context')
         self.assertIn('read', [t['function']['name'] for t in body['tools']])
         self.assertIs(body['stream'], True)
-        self.assertIs(body['enable_thinking'], False)
-        self.assertIs(body['chat_template_kwargs']['enable_thinking'], False)
         self.assertEqual(self.qwen.chats, [])
 
         # The old listener remains live. A stale selection cannot send to it OR

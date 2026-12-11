@@ -64,6 +64,8 @@ On the next start, **Automatic** uses Splash for that verified package: text onl
 
 When a client omits sampling settings, Splash uses the sampling settings published in the model’s GGUF (for this Qwen4 package: temperature 1.0, top-k 20, top-p 0.95), the same values the llama.cpp backend applies. **Model settings → Advanced inference → Sampling preset** overrides them on the next start. Explicit request values, such as `temperature: 0` for benchmarks, still take precedence.
 
+Splash returns a reply’s reasoning as `reasoning_content`, beside `content`, and reads it back from the assistant turns a client resends, as the llama.cpp backend does. Thinking stays off unless the request enables it (`enable_thinking`, `reasoning_effort: high`). Reasoning takes at most half of the reply’s output limit; `thinking_budget_tokens` or `reasoning_budget_tokens` sets another limit, `-1` removes it and `0` turns thinking off.
+
 On the M5 Max above, an old/new/new/old comparison with the **AtomicChat Uncensored-AD IQ4_XS** target and Q4_K_M drafter improved single-stream decode from **104 to 147 output tok/s** on four fresh code prompts. All four greedy token sequences matched (4K context, 128 output tokens, depth 7, `p_min=0.4`, prompt cache off). Reproduce with `python3 tests/bench_dflash.py OLD_SERVER NEW_SERVER TARGET.gguf DRAFT.gguf NEW_OUTPUT_DIR --tokens 128`. Aggregate throughput from simultaneous requests is not the speed of one answer.
 
 ## Install from a release
@@ -130,6 +132,8 @@ In stock omp, `/roster` refreshes model status and opens a picker. Choose a mode
 In the plugin’s model picker, imported models use a readable name and a short installation suffix so different copies stay selectable. The unified API still uses the full installation ID. After updating the plugin, start a new omp session and reselect the model if you previously selected a `hub-…` ID.
 
 The plugin sends the selected model’s chat requests to Roster on loopback. Roster owns model startup; no weights or API key are copied to omp. Coding tools and file permissions belong to **omp**, not Roster Workspace. Selecting a local chat model does not change omp’s other model roles or fallback settings.
+
+The plugin follows omp’s thinking level. With thinking off, replies skip reasoning. At any other level the model reasons before it answers or calls a tool, and omp sends that reasoning back with the conversation so the model can read why it made its earlier calls.
 
 To check generation without tools, replace `MODEL_ID` with the selector shown under **roster** in `/model` and run `PI_AUTO_QA=0 omp -p --tools= --no-title --model roster/MODEL_ID 'Reply with only the word APRICOT.'` in an empty directory. `--no-tools` would also disable the plugin; `--tools=` alone can still offer omp’s optional `report_issue` tool. `PI_AUTO_QA=0` disables that tool for this invocation only. For coding, keep the tools you need.
 

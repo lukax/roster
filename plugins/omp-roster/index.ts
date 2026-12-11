@@ -124,7 +124,7 @@ export default async function roster(pi: ExtensionAPI) {
 			models: Array.from(routes, ([selector, r]) => {
 				const safeContext = r.context >= 16384 ? Math.floor(r.context * 0.9) : r.context;
 				return {
-					id: selector, name: displayName(r), input: ["text"], reasoning: false,
+					id: selector, name: displayName(r), input: ["text"], reasoning: true,
 					contextWindow: safeContext, maxTokens: Math.min(32768, Math.floor(safeContext / 2)),
 					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 				};
@@ -132,8 +132,12 @@ export default async function roster(pi: ExtensionAPI) {
 			streamSimple(model, context, options) {
 				const route = routes.get(model.id);
 				if (!route) throw new Error("Model no longer registered. Run /roster in omp.");
+				// Thinking follows omp's level through the template switch, and each turn's reasoning
+				// returns with its history: a model that cannot read why it made a call makes it again.
 				return streamSimple({ ...model, api: "openai-completions", id: route.wire, baseUrl: `${route.url}/v1`,
-					compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: "max_tokens" } }, context, {
+					compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: "max_tokens",
+						supportsReasoningParams: true, thinkingFormat: "qwen", reasoningDisableMode: "qwen-enable-thinking-false",
+						replayReasoningContent: true, qwenPreserveThinking: true } }, context, {
 					...options, apiKey: "roster-local",
 					// A replaced listener must never redirect a prompt away from this loopback route.
 					fetch: (input, init) => fetch(input, { ...init, redirect: "manual" }),
@@ -146,13 +150,14 @@ export default async function roster(pi: ExtensionAPI) {
 						} else if ((await endpoint(route.id))?.url !== route.url) {
 							throw new Error("Roster model stopped or moved. Start it in Roster, then run /roster.");
 						}
-						if (!model.reasoning && final && typeof final === "object" && !Array.isArray(final)) {
+						if (final && typeof final === "object" && !Array.isArray(final)) {
+							// A template thinks when nothing says otherwise. State omp's choice in both
+							// places the workers read it, so thinking is on only when omp asked for it.
 							const body = final as Record<string, unknown>;
 							const kwargs = body.chat_template_kwargs && typeof body.chat_template_kwargs === "object"
 								? (body.chat_template_kwargs as Record<string, unknown>) : undefined;
-							if (body.enable_thinking === undefined && kwargs?.enable_thinking === undefined) {
-								return { ...body, enable_thinking: false, chat_template_kwargs: { ...(kwargs ?? {}), enable_thinking: false } };
-							}
+							const thinking = (body.enable_thinking ?? kwargs?.enable_thinking) === true;
+							return { ...body, enable_thinking: thinking, chat_template_kwargs: { ...(kwargs ?? {}), enable_thinking: thinking } };
 						}
 						return final;
 					},

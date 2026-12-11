@@ -118,12 +118,23 @@ def main(worker, model, package):
         evidence['messages'][0]['content'] = 'user-controlled only ' * 5000
         fetch(chat_path, dict(evidence, roster_fit_tool_results=True), 400)
         # A one-token thinking-mode reply cannot contain any visible answer before its closing
-        # delimiter. In particular a length-limited hidden token is still counted, never exposed.
+        # delimiter: the token is reasoning, counted and kept out of the answer.
         hidden = {'model': alias, 'enable_thinking': True, 'max_tokens': 1,
                   'messages': [{'role': 'user', 'content': 'Calculate 4872 * 7133.'}]}
         result = fetch(chat_path, hidden)
-        assert result['choices'][0]['message'] == {'role': 'assistant', 'content': ''}
+        message = result['choices'][0]['message']
+        assert message['content'] == '' and set(message) <= {'role', 'content', 'reasoning_content'}
         assert result['usage']['completion_tokens'] == 1 and result['timings']['predicted_n'] == 1
+        # Reasoning returns beside the answer and ends at its budget, which leaves the answer room.
+        # Sent back with its turn, the template renders it for the model again.
+        thought = fetch(chat_path, dict(hidden, max_tokens=256, thinking_budget_tokens=48))['choices'][0]['message']
+        assert thought['reasoning_content'] and thought['content']
+
+        def resumed(turn):
+            later = hidden['messages'] + [turn, {'role': 'user', 'content': 'Halve it.'}]
+            return fetch(chat_path, dict(hidden, messages=later))['usage']['prompt_tokens']
+        assert resumed(thought) > resumed({'role': 'assistant', 'content': thought['content']})
+        fetch(chat_path, dict(hidden, thinking_budget_tokens=-2), 400)
 
         def frames(path, payload):
             conn, resp = client(path, dict(payload, stream=True, stream_options={'include_usage': True}, timings_per_token=True))

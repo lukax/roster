@@ -11,6 +11,11 @@ struct SplashSampling {
     var minP: Float = 0
     var seed = UInt64.random(in: .min ... .max)
 }
+/// A reply that starts inside the template's reasoning block. The engine closes the block itself
+/// after `budget` tokens, and until it closes selects no stop token: this model otherwise ends some
+/// replies inside their reasoning, with no answer and no tool call. Where a call may follow, a call's
+/// opening closes the block too.
+struct SplashThinking { let budget: Int; let mayCallTools: Bool }
 struct SplashMetrics {
     let promptTokens, cachedTokens, generatedTokens, firstBatchTokens: Int
     let promptMS, decodeMS, wallMS: Double
@@ -22,6 +27,7 @@ private final class SplashTokenizer {
     let handle: OpaquePointer
     let count: Int
     private(set) var channels = [Int32: String]()
+    private(set) var endThink: Int32 = -1, toolCall: Int32 = -1
     // The GGUF's published sampling, else llama.cpp's own defaults: the same values
     // the llama.cpp backend applies to this file when Roster passes no sampler flags.
     let samplingDefaults: SplashSampling
@@ -36,6 +42,7 @@ private final class SplashTokenizer {
             guard id >= 0, channels.updateValue(name, forKey: id) == nil else {
                 throw SplashEngineError.invalid("Missing or ambiguous channel token in the GGUF vocabulary.")
             }
+            if name == "</think>" { endThink = id } else if name == "<tool_call>" { toolCall = id }
         }
         func meta(_ key: String) -> Double? {
             var value = 0.0
@@ -188,8 +195,11 @@ final class SplashEngine: @unchecked Sendable {
     var isRunning: Bool { child.isRunning }
     func stop() { child.stop() }
 
-    func prepare(messages: [[String: Any]], tools: [[String: Any]], thinking: Bool) throws -> SplashPrompt {
-        let json = try JSONSerialization.data(withJSONObject: ["messages": messages, "tools": tools], options: [.sortedKeys])
+    func prepare(messages: [[String: Any]], tools: [[String: Any]], thinking: Bool, preserveThinking: Bool? = nil) throws -> SplashPrompt {
+        // Every top-level key becomes a template variable; an absent one keeps the template's default.
+        var inputs: [String: Any] = ["messages": messages, "tools": tools]
+        inputs["preserve_thinking"] = preserveThinking
+        let json = try JSONSerialization.data(withJSONObject: inputs, options: [.sortedKeys])
         return try json.withUnsafeBytes { raw in
             try tokenizer.result(splash_prepare(tokenizer.handle, raw.bindMemory(to: UInt8.self).baseAddress, raw.count, thinking))
         }
@@ -200,7 +210,7 @@ final class SplashEngine: @unchecked Sendable {
         return try text.withUTF8 { try tokenizer.result(splash_tokenize(tokenizer.handle, $0.baseAddress, $0.count)).tokens }
     }
 
-    func generate(tokens: [Int32], maxTokens: Int, sampling s: SplashSampling, cachePrompt: Bool = true,
+    func generate(tokens: [Int32], maxTokens: Int, sampling s: SplashSampling, thinking: SplashThinking? = nil, cachePrompt: Bool = true,
                   cancelled: () -> Bool, onProgress: ((Int, UInt64) throws -> Void)? = nil,
                   onControl: ((String) throws -> Void)? = nil,
                   onText: (String) throws -> Void) throws -> SplashMetrics {
@@ -208,6 +218,7 @@ final class SplashEngine: @unchecked Sendable {
         defer { lane.unlock() }
         guard child.isRunning else { throw SplashEngineError.transport("Splash engine is not running.") }
         guard !tokens.isEmpty, maxTokens > 0, maxTokens <= contextSize - tokens.count,
+              thinking.map({ (1...maxTokens).contains($0.budget) }) ?? true,
               tokens.allSatisfy({ $0 >= 0 && $0 < tokenizer.count }) else {
             throw SplashEngineError.invalid("Invalid token IDs or request exceeds the Splash context.")
         }
@@ -220,16 +231,22 @@ final class SplashEngine: @unchecked Sendable {
         let id = nextID; nextID += 1
         let timeout: UInt64 = 3_600_000_000
         let deadline = SplashChild.now + Double(timeout) / 1e6
-        var frame = Wire.header(1, 118 + 4 * tokens.count)
+        var frame = Wire.header(1, 118 + 4 * (tokens.count + (thinking == nil ? 0 : 1)))
         frame.integer(id); frame.integer(UInt8(1)); frame.integer(UInt8(0)) // normal priority, unconstrained
         frame.integer(UInt64(Date().timeIntervalSince1970 * 1e6) + timeout); frame.integer(timeout)
         frame.integer(UInt32(maxTokens)); frame.integer(UInt32(tokens.count)); frame.integer(UInt32(0)) // no images
         frame.integer(s.temperature.bitPattern); frame.integer(s.topP.bitPattern); frame.integer(UInt32(s.topK))
         for value in [s.presencePenalty, s.frequencyPenalty, s.repetitionPenalty, s.minP] { frame.integer(value.bitPattern) }
-        frame.integer(s.seed); frame.integer(UInt32(0)); frame.integer(UInt32(0)); frame.integer(UInt32(2)) // return prefill progress
+        // Flags: return prefill progress, and strict thinking for a reply that starts in reasoning.
+        frame.integer(s.seed); frame.integer(UInt32(0)); frame.integer(UInt32(0)); frame.integer(UInt32(thinking == nil ? 2 : 6))
         frame.integer(cachePrompt ? 0 : UInt64.random(in: 1 ... .max)); frame.integer(cachePrompt ? 0 : UInt64.random(in: 1 ... .max))
-        frame.integer(UInt32.max); frame.integer(UInt32(0)); frame.integer(UInt32(0)); frame.integer(UInt32(0))
+        if let thinking { // budget, one end token, and the other token that ends thinking
+            frame.integer(UInt32(thinking.budget)); frame.integer(UInt32(1))
+            frame.integer(UInt32(thinking.mayCallTools ? tokenizer.toolCall : tokenizer.endThink))
+        } else { frame.integer(UInt32.max); frame.integer(UInt32(0)); frame.integer(UInt32(0)) }
+        frame.integer(UInt32(0)) // no shared prompt head
         tokens.withUnsafeBytes { frame.append(contentsOf: $0) } // arm64 macOS is little-endian
+        if thinking != nil { frame.integer(UInt32(tokenizer.endThink)) }
 
         var terminal = false
         defer { if !terminal { child.stop() } } // partial outbound/inbound frame: never reuse the lane

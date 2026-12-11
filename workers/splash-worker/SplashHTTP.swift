@@ -10,6 +10,8 @@ private func flag(_ value: Any?, _ fallback: Bool) throws -> Bool {
 
 private struct SplashRequest {
     let chat: SplashChat?, prompt: String?, stream: Bool, includeUsage: Bool, liveTimings: Bool, cachePrompt: Bool, thinking: Bool
+    let preserveThinking: Bool? // nil leaves the template's own default
+    let thinkingBudget: Int? // reasoning tokens before the engine closes it; -1 for no cap, nil for half the reply
     let fitToolResults: Bool
     let limit: Int
     var sampling = SplashSampling()
@@ -20,7 +22,7 @@ private struct SplashRequest {
         let chatEndpoint = path != "/v1/completions"
         if let id = body["model"], id as? String != alias { throw SplashHTTPError(404, "Unknown model") }
         let common: Set<String> = ["model", "stream", "stream_options", "timings_per_token", "max_tokens", "max_completion_tokens", "n_predict", "cache_prompt", "temperature", "top_p", "top_k", "min_p", "seed", "presence_penalty", "frequency_penalty", "repeat_penalty", "n", "stop", "user", "enable_thinking", "reasoning_budget_tokens", "thinking_budget_tokens", "reasoning_effort", "chat_template_kwargs"]
-        var extra: Set<String> = chatEndpoint ? ["messages", "tools", "tool_choice", "response_format"] : ["prompt"]
+        var extra: Set<String> = chatEndpoint ? ["messages", "tools", "tool_choice", "response_format", "preserve_thinking"] : ["prompt"]
         if path == "/v1/chat/completions" { extra.insert("roster_fit_tool_results") }
         guard body.keys.allSatisfy({ common.contains($0) || extra.contains($0) }) else { throw SplashHTTPError(400, "Unsupported completion option") }
         func number(_ key: String) throws -> NSNumber? {
@@ -57,19 +59,26 @@ private struct SplashRequest {
         guard (0...Int(Int32.max)).contains(sampling.topK) else { throw SplashHTTPError(400, "Invalid top_k") }
         if let n = try number("seed") { guard let seed = UInt64(exactly: n) else { throw SplashHTTPError(400, "Invalid seed") }; sampling.seed = seed }
         let kwargs = body["chat_template_kwargs"] as? SplashObject
-        guard body["chat_template_kwargs"] == nil || (kwargs != nil && kwargs!.keys.allSatisfy({ $0 == "enable_thinking" })) else { throw SplashHTTPError(400, "Unsupported chat template option") }
+        guard body["chat_template_kwargs"] == nil || (kwargs != nil && kwargs!.keys.allSatisfy({ $0 == "enable_thinking" || $0 == "preserve_thinking" })) else { throw SplashHTTPError(400, "Unsupported chat template option") }
+        var preserve = [Bool]()
+        for opt in [body["preserve_thinking"], kwargs?["preserve_thinking"]].compactMap({ $0 }) { preserve.append(try flag(opt, true)) }
+        guard Set(preserve).count <= 1 else { throw SplashHTTPError(400, "Conflicting preserve_thinking options") }
+        preserveThinking = preserve.first
         var modes = [Bool]()
         for opt in [body["enable_thinking"], kwargs?["enable_thinking"]].compactMap({ $0 }) { modes.append(try flag(opt, false)) }
         if let effort = body["reasoning_effort"] {
             guard let e = effort as? String, ["none", "off", "high"].contains(e) else { throw SplashHTTPError(400, "Supported reasoning efforts: off, high") }
             modes.append(e == "high")
         }
+        var budgets = Set<Int>()
         for key in ["reasoning_budget_tokens", "thinking_budget_tokens"] {
             if let b = try integer(key) {
-                guard b == 0 || b == -1 else { throw SplashHTTPError(400, "Positive reasoning budgets are not supported") }
-                if b == 0 { modes.append(false) }
+                guard b >= -1 else { throw SplashHTTPError(400, "Invalid \(key)") }
+                if b == 0 { modes.append(false) } else { budgets.insert(b) }
             }
         }
+        guard budgets.count <= 1 else { throw SplashHTTPError(400, "Conflicting thinking budgets") }
+        thinkingBudget = budgets.first
         guard Set(modes).count <= 1 else { throw SplashHTTPError(400, "Conflicting thinking options") }
         thinking = modes.first ?? false
         if chatEndpoint { chat = try SplashChat(body); prompt = nil }
@@ -205,7 +214,7 @@ final class SplashHTTPServer: @unchecked Sendable {
         if let chat = request.chat {
             func render(_ messages: [SplashObject]) throws -> SplashPrompt {
                 guard !peer.cancelled else { throw CancellationError() }
-                do { return try engine.prepare(messages: messages, tools: chat.tools, thinking: request.thinking) }
+                do { return try engine.prepare(messages: messages, tools: chat.tools, thinking: request.thinking, preserveThinking: request.preserveThinking) }
                 catch { throw SplashHTTPError(400, "Chat history is incompatible with the model template") }
             }
             var prompt = try render(chat.messages)
@@ -240,38 +249,51 @@ final class SplashHTTPServer: @unchecked Sendable {
         guard !tokens.isEmpty, tokens.count < config.context else { throw SplashHTTPError(400, "Prompt does not fit the configured context") }
         let maxTokens = min(request.limit, config.context - tokens.count)
         let chat = request.chat != nil, id = (chat ? "chatcmpl-" : "cmpl-") + UUID().uuidString, created = Int(Date().timeIntervalSince1970)
+        // Reasoning takes at most half the reply unless the client set its own budget, so an answer has room.
+        let thinking = chat && startsThinking ? SplashThinking(
+            budget: request.thinkingBudget.map { $0 < 0 ? maxTokens : min($0, maxTokens) } ?? max(1, maxTokens / 2),
+            mayCallTools: request.chat?.schemas.isEmpty == false) : nil
         func envelope(_ choices: [SplashObject]) -> SplashObject {
             ["id": id, "model": config.alias, "created": created, "object": chat ? (request.stream ? "chat.completion.chunk" : "chat.completion") : "text_completion", "choices": choices]
         }
-        func choice(_ text: String?, finish: String? = nil, role: Bool = false) -> SplashObject {
+        func choice(_ text: String?, finish: String? = nil, role: Bool = false, reasoning: Bool = false) -> SplashObject {
             var result: SplashObject = ["index": 0, "finish_reason": finish as Any? ?? NSNull()]
             if chat {
-                var delta: SplashObject = [:]; delta["content"] = text; if role { delta["role"] = "assistant" }; result["delta"] = delta
+                var delta: SplashObject = [:]; delta[reasoning ? "reasoning_content" : "content"] = text; if role { delta["role"] = "assistant" }; result["delta"] = delta
             } else { result["text"] = text ?? "" }; return result
         }
         func emit(_ frame: SplashObject) throws {
             if let adapter { for (name, event) in try adapter.chunk(frame) { try peer.event(event, name: name) } }
             else { try peer.event(frame) }
         }
-        var projection = SplashProjection(thinking: startsThinking, schemas: request.chat?.schemas), content = ""
+        var projection = SplashProjection(thinking: startsThinking, schemas: request.chat?.schemas), content = "", thoughts = ""
         var lastProgress: UInt64?, firstBatch: Int?
         if request.stream {
             try peer.startStream()
             if let adapter { for (name, event) in adapter.start(id: id, model: config.alias, promptTokens: tokens.count) { try peer.event(event, name: name) } }
             try emit(envelope([choice(nil, role: true)]))
         }
-        func output(_ piece: String) throws {
-            guard !piece.isEmpty else { return }
-            if request.stream { try emit(envelope([choice(piece)])) } else { content += piece }
+        // A chat reply's reasoning travels beside its content, as llama.cpp's reasoning_content does,
+        // so a client can send it back with the turn. A raw completion has no such channel.
+        func output(_ piece: String, reasoning: Bool = false) throws {
+            guard !piece.isEmpty, chat || !reasoning else { return }
+            if request.stream { try emit(envelope([choice(piece, reasoning: reasoning)])) }
+            else if reasoning { thoughts += piece } else { content += piece }
         }
-        let stats = try engine.generate(tokens: tokens, maxTokens: maxTokens, sampling: request.sampling, cachePrompt: request.cachePrompt, cancelled: { peer.cancelled }, onProgress: { n, micros in
+        let stats = try engine.generate(tokens: tokens, maxTokens: maxTokens, sampling: request.sampling, thinking: thinking, cachePrompt: request.cachePrompt, cancelled: { peer.cancelled }, onProgress: { n, micros in
             if firstBatch == nil { firstBatch = n }
             let decoded = n - firstBatch!
             guard request.stream, request.liveTimings, decoded > 0, micros > 0, lastProgress.map({ micros >= $0 && micros - $0 >= 100_000 }) ?? true else { return }
             lastProgress = micros; var chunk = envelope([])
             chunk["timings"] = ["predicted_n": n, "predicted_per_second": Double(decoded) * 1_000_000 / Double(micros)] as SplashObject
             try emit(chunk)
-        }, onControl: { try output(projection.control($0)) }, onText: { try output(projection.push($0)) })
+        }, onControl: {
+            let piece = try projection.control($0)
+            try output(piece.reasoning, reasoning: true); try output(piece.content)
+        }, onText: {
+            let piece = try projection.push($0)
+            try output(piece.reasoning, reasoning: true); try output(piece.content)
+        })
         let truncated = stats.finishReason == "length"
         try output(projection.finish(truncated: truncated))
         // Never give an executable structured call for a truncated assistant turn.
@@ -299,6 +321,8 @@ final class SplashHTTPServer: @unchecked Sendable {
             var c: SplashObject = ["index": 0, "finish_reason": reason]
             if chat {
                 var msg: SplashObject = ["role": "assistant", "content": content.isEmpty && !calls.isEmpty ? NSNull() as Any : content]
+                let reasoning = thoughts.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !reasoning.isEmpty { msg["reasoning_content"] = reasoning }
                 if !calls.isEmpty { msg["tool_calls"] = calls }; c["message"] = msg
             } else { c["text"] = content }
             var result = envelope([c]); result["usage"] = usage; result["timings"] = timings; try peer.json(200, adapter?.complete(result) ?? result)
