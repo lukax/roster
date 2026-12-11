@@ -1185,6 +1185,8 @@ private struct ModelPerformanceEditor: View {
         @Published var slotCache = false
         @Published var savedDraft = ""
         @Published var draftID = ""
+        @Published var savedSpec: SpeculativePreference = .auto
+        @Published var spec: SpeculativePreference = .auto
         @Published var candidateSizes: [String: Int64] = [:]
         @Published var feedback = ""
     }
@@ -1198,13 +1200,14 @@ private struct ModelPerformanceEditor: View {
     let saved: () -> Void
 
     private var dirty: Bool {
-        draft.parallel != draft.savedParallel || draft.slotCache != draft.savedSlotCache || draft.draftID != draft.savedDraft
+        draft.parallel != draft.savedParallel || draft.slotCache != draft.savedSlotCache || draft.draftID != draft.savedDraft || draft.spec != draft.savedSpec
     }
 
     private var draftCandidates: [PanelModel] {
         allModels
             .filter { $0.id != model.id && !$0.needsSetup && ($0.id == "qwen" || $0.id.hasPrefix("hub-")) }
             .sorted { a, b in
+                if a.isDraftHelper != b.isDraftHelper { return a.isDraftHelper }
                 let sa = draft.candidateSizes[a.id] ?? Int64.max
                 let sb = draft.candidateSizes[b.id] ?? Int64.max
                 return sa != sb ? sa < sb : a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
@@ -1219,6 +1222,8 @@ private struct ModelPerformanceEditor: View {
         draft.slotCache = draft.savedSlotCache
         draft.savedDraft = DraftModelPreference.read(id: model.id, controlRoot: controlRoot) ?? ""
         draft.draftID = draft.savedDraft
+        draft.savedSpec = SpeculativePreference.read(id: model.id, controlRoot: controlRoot)
+        draft.spec = draft.savedSpec
         draft.feedback = ""
     }
 
@@ -1227,9 +1232,11 @@ private struct ModelPerformanceEditor: View {
             try ParallelSlotsPreference.write(draft.parallel, id: model.id, controlRoot: controlRoot)
             try SlotCachePreference.write(draft.slotCache, id: model.id, controlRoot: controlRoot)
             try DraftModelPreference.write(draft.draftID.isEmpty ? nil : draft.draftID, id: model.id, controlRoot: controlRoot)
+            try SpeculativePreference.write(draft.spec, id: model.id, controlRoot: controlRoot)
             draft.savedParallel = draft.parallel
             draft.savedSlotCache = draft.slotCache
             draft.savedDraft = draft.draftID
+            draft.savedSpec = draft.spec
             draft.feedback = andRestart ? "" : "Saved for next start."
             ModelActivity.shared.record("Saved performance settings.", model: model.name)
             saved()
@@ -1241,6 +1248,15 @@ private struct ModelPerformanceEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if model.isDraftHelper {
+                HStack(spacing: 8) {
+                    Image(systemName: "hare").frame(width: 20).foregroundStyle(.indigo)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Speculative draft model").font(.callout)
+                        Text("Pair this helper under a target model’s settings → Draft model.").font(.caption).foregroundStyle(.secondary)
+                    }
+                }.padding(.vertical, 9)
+            } else {
             HStack(spacing: 8) {
                 Image(systemName: "square.stack.3d.up").frame(width: 20).foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 1) {
@@ -1284,8 +1300,25 @@ private struct ModelPerformanceEditor: View {
                             Text("Unavailable draft").tag(draft.savedDraft)
                         }
                         ForEach(draftCandidates) { candidate in
+                            let quantSuffix = candidate.quantTag.map { " · \($0)" } ?? ""
                             let sizeSuffix = draft.candidateSizes[candidate.id].map { " · \(SizeText.bytes($0))" } ?? ""
-                            Text(verbatim: candidate.name + sizeSuffix).tag(candidate.id)
+                            Text(verbatim: candidate.name + quantSuffix + sizeSuffix).tag(candidate.id)
+                        }
+                    }.labelsHidden().frame(maxWidth: 190, alignment: .trailing)
+                }.padding(.vertical, 9)
+            }
+            if !model.isMLX {
+                Divider().padding(.leading, 28)
+                HStack(spacing: 8) {
+                    Image(systemName: "bolt.horizontal").frame(width: 20).foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Speculative decoding").font(.callout)
+                        Text("Auto selects tuned MTP or DFlash2 for this model").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 8)
+                    Picker("Speculative decoding", selection: $draft.spec) {
+                        ForEach(SpeculativePreference.allCases) { mode in
+                            Text(mode.label).tag(mode)
                         }
                     }.labelsHidden().frame(maxWidth: 190, alignment: .trailing)
                 }.padding(.vertical, 9)
@@ -1297,6 +1330,7 @@ private struct ModelPerformanceEditor: View {
             }
             if !draft.feedback.isEmpty {
                 Text(draft.feedback).font(.caption).foregroundStyle(.secondary).padding(.leading, 28).padding(.bottom, 8)
+            }
             }
         }.controlSize(.small)
             .onAppear(perform: load)

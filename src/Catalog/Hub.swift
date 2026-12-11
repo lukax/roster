@@ -1254,6 +1254,13 @@ enum Hub {
         } catch let error as POSIXError where error.code == .ENOENT { return nil }
     }
 
+    private static let draftSidecarRegex = #/(?:^|[._-])(dflash2?|eagle3|dspark)(?:$|[._-])/#
+
+    static func isDraftSidecar(_ path: String) -> Bool {
+        let name = URL(fileURLWithPath: path).lastPathComponent.lowercased()
+        return name.firstMatch(of: draftSidecarRegex) != nil
+    }
+
     static func removalPlan(for id: String, weightsPath: String?, sourceRoot: String?, root: URL = Hub.models) throws -> ModelRemovalPlan {
         guard sourceRoot == nil else { throw HubError("Folder-indexed models are not deleted from disk. Remove the scanned folder instead.") }
         let weights = try managedWeights(id, path: weightsPath, root: root)
@@ -1272,7 +1279,7 @@ enum Hub {
             try sidecar(receipt, "receipt.json")
             try sidecar(receipt.deletingLastPathComponent().appendingPathComponent("local.roster.\(id).log"), "server.log")
         } else { try sidecar(weights.folder.appendingPathComponent("server.log"), "server.log") }
-        for setting in ["ports", "caps", "ctx", "reasoning", "sampling", "parallel", "draft", "slotcache", "mmproj"] {
+        for setting in ["ports", "caps", "ctx", "reasoning", "sampling", "parallel", "draft", "slotcache", "mmproj", "spec"] {
             try sidecar(control.appendingPathComponent("\(setting)/\(id)", isDirectory: false), setting)
         }
         try sidecar(control.appendingPathComponent("benchmarks/\(id).json", isDirectory: false), "benchmark.json")

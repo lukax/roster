@@ -307,6 +307,11 @@ struct TestModelDelete {
         expect(DraftModelPreference.read(id: id, controlRoot: control) == "qwen", "draft round-trip failed")
         try DraftModelPreference.write(nil, id: id, controlRoot: control)
         expect(DraftModelPreference.read(id: id, controlRoot: control) == nil, "draft reset failed")
+        expect(SpeculativePreference.read(id: id, controlRoot: control) == .auto, "spec default failed")
+        try SpeculativePreference.write(.mtpK1, id: id, controlRoot: control)
+        expect(SpeculativePreference.read(id: id, controlRoot: control) == .mtpK1, "spec round-trip failed")
+        try SpeculativePreference.write(.auto, id: id, controlRoot: control)
+        expect(SpeculativePreference.read(id: id, controlRoot: control) == .auto, "spec reset failed")
 
         try SlotCachePreference.write(true, id: id, controlRoot: control)
         expect(SlotCachePreference.read(id: id, controlRoot: control) == true, "slotcache on failed")

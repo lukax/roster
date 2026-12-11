@@ -188,7 +188,9 @@ import Foundation
 
         var draftRow = PanelModel(id: "df", name: "dflash-Qwen4-35B-A3B", state: "stopped", port: 0)
         draftRow.weightsPath = "/Models/dflash-Qwen4-35B-A3B-Q4_K_M.gguf"
-        precondition(draftRow.quantTag == "Q4_K_M" && draftRow.isDraftHelper)
+        draftRow.plan = "start needs about 0.4 GiB"
+        precondition(draftRow.quantTag == "Q4_K_M" && draftRow.isDraftHelper && !draftRow.canRequestStart)
+        precondition(Hub.isDraftSidecar("MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf") && !Hub.isDraftSidecar("Qwen4-35B-A3B-Q8_0.gguf"))
 
         print("Verified model-only catalog selection and repositories without weights.")
     }

@@ -41,11 +41,13 @@ struct CatalogFit {
 enum CatalogPick: String, CaseIterable {
     case largest = "Largest in base budget"
     case smaller = "More memory headroom"
+    case fast4Bit = "Fast 4-bit"
 
     var reason: String {
         switch self {
         case .largest: return "Largest model whose base estimate fits this budget."
         case .smaller: return "Next smaller download of the same model; speed on this Mac is unmeasured."
+        case .fast4Bit: return "4-bit speed/quality sweet spot on Apple Silicon — avoids heavy 8-bit bandwidth and slow 2-bit dequant."
         }
     }
 }
@@ -428,25 +430,45 @@ final class CatalogModel: ObservableObject {
         return components.joined(separator: "/")
     }
 
+    private static let fast4BitOrder = ["ud-iq4_xs", "ud-q4_k_m", "q4_k_m", "ad-q4_k_m", "ud-q4_k_xl", "iq4_xs", "ad-iq4_xs", "iq4_nl", "q4_k_s", "q4_0"]
+
+    private static func fast4BitPriority(_ path: String) -> Int? {
+        guard let m = path.wholeMatch(of: quantName) else { return nil }
+        return fast4BitOrder.firstIndex(of: m.2.lowercased())
+    }
+
     private func recommendations(budget: Double?) -> [CatalogPick: String] {
         guard let budget else { return [:] }
         if let cachedBestFit, cachedBestFit.budget == budget { return cachedBestFit.paths }
+        let nonDraft = modelFiles.filter { !Hub.isDraftSidecar($0.path) }
+        let candidates = nonDraft.isEmpty ? modelFiles : nonDraft
         func preferred(_ file: HubFile, over other: HubFile?) -> Bool {
             guard let other else { return true }
             return file.bytes > other.bytes || (file.bytes == other.bytes && file.path < other.path)
         }
-        var best: HubFile?, smaller: HubFile?
-        for file in modelFiles where preferred(file, over: best) {
+        var best: HubFile?, smaller: HubFile?, fast: HubFile?
+        for file in candidates where preferred(file, over: best) {
             if let remaining = CatalogFit(bytes: file.bytes, budget: budget, workload: workload).remaining, remaining >= 0 { best = file }
         }
         if let best, let family = Self.quantFamily(best.path) {
-            for file in modelFiles where file.bytes > 0 && file.bytes < best.bytes && preferred(file, over: smaller) {
+            for file in candidates where file.bytes > 0 && file.bytes < best.bytes && preferred(file, over: smaller) {
                 if Self.quantFamily(file.path) == family { smaller = file }
+            }
+            var bestPriority = Int.max
+            for file in candidates where file.bytes > 0 && file.path != best.path && file.path != smaller?.path {
+                guard Self.quantFamily(file.path) == family,
+                      let p = Self.fast4BitPriority(file.path),
+                      let remaining = CatalogFit(bytes: file.bytes, budget: budget, workload: workload).remaining, remaining >= 0 else { continue }
+                if p < bestPriority || (p == bestPriority && (fast == nil || file.bytes < fast!.bytes || (file.bytes == fast!.bytes && file.path < fast!.path))) {
+                    bestPriority = p
+                    fast = file
+                }
             }
         }
         var paths = [CatalogPick: String]()
         paths[.largest] = best?.path
         paths[.smaller] = smaller?.path
+        paths[.fast4Bit] = fast?.path
         cachedBestFit = (budget, paths)
         return paths
     }
@@ -1072,6 +1094,7 @@ private final class RowHover: ObservableObject {
         switch pick {
         case .largest: return .accentColor
         case .smaller: return .blue
+        case .fast4Bit: return .green
         }
     }
 
@@ -1091,6 +1114,14 @@ private final class RowHover: ObservableObject {
                             .background(Color.teal.opacity(0.12), in: Capsule())
                             .fixedSize()
                             .help("Native Apple Silicon MLX model")
+                    }
+                    if Hub.isDraftSidecar(file.path) {
+                        Text("Draft")
+                            .font(.caption2.weight(.semibold)).foregroundStyle(.indigo)
+                            .padding(.horizontal, 6).padding(.vertical, 1.5)
+                            .tintedPill(.indigo)
+                            .fixedSize()
+                            .help("Speculative draft model — pair it under a target model’s settings")
                     }
                     if let projector {
                         HStack(spacing: 3) {

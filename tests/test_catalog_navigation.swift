@@ -133,6 +133,21 @@ import SwiftUI
         precondition(ladder.badges(for: names[4], budget: 9) == [.largest])
         precondition(ladder.badges(for: names[4], budget: 8).isEmpty)
         precondition(ladder.rankedVisibleFiles(budget: 9).map(\.path).filter { $0 == names[4] }.count == 1)
+
+        let withDraft = CatalogModel(loadRevision: { id in
+            HubRevision(repo: id, sha: String(repeating: "c", count: 40), files: [
+                HubFile(path: "MTP/dflash-model-Q8_0.gguf", bytes: 10 * gib),
+                HubFile(path: "Q8_0/model-Q8_0.gguf", bytes: 10 * gib),
+                HubFile(path: "Q6_K/model-Q6_K.gguf", bytes: 7 * gib),
+                HubFile(path: "UD-IQ4_XS/model-UD-IQ4_XS.gguf", bytes: 4 * gib),
+            ])
+        }, onInstall: {}, requestScanFolder: {})
+        withDraft.select("org/with-draft")
+        await until("Draft exclusion did not load") { !withDraft.loading }
+        precondition(withDraft.badges(for: "MTP/dflash-model-Q8_0.gguf", budget: 16).isEmpty)
+        precondition(withDraft.badges(for: "Q8_0/model-Q8_0.gguf", budget: 16) == [.largest])
+        precondition(withDraft.badges(for: "Q6_K/model-Q6_K.gguf", budget: 16) == [.smaller])
+        precondition(withDraft.badges(for: "UD-IQ4_XS/model-UD-IQ4_XS.gguf", budget: 16) == [.fast4Bit])
     }
 
     private static func until(_ reason: String, _ condition: () -> Bool) async {

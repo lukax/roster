@@ -297,6 +297,39 @@ enum SlotCachePreference: Equatable, Sendable {
     }
 }
 
+enum SpeculativePreference: String, CaseIterable, Equatable, Hashable, Sendable, Identifiable {
+    case auto = "auto"
+    case mtpK2 = "mtp-k2"
+    case mtpK1 = "mtp-k1"
+    case dflash2P04 = "dflash2-p04"
+    case dflash2Prob = "dflash2-prob"
+    case ngramOnly = "ngram-only"
+    case off = "off"
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .auto: return "Auto (Recommended)"
+        case .mtpK2: return "MTP (k=2 · balanced)"
+        case .mtpK1: return "MTP (k=1 · prose)"
+        case .dflash2P04: return "DFlash2 (p-min 0.4)"
+        case .dflash2Prob: return "DFlash2 (probabilistic)"
+        case .ngramOnly: return "N-gram only"
+        case .off: return "Off"
+        }
+    }
+
+    static func read(id: String, controlRoot: URL) -> Self {
+        guard let line = SafeProfileFile.readLine(subdirectory: "spec", id: id, controlRoot: controlRoot),
+              let value = Self(rawValue: line) else { return .auto }
+        return value
+    }
+
+    static func write(_ value: Self, id: String, controlRoot: URL) throws {
+        try SafeProfileFile.writeLine(value == .auto ? nil : value.rawValue, subdirectory: "spec", id: id, controlRoot: controlRoot)
+    }
+}
+
 enum SamplingPreset: Equatable, Hashable, Sendable {
     case runtimeDefault
     case qwen3

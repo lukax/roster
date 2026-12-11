@@ -669,10 +669,23 @@ submit_job() {
       set -- "$@" --warm-slots-on-sleep
     fi
   fi
-  if [ "$draft_weights" != - ]; then
+  spec_pref=auto
+  spfile="$control/spec/$id"
+  if [ -f "$spfile" ] && [ ! -L "$spfile" ] && [ -s "$spfile" ]; then
+    spec_pref=$(/usr/bin/head -n 1 "$spfile" | /usr/bin/tr -d '[:space:]')
+  fi
+  if [ "$spec_pref" = off ] && [ "$mode_kind" != mlx ]; then
+    set -- "$@" --spec-type none
+  elif [ "$spec_pref" = ngram-only ] && [ "$mode_kind" = metal ] && [ "$id" != deepseek41-coder ]; then
+    set -- "$@" --spec-type ngram-simple
+  elif [ "$draft_weights" != - ]; then
     case "$spec_hint" in
       draft-dflash2)
-        set -- "$@" --spec-type ngram-simple,draft-dflash2 --spec-draft-p-min 0.4 --model-draft "$draft_weights";;
+        if [ "$spec_pref" = dflash2-prob ]; then
+          set -- "$@" --spec-type ngram-simple,draft-dflash2 --spec-draft-sampling probabilistic --model-draft "$draft_weights"
+        else
+          set -- "$@" --spec-type ngram-simple,draft-dflash2 --spec-draft-p-min 0.4 --model-draft "$draft_weights"
+        fi;;
       draft-dflash|draft-eagle3|draft-dspark)
         set -- "$@" --spec-type "$spec_hint" --model-draft "$draft_weights";;
       *)
@@ -680,7 +693,11 @@ submit_job() {
     esac
   elif [ "$mode_kind" = metal ] && [ "$id" != deepseek41-coder ]; then
     if [ "$spec_hint" = mtp ]; then
-      set -- "$@" --spec-type draft-mtp,ngram-simple --spec-draft-sampling probabilistic --spec-draft-n-max 2
+      if [ "$spec_pref" = mtp-k1 ]; then
+        set -- "$@" --spec-type draft-mtp,ngram-simple --spec-draft-sampling probabilistic --spec-draft-n-max 1
+      else
+        set -- "$@" --spec-type draft-mtp,ngram-simple --spec-draft-sampling probabilistic --spec-draft-n-max 2
+      fi
     else
       set -- "$@" --spec-type ngram-simple
     fi

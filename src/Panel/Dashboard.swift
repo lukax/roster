@@ -30,7 +30,6 @@ struct PanelModel: Identifiable {
 
     private static let ggufQuantRegex = #/(?i)[._-](?:(?:AD|UD)-)?(I?Q[1-8][A-Z0-9_]*|BF16|F16|F32)(?:-\d+-of-\d+)?\.gguf$/#
     private static let mlxQuantRegex = #/(?i)(?:^|[._-])(oQ[2-8][a-z0-9]*|[2-8]bit|mxfp4|nvfp4|bf16|fp16)(?:$|[._-])/#
-    private static let draftHelperRegex = #/(?:^|[._-])(dflash2?|eagle3|dspark)(?:$|[._-])/#
 
     var quantTag: String? {
         guard let weightsPath else { return nil }
@@ -46,15 +45,12 @@ struct PanelModel: Identifiable {
         guard let tag, !name.localizedCaseInsensitiveContains(tag) else { return nil }
         return tag
     }
-
     var isDraftHelper: Bool {
-        guard let weightsPath else { return false }
-        let file = URL(fileURLWithPath: weightsPath).lastPathComponent.lowercased()
-        return file.firstMatch(of: Self.draftHelperRegex) != nil
+        weightsPath.map(Hub.isDraftSidecar) ?? false
     }
     var decision: String { String(plan.prefix { !$0.isWhitespace }) }
     var canRequestStart: Bool {
-        stopped && !needsSetup && ["start", "switch", "trial", "start-anyway"].contains(decision)
+        !isDraftHelper && stopped && !needsSetup && ["start", "switch", "trial", "start-anyway"].contains(decision)
     }
     var running: Bool { state == "ready" }
     // The controller verifies listener ownership and HTTP health separately
@@ -304,7 +300,7 @@ struct Dashboard: View {
     @ViewBuilder private func rowMenuItems(_ m: PanelModel) -> some View {
         if PanelModel.registered(m.state) {
             Button("Stop model…") { act(.stop(m.id)) }.disabled(busy)
-        } else {
+        } else if !m.isDraftHelper {
             Button("Start model…") { act(.confirmStart(m.id)) }
                 .disabled(busy || !m.canRequestStart)
         }
@@ -434,15 +430,20 @@ struct Dashboard: View {
                         Text(verbatim: m.caption).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
                 } else if m.stopped {
-                    let baseDetail = m.decision == "start"
-                        ? (stoppedReason.map { "Ready to start · \($0)" } ?? "Ready to start")
-                        : m.caption
-                    let detail = compact && compactBench != nil ? "\(baseDetail) · \(compactBench!)" : baseDetail
-                    Text(verbatim: detail).font(.caption)
-                        .foregroundStyle(lowMemory ? Color.orange : Color.secondary)
-                        .lineLimit(lowMemory ? 2 : 1)
-                        .fixedSize(horizontal: false, vertical: lowMemory)
-                        .help(PlanContract.detail(m.plan))
+                    if m.isDraftHelper {
+                        Text("Draft helper · pair in Model settings")
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    } else {
+                        let baseDetail = m.decision == "start"
+                            ? (stoppedReason.map { "Ready to start · \($0)" } ?? "Ready to start")
+                            : m.caption
+                        let detail = compact && compactBench != nil ? "\(baseDetail) · \(compactBench!)" : baseDetail
+                        Text(verbatim: detail).font(.caption)
+                            .foregroundStyle(lowMemory ? Color.orange : Color.secondary)
+                            .lineLimit(lowMemory ? 2 : 1)
+                            .fixedSize(horizontal: false, vertical: lowMemory)
+                            .help(PlanContract.detail(m.plan))
+                    }
                 }
                 statusLine(m, i)
             }
@@ -483,17 +484,18 @@ struct Dashboard: View {
         .padding(.trailing, 8)
         .help("Model actions for \(m.name)")
         .accessibilityLabel("Actions for \(m.name)")
-        if m.endpointVerified || canStart || showReport {
+        if m.endpointVerified || canStart || showReport || m.isDraftHelper {
             let outline = RoundedRectangle(cornerRadius: 10, style: .continuous)
             HStack(spacing: 4) {
                 Button {
-                    if showReport { act(.explain(i)) }
+                    if m.isDraftHelper && !m.endpointVerified { act(.modelSettings(m.id)) }
+                    else if showReport { act(.explain(i)) }
                     else { act(m.endpointVerified ? .chat(i) : .start(m.id)) }
                 } label: {
                     rowContent.contentShape(Rectangle())
                 }.buttonStyle(.plain)
-                    .accessibilityLabel(showReport ? "Why \(m.name) can’t start" : m.endpointVerified ? "Chat with \(m.name)" : "\(m.decision == "switch" ? "Switch to" : "Start") \(m.name)")
-                    .accessibilityHint(m.caption)
+                    .accessibilityLabel(m.isDraftHelper && !m.endpointVerified ? "Settings for \(m.name)" : showReport ? "Why \(m.name) can’t start" : m.endpointVerified ? "Chat with \(m.name)" : "\(m.decision == "switch" ? "Switch to" : "Start") \(m.name)")
+                    .accessibilityHint(m.isDraftHelper ? "Draft helper · pair in Model settings" : m.caption)
                 trailingMenu
             }
                 .accessibilityElement(children: .contain)
