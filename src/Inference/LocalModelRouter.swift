@@ -524,6 +524,13 @@ final class LocalModelRouter: ObservableObject {
                 sendJSON(to: client, status: 404, object: ["error": ["message": "Unknown or ambiguous model. Use an ID from /v1/models."]])
                 return
             }
+            if RouterToolLoop.detected(path: head.path, payload: payload) {
+                sendJSON(to: client, status: 400, object: ["error": [
+                    "code": "repeated_tool_loop",
+                    "message": "Six consecutive tool rounds repeated the same calls and results. Change the operation or send a new user message before retrying."
+                ]])
+                return
+            }
             let isFastRole = requested == ModelRole.fast.aliasID
             let matches = routes.lazy.filter { $0.id == id }.prefix(2)
             if matches.count > 1 {

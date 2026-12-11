@@ -143,6 +143,66 @@ def chat(model, text, **options):
     return {'model': model, 'messages': [{'role': 'user', 'content': text}], **options}
 
 
+def check_tool_loops(port, server, model):
+    def history(path, n=6, name='eval', notice=False):
+        messages = []
+        for i in range(n):
+            cid = f'call_{i}'
+            args = '{"code":"inspect","offset":0}' if i % 2 else '{ "offset": 0, "code": "inspect" }'
+            if path == CHAT:
+                messages += [{'role': 'assistant', 'tool_calls': [{'id': cid, 'type': 'function',
+                              'function': {'name': name, 'arguments': args}}]},
+                             {'role': 'tool', 'tool_call_id': cid, 'content': 'data-watch: null'}]
+            elif path == MESSAGES:
+                messages += [{'role': 'assistant', 'content': [{'type': 'tool_use', 'id': cid, 'name': name, 'input': json.loads(args)}]},
+                             {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': cid, 'content': 'data-watch: null'}]}]
+            else:
+                messages += [{'type': 'function_call', 'call_id': cid, 'name': name, 'arguments': args},
+                             {'type': 'function_call_output', 'call_id': cid, 'output': 'data-watch: null'}]
+            if notice:
+                messages.append({'role': 'user', 'content': [{'type': 'text', 'text':
+                                 f'<system-interrupt reason="tool_call_loop_detected">\nRepeated {i+1} times.\n</system-interrupt>'}]})
+        return messages
+
+    def submit(path, messages, blocked=False):
+        key = 'input' if path in (RESPONSES, RESPONSES_INPUT) else 'messages'
+        before = len(server.calls)
+        response = fetch(port, path, {'model': model, key: messages}, 400 if blocked else 200)
+        if blocked:
+            assert response['error']['code'] == 'repeated_tool_loop' and len(server.calls) == before
+        else:
+            assert len(server.calls) == before + 1
+
+    for path in (CHAT, MESSAGES, RESPONSES):
+        submit(path, history(path, 5))
+        submit(path, history(path), blocked=True)
+        submit(path, history(path) + [{'role': 'user', 'content': 'Try once more.'}])
+        submit(path, history(path, name='wait'))
+        submit(path, history(path, name='poll'))
+    submit(COUNT_TOKENS, history(MESSAGES))
+    submit(RESPONSES_INPUT, history(RESPONSES))
+    redirected = history(CHAT, notice=True)
+    submit(CHAT, redirected, blocked=True)
+    redirected[-1]['content'].append({'type': 'text', 'text': 'New instruction'})
+    submit(CHAT, redirected)
+    for change in ('output', 'offset', 'missing', 'name', 'user'):
+        h = history(CHAT)
+        if change == 'output': h[-5]['content'] = 'data-watch: updated'
+        if change == 'offset': h[-4]['tool_calls'][0]['function']['arguments'] = '{"code":"inspect","offset":1}'
+        if change == 'missing': h[-1]['tool_call_id'] = 'unmatched'
+        if change == 'name': h[-2]['tool_calls'][0]['function']['name'] = 'different'
+        if change == 'user': h.insert(-2, {'role': 'user', 'content': 'Try again'})
+        submit(CHAT, h)
+    parallel = []
+    for call, output in zip(history(CHAT)[::2], history(CHAT)[1::2]):
+        cid = output['tool_call_id'] + '-second'
+        call['tool_calls'].append({'type': 'function', 'id': cid, 'function': {'name': 'read', 'arguments': '{}'}})
+        parallel.extend([call, {'role': 'tool', 'tool_call_id': cid, 'content': 'other result'}, output])
+    submit(CHAT, parallel, blocked=True)
+    parallel[-2]['content'] = 'changed'
+    submit(CHAT, parallel)
+
+
 def check_http(port, first, second, loading):
     assert fetch(port, '/health') == {'status': 'ok', 'models': 2}
     listing = fetch(port, '/v1/models')
@@ -211,6 +271,7 @@ def check_http(port, first, second, loading):
     assert second.calls[-1] == (CHAT, dict(plain, model=second.model['id']))
     measured = next(r for r in fetch(port, '/v1/models')['data'] if r['id'] == 'fixture-b')
     assert measured['roster_decode_tps'] == 123.5, measured
+    check_tool_loops(port, first, 'roster/code')
 
 
 def check_lazy_start(port, proc, home, second):

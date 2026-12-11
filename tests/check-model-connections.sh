@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 out=$(mktemp -d "${TMPDIR:-/tmp}/roster-connections.XXXXXXXX")
 trap 'rm -rf "$out"' EXIT
 export PYTHONDONTWRITEBYTECODE=1
-xcrun swiftc $(inference_sources) src/Inference/LoopbackHTTP.swift src/Inference/LocalModelRouter.swift \
+xcrun swiftc $(inference_sources) src/Inference/LoopbackHTTP.swift src/Inference/LocalModelRouter.swift src/Inference/RouterToolLoop.swift \
     src/Integrations/ClientSnippets.swift src/Integrations/OpenCodeSetup.swift tests/test_local_model_router.swift -o "$out/router"
 xcrun swiftc src/Integrations/OmpPluginSetup.swift tests/test_omp_setup.swift -o "$out/setup"
 "$out/setup"

@@ -96,6 +96,8 @@ Copy client settings from a verified, running model. Direct configurations use t
 
 The **Unified API router** is on by default. Listing or selecting a model does not load it. The first completion request for a stopped model checks memory and starts it; if both models fit, the other stays running. If switching is necessary, Roster can automatically stop a single tracked worker that accepts shutdown while still asleep. An awake worker, multiple workers, or an older runtime that cannot safely hand off still requires confirmation. A worker started without memory tracking still blocks admission. Turning the router off disables this path.
 
+For routed chat, Messages, and Responses requests, six consecutive completed tool rounds with identical calls and results return HTTP 400 (`repeated_tool_loop`) before a worker starts or generates. Send a new user instruction or change the operation rather than retrying the same history. Changed arguments or results, including pagination, reset the count; `wait` and `poll` are exempt. Direct worker connections bypass this guard.
+
 To connect OpenCode, open **App Settings → Local services → Model connections → Connect OpenCode…**. Review the destination and proposed `roster` provider before saving. Restart OpenCode to load the configuration. When the library or router port changes, use **Review changes…** to update it; Roster does not rewrite your configuration in the background. For a manual connection to one worker, leave the router off and use the model’s **Connect clients → OpenCode → Copy**.
 
 ## Launch coding agents with `roster start`

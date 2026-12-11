@@ -13,7 +13,7 @@ app_library_sources() {
     inference_sources
     printf '%s\n' \
         src/App/Controls.swift src/App/ModelControllerProcess.swift src/App/ModelNotifier.swift src/App/GlobalHotkey.swift \
-        src/Inference/LocalModelRouter.swift src/Inference/ModelBenchmark.swift src/Inference/LoopbackHTTP.swift \
+        src/Inference/LocalModelRouter.swift src/Inference/RouterToolLoop.swift src/Inference/ModelBenchmark.swift src/Inference/LoopbackHTTP.swift \
         src/Library/LocalModel.swift src/Panel/Dashboard.swift src/Panel/DesignSystem.swift src/Panel/PanelRoutes.swift \
         src/Settings/StarterGuide.swift src/Settings/PanelPreferences.swift src/Settings/Dependencies.swift \
         src/Updates/RuntimeUpdates.swift src/Updates/AppRelease.swift src/Activity/ModelActivity.swift src/Activity/LiveTelemetry.swift \
