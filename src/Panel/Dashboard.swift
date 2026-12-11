@@ -260,16 +260,6 @@ struct Dashboard: View {
                         .buttonStyle(.borderedProminent).keyboardShortcut("b", modifiers: .command)
                         .help("Add a model from Hugging Face or your Mac (⌘B)")
                         .accessibilityLabel("Add model")
-                    Button { act(.settings) } label: {
-                        if compactToolbar {
-                            Image(systemName: "gearshape").frame(width: 16, height: 16)
-                        } else {
-                            Label("Settings", systemImage: "gearshape")
-                        }
-                    }
-                        .buttonStyle(.bordered).keyboardShortcut(",", modifiers: .command)
-                        .help("App Settings")
-                        .accessibilityLabel("Settings")
                 }.panelColumn().padding(.horizontal, inset).padding(.vertical, 9)
 
                 ScrollView {
@@ -389,7 +379,6 @@ struct Dashboard: View {
         }
         Divider()
         Button("Model settings…") { act(.modelSettings(m.id)) }
-        Button("App Settings…") { act(.settings) }
         if let source = m.source {
             Button("Copy model source URL") {
                 NSPasteboard.general.clearContents()
@@ -433,7 +422,8 @@ struct Dashboard: View {
         let rowContent = HStack(spacing: 10) {
             statusTile(m, i)
             VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 5) {
+                // The name keeps its line; badges follow it or wrap beneath.
+                FlowLayout(spacing: 5, lineSpacing: 3) {
                     Text(verbatim: m.name).font(.headline)
                         .lineLimit(compact ? 2 : 1).truncationMode(.middle)
                         .fixedSize(horizontal: false, vertical: compact)

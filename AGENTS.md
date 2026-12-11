@@ -29,6 +29,8 @@ Chat rendering checks on macOS:
 
 Header icons (gear, expand, New chat, History, Web chat) are aligned by putting a uniform 26x24 `frame` + `contentShape` on each control, not on its label. Panel size is user-owned: the corner grip persists width/height (`panelCustomWidth`/`panelCustomHeight`), Expand always goes to the large default, collapse returns to the grip size (never factory), and navigation never resizes the popover.
 
+App Settings has one entry point: the header cog immediately before Expand (⌘,), shown on every route except Settings itself. Do not add Settings buttons or menu items to the library, chat menus or Model settings. The Roster mark appears only on the library root; elsewhere Back takes the leading edge.
+
 The check-panel "live generation metrics" step is sensitive to llama.cpp sending its `timings` object only at a coarse cadence (first event around 800 output tokens): short or cached generations can finish before any timing event, so "tok/s" never appears and the step fails. That is model/server timing behavior, not an app defect — verify with a longer generation before treating it as a regression.
 
 Never change `panel.contentSize` while the popover is shown from a background pass (the status refresh): reflowing an open popover makes NSPopover's anchored frame stale, so the next open lands off-position. Apply size when closed (next open) or only from the user's explicit Expand/Restore or corner-grip gestures.

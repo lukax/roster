@@ -120,19 +120,26 @@ import WebKit
         try? await Task.sleep(for: .milliseconds(200))
     }
 
-    func openChatModelSettings(libraryRow: String? = nil, requiredItem: String? = nil, appSettings: Bool = false) async {
+    // The cog is an icon without a caption to find. It sits immediately before
+    // Expand: 14pt trailing inset, 26pt Expand button, 8pt gap and half its 26pt target.
+    func openAppSettings() async {
+        click(at: NSPoint(x: view.bounds.maxX - 61,
+                          y: view.isFlipped ? view.bounds.minY + 20 : view.bounds.maxY - 20))
+        await expect("app-wide settings opened") { $0.contains { $0.contains("App Settings") } }
+    }
+
+    func openChatModelSettings(libraryRow: String? = nil, requiredItem: String? = nil) async {
         // Select the actual item from the menu AppKit starts tracking. Schedule
         // selection in its tracking loop; it may not return to the normal loop
         // until the menu is dismissed.
         let center = NotificationCenter.default
         let observer = MenuSelection()
-        if appSettings { observer.action = "App Settings…" }
         observer.requiredItem = requiredItem
         center.addObserver(observer, selector: #selector(MenuSelection.began(_:)),
                            name: NSMenu.didBeginTrackingNotification, object: nil)
         defer { center.removeObserver(observer) }
-        // The ellipsis sits immediately before Expand: 14pt trailing inset,
-        // 26pt Expand button, 8pt gap and half the 26pt menu target.
+        // The ellipsis sits before the cog and Expand: 14pt trailing inset, two
+        // 26pt buttons, two 8pt gaps and half the 26pt menu target.
         if let libraryRow {
             guard let line = lines().first(where: { $0.string.contains(libraryRow) }),
                   let range = line.string.range(of: libraryRow),
@@ -142,14 +149,10 @@ import WebKit
             click(at: NSPoint(x: view.bounds.width * box.midX,
                               y: view.bounds.height * (view.isFlipped ? 1 - box.midY : box.midY)), right: true)
         } else {
-            click(at: NSPoint(x: view.bounds.maxX - 61,
+            click(at: NSPoint(x: view.bounds.maxX - 95,
                               y: view.isFlipped ? view.bounds.minY + 20 : view.bounds.maxY - 20))
         }
-        if appSettings {
-            await expect("app-wide settings opened") { $0.contains { $0.contains("App Settings") } }
-        } else {
-            await expect("model settings opened from the chat menu") { $0.contains { $0.contains("Chat tool access") } }
-        }
+        await expect("model settings opened from the chat menu") { $0.contains { $0.contains("Chat tool access") } }
     }
 
     func copyComponentReport(_ row: String) async {
@@ -541,11 +544,11 @@ import WebKit
                 dashboard.act(.chat(index))
                 let ui = PanelControls(view: host.view)
                 try await Task.sleep(for: .milliseconds(300))
-                await ui.openChatModelSettings(requiredItem: "Model settings…", appSettings: true)
+                await ui.openAppSettings()
                 await ui.press("Back")
                 guard case .chat = host.rootView.route else { print("App Settings did not return to chat"); exit(1) }
                 dashboard.act(.modelSettings(expectedID))
-                await ui.press("App Settings")
+                await ui.openAppSettings()
                 await ui.press("Model connections")
                 await ui.press("Connect OpenCode")
                 await ui.press("Cancel")
@@ -609,7 +612,6 @@ import WebKit
                 }
                 let url = URL(fileURLWithPath: fixture)
                 try visible("Add model")
-                try visible("Settings")
                 dashboard.act(.addModel)
                 let catalog = content.catalog
                 catalog.showingLocalImport = true
@@ -673,7 +675,7 @@ import WebKit
             }
             if host.rootView.route != .dashboard { await ui.press("Back") }
             await ui.expect("library without exposed Stop, Restart or Why? buttons") { rows in
-                rows.contains { $0.contains("in library") } && rows.contains { $0.contains("Settings") } && !rows.contains { ["Stop", "Restart", "Why?"].contains($0) }
+                rows.contains { $0.contains("in library") } && !rows.contains { ["Stop", "Restart", "Why?"].contains($0) }
             }
             await ui.press(model.name)
             let chatRoute = PanelRoute.chat(id: expectedID, name: model.name, port: expectedPort)
@@ -711,7 +713,7 @@ import WebKit
             libraryEditor.insertText("no-such-model-fixture", replacementRange: NSRange(location: 0, length: 0))
             await ui.expect("filtered library empty state") { rows in rows.contains { $0.contains("No matching models") } }
             libraryEditor.insertText("", replacementRange: NSRange(location: 0, length: libraryEditor.string.utf16.count))
-            await ui.press("Settings")
+            await ui.openAppSettings()
             await ui.memory(expanded: false)
             guard let editor = host.view.window?.firstResponder as? NSTextView, editor.isEditable else { print("Settings filter not focused"); exit(1) }
             editor.insertText(expectedID, replacementRange: NSRange(location: 0, length: 0))

@@ -233,6 +233,48 @@ struct IconTile: View {
     }
 }
 
+/// Leading-aligned items that wrap onto further lines rather than widening
+/// their column past the panel. Each line centers its items vertically; an
+/// item wider than a whole line takes that line and truncates or wraps in it.
+struct FlowLayout: Layout {
+    var spacing: CGFloat = 6
+    var lineSpacing: CGFloat = 6
+
+    private func arrange(_ subviews: Subviews, width: CGFloat) -> (size: CGSize, frames: [CGRect]) {
+        var frames: [CGRect] = []
+        frames.reserveCapacity(subviews.count)
+        var x: CGFloat = 0, y: CGFloat = 0, lineHeight: CGFloat = 0, widest: CGFloat = 0, lineStart = 0
+        func closeLine() {
+            for i in lineStart..<frames.count { frames[i].origin.y = y + (lineHeight - frames[i].height) / 2 }
+            lineStart = frames.count
+        }
+        for view in subviews {
+            var size = view.sizeThatFits(.unspecified)
+            if size.width > width { size = view.sizeThatFits(ProposedViewSize(width: width, height: nil)) }
+            if x > 0 && x + size.width > width {
+                closeLine()
+                x = 0; y += lineHeight + lineSpacing; lineHeight = 0
+            }
+            frames.append(CGRect(origin: CGPoint(x: x, y: y), size: size))
+            lineHeight = max(lineHeight, size.height)
+            widest = max(widest, x + size.width)
+            x += size.width + spacing
+        }
+        closeLine()
+        return (CGSize(width: widest, height: y + lineHeight), frames)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        arrange(subviews, width: proposal.width ?? .infinity).size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for (view, frame) in zip(subviews, arrange(subviews, width: bounds.width).frames) {
+            view.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY), proposal: ProposedViewSize(frame.size))
+        }
+    }
+}
+
 /// Settings labels remain clickable; the switch is the single keyboard and VoiceOver control.
 struct SettingsToggleStyle: ToggleStyle {
     func makeBody(configuration: Configuration) -> some View {

@@ -87,7 +87,7 @@ If the model fits the hardware budget but available memory is low, **Start Anywa
 
 Activity shows each worker slot separately on the patched runtime. Opening Activity does not keep a model awake. **Warm KV cache across sleep** is on by default where the worker supports it. Temporary checkpoints are discarded when the model stops.
 
-Open Workspace from the model menu in native chat. Use **Access** there to turn off new file requests for the current session, or uncheck **Workspace folder access** in Settings to disable folder tools for all models. General chat and browser chat have no Workspace folder access.
+Open Workspace from the ⋯ menu in native chat. Use **Access** there to turn off new file requests for the current session, or uncheck **Workspace folder access** in Settings to disable folder tools for all models. General chat and browser chat have no Workspace folder access.
 
 When a model proposes several new files together, Workspace previews every destination and its full contents. **Approve All Shown** authorizes those file creations once. Later proposals require another review. If a destination already exists, that file is skipped with an error; the others can still be created.
 

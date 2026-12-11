@@ -103,8 +103,8 @@ struct ModelPanel: View {
     }
     private var width: CGFloat { size.width }
     private var height: CGFloat { size.height }
-    // At the 320pt minimum the full back label and the app mark leave no room for
-    // the active model's name. Collapse both before the header starts truncating.
+    // At the 320pt minimum the full Back label leaves no room for the active
+    // model's name. Collapse it before the header starts truncating.
     private var compactHeader: Bool { width < 350 }
     private var headerChat: ChatSession? {
         switch route {
@@ -127,11 +127,11 @@ struct ModelPanel: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                if let icon = Self.appIcon, !compactHeader || route == .dashboard {
+                // The mark identifies the library root; elsewhere Back owns the leading edge.
+                if route == .dashboard, notice == nil, let icon = Self.appIcon {
                     Image(nsImage: icon)
                         .resizable().interpolation(.high)
                         .frame(width: 22, height: 22)
-                        .accessibilityHidden(route != .dashboard || notice != nil)
                         .accessibilityLabel("Roster")
                 }
                 if notice != nil || route != .dashboard {
@@ -163,21 +163,6 @@ struct ModelPanel: View {
                                 else { Text("\(model.name) · \(model.endpointVerified ? model.chatReadiness : model.rowCaption)") }
                             }.disabled(dashboard.busy || (!model.endpointVerified && !model.stopped))
                         }
-                        if let i = dashboard.models.firstIndex(where: { $0.id == id && $0.endpointVerified }) {
-                            Divider()
-                            Button { dashboard.act(.copy(i)) } label: { Label("Copy API base URL", systemImage: "doc.on.doc") }
-                            Button { dashboard.act(.workspace(i)) } label: {
-                                if !WorkspaceFolder.accessEnabled {
-                                    Label("Workspace folder access is off in Settings", systemImage: "folder")
-                                } else if workspace?.modelID == id {
-                                    Label("Return to Workspace", systemImage: "folder")
-                                } else if let path = dashboard.models[i].sharedFolderPath {
-                                    Label("Open Workspace: Read \(URL(fileURLWithPath: path).lastPathComponent) and propose new files for review", systemImage: "folder")
-                                } else {
-                                    Label("Open Workspace: Choose a folder to read…", systemImage: "folder.badge.plus")
-                                }
-                            }.disabled(!WorkspaceFolder.accessEnabled)
-                        }
                     } label: {
                         Text(verbatim: chatModel?.name ?? name).font(.headline).lineLimit(1).truncationMode(.middle)
                     }
@@ -202,12 +187,7 @@ struct ModelPanel: View {
                     Menu {
                         ConversationHistoryActions(chat: chat, review: review, presentFilePanel: presentFilePanel, openHistory: openHistory)
                         if case .chat(_, _, let port) = route { conversationActions(chat, port: port) }
-                        Button { dashboard.act(.modelSettings(chat.modelID)) } label: {
-                            Label("Model settings…", systemImage: "gearshape")
-                        }
-                        Button { dashboard.act(.settings) } label: {
-                            Label("App Settings…", systemImage: "slider.horizontal.3")
-                        }
+                        chatModelActions(chat)
                         Divider()
                         Button(role: .destructive) { dashboard.act(.stop(chat.modelID)) } label: {
                             Label("Stop model…", systemImage: "stop.fill")
@@ -217,6 +197,13 @@ struct ModelPanel: View {
                     .frame(width: 26, height: 24).contentShape(Rectangle())
                     .hoverSurface(cornerRadius: 6)
                     .help("More chat actions").accessibilityLabel("More chat actions")
+                }
+                if notice == nil, route != .settings {
+                    Button { dashboard.act(.settings) } label: { Image(systemName: "gearshape") }
+                        .keyboardShortcut(",", modifiers: .command)
+                        .frame(width: 26, height: 24).contentShape(Rectangle())
+                        .hoverSurface(cornerRadius: 6)
+                        .help("App Settings (⌘,)").accessibilityLabel("App Settings")
                 }
                 Button(action: toggleSize) {
                     Image(systemName: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
@@ -397,25 +384,25 @@ struct ModelPanel: View {
         }.buttonStyle(.borderless).hoverSurface(cornerRadius: 6).help(title).accessibilityLabel(title)
     }
 
-    private func modelActions(_ model: PanelModel, registered: Bool) -> some View {
-        HStack(spacing: 6) {
-            if model.isStarting {
-                HStack(spacing: 5) {
-                    ProgressView().controlSize(.mini).accessibilityHidden(true)
-                    Text("Starting…")
+    // Only a launch in flight needs a row of its own; a settled model is
+    // controlled from its status pill.
+    @ViewBuilder private func modelActions(_ model: PanelModel, registered: Bool) -> some View {
+        let stoppable = registered && !model.endpointVerified
+        if model.isStarting || stoppable {
+            HStack(spacing: 6) {
+                if model.isStarting {
+                    HStack(spacing: 5) {
+                        ProgressView().controlSize(.mini).accessibilityHidden(true)
+                        Text("Starting…")
+                    }
                 }
-            }
-            if registered && !model.endpointVerified {
-                Button { dashboard.act(.stop(model.id)) } label: {
-                    Label("Stop", systemImage: "stop.fill")
-                }.buttonStyle(.bordered).disabled(dashboard.busy)
-            }
-            Spacer(minLength: 4)
-            Button { dashboard.act(.settings) } label: {
-                Label("App Settings", systemImage: "slider.horizontal.3")
-            }.buttonStyle(.bordered)
-                .help("Open app-wide preferences, updates and model connections")
-        }.controlSize(.small)
+                if stoppable {
+                    Button { dashboard.act(.stop(model.id)) } label: {
+                        Label("Stop", systemImage: "stop.fill")
+                    }.buttonStyle(.bordered).disabled(dashboard.busy)
+                }
+            }.controlSize(.small)
+        }
     }
 
     private func modelSettings(_ model: PanelModel, index: Int, preview: ModelLaunchPreview, backendEditor: SplashBackendEditor?) -> some View {
@@ -428,7 +415,7 @@ struct ModelPanel: View {
                         .font(.title3.weight(.semibold))
                         .lineLimit(2)
                         .textSelection(.enabled)
-                    HStack(spacing: 6) {
+                    FlowLayout(spacing: 6) {
                         if model.canRequestStart && !dashboard.busy {
                             StoppedStartBadge(name: model.name) { dashboard.act(.confirmStart(model.id)) }
                         } else if model.endpointVerified {
@@ -740,7 +727,7 @@ struct ModelPanel: View {
 
     @ViewBuilder private func conversationActions(_ chat: ChatSession, port: Int) -> some View {
         if chatModel?.offersWorkerWebUI == true {
-            Button("Open model’s Web chat") {
+            Button {
                 guard !chat.invalidated else { return }
                 if let url = URL(string: "http://127.0.0.1:\(port)/"), NSWorkspace.shared.open(url) {
                     ModelActivity.shared.record("Opened the local Web UI.", model: chat.modelName)
@@ -748,9 +735,9 @@ struct ModelPanel: View {
                     ModelActivity.shared.record("Could not open the local Web UI.", model: chat.modelName, error: true)
                     webFailure("Your default browser could not open the model’s Web UI.")
                 }
-            }
+            } label: { Label("Open model’s Web chat", systemImage: "safari") }
         }
-        Button("Continue this conversation in the browser") {
+        Button {
             let generation = chat.conversationID
             Task { @MainActor in
                 guard !chat.invalidated, chat.conversationID == generation else { return }
@@ -765,8 +752,32 @@ struct ModelPanel: View {
                     webFailure(error.localizedDescription)
                 }
             }
-        }
+        } label: { Label("Continue this conversation in the browser", systemImage: "arrow.up.forward.app") }
         Divider()
+    }
+
+    // The title menu only switches models: everything else an open chat can do
+    // with its model sits in the ellipsis, for general chat and Workspace alike.
+    @ViewBuilder private func chatModelActions(_ chat: ChatSession) -> some View {
+        if let i = dashboard.models.firstIndex(where: { $0.id == chat.modelID && $0.endpointVerified }) {
+            if case .chat = route {
+                Button { dashboard.act(.workspace(i)) } label: {
+                    if !WorkspaceFolder.accessEnabled {
+                        Label("Workspace folder access is off in Settings", systemImage: "folder")
+                    } else if workspace?.modelID == chat.modelID {
+                        Label("Return to Workspace", systemImage: "folder")
+                    } else if let path = dashboard.models[i].sharedFolderPath {
+                        Label("Open Workspace: Read \(URL(fileURLWithPath: path).lastPathComponent) and propose new files for review", systemImage: "folder")
+                    } else {
+                        Label("Open Workspace: Choose a folder to read…", systemImage: "folder.badge.plus")
+                    }
+                }.disabled(!WorkspaceFolder.accessEnabled)
+            }
+            Button { dashboard.act(.copy(i)) } label: { Label("Copy API base URL", systemImage: "doc.on.doc") }
+        }
+        Button { dashboard.act(.modelSettings(chat.modelID)) } label: {
+            Label("Model settings…", systemImage: "cpu")
+        }
     }
 }
 
