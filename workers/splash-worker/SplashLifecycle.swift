@@ -2,15 +2,31 @@ import Foundation
 
 struct SplashConfig {
     let model: URL, package: URL, alias: String, port: UInt16, context: Int, idleSeconds: Int
+    // Roster's sampling preset, if any. Otherwise the model's GGUF defaults apply.
+    let sampling: (temperature: Float, topP: Float, minP: Float, repetitionPenalty: Float)?
     let idleToken = ProcessInfo.processInfo.environment["ROSTER_IDLE_SWITCH_TOKEN"]
-    static let usage = "splash-worker --model FIRST_GGUF --package PREPARED_DIR --alias ID --host 127.0.0.1 --port N --ctx-size N --sleep-idle-seconds N"
+    static let usage = "splash-worker --model FIRST_GGUF --package PREPARED_DIR --alias ID --host 127.0.0.1 --port N --ctx-size N --sleep-idle-seconds N [--temp T --top-p P --min-p M --repeat-penalty R]"
 
     init(_ args: [String]) throws {
         let expected = Set(["--model", "--package", "--alias", "--host", "--port", "--ctx-size", "--sleep-idle-seconds"])
+        let samplers = Set(["--temp", "--top-p", "--min-p", "--repeat-penalty"])
         var options = [String: String]()
-        guard args.count == 2 * expected.count else { throw SplashHTTPError(400, Self.usage) }
+        guard args.count == 2 * expected.count || args.count == 2 * (expected.count + samplers.count) else { throw SplashHTTPError(400, Self.usage) }
         for i in stride(from: 0, to: args.count, by: 2) {
-            guard expected.contains(args[i]), options.updateValue(args[i+1], forKey: args[i]) == nil else { throw SplashHTTPError(400, Self.usage) }
+            guard expected.contains(args[i]) || samplers.contains(args[i]),
+                  options.updateValue(args[i+1], forKey: args[i]) == nil else { throw SplashHTTPError(400, Self.usage) }
+        }
+        guard expected.isSubset(of: options.keys) else { throw SplashHTTPError(400, Self.usage) }
+        func value(_ key: String, _ range: ClosedRange<Float>) throws -> Float {
+            guard let text = options[key], let v = Float(text), v.isFinite, range.contains(v) else { throw SplashHTTPError(400, Self.usage) }
+            return v
+        }
+        if options["--temp"] == nil { sampling = nil } else {
+            let temperature = try value("--temp", 0...2)
+            guard temperature == 0 || temperature >= Float.leastNormalMagnitude else { throw SplashHTTPError(400, Self.usage) }
+            // top-p 0 keeps only the most likely token, as llama.cpp does.
+            sampling = (temperature, max(Float.leastNonzeroMagnitude, try value("--top-p", 0...1)),
+                        try value("--min-p", 0...1), try value("--repeat-penalty", 0.5...2))
         }
         guard let path = options["--model"], path.hasPrefix("/"), let dir = options["--package"], dir.hasPrefix("/"),
               let alias = options["--alias"], !alias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,

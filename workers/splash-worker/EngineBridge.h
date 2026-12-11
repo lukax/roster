@@ -25,6 +25,8 @@ size_t splash_tokens_count(const SplashTokens * tokens);
 bool splash_tokens_thinking(const SplashTokens * tokens);
 void splash_tokens_free(SplashTokens * tokens);
 int32_t splash_token_piece(const SplashVocab * vocab, int32_t id, char * out, int32_t capacity);
+// A numeric GGUF metadata value, e.g. "general.sampling.temp". False when absent or not a number.
+bool splash_meta_number(const SplashVocab * vocab, const char * key, double * out);
 
 #ifdef __cplusplus
 }

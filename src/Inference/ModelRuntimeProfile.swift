@@ -73,25 +73,33 @@ enum SplashPreference: String {
 }
 
 enum SplashContextPreference {
-    static let defaultTokens = 4096
-    static let options = [defaultTokens, 8192, 16384, 32768, 65536, 131072, 262144, 524288]
+    static let minimumTokens = 4096
+    static let options = [minimumTokens, 8192, 16384, 32768, 65536, 131072, 262144, 524288]
+    static let automaticCeiling = 65_536
 
     // Qualified caps for the prepared BF16, single-slot package, not a general KV estimator.
     static func reservationMiB(for tokens: Int) -> Int {
         // Use the tested 512K budget for the long-window tier rather than
         // extending the short-window slope or assuming a cheaper intermediate cap.
-        tokens > 65_536 ? 88 * 1024 : 52 * 1024 + (tokens - defaultTokens) / 4
+        tokens > 65_536 ? 88 * 1024 : 52 * 1024 + (tokens - minimumTokens) / 4
     }
 
-    static func read(id: String, controlRoot: URL) -> Int {
+    /// Automatic: the largest window up to 64K whose reservation fits the model
+    /// budget, so coding agents fit by default. 4K is the floor Splash requires.
+    static func automatic(budgetGiB: Double) -> Int {
+        options.last { $0 <= automaticCeiling && Double(reservationMiB(for: $0)) <= budgetGiB * 1024 } ?? minimumTokens
+    }
+
+    /// An explicit window, or nil for Automatic.
+    static func read(id: String, controlRoot: URL) -> Int? {
         guard let line = SafeProfileFile.readLine(subdirectory: "splash-ctx", id: id, controlRoot: controlRoot),
-              let tokens = Int(line), options.contains(tokens) else { return defaultTokens }
+              let tokens = Int(line), options.contains(tokens) else { return nil }
         return tokens
     }
 
-    static func write(_ tokens: Int, id: String, controlRoot: URL) throws {
-        guard options.contains(tokens) else { throw ModelRuntimeProfileError.invalidSplashContext }
-        try SafeProfileFile.writeLine(tokens == defaultTokens ? nil : String(tokens), subdirectory: "splash-ctx", id: id, controlRoot: controlRoot)
+    static func write(_ tokens: Int?, id: String, controlRoot: URL) throws {
+        guard tokens.map({ options.contains($0) }) ?? true else { throw ModelRuntimeProfileError.invalidSplashContext }
+        try SafeProfileFile.writeLine(tokens.map(String.init), subdirectory: "splash-ctx", id: id, controlRoot: controlRoot)
     }
 }
 

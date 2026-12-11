@@ -169,6 +169,7 @@ The portable release includes the pinned native engine. Catalog review on eligib
 
 Splash context is independent of llama.cpp settings. The prepared BF16, single-slot package defaults to 4K; 8K, 16K, 32K and 64K each served a prompt within 32 tokens of the selected window on a 128 GiB M5 Max under the corresponding 53, 55, 59 and 67 GiB reservation. These are tested budgets, not measurements of peak memory or long-context answer quality.
 The long-window tier (128K, 256K and 512K) uses the 88 GiB budget that served a 524,256-token prompt and returned a token on the same M5 Max. Smaller long windows retain that budget rather than assuming a lower unmeasured floor.
+Splash Automatic context is the largest window up to 64K whose reservation fits the model budget (64K on 96 GiB), not a fixed 4K that no coding agent fits. Splash samples with the GGUF’s published `general.sampling.*` values when a client omits them, matching llama.cpp; at a captured loop point, greedy decoding repeated the same tool call on both engines.
 
 ## Category audit (mandate checklist)
 | Category | Status | Evidence |

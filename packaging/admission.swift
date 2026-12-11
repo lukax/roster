@@ -293,7 +293,7 @@ private func checkSplashSupport(budget: Double? = nil, fullSeal: Bool) throws {
         let limits = try hardwareLimits()
         capacity = ModelFootprint.budgetGiB(physical: limits.physical, metal: limits.metal)
     }
-    guard capacity * 1024 >= Double(SplashContextPreference.reservationMiB(for: SplashContextPreference.defaultTokens)) else {
+    guard capacity * 1024 >= Double(SplashContextPreference.reservationMiB(for: SplashContextPreference.minimumTokens)) else {
         throw Unavailable("Splash needs a model memory budget of at least 52 GiB. Select llama.cpp for a smaller profile.")
     }
 }
@@ -333,6 +333,7 @@ private struct LaunchProfile {
         }
         if package != nil {
             totalTokens = SplashContextPreference.read(id: id, controlRoot: controlRoot)
+                ?? SplashContextPreference.automatic(budgetGiB: budget)
             slots = 1
             reservationMiB = SplashContextPreference.reservationMiB(for: totalTokens)
             info = ModelContextInfo(trainedContext: totalTokens, defaultTokens: totalTokens, kvBytesPerToken: 0,

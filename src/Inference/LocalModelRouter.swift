@@ -673,6 +673,8 @@ final class LocalModelRouter: ObservableObject {
         if case .off = budget {
             payload["reasoning_budget_tokens"] = 0
             payload["enable_thinking"] = false
+            // Qwen templates reject enable_thinking=false combined with an effort level.
+            payload.removeValue(forKey: "reasoning_effort")
             var kwargs = (payload["chat_template_kwargs"] as? [String: Any]) ?? [:]
             kwargs["enable_thinking"] = false
             payload["chat_template_kwargs"] = kwargs

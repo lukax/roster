@@ -210,7 +210,7 @@ struct RecommendedModels: View {
         name: "Qwen4-35B-A3B (Splash)", id: Hub.splashRevision.repo,
         file: SplashPackage.first, bytes: Hub.splashTargetBytes,
         nativeContext: 4096, layers: 10, kvHeads: 2, width: 256,
-        sparse: true, subtitle: "Splash Metal + DFlash2 · 4K default · fastest decode", fixedNeedGiB: 52.0)
+        sparse: true, subtitle: "Splash Metal + DFlash2 · up to 64K auto · fastest decode", fixedNeedGiB: 52.0)
     private static let gemma4MoE = DownloadPick(
         name: "Gemma 4 26B-A4B", id: "unsloth/gemma-4-26B-A4B-it-GGUF",
         file: "gemma-4-26B-A4B-it-UD-IQ4_XS.gguf",

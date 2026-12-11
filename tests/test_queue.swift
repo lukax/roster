@@ -89,7 +89,7 @@ private final class QueueTransport: URLProtocol {
         }
         let id = Hub.selectedEntryIDs(rev, paths: [first]).first!
         let (ok, profile) = control("next-profile", LocalModel(id: id, name: "Qwen4", logPath: ""))
-        guard ok, profile.contains("53248 splash 4096 1 bf16") else { throw Failure(message: profile) }
+        guard ok, profile.split(separator: " ").dropFirst().first == "splash", profile.contains(" 1 bf16") else { throw Failure(message: profile) }
         print("Verified real pinned installation, interrupted companion recovery and Automatic next start: \(profile)")
     }
     @MainActor static func main() async throws {

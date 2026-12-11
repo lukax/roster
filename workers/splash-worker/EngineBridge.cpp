@@ -3,6 +3,8 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <spawn.h>
+#include <cmath>
+#include <cstdlib>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -86,6 +88,17 @@ bool splash_tokens_thinking(const SplashTokens * tokens) { return tokens->thinki
 void splash_tokens_free(SplashTokens * tokens) { delete tokens; }
 int32_t splash_token_piece(const SplashVocab * state, int32_t id, char * out, int32_t capacity) {
     return llama_token_to_piece(state->vocab, id, out, capacity, 0, true);
+}
+
+bool splash_meta_number(const SplashVocab * state, const char * key, double * out) {
+    char buffer[64];
+    const int32_t n = llama_model_meta_val_str(state->model.get(), key, buffer, sizeof buffer);
+    if (n <= 0 || n >= static_cast<int32_t>(sizeof buffer)) return false;
+    char * end = nullptr;
+    const double value = strtod(buffer, &end);
+    if (end == buffer || *end != '\0' || !std::isfinite(value)) return false;
+    *out = value;
+    return true;
 }
 
 int32_t splash_single_special(const SplashVocab * state, const char * text) {

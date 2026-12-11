@@ -14,7 +14,9 @@ private struct SplashRequest {
     let limit: Int
     var sampling = SplashSampling()
 
-    init(_ body: SplashObject, path: String, alias: String) throws {
+    init(_ body: SplashObject, path: String, alias: String, defaults: SplashSampling) throws {
+        sampling.temperature = defaults.temperature; sampling.topP = defaults.topP; sampling.topK = defaults.topK
+        sampling.minP = defaults.minP; sampling.repetitionPenalty = defaults.repetitionPenalty
         let chatEndpoint = path != "/v1/completions"
         if let id = body["model"], id as? String != alias { throw SplashHTTPError(404, "Unknown model") }
         let common: Set<String> = ["model", "stream", "stream_options", "timings_per_token", "max_tokens", "max_completion_tokens", "n_predict", "cache_prompt", "temperature", "top_p", "top_k", "min_p", "seed", "presence_penalty", "frequency_penalty", "repeat_penalty", "n", "stop", "user", "enable_thinking", "reasoning_budget_tokens", "thinking_budget_tokens", "reasoning_effort", "chat_template_kwargs"]
@@ -113,11 +115,11 @@ private final class SplashPeer: @unchecked Sendable {
 }
 
 final class SplashHTTPServer: @unchecked Sendable {
-    private let config: SplashConfig, slot: SplashSlot, listener: NWListener
+    private let config: SplashConfig, slot: SplashSlot, listener: NWListener, sampling: SplashSampling
     private let queue = DispatchQueue(label: "local.roster.splash.http")
     private var connections = 0 // receive queue only
-    init(config: SplashConfig, slot: SplashSlot) throws {
-        self.config = config; self.slot = slot
+    init(config: SplashConfig, slot: SplashSlot, sampling: SplashSampling) throws {
+        self.config = config; self.slot = slot; self.sampling = sampling
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: config.port)!)
         listener = try NWListener(using: params)
@@ -184,7 +186,7 @@ final class SplashHTTPServer: @unchecked Sendable {
                 let adapter = SplashAgentAPI(path: head.path)
                 guard adapter != nil || head.path == "/v1/chat/completions" || head.path == "/v1/completions" else { throw SplashHTTPError(404, "Unsupported endpoint") }
                 guard let obj = try? JSONSerialization.jsonObject(with: body) as? SplashObject else { throw SplashHTTPError(400, "Expected a JSON object") }
-                let req = try SplashRequest(adapter?.normalize(obj) ?? obj, path: head.path, alias: config.alias)
+                let req = try SplashRequest(adapter?.normalize(obj) ?? obj, path: head.path, alias: config.alias, defaults: sampling)
                 try slot.perform { try generate($0, req, peer, adapter) }
             default: throw SplashHTTPError(404, "Unsupported endpoint")
             }
@@ -316,8 +318,13 @@ final class SplashHTTPServer: @unchecked Sendable {
                 signal(sig, SIG_IGN); let src = DispatchSource.makeSignalSource(signal: sig, queue: .global())
                 src.setEventHandler { slot.stop(); exit(0) }; src.resume(); return src
             }
-            try slot.perform { _ in () } // Never advertise ready until native READY and vocab load.
-            let server = try SplashHTTPServer(config: config, slot: slot); server.start()
+            // Never advertise ready until native READY and vocab load.
+            var sampling = try slot.perform { $0.samplingDefaults }
+            if let preset = config.sampling {
+                sampling.temperature = preset.temperature; sampling.topP = preset.topP
+                sampling.minP = preset.minP; sampling.repetitionPenalty = preset.repetitionPenalty
+            }
+            let server = try SplashHTTPServer(config: config, slot: slot, sampling: sampling); server.start()
             let timer = DispatchSource.makeTimerSource(queue: .global())
             timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1)); timer.setEventHandler { slot.checkIdle() }; timer.resume()
             withExtendedLifetime((server, signals, timer)) { dispatchMain() }

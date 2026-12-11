@@ -1012,7 +1012,7 @@ struct CatalogBrowser: View {
                     if model.offersSplash {
                         VStack(alignment: .leading, spacing: 4) {
                             Toggle("Include Splash acceleration", isOn: $model.includeSplash)
-                            Text("Uses the verified IQ4_XS revision \(Hub.splashRevision.sha.prefix(8)) and a \(SizeText.bytes(Hub.splashExtraBytes)) draft. Text only · one slot · 4K context by default. You can select up to 512K in Model settings; larger windows need more memory. Turn off to install the listed revision for llama.cpp.")
+                            Text("Uses the verified IQ4_XS revision \(Hub.splashRevision.sha.prefix(8)) and a \(SizeText.bytes(Hub.splashExtraBytes)) draft. Text only · one slot. Automatic context picks the largest window up to 64K that fits the model memory budget; you can select up to 512K in Model settings. Turn off to install the listed revision for llama.cpp.")
                                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }.padding(9).rowSurface()
                     }

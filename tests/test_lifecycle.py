@@ -143,7 +143,12 @@ case "$1" in
     if [ -n "$CHANGE_AFTER_ADMIT" ]; then
       rm -f "$HOME/Models/LocalModels/draft/$2" "$HOME/Models/LocalModels/parallel/$2" "$HOME/Models/LocalModels/ctx/$2"
     fi
-    if [ -n "$DECISION" ]; then echo "$DECISION"
+    if [ -n "$SETTLE_AFTER" ]; then
+      n=$(($(cat "$HOME/settle" 2>/dev/null || echo 0) + 1)); echo "$n" > "$HOME/settle"
+      live="${SETTLE_LIVE:-$n}0.0"
+      if [ "$n" -le "$SETTLE_AFTER" ]; then echo "start-anyway needs about 88.0 GiB, only $live GiB live after headroom; registered 0.0 GiB; model budget 96.0 GiB (Metal 96.0 GiB); live $live GiB before 0.0 GiB headroom."
+      else echo 'start fits'; fi
+    elif [ -n "$DECISION" ]; then echo "$DECISION"
     elif [ "$#" = 4 ]; then sleep .1; echo "${ALONE_DECISION:-start fits}"
     else echo 'switch one model fits'; fi;;
 esac''')
@@ -526,6 +531,21 @@ esac''')
         events = [line for line in self.events.read_text().splitlines() if not line.startswith('admit ' + B)]
         self.assertEqual(events, [f'check {A}', 'remove ' + PREFIX + A, 'admit ' + A, 'submit ' + PREFIX + A])
 
+    def test_restart_waits_for_released_memory_but_start_does_not(self):
+        self.job(A).write_text('-')
+        self.assertIn('submitted', self.assert_command('restart', A, SETTLE_AFTER='2'))
+        events = self.events.read_text().splitlines()
+        self.assertEqual(events[-5:], ['remove ' + PREFIX + A, 'admit ' + A, 'admit ' + A, 'admit ' + A, 'submit ' + PREFIX + A])
+        self.assert_command('stop', A)
+        (self.home / 'settle').unlink()
+        self.assertIn('start-anyway', self.assert_command('start', A, code=1, SETTLE_AFTER='2'))
+        self.assertEqual((self.home / 'settle').read_text(), '1\n')
+        self.assertFalse(self.job(A).exists())
+        self.job(A).write_text('-')
+        (self.home / 'settle').unlink()
+        self.assertIn('start-anyway', self.assert_command('restart', A, code=1, SETTLE_AFTER='99', SETTLE_LIVE='5'))
+        self.assertEqual((self.home / 'settle').read_text(), '4\n')  # Three checks without progress.
+
     def test_restart_never_converts_to_switch_or_trial(self):
         self.job(A).write_text('-')
         self.job(B).write_text('-')
@@ -684,7 +704,7 @@ esac''')
         for flag, value in [('--temp', '0.75'), ('--top-p', '0.90'), ('--min-p', '0.02'), ('--repeat-penalty', '1.15')]:
             self.assertEqual(args[args.index(flag) + 1], value)
 
-    def test_splash_admits_only_supported_windows_and_ignores_llama_settings(self):
+    def test_splash_admits_only_supported_windows_and_applies_only_sampling(self):
         # This private launchctl records argv without registering or executing a worker.
         weights = self.home / 'Models/Hub/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf'
         worker = self.helpers / 'splash-worker'
@@ -725,7 +745,8 @@ esac''')
         self.assertEqual(argv[:3], ['/usr/bin/env', 'ROSTER_RESERVATION_MIB=90112', 'ROSTER_DRAFT_ID=none'])
         self.assertEqual(argv[4:], [str(worker), '--model', str(weights), '--package', str(weights) + '.splash',
                                     '--alias', 'Qwen4-35B-A3B-Uncensored-AD', '--host', '127.0.0.1',
-                                    '--port', '8091', '--ctx-size', '524288', '--sleep-idle-seconds', '300'])
+                                    '--port', '8091', '--ctx-size', '524288', '--sleep-idle-seconds', '300',
+                                    '--temp', '0.6', '--top-p', '0.9', '--min-p', '0.0', '--repeat-penalty', '1.0'])
         # The next profile is back to 4K, but discovery must report the submitted profile until restart.
         self.assertEqual(self.assert_command('inspect-library', A).split(maxsplit=6)[3:6], ['524288', 'splash', '-'])
         self.assertIn('Invalid response', self.assert_command('restart', A, code=1, CTX='524288', CHARGE='90111'))

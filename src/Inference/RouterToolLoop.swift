@@ -5,6 +5,9 @@ import Foundation
 enum RouterToolLoop {
     private typealias Object = [String: Any]
     private static let threshold = 6
+    // Labels clients and models attach for display. A loop that only renumbers
+    // a title ("check v122" → "v123") still repeats the same operation.
+    private static let descriptiveKeys: Set<String> = ["i", "intent", "title", "description", "label"]
 
     static func detected(path: String, payload: [String: Any]) -> Bool {
         let key: String
@@ -28,10 +31,11 @@ enum RouterToolLoop {
             func call(_ id: Any?, _ name: Any?, _ arguments: Any?) -> Bool {
                 guard let name = name as? String, !name.isEmpty, name != "wait", name != "poll",
                       let id = id as? String, let output = results.removeValue(forKey: id), let arguments else { return false }
-                let args: Object
+                var args: Object
                 if let obj = arguments as? Object { args = obj }
                 else if let text = arguments as? String, let obj = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? Object { args = obj }
                 else { return false }
+                for key in descriptiveKeys { args.removeValue(forKey: key) }
                 guard let signature = try? JSONSerialization.data(withJSONObject: [name, args, output] as [Any], options: .sortedKeys) else { return false }
                 signatures.append(signature)
                 return true

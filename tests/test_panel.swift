@@ -1219,12 +1219,14 @@ import WebKit
         try (root.appendingPathComponent(SplashPackage.first).path + "\n").write(to: root.appendingPathComponent("splash-path"), atomically: true, encoding: .utf8)
         var settingsRestarts: [String] = []
         var actions: [PanelAction] = []
-        func panel(_ id: String, state: String = "sleeping", mlx: Bool = false, launchPending: Bool = false) -> some View {
+        func panel(_ id: String, state: String = "sleeping", mlx: Bool = false, launchPending: Bool = false, source: URL? = nil) -> some View {
             var model = PanelModel(id: id, name: "Fixture model", state: state, port: 48000)
             model.isMLX = mlx
             model.launchPending = launchPending
             model.plan = "start fits"
             model.weightsPath = root.appendingPathComponent(id == "hub-splash" ? SplashPackage.first : id).path
+            model.source = source.map { ("Fixture-Q4_K_M.gguf", $0) }
+            if source != nil { model.weightsPath = root.appendingPathComponent("Fixture-Q4_K_M.gguf").path }
             return ModelPanel(route: .modelSettings(id), dashboard: Dashboard(models: [model], busy: false) { actions.append($0) },
                 guide: guide, focusLocalServices: false, catalog: catalog, workspace: nil, localChat: nil, historyChat: nil,
                 settingsOrigin: nil, settings: guide.settings, changed: {}, notice: nil, banner: nil, back: {}, confirm: {},
@@ -1275,6 +1277,16 @@ import WebKit
             return text.contains("16K context per chat") && text.contains("2 slots") && text.contains("Saved overrides: slots") &&
                 text.contains("1 draft token") && text.contains("running server") && text.contains("Advanced inference") && !text.contains("Parallel slots")
         }
+        await ui.selectPopup("16K", excluding: "context per chat", item: "24K")
+        await ui.expect("header context chip applies") { _ in ContextPreference.read(id: "hub-metal", controlRoot: root) == .fixed(tokens: 24_576, kv: .q8) }
+        precondition(settingsRestarts == ["hub-metal"])
+        try ContextPreference.write(.auto, id: "hub-metal", controlRoot: root)
+        settingsRestarts.removeAll()
+        let repo = URL(string: "https://huggingface.co/owner/Fixture-GGUF/resolve/abc/Fixture-Q4_K_M.gguf")!
+        host.rootView = panel("hub-metal", source: repo)
+        await ui.selectPopup("Q4_K_M", item: "Browse quantizations…")
+        guard case .addModelURL(repo) = actions.last else { preconditionFailure("Quantization chip did not browse its repository: \(actions)") }
+        host.rootView = panel("hub-metal")
         guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { throw CocoaError(.fileWriteUnknown) }
         host.cacheDisplay(in: host.bounds, to: bitmap)
         try bitmap.representation(using: .png, properties: [:])!.write(to: output)
@@ -1347,13 +1359,25 @@ import WebKit
                 let text = rows.joined(separator: " ")
                 return text.contains(caption) && text.contains("1 slot") && (id != "hub-splash" || text.contains("Automatic settings"))
             }
+            if id == "hub-splash" {
+                await ui.expect("Splash header chips", scrolling: true) { $0.joined().contains("Splash") }
+                await ui.selectPopup("64K", excluding: "context per chat", item: "8K · 53 GiB")
+                await ui.expect("Splash chip applies") { _ in SplashContextPreference.read(id: id, controlRoot: root) == 8192 }
+                precondition(settingsRestarts == [id])
+                await ui.selectPopup("8K", excluding: "context per chat", item: "Auto (64K) · 67 GiB")
+                await ui.expect("Splash chip restores Automatic", scrolling: true) { rows in
+                    SplashContextPreference.read(id: id, controlRoot: root) == nil && rows.joined().contains("64K context per chat")
+                }
+                precondition(settingsRestarts == [id, id])
+                settingsRestarts.removeAll()
+            }
             await ui.press("Advanced inference")
             await ui.expect("backend-appropriate advanced controls", scrolling: true) { rows in
                 let text = rows.joined(separator: " ")
                 return text.contains(id == "hub-splash" ? "Splash context window" : "Sampling preset") &&
-                    !text.contains("Parallel slots") && !text.contains("Thinking budget") && !text.contains("Speculative decoding") &&
-                    (id != "hub-splash" || !text.contains("Sampling preset"))
+                    !text.contains("Parallel slots") && !text.contains("Thinking budget") && !text.contains("Speculative decoding")
             }
+            await ui.expect("sampling applies to every backend", scrolling: true) { $0.joined().contains("Sampling preset") }
             if id == "hub-splash" {
                 await ui.expect("current Splash reservation and budget", scrolling: true) { $0.joined().contains("88 GiB model memory budget") }
                 // The selected 512K fits exactly until the next budget refresh.
@@ -1372,7 +1396,7 @@ import WebKit
                     let text = rows.joined(separator: " ")
                     return text.contains("4K context per chat") && text.contains("reserves 52 GiB") && text.contains("Automatic settings")
                 }
-                precondition(settingsRestarts == [id, id] && SplashContextPreference.read(id: id, controlRoot: root) == 4096)
+                precondition(settingsRestarts == [id, id] && SplashContextPreference.read(id: id, controlRoot: root) == nil)
                 precondition(ContextPreference.read(id: id, controlRoot: root) == llamaContext)
                 precondition(ParallelSlotsPreference.read(id: id, controlRoot: root) == 2)
             }

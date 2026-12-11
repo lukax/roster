@@ -450,11 +450,19 @@ struct ModelPanel: View {
                             .contentShape(Capsule()).fixedSize()
                             .help("Total weight size on disk for this model.")
                         if let quant = model.quantTag {
-                            Text(quant)
-                                .font(.caption2.weight(.medium)).monospacedDigit().foregroundStyle(.secondary)
-                                .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface()
-                                .contentShape(Capsule()).fixedSize()
-                                .help(PanelModel.quantHelp(quant))
+                            if let source = model.source, Hub.repositoryID(from: source.url) != nil {
+                                SettingsChipMenu(title: quant, help: "Quantization \(quant); browse this repository's other quantizations") {
+                                    Text(PanelModel.quantHelp(quant))
+                                    Divider()
+                                    Button("Browse quantizations…") { dashboard.act(.addModelURL(source.url)) }
+                                }
+                            } else {
+                                Text(quant)
+                                    .font(.caption2.weight(.medium)).monospacedDigit().foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface()
+                                    .contentShape(Capsule()).fixedSize()
+                                    .help(PanelModel.quantHelp(quant))
+                            }
                         }
                         if model.isDraftHelper {
                             Text("Draft")
@@ -464,14 +472,29 @@ struct ModelPanel: View {
                                 .contentShape(Capsule()).fixedSize()
                                 .help("Speculative draft helper — cannot run chat alone. Pair it under a target model’s settings → Draft model to speed up generation.")
                         }
-                        if let ctx = model.contextTokens {
-                            Text(ContextPreference.formatTokens(ctx))
+                        if let ctx = model.contextTokens ?? preview.profile?.context {
+                            if let profile = preview.profile, profile.backend == .splash {
+                                SplashContextEditor(model: model, controlRoot: controlRoot, tokens: profile.context,
+                                    applySettingsRestart: applySettingsRestart, saved: preview.refresh,
+                                    feedback: Binding(get: { preview.splashFeedback }, set: { preview.splashFeedback = $0 }),
+                                    chip: ContextPreference.formatTokens(ctx))
+                                    .disabled(dashboard.busy)
+                            } else if preview.profile != nil, let info = preview.contextInfo, info.allowsOverrides {
+                                ModelContextEditor(model: model, controlRoot: controlRoot, applyContextRestart: applySettingsRestart,
+                                    info: info, parallel: preview.profile?.slots ?? 1, saved: preview.refresh,
+                                    chip: ContextPreference.formatTokens(ctx)).disabled(dashboard.busy)
+                            } else {
+                                Text(ContextPreference.formatTokens(ctx))
                                 .font(.caption2.weight(.medium)).monospacedDigit().foregroundStyle(.secondary)
                                 .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface()
                                 .contentShape(Capsule()).fixedSize()
                                 .help("Context window (\(ContextPreference.formatTokens(ctx)) tokens) — how much conversation history and code fits in one session.")
+                            }
                         }
-                        if model.isMLX || model.isSplash {
+                        if let backendEditor {
+                            backendEditor.chip(title: preview.profile?.backend.title ?? (model.isSplash ? "Splash" : "Backend"))
+                                .disabled(dashboard.busy)
+                        } else if model.isMLX || model.isSplash {
                             Text(model.isSplash ? "Splash" : "MLX")
                                 .font(.caption2.weight(.semibold)).foregroundStyle(.teal)
                                 .padding(.horizontal, 6).padding(.vertical, 1.5)
@@ -1256,6 +1279,7 @@ private struct ModelProfileIdentity: Hashable {
 
 private final class ModelLaunchPreview: ObservableObject {
     @Published var profile: NextStartProfile?
+    @Published var contextInfo: ModelContextInfo?
     @Published var message = "Checking next start…"
     @Published var loading = true
     @Published var overrides: [String] = []
@@ -1273,14 +1297,15 @@ private final class ModelLaunchPreview: ObservableObject {
         if model.isDraftHelper { message = "Pair this draft with a target model in its advanced settings."; return }
         if model.needsSetup { message = "Install or locate this model to preview its next start."; return }
         let expectedPath = model.weightsPath
-        let (choice, names, nextProfile, ok, text) = await Task.detached(priority: .utility) {
+        let (choice, names, nextProfile, info, ok, text) = await Task.detached(priority: .utility) {
             let choice = SplashPreference.read(id: id, controlRoot: controlRoot)
             let (ok, text) = control("next-profile", LocalModel(id: id, name: id, logPath: ""))
             let profile = ok ? NextStartProfile(text, expectedPath: expectedPath) : nil
             var names = [String]()
             if choice != .automatic { names.append("backend") }
             if let profile, profile.backend == .splash {
-                if profile.context != SplashContextPreference.defaultTokens { names.append("Splash context") }
+                if SplashContextPreference.read(id: id, controlRoot: controlRoot) != nil { names.append("Splash context") }
+                if SamplingPreset.override(id: id, controlRoot: controlRoot) != nil { names.append("sampling") }
             } else if choice != .splash {
                 if ContextPreference.read(id: id, controlRoot: controlRoot) != .auto { names.append("context") }
                 if ParallelSlotsPreference.read(id: id, controlRoot: controlRoot) != 1 { names.append("slots") }
@@ -1290,10 +1315,12 @@ private final class ModelLaunchPreview: ObservableObject {
                 if ReasoningBudget.read(id: id, controlRoot: controlRoot) != .runtimeDefault { names.append("reasoning") }
                 if SamplingPreset.override(id: id, controlRoot: controlRoot) != nil { names.append("sampling") }
             }
-            return (choice, names, profile, ok, text)
+            let info = profile.map { _ in control("context-info", LocalModel(id: id, name: id, logPath: "")) }
+            return (choice, names, profile, info.flatMap { $0.0 ? ModelContextInfo.parse($0.1) : nil }, ok, text)
         }.value
         guard !Task.isCancelled, revision == request else { return }
         backend = choice; overrides = names
+        contextInfo = info
         profile = nextProfile
         message = !ok && text.hasPrefix("blocked ") ? String(text.dropFirst(8)) : "Next-start profile unavailable."
     }
@@ -1344,7 +1371,7 @@ private struct ModelInferenceSettings: View {
                         .font(.callout)
                     Text(verbatim: "\(profile.slots) \(profile.slots == 1 ? "slot" : "slots") · \(profile.kv) KV · reserves \(SizeText.gib(Double(profile.reservedMiB) / 1024)) on start")
                     if profile.backend == .splash {
-                        Text("Splash uses the prepared DFlash2 draft. llama.cpp overrides are not applied.")
+                        Text("Splash uses the prepared DFlash2 draft. Only context and sampling settings apply.")
                     } else if profile.backend == .mlx {
                         Text("MLX manages decoding and serves one request at a time.")
                     } else if let strategy = profile.speculation {
@@ -1371,6 +1398,8 @@ private struct ModelInferenceSettings: View {
                     } else if let profile = preview.profile, profile.backend == .splash {
                         SplashContextEditor(model: model, controlRoot: controlRoot, tokens: profile.context,
                                             applySettingsRestart: applySettingsRestart, saved: preview.refresh, feedback: $preview.splashFeedback)
+                        Divider()
+                        ModelSamplingEditor(model: model, controlRoot: controlRoot, applySettingsRestart: applySettingsRestart, saved: preview.refresh)
                     } else if preview.backend != .splash {
                         if preview.profile == nil {
                             Text("These are saved preferences, not a verified launch profile.")
@@ -1407,6 +1436,22 @@ private final class SplashBackendForm: ObservableObject {
     }
 }
 
+private struct SettingsChipMenu<Items: View>: View {
+    let title: String, help: String
+    @ViewBuilder let items: () -> Items
+    var body: some View {
+        Menu(content: items) {
+            ModelActionPill { _ in
+                HStack(spacing: 3) {
+                    Text(verbatim: title).monospacedDigit()
+                    Image(systemName: "chevron.down")
+                }
+            }
+        }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+            .help(help).accessibilityLabel(help).accessibilityValue(title)
+    }
+}
+
 private struct SplashBackendEditor: View {
     let model: PanelModel, controlRoot: URL, preference: SplashPreference
     @ObservedObject var form: SplashBackendForm
@@ -1434,6 +1479,20 @@ private struct SplashBackendEditor: View {
                 }
             } catch { form.problem = error.localizedDescription }
         }
+    }
+
+    func chip(title: String) -> some View {
+        SettingsChipMenu(title: title, help: "Choose inference backend; changes may restart the model") {
+            Picker("Backend", selection: Binding(get: { preference }, set: select)) {
+                Text("Automatic").tag(SplashPreference.automatic)
+                Text("llama.cpp").tag(SplashPreference.llama)
+                Text("Splash").tag(SplashPreference.splash).disabled(form.available != true)
+            }.pickerStyle(.inline)
+        }.disabled(form.saving || form.available == nil)
+            .task(id: model.weightsPath) {
+                let (ok, _) = await SplashBackendForm.availability(id: model.id)
+                if !Task.isCancelled { form.available = ok }
+            }
     }
 
     var body: some View {
@@ -1473,13 +1532,18 @@ private struct SplashContextEditor: View {
     let applySettingsRestart: (String) -> Void, saved: () -> Void
     @Binding var feedback: String
     @StateObject private var form = SplashContextForm()
+    var chip: String? = nil
 
-    private func apply(_ choice: Int) {
-        guard choice != tokens else { return }
+    /// `choice == nil` is Automatic: the largest window up to 64K that fits the budget.
+    private func apply(_ choice: Int?) {
+        guard choice != SplashContextPreference.read(id: model.id, controlRoot: controlRoot) else { return }
         do {
             try SplashContextPreference.write(choice, id: model.id, controlRoot: controlRoot)
-            let registered = PanelModel.registered(model.state) && form.budgetGiB.map {
-                Double(SplashContextPreference.reservationMiB(for: choice)) <= $0 * 1024
+            // Restart only if the next start differs from what is serving and fits the budget.
+            let target = form.budgetGiB.map { choice ?? SplashContextPreference.automatic(budgetGiB: $0) }
+            let registered = PanelModel.registered(model.state) && target.map { target in
+                target != model.contextTokens &&
+                    Double(SplashContextPreference.reservationMiB(for: target)) <= form.budgetGiB! * 1024
             } == true
             feedback = registered ? "Applying and restarting…" : "Saved for next start."
             ModelActivity.shared.record("Saved Splash context window.", model: model.name)
@@ -1491,25 +1555,37 @@ private struct SplashContextEditor: View {
         }
     }
 
-    private func label(_ choice: Int) -> String {
-        let size = choice == SplashContextPreference.defaultTokens ? "Auto (4K)" : ContextPreference.formatTokens(choice)
-        let gib = Double(SplashContextPreference.reservationMiB(for: choice)) / 1024
-        return "\(size) · \(SizeText.gib(gib))"
+    private func label(_ choice: Int?) -> String {
+        guard let tokens = choice ?? form.budgetGiB.map(SplashContextPreference.automatic) else { return "Auto" }
+        let size = ContextPreference.formatTokens(tokens)
+        let gib = Double(SplashContextPreference.reservationMiB(for: tokens)) / 1024
+        return "\(choice == nil ? "Auto (\(size))" : size) · \(SizeText.gib(gib))"
+    }
+
+    @ViewBuilder private var choices: some View {
+        Button(label(nil)) { apply(nil) }
+        ForEach(SplashContextPreference.options, id: \.self) { choice in
+            let over = form.budgetGiB.map { Double(SplashContextPreference.reservationMiB(for: choice)) > $0 * 1024 } == true
+            Button(label(choice) + (over ? " · over budget" : "")) { apply(choice) }
+        }
     }
 
     var body: some View {
+        Group {
+        if let chip {
+            SettingsChipMenu(title: chip, help: "Choose Splash context; changes may restart the model") { choices }
+                .disabled(form.budgetGiB == nil)
+        } else {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text("Splash context window").font(.callout)
                 Spacer()
                 Menu {
-                    ForEach(SplashContextPreference.options, id: \.self) { choice in
-                        let over = form.budgetGiB.map { Double(SplashContextPreference.reservationMiB(for: choice)) > $0 * 1024 } == true
-                        Button(label(choice) + (over ? " · over budget" : "")) { apply(choice) }
-                    }
-                } label: { Text(verbatim: label(tokens)) }
-                    .accessibilityLabel("Splash context window").accessibilityValue(label(tokens))
+                    choices
+                } label: { Text(verbatim: label(SplashContextPreference.read(id: model.id, controlRoot: controlRoot))) }
+                    .accessibilityLabel("Splash context window")
                     .frame(maxWidth: 190, alignment: .trailing)
+                    .disabled(form.budgetGiB == nil)
             }
             if let budgetGiB = form.budgetGiB {
                 if Double(SplashContextPreference.reservationMiB(for: tokens)) / 1024 > budgetGiB {
@@ -1522,6 +1598,8 @@ private struct SplashContextEditor: View {
             if !form.message.isEmpty { Text(verbatim: form.message) }
             if !feedback.isEmpty { Text(verbatim: feedback) }
         }.font(.caption).foregroundStyle(.secondary).controlSize(.small).padding(.vertical, 9)
+        }
+        }
             .task(id: model.id) {
                 let id = model.id
                 let (ok, text) = await Task.detached(priority: .utility) {
@@ -1842,6 +1920,7 @@ private struct ModelContextEditor: View {
     let applyContextRestart: (String) -> Void
     let info: ModelContextInfo, parallel: Int
     let saved: () -> Void
+    var chip: String? = nil
 
     private var proposed: ContextPreference {
         if let tokens = customTokens { return .fixed(tokens: tokens, kv: draft.kvCache) }
@@ -1899,7 +1978,26 @@ private struct ModelContextEditor: View {
         }
     }
 
+    private func optionTitle(_ tokens: Int) -> String {
+        let label = ContextPreference.formatTokens(tokens)
+        if tokens > info.maxSelectableTokens { return "\(label) (capped)" }
+        return info.isExtended(tokens) && !model.isMLX ? "\(label) (extended · YaRN)" : label
+    }
+
     var body: some View {
+        Group {
+        if let chip {
+            SettingsChipMenu(title: chip, help: "Choose context window; changing it restarts a running model") {
+                Picker("Context window", selection: Binding(get: { draft.selectedTokens }, set: {
+                    apply(tokens: $0, kv: $0 == 0 ? info.effectiveCache(for: .auto) : draft.kvCache)
+                })) {
+                    Text("Auto (\(ContextPreference.formatTokens(info.estimate(for: .auto, parallel: parallel).tokens)))").tag(0)
+                    ForEach(options, id: \.self) { tokens in
+                        Text(optionTitle(tokens)).tag(tokens)
+                    }
+                }.pickerStyle(.inline)
+            }
+        } else {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 8) {
                 Image(systemName: "arrow.left.and.right.text.vertical").frame(width: 20).foregroundStyle(.secondary)
@@ -1920,9 +2018,7 @@ private struct ModelContextEditor: View {
                     )) {
                         Text("Auto (\(ContextPreference.formatTokens(info.estimate(for: .auto, parallel: parallel).tokens)))").tag(0)
                         ForEach(options, id: \.self) { tokens in
-                            let label = ContextPreference.formatTokens(tokens)
-                            Text(tokens > info.maxSelectableTokens ? "\(label) (capped)" :
-                                 info.isExtended(tokens) && !model.isMLX ? "\(label) (extended · YaRN)" : label).tag(tokens)
+                            Text(optionTitle(tokens)).tag(tokens)
                         }
                         if info.maxSelectableTokens >= ContextPreference.minTokens { Text("Custom…").tag(-1) }
                     }.labelsHidden().frame(maxWidth: 200, alignment: .trailing)
@@ -1999,6 +2095,8 @@ private struct ModelContextEditor: View {
                 Text(draft.feedback).font(.caption).foregroundStyle(.secondary).padding(.leading, 28)
             }
         }.controlSize(.small).padding(.vertical, 9)
+        }
+        }
             .onAppear(perform: load)
             .onChange(of: model.id) { _, _ in load() }
             .onChange(of: model.workerPID) { _, _ in

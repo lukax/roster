@@ -133,7 +133,8 @@ class SplashAdmission(unittest.TestCase):
             def splash(ctx):
                 return [f'{SPLASH_RESERVATION_MIB[ctx]} splash {ctx} 1 bf16 none none', str(model), '-', '-', str(bundle)]
 
-            self.assertEqual(call('--profile', model_id).splitlines(), splash(4096))
+            auto = max(ctx for ctx, charge in SPLASH_RESERVATION_MIB.items() if ctx <= 65536 and charge <= budget * 1024)
+            self.assertEqual(call('--profile', model_id).splitlines(), splash(auto))
             self.assertEqual(call('--splash-available', model_id), 'ok')
             self.assertFalse(choice.exists(), 'automatic selection must not persist an override')
             window = control / 'splash-ctx' / model_id
@@ -160,12 +161,12 @@ class SplashAdmission(unittest.TestCase):
             for malformed in ('12288\n', '1048576\n', '65536 q4\n', '8192\n32768\n'):
                 with self.subTest(preference=malformed):
                     window.write_text(malformed)
-                    self.assertEqual(call('--profile', model_id).splitlines(), splash(4096))
+                    self.assertEqual(call('--profile', model_id).splitlines(), splash(auto))
             window.unlink()
             foreign = home / 'foreign-context'
             foreign.write_text('32768\n')
             window.symlink_to(foreign)
-            self.assertEqual(call('--profile', model_id).splitlines(), splash(4096))
+            self.assertEqual(call('--profile', model_id).splitlines(), splash(auto))
             window.unlink()
 
             original = home / 'original-worker'
@@ -180,7 +181,7 @@ class SplashAdmission(unittest.TestCase):
             for name, setting in [('ctx', '65536 q4'), ('parallel', '4'), ('spec', 'dflash2-code')]:
                 (control / name).mkdir()
                 (control / name / model_id).write_text(setting + '\n')
-            self.assertEqual(call('--profile', model_id).splitlines(), splash(4096))
+            self.assertEqual(call('--profile', model_id).splitlines(), splash(auto))
             window.write_text('8192\n')
             self.assertEqual(call('--profile', model_id).splitlines(), splash(8192))
             choice.unlink()

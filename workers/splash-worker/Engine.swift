@@ -22,6 +22,9 @@ private final class SplashTokenizer {
     let handle: OpaquePointer
     let count: Int
     private(set) var channels = [Int32: String]()
+    // The GGUF's published sampling, else llama.cpp's own defaults: the same values
+    // the llama.cpp backend applies to this file when Roster passes no sampler flags.
+    let samplingDefaults: SplashSampling
     init(_ target: URL) throws {
         guard let handle = splash_vocab_open(target.path) else {
             throw SplashEngineError.invalid("Could not load the supported GGUF vocabulary and Jinja template.")
@@ -34,6 +37,22 @@ private final class SplashTokenizer {
                 throw SplashEngineError.invalid("Missing or ambiguous channel token in the GGUF vocabulary.")
             }
         }
+        func meta(_ key: String) -> Double? {
+            var value = 0.0
+            return splash_meta_number(handle, key, &value) ? value : nil
+        }
+        var s = SplashSampling()
+        let temp = meta("general.sampling.temp").map(Float.init) ?? 0.8
+        s.temperature = temp == 0 || (temp >= Float.leastNormalMagnitude && temp <= 2) ? temp : 0.8
+        let topK = meta("general.sampling.top_k").flatMap { Int(exactly: $0) } ?? 40
+        s.topK = (0...Int(Int32.max)).contains(topK) ? topK : 40
+        let topP = meta("general.sampling.top_p").map(Float.init) ?? 0.95
+        s.topP = topP > 0 && topP <= 1 ? topP : 0.95
+        let minP = meta("general.sampling.min_p").map(Float.init) ?? 0.05
+        s.minP = (0...1).contains(minP) ? minP : 0.05
+        let repeatPenalty = meta("general.sampling.penalty_repeat").map(Float.init) ?? 1
+        s.repetitionPenalty = repeatPenalty > 0 && repeatPenalty <= 2 ? repeatPenalty : 1
+        samplingDefaults = s
     }
     deinit { splash_vocab_close(handle) }
     func result(_ pointer: OpaquePointer?) throws -> SplashPrompt {
@@ -131,6 +150,7 @@ final class SplashEngine: @unchecked Sendable {
     private let tokenizer: SplashTokenizer
     private let child: SplashChild
     let contextSize: Int
+    var samplingDefaults: SplashSampling { tokenizer.samplingDefaults }
     private var stops = Set<Int32>()
     private let lane = NSLock()
     private var nextID: UInt64 = 1

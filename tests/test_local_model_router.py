@@ -201,6 +201,11 @@ def check_tool_loops(port, server, model):
     submit(CHAT, parallel, blocked=True)
     parallel[-2]['content'] = 'changed'
     submit(CHAT, parallel)
+    relabeled = history(CHAT)
+    for n, item in enumerate(relabeled[::2]):
+        args = json.loads(item['tool_calls'][0]['function']['arguments'])
+        item['tool_calls'][0]['function']['arguments'] = json.dumps({**args, 'title': f'Check keys v{n}', 'i': f'try {n}'})
+    submit(CHAT, relabeled, blocked=True)
 
 
 def check_http(port, first, second, loading):

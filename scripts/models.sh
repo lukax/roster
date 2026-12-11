@@ -542,8 +542,25 @@ prepare_log() {
   mkdir -p "$dir" && : >> "$log" || { echo 'Cannot write the model log.'; return 1; }
 }
 
+# Every admission verdict reports raw live memory ("; live X GiB before").
+# Returns success, after sleeping a second, while that number is still rising.
+settling() {
+  case "$verdict" in
+    'start '*) return 1;;
+    'blocked '*) case "$verdict" in *' GiB live after headroom'*) ;; *) return 1;; esac;;
+  esac
+  live=$(printf '%s\n' "$verdict" | LC_ALL=C sed -n 's/.*; live \([0-9][0-9.]*\) GiB before .*/\1/p')
+  [ -n "$live" ] || return 1
+  if [ -n "$last_live" ] && ! LC_ALL=C awk -v a="$live" -v b="$last_live" 'BEGIN { exit !(a > b) }'; then
+    stalled=$((stalled + 1))
+  else stalled=0; fi
+  last_live=$live
+  [ "$stalled" -lt 3 ] || return 1
+  release_wait=$((release_wait - 1)); sleep 1
+}
+
 mutate() (
-  action=$1; raced_ports=; attempts=0; staged=; approved_profile=
+  action=$1; raced_ports=; attempts=0; staged=; approved_profile=; release_wait=0; last_live=; stalled=0
   trap '[ -z "$staged" ] || rm -f "$staged"' EXIT
   umask 077
   mkdir -p "$control" || exit 1
@@ -587,10 +604,15 @@ mutate() (
     if [ "$action" = restart-port ] && [ -z "$existing" ]; then echo 'The model is no longer registered. No port was changed.'; exit 1; fi
     choose_port "$requested" "$existing" || { echo "$verdict"; exit 1; }
     stop_job "$label" || exit 1
+    release_wait=15
     if [ "$action" = restart-port ]; then commit_port || { echo 'Model stopped, but the port preference could not be saved.'; exit 1; }; fi
   fi
   while :; do
     plan
+    # Memory from a worker this operation just stopped can take seconds to show
+    # as free. While it keeps rising, recheck rather than act on a transient
+    # shortfall, switch or trial verdict (and never stop another peer early).
+    if [ "$release_wait" -gt 0 ] && settling; then continue; fi
     case "$verdict" in
       'blocked '*) echo "$verdict"; exit 1;;
       'start-anyway '*) if [ "$action" != start-anyway ]; then echo "$verdict Use start-anyway to accept the risk of swapping for this launch."; exit 1; fi;;
@@ -642,7 +664,8 @@ mutate() (
           stop_job "$first_active" "$token" || exit 1
         else
           stop_job "$first_active" || exit 1
-        fi;;
+        fi
+        release_wait=15;;
     esac
   done
 )
@@ -707,9 +730,29 @@ submit_job() {
     *) if [ "$minutes" -le 35791394 ]; then sleep_seconds=$((minutes * 60)); else sleep_seconds=900; fi;;
   esac
   set -- "$@" --sleep-idle-seconds "$sleep_seconds"
+  sfile="$control/sampling/$id"
+  if [ -f "$sfile" ] && [ ! -L "$sfile" ] && [ -s "$sfile" ]; then
+    sfirst=$(/usr/bin/head -n 1 "$sfile")
+    if [ "$sfirst" != default ]; then
+      svals=$(printf '%s\n' "$sfirst" | LC_ALL=C awk '
+        function num(v) { return v ~ /^[0-9]+(\.[0-9]+)?$/ }
+        (NF == 4 || NF == 5) && num($1) && num($2) && num($3) && num($4) &&
+        $1+0 >= 0 && $1+0 <= 2 && $2+0 >= 0 && $2+0 <= 1 &&
+        $3+0 >= 0 && $3+0 <= 1 && $4+0 >= 0.5 && $4+0 <= 2 {
+          print $1, $2, $3, $4
+        }')
+      if [ -n "$svals" ]; then
+        set -- "$@" --temp "${svals%% *}"
+        srest=${svals#* }
+        set -- "$@" --top-p "${srest%% *}"
+        srest=${srest#* }
+        set -- "$@" --min-p "${srest%% *}" --repeat-penalty "${srest#* }"
+      fi
+    fi
+  fi
   metal_expert_tiles=
   if [ "$mode_kind" = splash ]; then
-    # No llama.cpp sampler, draft, capabilities or cache preferences apply.
+    # Sampling applies; llama.cpp draft, capabilities and cache preferences do not.
     launch_worker "$@"; return $?
   fi
   scfile="$control/slotcache/$id"
@@ -752,26 +795,6 @@ submit_job() {
       ''|0*|*[!0-9]*|????????*) ;;
       *) [ "$rbudget" -le 1048576 ] && set -- "$@" --reasoning-budget "$rbudget";;
     esac
-  fi
-  sfile="$control/sampling/$id"
-  if [ -f "$sfile" ] && [ ! -L "$sfile" ] && [ -s "$sfile" ]; then
-    sfirst=$(/usr/bin/head -n 1 "$sfile")
-    if [ "$sfirst" != default ]; then
-      svals=$(printf '%s\n' "$sfirst" | LC_ALL=C awk '
-        function num(v) { return v ~ /^[0-9]+(\.[0-9]+)?$/ }
-        (NF == 4 || NF == 5) && num($1) && num($2) && num($3) && num($4) &&
-        $1+0 >= 0 && $1+0 <= 2 && $2+0 >= 0 && $2+0 <= 1 &&
-        $3+0 >= 0 && $3+0 <= 1 && $4+0 >= 0.5 && $4+0 <= 2 {
-          print $1, $2, $3, $4
-        }')
-      if [ -n "$svals" ]; then
-        set -- "$@" --temp "${svals%% *}"
-        srest=${svals#* }
-        set -- "$@" --top-p "${srest%% *}"
-        srest=${srest#* }
-        set -- "$@" --min-p "${srest%% *}" --repeat-penalty "${srest#* }"
-      fi
-    fi
   fi
   capfile="$control/caps/$id"
   if [ "$mode_kind" != mlx ] && [ -f "$capfile" ] && [ ! -L "$capfile" ] && [ -s "$capfile" ]; then
