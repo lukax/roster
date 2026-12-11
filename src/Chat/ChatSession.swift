@@ -116,7 +116,7 @@ final class ChatSession: ObservableObject {
     private var provisional: ChatEntry?
     private var servedModel: String?
     // Only complete turns enter subsequent requests; raw tool results last one turn.
-    private enum AttachedContent {
+    fileprivate enum AttachedContent {
         case text(String), multimodal([[String: Any]])
         var payload: Any {
             switch self { case .text(let text): return text; case .multimodal(let parts): return parts }
@@ -365,6 +365,52 @@ final class ChatSession: ObservableObject {
         }
         return text
     }
+    struct ReloadSnapshot {
+        let mode: Mode
+        let grantID: UUID?
+        let allowsFileCreation: Bool
+        let turns: [SavedTurn]
+        fileprivate let attachmentTurn: (index: Int, content: AttachedContent)?
+        let draft: String
+        let attachments: [ChatAttachment]
+
+        var hasContent: Bool {
+            !turns.isEmpty || !draft.isEmpty || !attachments.isEmpty
+        }
+    }
+
+    func snapshotForReload() -> ReloadSnapshot? {
+        guard !invalidated else { return nil }
+        return ReloadSnapshot(
+            mode: mode,
+            grantID: folder?.grantID,
+            allowsFileCreation: allowsFileCreation,
+            turns: history,
+            attachmentTurn: attachmentTurn,
+            draft: draft,
+            attachments: attachments
+        )
+    }
+
+    func restoreReloadSnapshot(_ snapshot: ReloadSnapshot, notice: String? = nil) {
+        guard !invalidated, snapshot.mode == mode else { return }
+        if mode == .workspace {
+            guard let grantID = snapshot.grantID, folder?.grantID == grantID else { return }
+        }
+        if !snapshot.turns.isEmpty {
+            replaceTranscript(with: snapshot.turns)
+            attachmentTurn = snapshot.attachmentTurn
+        }
+        if mode == .workspace {
+            allowsFileCreation = snapshot.allowsFileCreation
+        }
+        draft = snapshot.draft
+        attachments = snapshot.attachments
+        if let notice, !snapshot.turns.isEmpty {
+            append(.notice, notice)
+        }
+    }
+
     func clear() {
         composerID = UUID()
         replaceTranscript(with: [])

@@ -75,6 +75,16 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var inspectedStates = [String]()
     // Keep the initiating page until the accepted launch is actually ready or failed.
     private var submitted = [String: PanelRoute]()
+    private struct PendingContextReload {
+        let modelID: String
+        let label: String
+        let previousWorkerPID: Int
+        let general: ChatSession.ReloadSnapshot?
+        let workspace: ChatSession.ReloadSnapshot?
+        let hadChatInPath: Bool
+        let hadWorkspaceInPath: Bool
+    }
+    private var pendingContextReloads = [String: PendingContextReload]()
     private var autoBenchmarkedIDs = Set<String>()
     private var registrationCheckFailed = false
     private var busy = false, refreshing = false
@@ -199,6 +209,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         !ToolInventory.shared.checking && !RepairSession.shared.working && !RepairSession.shared.awaitingBrowserCode &&
         !Downloads.shared.blocksUpdateRestart && !ModelBenchmark.isMeasuring &&
         !LocalModelRouter.shared.hasActiveClients && !sharedWebChat.blocksUpdateRestart &&
+        pendingContextReloads.isEmpty &&
         workspace?.chat.blocksUpdateRestart != true && !conversations.values.contains { $0.chat.blocksUpdateRestart }
     }
 
@@ -474,6 +485,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         busy = true
         for i in targets {
+            pendingContextReloads.removeValue(forKey: models[i].id)
             ModelActivity.shared.record("Stop requested by Stop All.", model: models[i].name)
             states[i] = "Unavailable"
         }
@@ -612,7 +624,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         } else { historyChat = nil }
         let content = ModelPanel(route: route, dashboard: dashboard, guide: guide, focusLocalServices: focusLocalServices, catalog: catalog, workspace: workspace?.chat, localChat: localChat, historyChat: historyChat, settingsOrigin: settingsOrigin, settings: Self.readSettings, changed: changed, notice: notice, banner: banner, back: { [weak self] in self?.back() }, confirm: { [weak self] in
             let action = self?.notice?.action; self?.notice = nil; action?(); self?.render()
-        }, expanded: expanded, size: size, capsDirectory: root.appendingPathComponent("LocalModels/caps"), capsRestart: { [weak self] id in self?.restartModel(id) }, toggleSize: { [weak self] in
+        }, expanded: expanded, size: size, capsDirectory: root.appendingPathComponent("LocalModels/caps"), capsRestart: { [weak self] id in self?.restartModel(id) }, applySettingsRestart: { [weak self] id in self?.restartForSettingChange(id) }, toggleSize: { [weak self] in
             guard let self else { return }
             // The grip size survives Expand/Restore: collapse returns to it.
             self.expanded.toggle(); UserDefaults.standard.set(self.expanded, forKey: "panelExpanded")
@@ -761,6 +773,96 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         render()
     }
 
+    private func restartForSettingChange(_ id: String, label: String = "settings", portMode: String? = nil) {
+        guard canRunModelControls() else { return }
+        guard let i = models.firstIndex(where: { $0.id == id }), PanelModel.registered(states[i]), !busy else {
+            ModelActivity.shared.record(busy ? "Restart blocked: another operation is in progress." : "Restart blocked: no running server.", model: displayName(forID: id), error: true)
+            return
+        }
+        let model = models[i]
+        guard !model.needsSetup else {
+            ModelActivity.shared.record("Restart blocked: local model files or installation record missing.", model: model.name, error: true)
+            reportFailure(failureNotice("Cannot restart \(model.name)", detail: "Restore its local model files and installation record first. The server has not been stopped."), on: route)
+            render(); return
+        }
+        let generalSnap = conversations[id]?.chat.snapshotForReload()
+        let workspaceSnap = workspace?.id == id ? workspace?.chat.snapshotForReload() : nil
+        let hadChatInPath = path.contains { if case .chat(let chatID, _, _) = $0 { return chatID == id }; return false }
+        let hadWorkspaceInPath = workspace?.id == id && path.contains(.workspace)
+        pendingContextReloads[id] = PendingContextReload(
+            modelID: id,
+            label: label,
+            previousWorkerPID: model.workerPID,
+            general: generalSnap?.hasContent == true ? generalSnap : nil,
+            workspace: workspaceSnap,
+            hadChatInPath: hadChatInPath,
+            hadWorkspaceInPath: hadWorkspaceInPath
+        )
+        mutate(model, verb: portMode == nil ? "restart" : "restart-port", openChat: false, argument: portMode)
+        if panel.isShown { toast("Applying \(label) — restarting \(displayName(for: model))…") }
+    }
+
+    private func restorePendingContextReloads() -> String? {
+        guard !busy else { return nil }
+        var toastMessage: String?
+        for (id, pending) in pendingContextReloads {
+            guard let i = models.firstIndex(where: { $0.id == id }) else {
+                pendingContextReloads.removeValue(forKey: id)
+                continue
+            }
+            let state = states[i]
+            let model = models[i]
+            if PanelModel.verifiedEndpointState(state) {
+                let isNewWorker = model.workerPID != pending.previousWorkerPID
+                guard isNewWorker || submitted[id] == nil else { continue }
+                pendingContextReloads.removeValue(forKey: id)
+                let restoredNote = isNewWorker ? "Model restarted with updated \(pending.label)." : nil
+                var reloadedTurns = 0
+                if let snap = pending.general, conversations[id] == nil {
+                    let chat = ChatSession(port: model.port, modelID: model.id, modelName: model.name, mode: .general, isSplash: model.isSplash)
+                    chat.restoreReloadSnapshot(snap, notice: restoredNote)
+                    conversations[id] = (model.id, model.port, model.workerPID, chat)
+                    reloadedTurns = max(reloadedTurns, snap.turns.count)
+                }
+                if pending.hadChatInPath {
+                    if conversations[id] == nil {
+                        conversations[id] = (model.id, model.port, model.workerPID, ChatSession(port: model.port, modelID: model.id, modelName: model.name, mode: .general, isSplash: model.isSplash))
+                    }
+                    path = path.map { route in
+                        if case .chat(let chatID, _, _) = route, chatID == id {
+                            return .chat(id: model.id, name: displayName(for: model), port: model.port)
+                        }
+                        return route
+                    }
+                }
+                if let snap = pending.workspace, WorkspaceFolder.accessEnabled, workspace == nil {
+                    let chat = ChatSession(port: model.port, modelID: model.id, modelName: model.name, mode: .workspace, isSplash: model.isSplash)
+                    if chat.folder?.grantID == snap.grantID {
+                        chat.restoreReloadSnapshot(snap, notice: restoredNote)
+                        workspace = (model.id, model.port, model.workerPID, chat)
+                        reloadedTurns = max(reloadedTurns, snap.turns.count)
+                        if pending.hadWorkspaceInPath && !path.contains(.workspace),
+                           let settingsIdx = path.firstIndex(of: .modelSettings(id)) {
+                            path.insert(.workspace, at: settingsIdx)
+                        }
+                    } else {
+                        chat.invalidate()
+                    }
+                }
+                if isNewWorker {
+                    let summary = reloadedTurns > 0
+                        ? "Updated \(pending.label) · reloaded \(reloadedTurns) \(reloadedTurns == 1 ? "turn" : "turns")"
+                        : "Updated \(pending.label)"
+                    ModelActivity.shared.record(summary + ".", model: model.name)
+                    toastMessage = summary
+                }
+            } else if submitted[id] == nil && (state == "stopped" || state.hasPrefix("not running")) {
+                pendingContextReloads.removeValue(forKey: id)
+            }
+        }
+        return toastMessage
+    }
+
     private func perform(_ action: PanelAction) {
         switch action {
         case .start, .confirmStart, .restart, .stop, .setPort, .selectChat, .chat, .workspace, .copy, .explain, .addModel, .addModelURL, .deleteModel, .removeFolderSource:
@@ -827,6 +929,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                         self.notice = PanelNotice(title: "Server changed", detail: "Review its current status before stopping.")
                         return
                     }
+                    self.pendingContextReloads.removeValue(forKey: id)
                     self.mutate(self.models[current], verb: "stop", openChat: false)
                 })
                 render()
@@ -835,7 +938,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         case let .setPort(id, port):
             guard !busy, let i = models.firstIndex(where: { $0.id == id }) else { return }
             let mode = port.map(String.init) ?? "auto"
-            if PanelModel.registered(states[i]) { restartModel(id, portMode: mode) }
+            if PanelModel.registered(states[i]) { restartForSettingChange(id, label: "port", portMode: mode) }
             else if states[i] == "stopped" { mutate(models[i], verb: "set-port", openChat: false, argument: mode) }
         case .log(let i): showLog(i)
         case .addModel: browse()
@@ -920,6 +1023,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             render(); return
         }
         let requestPage = route
+        pendingContextReloads.removeValue(forKey: id)
         busy = true
         states[i] = "Unavailable" // Withdraw routing and invalidate chat sessions before touching launchd.
         render()
@@ -1252,9 +1356,18 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     self.registrationCheckFailed = !listed
                     ModelActivity.shared.record(listed ? "Managed server listing restored." : "Could not list managed servers.", error: !listed)
                 }
-                if initial || externalChanged || self.models != list || self.states != values || self.inspectedStates != values || !self.submitted.isEmpty || self.settings != latest {
+                if initial || externalChanged || self.models != list || self.states != values || self.inspectedStates != values || !self.submitted.isEmpty || !self.pendingContextReloads.isEmpty || self.settings != latest {
                     self.recordInspections(snapshots)
-                    self.models = list; self.states = values; self.inspectedStates = values; self.settings = latest; self.render()
+                    self.models = list; self.states = values; self.inspectedStates = values; self.settings = latest
+                    let reloadToast = self.restorePendingContextReloads()
+                    self.render()
+                    if let reloadToast, self.panel.isShown { self.toast(reloadToast) }
+                }
+                if !self.pendingContextReloads.isEmpty {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak controls = self] in
+                        guard let controls, !controls.pendingContextReloads.isEmpty, !controls.busy, !controls.refreshing else { return }
+                        controls.refresh()
+                    }
                 }
                 self.maybeRunFirstStartBenchmark()
                 // Startup is a one-shot decision, even if nothing was eligible.

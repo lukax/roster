@@ -44,6 +44,7 @@ struct ModelPanel: View {
     let expanded: Bool, size: CGSize
     let capsDirectory: URL
     let capsRestart: (String) -> Void
+    var applySettingsRestart: (String) -> Void = { _ in }
     let toggleSize: () -> Void, resize: (CGSize) -> Void, resizeCommit: () -> Void
     let presentFilePanel: PresentFilePanel
     let webLocation: (ChatSession) async throws -> URL, webFailure: (String) -> Void
@@ -272,7 +273,8 @@ struct ModelPanel: View {
                 case .modelSettings(let id):
                     if let i = dashboard.models.firstIndex(where: { $0.id == id }) {
                         let model = dashboard.models[i]
-                        ModelBackendSettings(model: model, controlRoot: capsDirectory.deletingLastPathComponent(), changed: changed) { preview, editor in
+                        ModelBackendSettings(model: model, controlRoot: capsDirectory.deletingLastPathComponent(),
+                                             restartModel: applySettingsRestart, changed: changed) { preview, editor in
                             modelSettings(model, index: i, preview: preview, backendEditor: editor)
                         }.id(ModelProfileIdentity(model))
                     } else {
@@ -315,12 +317,17 @@ struct ModelPanel: View {
                     if let localChat { NativeChatView(chat: localChat, presentFilePanel: presentFilePanel, model: chatModel) }
                     else {
                         let stopped = chatModel?.stopped == true
-                        PanelEmptyState(symbol: stopped ? "stop.circle" : "bolt.horizontal.circle",
-                                        title: stopped ? "The model is stopped" : "Chat is disconnected",
+                        let loading = chatModel.map { (dashboard.busy && $0.state == "Unavailable") || $0.state == "checking" || $0.state.hasPrefix("queued/loading") } ?? false
+                        PanelEmptyState(symbol: stopped ? "stop.circle" : loading ? "arrow.clockwise.circle" : "bolt.horizontal.circle",
+                                        title: stopped ? "The model is stopped" : loading ? "Restarting model…" : "Chat is disconnected",
                                         detail: stopped
                                             ? "Start the model to continue this conversation. Your draft and saved history stay."
-                                            : "The model endpoint is not answering. Reconnect to keep this conversation going.") {
-                            if let model = chatModel, model.endpointVerified || model.stopped {
+                                            : loading
+                                                ? "Your conversation will reload automatically when the model is ready."
+                                                : "The model endpoint is not answering. Reconnect to keep this conversation going.") {
+                            if loading {
+                                ProgressView().controlSize(.small)
+                            } else if let model = chatModel, model.endpointVerified || model.stopped {
                                 Button(model.endpointVerified ? "Reconnect chat" : "Start model") { dashboard.act(.selectChat(id)) }
                                     .buttonStyle(.borderedProminent).disabled(dashboard.busy)
                             }
@@ -499,8 +506,8 @@ struct ModelPanel: View {
                 }
                 PanelSection("Inference", symbol: "cpu") {
                     ModelInferenceSettings(model: model, allModels: dashboard.models, controlRoot: controlRoot,
-                                           preview: preview, backendEditor: backendEditor, restartModel: capsRestart,
-                                           busy: dashboard.busy)
+                                           preview: preview, backendEditor: backendEditor,
+                                           applySettingsRestart: applySettingsRestart, busy: dashboard.busy)
                         .padding(.horizontal, 12).padding(.vertical, 2).rowSurface()
                 }
                 PanelSection("Server", symbol: "server.rack") {
@@ -614,7 +621,7 @@ struct ModelPanel: View {
                                 Text("Splash reports its own capabilities; overrides are unavailable.").font(.caption)
                             } else {
                                 PanelPreferences(kind: .modelCaps, current: settings, changed: changed, capsDirectory: capsDirectory,
-                                                 model: model, restartModel: capsRestart)
+                                                 model: model, restartModel: applySettingsRestart)
                             }
                         }
                     }.padding(.horizontal, 12).padding(.vertical, 2).rowSurface()
@@ -934,21 +941,37 @@ private struct ModelPortEditor: View {
                         .textFieldStyle(.roundedBorder)
                         .monospacedDigit()
                         .frame(width: 84).accessibilityLabel("Custom port")
+                        .onSubmit {
+                            if let port, draft.number != model.portMode {
+                                let selection = port
+                                reset()
+                                apply(selection)
+                            }
+                        }
                 }
-                Toggle("Auto port", isOn: $draft.automatic).labelsHidden().toggleStyle(.switch)
+                Toggle("Auto port", isOn: Binding(
+                    get: { draft.automatic },
+                    set: { enable in
+                        draft.automatic = enable
+                        if enable && model.portMode != "auto" {
+                            reset()
+                            apply(nil)
+                        }
+                    }
+                )).labelsHidden().toggleStyle(.switch)
             }
-            if draft.automatic != (model.portMode == "auto") || (!draft.automatic && draft.number != model.portMode) {
-                if !draft.automatic && port == nil {
+            if !draft.automatic && (model.portMode == "auto" || draft.number != model.portMode) {
+                if port == nil {
                     Text("Enter a port between 1024 and 65535.").font(.caption).foregroundStyle(.orange).padding(.leading, 28)
                 }
                 HStack(spacing: 6) {
                     Spacer()
                     Button("Cancel", action: reset)
-                    Button(PanelModel.registered(model.state) ? "Restart to apply…" : "Save") {
-                        let selection = draft.automatic ? nil : port
+                    Button("Apply") {
+                        let selection = port
                         reset()
                         apply(selection)
-                    }.buttonStyle(.borderedProminent).disabled(!draft.automatic && port == nil)
+                    }.buttonStyle(.borderedProminent).disabled(port == nil)
                 }.padding(.top, 2)
             }
         }.controlSize(.small).padding(.vertical, 9)
@@ -1211,6 +1234,7 @@ private final class ModelLaunchPreview: ObservableObject {
 
 private struct ModelBackendSettings<Content: View>: View {
     let model: PanelModel, controlRoot: URL
+    let restartModel: (String) -> Void
     let changed: () -> Void
     @ViewBuilder let content: (ModelLaunchPreview, SplashBackendEditor?) -> Content
     @StateObject private var preview = ModelLaunchPreview()
@@ -1219,7 +1243,7 @@ private struct ModelBackendSettings<Content: View>: View {
     var body: some View {
         let candidate = model.id.hasPrefix("hub-") && !model.isMLX && model.weightsPath.map { URL(fileURLWithPath: $0).lastPathComponent } == SplashPackage.first
         let editor = candidate || preview.backend != .automatic
-            ? SplashBackendEditor(model: model, controlRoot: controlRoot, preference: preview.backend, form: form) {
+            ? SplashBackendEditor(model: model, controlRoot: controlRoot, preference: preview.backend, form: form, restartModel: restartModel) {
                 preview.refresh(); changed()
             } : nil
         content(preview, editor)
@@ -1232,7 +1256,7 @@ private struct ModelBackendSettings<Content: View>: View {
 private struct ModelInferenceSettings: View {
     let model: PanelModel, allModels: [PanelModel], controlRoot: URL
     @ObservedObject var preview: ModelLaunchPreview
-    let backendEditor: SplashBackendEditor?, restartModel: (String) -> Void, busy: Bool
+    let backendEditor: SplashBackendEditor?, applySettingsRestart: (String) -> Void, busy: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1268,7 +1292,7 @@ private struct ModelInferenceSettings: View {
                 if preview.profile != nil && model.stopped && ["blocked", "switch", "trial", "start-anyway"].contains(model.decision) {
                     Label(model.caption, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
                 }
-                if model.endpointVerified { Text("Changes do not affect the running server.") }
+                if model.endpointVerified { Text("Changes apply immediately and restart the running server.") }
             }.font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true).padding(.vertical, 9)
             if !model.needsSetup && !model.isDraftHelper {
@@ -1283,14 +1307,15 @@ private struct ModelInferenceSettings: View {
                         }
                         if model.id == "qwen" || model.id.hasPrefix("hub-") {
                             ModelRuntimeEditors(model: model, allModels: allModels, controlRoot: controlRoot,
-                                                restartModel: restartModel, verified: preview.profile != nil, saved: preview.refresh)
+                                                applySettingsRestart: applySettingsRestart,
+                                                verified: preview.profile != nil, saved: preview.refresh)
                             Divider()
                         }
                         if !model.isMLX && preview.profile?.backend != .mlx {
-                            ModelReasoningEditor(model: model, controlRoot: controlRoot, restartModel: restartModel, saved: preview.refresh)
+                            ModelReasoningEditor(model: model, controlRoot: controlRoot, applySettingsRestart: applySettingsRestart, saved: preview.refresh)
                             Divider()
                         }
-                        ModelSamplingEditor(model: model, controlRoot: controlRoot, restartModel: restartModel, saved: preview.refresh)
+                        ModelSamplingEditor(model: model, controlRoot: controlRoot, applySettingsRestart: applySettingsRestart, saved: preview.refresh)
                     }
                 }.disabled(busy)
             }
@@ -1313,6 +1338,7 @@ private final class SplashBackendForm: ObservableObject {
 private struct SplashBackendEditor: View {
     let model: PanelModel, controlRoot: URL, preference: SplashPreference
     @ObservedObject var form: SplashBackendForm
+    let restartModel: (String) -> Void
     let changed: () -> Void
 
     private func select(_ choice: SplashPreference) {
@@ -1329,6 +1355,11 @@ private struct SplashBackendEditor: View {
                 try SplashPreference.write(choice, id: model.id, controlRoot: controlRoot)
                 form.problem = ""
                 changed()
+                if PanelModel.registered(model.state),
+                   let available = form.available,
+                   model.isSplash != (choice == .automatic ? available : choice == .splash) {
+                    restartModel(model.id)
+                }
             } catch { form.problem = error.localizedDescription }
         }
     }
@@ -1345,8 +1376,6 @@ private struct SplashBackendEditor: View {
                 Text(available ? "Automatic uses Splash on this Mac." : "Automatic uses llama.cpp on this Mac.")
                 if !available && preference == .splash {
                     Text("Splash could not be verified. Select Automatic or llama.cpp to start this model.")
-                } else if PanelModel.registered(model.state) && model.isSplash != (preference == .automatic ? available : preference == .splash) {
-                    Text("Restart this model to apply the backend change.")
                 }
             }
             if !form.problem.isEmpty { Text(verbatim: form.problem).foregroundStyle(.orange) }
@@ -1371,13 +1400,13 @@ private struct ModelRuntimeEditors: View {
     }
     @StateObject private var preview = Preview()
     let model: PanelModel, allModels: [PanelModel], controlRoot: URL
-    let restartModel: (String) -> Void
+    let applySettingsRestart: (String) -> Void
     let verified: Bool, saved: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let info = preview.info {
-                ModelContextEditor(model: model, controlRoot: controlRoot, restartModel: restartModel,
+                ModelContextEditor(model: model, controlRoot: controlRoot, applyContextRestart: applySettingsRestart,
                                    info: info, parallel: preview.activeParallel, saved: saved)
             } else {
                 HStack(spacing: 8) {
@@ -1389,13 +1418,15 @@ private struct ModelRuntimeEditors: View {
                         do {
                             try ContextPreference.write(.auto, id: model.id, controlRoot: controlRoot)
                             saved()
+                            if PanelModel.registered(model.state) { applySettingsRestart(model.id) }
                         } catch { preview.message = error.localizedDescription }
                     }.controlSize(.small)
                 }
             }
             if !model.isMLX {
                 Divider().padding(.leading, 28)
-                ModelPerformanceEditor(model: model, allModels: allModels, controlRoot: controlRoot, restartModel: restartModel,
+                ModelPerformanceEditor(model: model, allModels: allModels, controlRoot: controlRoot,
+                                       applySettingsRestart: applySettingsRestart,
                                        adjustable: preview.info?.allowsOverrides,
                                        onParallelChange: { preview.activeParallel = $0 }, saved: saved)
             }
@@ -1438,14 +1469,10 @@ private struct ModelPerformanceEditor: View {
     let model: PanelModel
     let allModels: [PanelModel]
     let controlRoot: URL
-    let restartModel: (String) -> Void
+    let applySettingsRestart: (String) -> Void
     let adjustable: Bool?
     let onParallelChange: (Int) -> Void
     let saved: () -> Void
-
-    private var dirty: Bool {
-        draft.parallel != draft.savedParallel || draft.slotCache != draft.savedSlotCache || draft.draftID != draft.savedDraft || draft.spec != draft.savedSpec
-    }
 
     private var draftCandidates: [PanelModel] {
         allModels
@@ -1471,28 +1498,40 @@ private struct ModelPerformanceEditor: View {
         draft.feedback = ""
     }
 
-    private func save(andRestart: Bool) {
+    private func apply(parallel: Int? = nil, slotCache: Bool? = nil, draftID: String? = nil, spec: SpeculativePreference? = nil) {
+        let nextParallel = parallel ?? draft.savedParallel
+        let nextSlotCache = slotCache ?? draft.savedSlotCache
+        let nextDraft = draftID ?? draft.savedDraft
+        let nextSpec = spec ?? draft.savedSpec
+        guard nextParallel != draft.savedParallel || nextSlotCache != draft.savedSlotCache ||
+              nextDraft != draft.savedDraft || nextSpec != draft.savedSpec else { return }
         do {
-            if draft.parallel != draft.savedParallel {
-                try ParallelSlotsPreference.write(draft.parallel, id: model.id, controlRoot: controlRoot)
-                draft.savedParallel = draft.parallel
+            if nextParallel != draft.savedParallel {
+                try ParallelSlotsPreference.write(nextParallel, id: model.id, controlRoot: controlRoot)
+                draft.savedParallel = nextParallel
+                draft.parallel = nextParallel
+                onParallelChange(nextParallel)
             }
-            if draft.slotCache != draft.savedSlotCache {
-                try SlotCachePreference.write(draft.slotCache, id: model.id, controlRoot: controlRoot)
-                draft.savedSlotCache = draft.slotCache
+            if nextSlotCache != draft.savedSlotCache {
+                try SlotCachePreference.write(nextSlotCache, id: model.id, controlRoot: controlRoot)
+                draft.savedSlotCache = nextSlotCache
+                draft.slotCache = nextSlotCache
             }
-            if draft.draftID != draft.savedDraft {
-                try DraftModelPreference.write(draft.draftID.isEmpty ? nil : draft.draftID, id: model.id, controlRoot: controlRoot)
-                draft.savedDraft = draft.draftID
+            if nextDraft != draft.savedDraft {
+                try DraftModelPreference.write(nextDraft.isEmpty ? nil : nextDraft, id: model.id, controlRoot: controlRoot)
+                draft.savedDraft = nextDraft
+                draft.draftID = nextDraft
             }
-            if draft.spec != draft.savedSpec {
-                try SpeculativePreference.write(draft.spec, id: model.id, controlRoot: controlRoot)
-                draft.savedSpec = draft.spec
+            if nextSpec != draft.savedSpec {
+                try SpeculativePreference.write(nextSpec, id: model.id, controlRoot: controlRoot)
+                draft.savedSpec = nextSpec
+                draft.spec = nextSpec
             }
-            draft.feedback = andRestart ? "" : "Saved for next start."
+            let registered = PanelModel.registered(model.state)
+            draft.feedback = registered ? "Applying and restarting…" : "Saved for next start."
             ModelActivity.shared.record("Saved performance settings.", model: model.name)
             saved()
-            if andRestart { restartModel(model.id) }
+            if registered { applySettingsRestart(model.id) }
         } catch {
             draft.feedback = error.localizedDescription
         }
@@ -1508,7 +1547,10 @@ private struct ModelPerformanceEditor: View {
                 }
                 Spacer(minLength: 8)
                 if adjustable == true {
-                    Picker("Parallel slots", selection: $draft.parallel) {
+                    Picker("Parallel slots", selection: Binding(
+                        get: { draft.parallel },
+                        set: { apply(parallel: $0) }
+                    )) {
                         ForEach(ParallelSlotsPreference.options, id: \.self) { n in
                             Text("\(n)").tag(n)
                         }
@@ -1516,7 +1558,10 @@ private struct ModelPerformanceEditor: View {
                 } else { Text(adjustable == false ? "1 (fixed)" : "Not verified").font(.caption).foregroundStyle(.secondary) }
             }.padding(.vertical, 9)
             Divider().padding(.leading, 28)
-            Toggle(isOn: $draft.slotCache) {
+            Toggle(isOn: Binding(
+                get: { draft.slotCache },
+                set: { apply(slotCache: $0) }
+            )) {
                 HStack(spacing: 8) {
                     Image(systemName: "memorychip").frame(width: 20).foregroundStyle(.secondary)
                     VStack(alignment: .leading, spacing: 1) {
@@ -1537,7 +1582,10 @@ private struct ModelPerformanceEditor: View {
                         Text("Speculative decoding accelerator").font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 8)
-                    Picker("Draft model", selection: $draft.draftID) {
+                    Picker("Draft model", selection: Binding(
+                        get: { draft.draftID },
+                        set: { apply(draftID: $0) }
+                    )) {
                         Text("Off").tag("")
                         if !draft.savedDraft.isEmpty && !draftCandidates.contains(where: { $0.id == draft.savedDraft }) {
                             Text("Unavailable draft").tag(draft.savedDraft)
@@ -1558,21 +1606,19 @@ private struct ModelPerformanceEditor: View {
                     Text("Auto uses a compatible mode when available").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
-                Picker("Speculative decoding", selection: $draft.spec) {
+                Picker("Speculative decoding", selection: Binding(
+                    get: { draft.spec },
+                    set: { apply(spec: $0) }
+                )) {
                     ForEach(SpeculativePreference.allCases) { mode in
                         Text(mode.label).tag(mode)
                     }
                 }.labelsHidden().frame(maxWidth: 190, alignment: .trailing)
             }.padding(.vertical, 9)
-            if !dirty && (draft.savedParallel != 1 || !draft.savedSlotCache || !draft.savedDraft.isEmpty || draft.savedSpec != .auto) {
+            if draft.savedParallel != 1 || !draft.savedSlotCache || !draft.savedDraft.isEmpty || draft.savedSpec != .auto {
                 Button("Use performance defaults") {
-                    draft.parallel = 1; draft.slotCache = true; draft.draftID = ""; draft.spec = .auto
+                    apply(parallel: 1, slotCache: true, draftID: "", spec: .auto)
                 }.controlSize(.small).padding(.bottom, 6)
-            }
-            if dirty {
-                InlineApplyBar(registered: PanelModel.registered(model.state), onCancel: load,
-                               onSave: { save(andRestart: false) }, onRestart: { save(andRestart: true) })
-                    .padding(.bottom, 8)
             }
             if !draft.feedback.isEmpty {
                 Text(draft.feedback).font(.caption).foregroundStyle(.secondary).padding(.leading, 28).padding(.bottom, 8)
@@ -1580,7 +1626,9 @@ private struct ModelPerformanceEditor: View {
         }.controlSize(.small)
             .onAppear(perform: load)
             .onChange(of: model.id) { _, _ in load() }
-            .onChange(of: draft.parallel) { _, next in onParallelChange(next) }
+            .onChange(of: model.workerPID) { _, _ in
+                if draft.feedback == "Applying and restarting…" { draft.feedback = "" }
+            }
             .task(id: allModels.map(\.id)) {
                 let candidates = allModels.filter { $0.id != model.id && !$0.needsSetup && !$0.isMLX && ($0.id == "qwen" || $0.id.hasPrefix("hub-")) }
                     .map { ($0.id, $0.weightsPath, $0.sourceRoot) }
@@ -1647,7 +1695,7 @@ private struct ModelContextEditor: View {
     @StateObject private var draft = Draft()
     let model: PanelModel
     let controlRoot: URL
-    let restartModel: (String) -> Void
+    let applyContextRestart: (String) -> Void
     let info: ModelContextInfo, parallel: Int
     let saved: () -> Void
 
@@ -1678,14 +1726,19 @@ private struct ModelContextEditor: View {
         draft.feedback = ""
     }
 
-    private func save(andRestart: Bool) {
+    private func apply(tokens: Int, kv: KVCacheQuantization) {
+        let next: ContextPreference = tokens == 0 ? .auto : .fixed(tokens: tokens, kv: kv)
+        guard next != draft.saved else { return }
         do {
-            try ContextPreference.write(proposed, id: model.id, controlRoot: controlRoot)
-            draft.saved = proposed
-            draft.feedback = andRestart ? "" : "Saved for next start."
+            try ContextPreference.write(next, id: model.id, controlRoot: controlRoot)
+            draft.saved = next
+            draft.selectedTokens = tokens
+            draft.kvCache = tokens == 0 ? info.effectiveCache(for: .auto) : kv
+            let registered = PanelModel.registered(model.state)
+            draft.feedback = registered ? "Applying and restarting…" : "Saved for next start."
             ModelActivity.shared.record("Saved context window setting.", model: model.name)
             saved()
-            if andRestart { restartModel(model.id) }
+            if registered { applyContextRestart(model.id) }
         } catch {
             draft.feedback = error.localizedDescription
             ModelActivity.shared.record("Could not save context window setting.", model: model.name, error: true)
@@ -1699,7 +1752,13 @@ private struct ModelContextEditor: View {
                 Text("Context window").font(.callout)
                 Spacer(minLength: 8)
                 if info.allowsOverrides {
-                    Picker("Context window", selection: $draft.selectedTokens) {
+                    Picker("Context window", selection: Binding(
+                        get: { draft.selectedTokens },
+                        set: { tokens in
+                            let kv = tokens == 0 ? info.effectiveCache(for: .auto) : draft.kvCache
+                            apply(tokens: tokens, kv: kv)
+                        }
+                    )) {
                         Text("Auto (\(ContextPreference.formatTokens(info.estimate(for: .auto, parallel: parallel).tokens)))").tag(0)
                         ForEach(options, id: \.self) { tokens in
                             let label = ContextPreference.formatTokens(tokens)
@@ -1732,7 +1791,10 @@ private struct ModelContextEditor: View {
                     HStack(spacing: 8) {
                         Text("KV cache").font(.caption).foregroundStyle(.secondary)
                         Spacer(minLength: 8)
-                        Picker("KV cache", selection: $draft.kvCache) {
+                        Picker("KV cache", selection: Binding(
+                            get: { draft.kvCache },
+                            set: { kv in apply(tokens: draft.selectedTokens, kv: kv) }
+                        )) {
                             ForEach(KVCacheQuantization.allCases, id: \.self) { mode in
                                 Text(mode.shortLabel).tag(mode)
                             }
@@ -1761,16 +1823,15 @@ private struct ModelContextEditor: View {
                     .padding(.leading, 28)
                 }
             }
-            if info.allowsOverrides && proposed != draft.saved {
-                InlineApplyBar(registered: PanelModel.registered(model.state), onCancel: load,
-                               onSave: { save(andRestart: false) }, onRestart: { save(andRestart: true) })
-            }
             if !draft.feedback.isEmpty {
                 Text(draft.feedback).font(.caption).foregroundStyle(.secondary).padding(.leading, 28)
             }
         }.controlSize(.small).padding(.vertical, 9)
             .onAppear(perform: load)
             .onChange(of: model.id) { _, _ in load() }
+            .onChange(of: model.workerPID) { _, _ in
+                if draft.feedback == "Applying and restarting…" { draft.feedback = "" }
+            }
     }
 }
 
@@ -1783,7 +1844,7 @@ private struct ModelReasoningEditor: View {
     @StateObject private var draft = Draft()
     let model: PanelModel
     let controlRoot: URL
-    let restartModel: (String) -> Void
+    let applySettingsRestart: (String) -> Void
     let saved: () -> Void
 
     private func load() {
@@ -1793,14 +1854,17 @@ private struct ModelReasoningEditor: View {
         draft.feedback = ""
     }
 
-    private func save(andRestart: Bool) {
+    private func apply(_ next: ReasoningBudget) {
+        guard next != draft.saved else { return }
         do {
-            try ReasoningBudget.write(draft.selected, id: model.id, controlRoot: controlRoot)
-            draft.saved = draft.selected
-            draft.feedback = andRestart ? "" : "Saved for next start."
+            try ReasoningBudget.write(next, id: model.id, controlRoot: controlRoot)
+            draft.saved = next
+            draft.selected = next
+            let registered = PanelModel.registered(model.state)
+            draft.feedback = registered ? "Applying and restarting…" : "Saved for next start."
             ModelActivity.shared.record("Saved thinking budget setting.", model: model.name)
             saved()
-            if andRestart { restartModel(model.id) }
+            if registered { applySettingsRestart(model.id) }
         } catch {
             draft.feedback = error.localizedDescription
             ModelActivity.shared.record("Could not save thinking budget setting.", model: model.name, error: true)
@@ -1816,16 +1880,15 @@ private struct ModelReasoningEditor: View {
                     Text("Caps reasoning tokens per reply").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
-                Picker("Thinking budget", selection: $draft.selected) {
+                Picker("Thinking budget", selection: Binding(
+                    get: { draft.selected },
+                    set: { apply($0) }
+                )) {
                     let options = ReasoningBudget.allOptions
                     ForEach(options.contains(draft.saved) ? options : options + [draft.saved], id: \.self) { option in
                         Text(option.label).tag(option)
                     }
                 }.labelsHidden().frame(maxWidth: 160, alignment: .trailing)
-            }
-            if draft.selected != draft.saved {
-                InlineApplyBar(registered: PanelModel.registered(model.state), onCancel: load,
-                               onSave: { save(andRestart: false) }, onRestart: { save(andRestart: true) })
             }
             if !draft.feedback.isEmpty {
                 Text(draft.feedback).font(.caption).foregroundStyle(.secondary).padding(.leading, 28)
@@ -1833,6 +1896,9 @@ private struct ModelReasoningEditor: View {
         }.controlSize(.small).padding(.vertical, 9)
             .onAppear(perform: load)
             .onChange(of: model.id) { _, _ in load() }
+            .onChange(of: model.workerPID) { _, _ in
+                if draft.feedback == "Applying and restarting…" { draft.feedback = "" }
+            }
     }
 }
 
@@ -1845,8 +1911,7 @@ private struct ModelSamplingEditor: View {
     @StateObject private var draft = Draft()
     let model: PanelModel
     let controlRoot: URL
-    let restartModel: (String) -> Void
-
+    let applySettingsRestart: (String) -> Void
     let saved: () -> Void
 
     private func load() {
@@ -1856,15 +1921,18 @@ private struct ModelSamplingEditor: View {
         draft.feedback = ""
     }
 
-    private func save(andRestart: Bool) {
+    private func apply(_ next: SamplingPreset?) {
+        guard next != draft.saved else { return }
         do {
-            try SamplingPreset.write(draft.selected ?? .runtimeDefault, id: model.id, controlRoot: controlRoot,
-                                     explicitDefault: draft.selected != nil)
-            draft.saved = draft.selected
-            draft.feedback = andRestart ? "" : "Saved for next start."
-            ModelActivity.shared.record("Saved sampling preset (\(draft.selected?.label ?? "Automatic")).", model: model.name)
+            try SamplingPreset.write(next ?? .runtimeDefault, id: model.id, controlRoot: controlRoot,
+                                     explicitDefault: next != nil)
+            draft.saved = next
+            draft.selected = next
+            let registered = PanelModel.registered(model.state)
+            draft.feedback = registered ? "Applying and restarting…" : "Saved for next start."
+            ModelActivity.shared.record("Saved sampling preset (\(next?.label ?? "Automatic")).", model: model.name)
             saved()
-            if andRestart { restartModel(model.id) }
+            if registered { applySettingsRestart(model.id) }
         } catch {
             draft.feedback = error.localizedDescription
             ModelActivity.shared.record("Could not save sampling preset.", model: model.name, error: true)
@@ -1887,16 +1955,15 @@ private struct ModelSamplingEditor: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
-                Picker("Sampling preset", selection: $draft.selected) {
+                Picker("Sampling preset", selection: Binding(
+                    get: { draft.selected },
+                    set: { apply($0) }
+                )) {
                     Text("Automatic (model defaults)").tag(nil as SamplingPreset?)
                     ForEach(options, id: \.self) { option in
                         Text(option.label).tag(Optional(option))
                     }
                 }.labelsHidden().frame(maxWidth: 185, alignment: .trailing)
-            }
-            if draft.selected != draft.saved {
-                InlineApplyBar(registered: PanelModel.registered(model.state), onCancel: load,
-                               onSave: { save(andRestart: false) }, onRestart: { save(andRestart: true) })
             }
             if !draft.feedback.isEmpty {
                 Text(draft.feedback).font(.caption).foregroundStyle(.secondary).padding(.leading, 28)
@@ -1904,25 +1971,8 @@ private struct ModelSamplingEditor: View {
         }.controlSize(.small).padding(.vertical, 9)
             .onAppear(perform: load)
             .onChange(of: model.id) { _, _ in load() }
-    }
-}
-
-private struct InlineApplyBar: View {
-    let registered: Bool
-    let onCancel: () -> Void
-    let onSave: () -> Void
-    let onRestart: () -> Void
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Spacer()
-            Button("Cancel", action: onCancel)
-            if registered {
-                Button("Save", action: onSave)
-                Button("Restart to apply…", action: onRestart).buttonStyle(.borderedProminent)
-            } else {
-                Button("Save", action: onSave).buttonStyle(.borderedProminent)
+            .onChange(of: model.workerPID) { _, _ in
+                if draft.feedback == "Applying and restarting…" { draft.feedback = "" }
             }
-        }.controlSize(.small).padding(.top, 2)
     }
 }

@@ -313,11 +313,14 @@ struct PanelPreferences: View {
         }
     }
 
-    private func commit(_ id: String, modelName: String, tokens: Set<String>, directory: URL, keepExtraDraft: Bool = false) {
+    private func commit(_ id: String, modelName: String, running: Bool, tokens: Set<String>, directory: URL, keepExtraDraft: Bool = false) {
         do {
             try CapabilityStore.save(id, modelName: modelName, tokens: tokens, directory: directory)
             if !keepExtraDraft { form.extraDrafts[id] = nil }
-            form.capabilityFeedback[id] = tokens.isEmpty ? "Runtime defaults restored for next start." : "Saved for next start."
+            form.capabilityFeedback[id] = running
+                ? "Applying and restarting…"
+                : (tokens.isEmpty ? "Runtime defaults restored for next start." : "Saved for next start.")
+            if running { restartModel(id) }
         } catch {
             form.capabilityFeedback[id] = "Couldn’t save capabilities: \(error.localizedDescription)"
         }
@@ -351,7 +354,7 @@ struct PanelPreferences: View {
                     Toggle(token, isOn: Binding(get: { savedTokens.contains(token) }, set: { selected in
                         var next = savedTokens
                         if selected { next.insert(token) } else { next.remove(token) }
-                        commit(id, modelName: model.name, tokens: next, directory: directory, keepExtraDraft: true)
+                        commit(id, modelName: model.name, running: model.running, tokens: next, directory: directory, keepExtraDraft: true)
                     })).toggleStyle(SettingsToggleStyle()).font(.callout)
                         .accessibilityLabel("\(token) override for \(model.name)")
                 }
@@ -362,13 +365,13 @@ struct PanelPreferences: View {
                 form.capabilityFeedback[id] = nil
             })).textFieldStyle(.roundedBorder)
                 .accessibilityLabel("Additional capabilities for \(model.name)")
-                .onSubmit { if dirty { commit(id, modelName: model.name, tokens: proposed, directory: directory) } }
+                .onSubmit { if dirty { commit(id, modelName: model.name, running: model.running, tokens: proposed, directory: directory) } }
             if dirty {
                 HStack {
                     Text("Unsaved").font(.caption).foregroundStyle(.secondary)
                     Spacer()
                     Button("Undo") { form.extraDrafts[id] = nil }
-                    Button("Save tokens") { commit(id, modelName: model.name, tokens: proposed, directory: directory) }
+                    Button("Save tokens") { commit(id, modelName: model.name, running: model.running, tokens: proposed, directory: directory) }
                         .buttonStyle(.borderedProminent)
                 }.controlSize(.small)
             }
@@ -377,19 +380,14 @@ struct PanelPreferences: View {
             }
             Divider()
             if model.running {
-                Text("Restarting interrupts this model’s current requests. Saving alone leaves it running.")
+                Text("Changes apply immediately and restart the running model.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             HStack {
-                Button("Restore defaults") { commit(id, modelName: model.name, tokens: [], directory: directory) }
+                Button("Restore defaults") { commit(id, modelName: model.name, running: model.running, tokens: [], directory: directory) }
                     .disabled(savedTokens.isEmpty && !dirty)
-                    .help("Remove this model’s overrides and use the runtime defaults on its next start.")
+                    .help("Remove this model’s overrides and use the runtime defaults.")
                 Spacer(minLength: 4)
-                if model.running {
-                    Button("Restart model") { restartModel(id) }.disabled(dirty)
-                        .accessibilityLabel("Restart \(model.name)")
-                        .help("Stop and restart this model with the saved capabilities.")
-                }
             }.controlSize(.small)
         }.frame(maxWidth: .infinity, alignment: .leading)
     }

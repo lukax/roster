@@ -434,6 +434,37 @@ import PDFKit
                      && !otherModel.isEmpty && !FileManager.default.fileExists(atPath: legacyJournal.path)
                      && !FileManager.default.fileExists(atPath: legacySnapshots.path))
         precondition(general.entries.count == 24 && general.draft == "unsent private note" && general.attachments.map(\.id) == attachmentIDs)
+
+        // Context reload snapshot: preserves completed turns, draft, and attachments across worker restart
+        // while minting a fresh conversationID and enforcing mode + Workspace grant isolation.
+        let generalSnap = general.snapshotForReload()
+        precondition(generalSnap != nil && generalSnap!.hasContent && generalSnap!.turns.count >= 1)
+        let reloadedGeneral = session(.general)
+        precondition(reloadedGeneral.conversationID != general.conversationID)
+        reloadedGeneral.restoreReloadSnapshot(generalSnap!, notice: "Model restarted with updated context window.")
+        precondition(reloadedGeneral.hasCompletedTurns && reloadedGeneral.draft == "unsent private note"
+                     && reloadedGeneral.attachments.map(\.id) == attachmentIDs
+                     && reloadedGeneral.entries.last?.kind == .notice
+                     && reloadedGeneral.entries.last?.text == "Model restarted with updated context window.")
+        reloadedGeneral.invalidate()
+
+        chat.draft = "workspace unsent draft"
+        chat.setFileCreation(true)
+        let wsSnap = chat.snapshotForReload()
+        precondition(wsSnap != nil && wsSnap!.mode == .workspace && wsSnap!.grantID == chat.folder?.grantID && wsSnap!.allowsFileCreation)
+        let wrongMode = session(.general)
+        wrongMode.restoreReloadSnapshot(wsSnap!, notice: "Should not apply")
+        precondition(wrongMode.entries.isEmpty && wrongMode.draft.isEmpty)
+        wrongMode.invalidate()
+        let reloadedWS = session(.workspace)
+        reloadedWS.restoreReloadSnapshot(wsSnap!, notice: "Model restarted with updated context window.")
+        precondition(reloadedWS.draft == "workspace unsent draft" && reloadedWS.allowsFileCreation)
+        reloadedWS.invalidate()
+        let otherWS = session(.workspace, id: "model-b")
+        otherWS.restoreReloadSnapshot(wsSnap!, notice: "Should not apply")
+        precondition(otherWS.draft.isEmpty && !otherWS.allowsFileCreation)
+        otherWS.invalidate()
+
         print("Verified scoped history, complete snapshots, Markdown export, browser expiry, deletion, and draft isolation.")
         print("Verified approved creation only, exact bytes, no overwrite, no link traversal, no replay after decline/cancel/revoke.")
         print("Verified streaming, cancellation, and tool handling in workspace and folder-free general sessions, plus research over denied sources.")

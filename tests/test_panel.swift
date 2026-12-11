@@ -103,6 +103,17 @@ import WebKit
         }
     }
 
+    func selectPopup(_ title: String, excluding: String? = nil, item: String) async {
+        let center = NotificationCenter.default
+        let observer = MenuSelection()
+        observer.action = item
+        center.addObserver(observer, selector: #selector(MenuSelection.began(_:)),
+                           name: NSMenu.didBeginTrackingNotification, object: nil)
+        defer { center.removeObserver(observer) }
+        await press(title, excluding: excluding)
+        try? await Task.sleep(for: .milliseconds(200))
+    }
+
     func openChatModelSettings(libraryRow: String? = nil, requiredItem: String? = nil, appSettings: Bool = false) async {
         // Select the actual item from the menu AppKit starts tracking. Schedule
         // selection in its tracking loop; it may not return to the normal loop
@@ -1196,15 +1207,17 @@ import WebKit
             restart: { _ in preconditionFailure() }, changed: {}, openModel: { _ in }, repair: {})
         let catalog = CatalogModel(onInstall: {}, requestScanFolder: {})
         try (root.appendingPathComponent(SplashPackage.first).path + "\n").write(to: root.appendingPathComponent("splash-path"), atomically: true, encoding: .utf8)
-        func panel(_ id: String, mlx: Bool = false) -> some View {
-            var model = PanelModel(id: id, name: "Fixture model", state: "sleeping", port: 48000)
+        var settingsRestarts: [String] = []
+        func panel(_ id: String, state: String = "sleeping", mlx: Bool = false) -> some View {
+            var model = PanelModel(id: id, name: "Fixture model", state: state, port: 48000)
             model.isMLX = mlx
             model.weightsPath = root.appendingPathComponent(id == "hub-splash" ? SplashPackage.first : id).path
             return ModelPanel(route: .modelSettings(id), dashboard: Dashboard(models: [model], busy: false) { _ in preconditionFailure() },
                 guide: guide, focusLocalServices: false, catalog: catalog, workspace: nil, localChat: nil, historyChat: nil,
                 settingsOrigin: nil, settings: guide.settings, changed: {}, notice: nil, banner: nil, back: {}, confirm: {},
                 expanded: false, size: size, capsDirectory: root.appendingPathComponent("caps"),
-                capsRestart: { _ in preconditionFailure("Unexpected restart") }, toggleSize: {}, resize: { _ in }, resizeCommit: {},
+                capsRestart: { _ in preconditionFailure("Unexpected restart") },
+                applySettingsRestart: { settingsRestarts.append($0) }, toggleSize: {}, resize: { _ in }, resizeCommit: {},
                 presentFilePanel: { _, _ in }, webLocation: { _ in throw CancellationError() }, webFailure: { _ in },
                 shareFolder: { _, _ in }, openActivity: {}, openHistory: {}, lastControlFailure: nil, review: { _ in })
                 .background(Color(nsColor: .windowBackgroundColor))
@@ -1225,6 +1238,14 @@ import WebKit
         await ui.press("Advanced inference")
         await ui.expect("editable slots behind disclosure", scrolling: true) { $0.joined().contains("Parallel slots") }
         guard host.bounds.size == size else { preconditionFailure("Disclosure resized the panel") }
+        await ui.selectPopup("Auto (", excluding: "Recommended", item: "32K")
+        await ui.expect("immediate context apply without apply bar", scrolling: true) { rows in
+            let text = rows.joined(separator: " ")
+            return !text.contains("Restart to apply") && ContextPreference.read(id: "hub-metal", controlRoot: root) == .fixed(tokens: 32_768, kv: .q8)
+        }
+        precondition(settingsRestarts == ["hub-metal"], "expected immediate applySettingsRestart, got \(settingsRestarts)")
+        try ContextPreference.write(.auto, id: "hub-metal", controlRoot: root)
+        settingsRestarts.removeAll()
 
         try ContextPreference.write(.fixed(tokens: 32_768, kv: .q8), id: "hub-blocked", controlRoot: root)
         host.rootView = panel("hub-blocked")
@@ -1236,7 +1257,20 @@ import WebKit
         await ui.press("Use automatic context for next start")
         await ui.expect("refreshed profile after resetting context", scrolling: true) { $0.joined().contains("8K context per chat") }
         precondition(ContextPreference.read(id: "hub-blocked", controlRoot: root) == .auto)
+        precondition(settingsRestarts == ["hub-blocked"], "expected restart after resetting context, got \(settingsRestarts)")
         precondition(ParallelSlotsPreference.read(id: "hub-metal", controlRoot: root) == 2)
+        settingsRestarts.removeAll()
+
+        host.rootView = panel("hub-metal", state: "stopped")
+        await ui.expect("stopped model preview", scrolling: true) { $0.joined().contains("Advanced inference") }
+        await ui.press("Advanced inference")
+        await ui.expect("stopped model context editor", scrolling: true) { $0.joined().contains("Context window") }
+        await ui.selectPopup("Auto (", excluding: "Recommended", item: "32K")
+        await ui.expect("stopped model saves immediately without restart", scrolling: true) { _ in
+            ContextPreference.read(id: "hub-metal", controlRoot: root) == .fixed(tokens: 32_768, kv: .q8)
+        }
+        precondition(settingsRestarts.isEmpty, "stopped model must not restart on context change")
+        try ContextPreference.write(.auto, id: "hub-metal", controlRoot: root)
 
         try DraftModelPreference.write("hub-removed", id: "hub-draft", controlRoot: root)
         try SpeculativePreference.write(.dflash2Code, id: "hub-draft", controlRoot: root)
@@ -1244,11 +1278,10 @@ import WebKit
         await ui.expect("invalid draft diagnosis", scrolling: true) { $0.joined().contains("Choose another draft") }
         await ui.press("Advanced inference")
         await ui.press("Use performance defaults")
-        precondition(SpeculativePreference.read(id: "hub-draft", controlRoot: root) == .dflash2Code)
-        await ui.press("Save", excluding: "Saved")
         await ui.expect("recovered draft profile", scrolling: true) { $0.joined().contains("8K context per chat") }
         precondition(DraftModelPreference.read(id: "hub-draft", controlRoot: root) == nil)
         precondition(SpeculativePreference.read(id: "hub-draft", controlRoot: root) == .auto)
+        precondition(settingsRestarts == ["hub-draft"], "expected immediate restart on performance defaults, got \(settingsRestarts)")
 
         for (id, caption) in [("hub-splash", "BF16 KV"), ("hub-mlx", "MLX manages")] {
             host.rootView = panel(id, mlx: id == "hub-mlx")
