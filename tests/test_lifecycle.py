@@ -23,6 +23,8 @@ import uuid
 PREFIX = 'local.roster.'
 A, B = 'hub-abcd1', 'hub-bcde2'
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/models.sh'
+SPLASH_RESERVATION_MIB = {4096: 53248, 8192: 54272, 16384: 56320, 32768: 60416, 65536: 68608,
+                          131072: 90112, 262144: 90112, 524288: 90112}
 
 
 def executable(path, program):
@@ -682,7 +684,7 @@ esac''')
         for flag, value in [('--temp', '0.75'), ('--top-p', '0.90'), ('--min-p', '0.02'), ('--repeat-penalty', '1.15')]:
             self.assertEqual(args[args.index(flag) + 1], value)
 
-    def test_splash_uses_one_fixed_slot_and_ignores_llama_settings(self):
+    def test_splash_admits_only_supported_windows_and_ignores_llama_settings(self):
         # This private launchctl records argv without registering or executing a worker.
         weights = self.home / 'Models/Hub/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf'
         worker = self.helpers / 'splash-worker'
@@ -690,33 +692,46 @@ esac''')
         executable(self.helpers / 'model-admission', '''
 case "$1" in
   --profile|--preflight)
-    printf '%s splash %s 1 bf16 none none\\n%s\\n-\\n-\\n%s\\n' "${CHARGE:-53248}" "${CTX:-4096}" "$WEIGHTS" "${PACKAGE:-$WEIGHTS.splash}";;
+    printf '%s splash %s %s\\n%s\\n%s\\n%s\\n%s\\n' "${CHARGE:-53248}" "${CTX:-4096}" "${FIELDS:-1 bf16 none none}" \
+        "$WEIGHTS" "${DRAFT:--}" "${PROJECTOR:--}" "${PACKAGE:-$WEIGHTS.splash}";;
   --verify-splash-runtime) [ -z "$DAMAGED" ] || { echo 'blocked untrusted helper'; exit 1; }; echo ok;;
-  --admit) echo 'start fits';;
+  --admit) printf '%s\\n' "$@" > "$HOME/last-admission"; echo 'start fits';;
   *) exit 1;;
 esac''')
         self.env.update(WEIGHTS=str(weights), IDLE_MINUTES='5')
-        for directory, value in [('parallel', '4'), ('ctx', '65536 q4'), ('spec', 'off'), ('draft', B),
+        for directory, value in [('parallel', '4'), ('ctx', '32768 q4'), ('spec', 'off'), ('draft', B),
                                  ('reasoning', '4096'), ('sampling', '0.6 0.9 0.0 1.0'), ('caps', 'vision')]:
             (self.control / directory).mkdir()
             (self.control / directory / A).write_text(value + '\n')
-        self.assertEqual(self.assert_command('plan-library', A), '4096 splash start fits')
-        self.assertEqual(self.assert_command('next-profile', A).splitlines(),
-                         ['53248 splash 4096 1 bf16 none none', str(weights), '-', '-', str(weights) + '.splash'])
-        for unsafe in [dict(CHARGE='5120'), dict(CTX='65536'), dict(PACKAGE=str(self.home / 'foreign')),
-                       dict(DAMAGED='1')]:
-            self.assert_command('start', A, code=1, **unsafe)
-            self.assertFalse(self.job(A).exists())
-        self.assert_command('start', A)
+        for ctx, charge in SPLASH_RESERVATION_MIB.items():
+            with self.subTest(ctx=ctx):
+                profile = dict(CTX=str(ctx), CHARGE=str(charge))
+                self.assertEqual(self.assert_command('plan-library', A, **profile), f'{ctx} splash start fits')
+                self.assertEqual((self.home / 'last-admission').read_text().splitlines(), ['--admit', A, 'splash', str(charge)])
+                self.assertEqual(self.assert_command('next-profile', A, **profile).splitlines(),
+                                 [f'{charge} splash {ctx} 1 bf16 none none', str(weights), '-', '-', str(weights) + '.splash'])
+                self.assertIn('Invalid response', self.assert_command('start', A, code=1, CTX=str(ctx), CHARGE=str(charge - 1)))
+        unsafe_profiles = [dict(CTX=ctx, CHARGE='100000') for ctx in ('2048', '08192', '12288', '1048576')]
+        unsafe_profiles += [dict(PACKAGE=str(self.home / 'foreign')), dict(FIELDS='2 bf16 none none'),
+                            dict(FIELDS='1 q8 none none'), dict(FIELDS='1 bf16 none none mtp'),
+                            dict(FIELDS='1 bf16 none 2:4096'), dict(PROJECTOR=str(weights)),
+                            dict(FIELDS=f'1 bf16 {B} none draft-simple', DRAFT=str(weights)), dict(DAMAGED='1')]
+        for unsafe in unsafe_profiles:
+            with self.subTest(profile=unsafe):
+                self.assert_command('start', A, code=1, **unsafe)
+        self.assertFalse(self.job(A).exists())
+        self.assert_command('start', A, CTX='524288', CHARGE='90112')
         argv = (self.home / 'job-argv' / (PREFIX + A)).read_text().splitlines()
-        self.assertEqual(argv[:3], ['/usr/bin/env', 'ROSTER_RESERVATION_MIB=53248', 'ROSTER_DRAFT_ID=none'])
+        self.assertEqual(argv[:3], ['/usr/bin/env', 'ROSTER_RESERVATION_MIB=90112', 'ROSTER_DRAFT_ID=none'])
         self.assertEqual(argv[4:], [str(worker), '--model', str(weights), '--package', str(weights) + '.splash',
                                     '--alias', 'Qwen4-35B-A3B-Uncensored-AD', '--host', '127.0.0.1',
-                                    '--port', '8091', '--ctx-size', '4096', '--sleep-idle-seconds', '300'])
-        # The submitted identity, not the current preference, controls discovery/web UI.
-        self.assertEqual(self.assert_command('inspect-library', A).split(maxsplit=6)[3:6], ['4096', 'splash', '-'])
+                                    '--port', '8091', '--ctx-size', '524288', '--sleep-idle-seconds', '300'])
+        # The next profile is back to 4K, but discovery must report the submitted profile until restart.
+        self.assertEqual(self.assert_command('inspect-library', A).split(maxsplit=6)[3:6], ['524288', 'splash', '-'])
+        self.assertIn('Invalid response', self.assert_command('restart', A, code=1, CTX='524288', CHARGE='90111'))
         self.assertIn('untrusted helper', self.assert_command('restart', A, code=1, DAMAGED='1'))
         self.assertTrue(self.job(A).exists())
+        self.assertNotIn('remove ', self.events.read_text())
 
     def test_queued_mlx_reports_submitted_window_without_llama_controls(self):
         weights = self.home / 'Models/Hub/Model-4bit'
@@ -1356,7 +1371,7 @@ class AdmissionContext(unittest.TestCase):
         cls.helper = cls.directory / 'admission'
         compile_admission(cls.helper, '-DADMISSION_TEST')
 
-    def profile(self, *, mask=None, kv=2, interval=None):
+    def profile(self, *, mask=None, kv=2, interval=None, heads=16, explicit_width=True):
         def string(value):
             encoded = value.encode()
             return struct.pack('<Q', len(encoded)) + encoded
@@ -1371,11 +1386,14 @@ class AdmissionContext(unittest.TestCase):
             'general.architecture': struct.pack('<I', 8) + string('qwen4exp'),
             'qwen4exp.block_count': uint(41),
             'qwen4exp.context_length': uint(65536),
-            'qwen4exp.attention.head_count': uint(16),
+            'qwen4exp.attention.head_count': uint(heads) if isinstance(heads, int) else array(0, heads),
             'qwen4exp.attention.head_count_kv': uint(kv) if isinstance(kv, int) else array(0, kv),
             'qwen4exp.attention.key_length': uint(256),
             'qwen4exp.attention.value_length': uint(256),
         }
+        if not explicit_width:
+            del fields['qwen4exp.attention.key_length'], fields['qwen4exp.attention.value_length']
+            fields['qwen4exp.embedding_length'] = uint(4096)
         if mask is not None:
             fields['qwen4exp.attention.recurrent_layers'] = array(*mask)
         if interval is not None:
@@ -1385,6 +1403,12 @@ class AdmissionContext(unittest.TestCase):
                          b''.join(string(key) + payload for key, payload in fields.items()))
         tokens, extra = subprocess.check_output([self.helper, '--context', path], text=True, timeout=3).split()
         return int(tokens), float(extra)
+
+    def test_layerwise_heads_use_declared_or_unambiguous_cache_widths(self):
+        mixed = bytes([16, 8] * 20 + [16])
+        self.assertEqual(self.profile(heads=mixed), self.profile())
+        self.assertEqual(self.profile(heads=bytes([16] * 41), explicit_width=False), self.profile())
+        self.assertEqual(self.profile(heads=mixed, explicit_width=False), (8192, 0))
 
     def test_live_shortfall_respects_combined_budget_and_switch_precedence(self):
         def plan(live, candidate, active):
@@ -1404,6 +1428,20 @@ class AdmissionContext(unittest.TestCase):
         ]:
             with self.subTest(live=live, candidate=candidate, active=active):
                 self.assertEqual(plan(live, candidate, active).split()[0], verdict)
+
+    def test_splash_borrows_headroom_only_for_a_lone_normal_pressure_launch(self):
+        for live, need, active, pressure, expected in [
+            (88.4, 88, 0, ['normal-splash'], 'start'),
+            (88, 88, 0, ['normal-splash'], 'start'),
+            (87.9, 88, 0, ['normal-splash'], 'start-anyway'),
+            (88.4, 88, 0, [], 'start-anyway'),
+            (90, 88, 1, ['normal-splash'], 'start-anyway'),
+            (110, 97, 0, ['normal-splash'], 'blocked'),
+        ]:
+            with self.subTest(live=live, need=need, active=active, pressure=pressure):
+                verdict = subprocess.check_output([self.helper, '128', '96', str(live), str(need),
+                                                   str(active), *pressure], text=True, timeout=3)
+                self.assertEqual(verdict.split()[0], expected)
 
     def test_recurrent_mask_charges_only_full_attention_heads(self):
         mask = (7, bytes([1, 1, 1, 0] * 10 + [1]))

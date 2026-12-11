@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import unittest
 
-from test_lifecycle import compile_admission
+from test_lifecycle import SPLASH_RESERVATION_MIB, compile_admission
 
 
 class SplashAdmission(unittest.TestCase):
@@ -129,20 +129,44 @@ class SplashAdmission(unittest.TestCase):
                 return
 
             self.assertEqual(call('--splash-install-supported'), 'ok')
-            splash = ['53248 splash 4096 1 bf16 none none', str(model), '-', '-', str(bundle)]
-            self.assertEqual(call('--profile', model_id).splitlines(), splash)
+
+            def splash(ctx):
+                return [f'{SPLASH_RESERVATION_MIB[ctx]} splash {ctx} 1 bf16 none none', str(model), '-', '-', str(bundle)]
+
+            self.assertEqual(call('--profile', model_id).splitlines(), splash(4096))
             self.assertEqual(call('--splash-available', model_id), 'ok')
             self.assertFalse(choice.exists(), 'automatic selection must not persist an override')
-            remaining_mib = int(budget * 1024) - 53248
-            other = [str(remaining_mib)] if remaining_mib else []
-            self.assertEqual(call('--preflight', model_id, *other).splitlines(), splash)
-            self.assertIn('blocked ', call('--preflight', model_id, str(remaining_mib + 1), ok=False))
+            window = control / 'splash-ctx' / model_id
+            window.parent.mkdir()
+            for ctx, charge in SPLASH_RESERVATION_MIB.items():
+                with self.subTest(ctx=ctx):
+                    window.write_text(f'{ctx}\n')
+                    self.assertEqual(call('--profile', model_id).splitlines(), splash(ctx))
+                    remaining_mib = int(budget * 1024) - charge
+                    if remaining_mib < 0:
+                        self.assertIn('blocked ', call('--preflight', model_id, ok=False))
+                    else:
+                        other = [str(remaining_mib)] if remaining_mib else []
+                        self.assertEqual(call('--preflight', model_id, *other).splitlines(), splash(ctx))
+                        self.assertIn('blocked ', call('--preflight', model_id, str(remaining_mib + 1), ok=False))
 
+            window.write_text('32768\n')
             choice.write_text('llama\n')
             self.assertEqual(call('--splash-available', model_id), 'ok')
             self.assertEqual(llama_profile(), original_llama)
             choice.unlink()
-            self.assertEqual(call('--profile', model_id).splitlines(), splash)
+            self.assertEqual(call('--profile', model_id).splitlines(), splash(32768))
+
+            for malformed in ('12288\n', '1048576\n', '65536 q4\n', '8192\n32768\n'):
+                with self.subTest(preference=malformed):
+                    window.write_text(malformed)
+                    self.assertEqual(call('--profile', model_id).splitlines(), splash(4096))
+            window.unlink()
+            foreign = home / 'foreign-context'
+            foreign.write_text('32768\n')
+            window.symlink_to(foreign)
+            self.assertEqual(call('--profile', model_id).splitlines(), splash(4096))
+            window.unlink()
 
             original = home / 'original-worker'
             worker.rename(original)
@@ -156,9 +180,12 @@ class SplashAdmission(unittest.TestCase):
             for name, setting in [('ctx', '65536 q4'), ('parallel', '4'), ('spec', 'dflash2-code')]:
                 (control / name).mkdir()
                 (control / name / model_id).write_text(setting + '\n')
-            self.assertEqual(call('--profile', model_id).splitlines(), splash)
+            self.assertEqual(call('--profile', model_id).splitlines(), splash(4096))
+            window.write_text('8192\n')
+            self.assertEqual(call('--profile', model_id).splitlines(), splash(8192))
             choice.unlink()
-            self.assertEqual(call('--profile', model_id).splitlines(), splash)
+            self.assertEqual(call('--profile', model_id).splitlines(), splash(8192))
+            self.assertEqual((control / 'ctx' / model_id).read_text(), '65536 q4\n')
             (control / 'spec' / model_id).unlink()  # llama.cpp would otherwise require a paired draft.
             (bundle / 'draft/config.json').write_bytes(b'changed')
             unavailable()

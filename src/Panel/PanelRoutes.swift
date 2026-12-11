@@ -397,8 +397,30 @@ struct ModelPanel: View {
         }.buttonStyle(.borderless).hoverSurface(cornerRadius: 6).help(title).accessibilityLabel(title)
     }
 
+    private func modelActions(_ model: PanelModel, registered: Bool) -> some View {
+        HStack(spacing: 6) {
+            if model.isStarting {
+                HStack(spacing: 5) {
+                    ProgressView().controlSize(.mini).accessibilityHidden(true)
+                    Text("Starting…")
+                }
+            }
+            if registered && !model.endpointVerified {
+                Button { dashboard.act(.stop(model.id)) } label: {
+                    Label("Stop", systemImage: "stop.fill")
+                }.buttonStyle(.bordered).disabled(dashboard.busy)
+            }
+            Spacer(minLength: 4)
+            Button { dashboard.act(.settings) } label: {
+                Label("App Settings", systemImage: "slider.horizontal.3")
+            }.buttonStyle(.bordered)
+                .help("Open app-wide preferences, updates and model connections")
+        }.controlSize(.small)
+    }
+
     private func modelSettings(_ model: PanelModel, index: Int, preview: ModelLaunchPreview, backendEditor: SplashBackendEditor?) -> some View {
         let controlRoot = capsDirectory.deletingLastPathComponent()
+        let registered = PanelModel.registered(model.state)
         return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 let titleBlock = VStack(alignment: .leading, spacing: 4) {
@@ -407,16 +429,36 @@ struct ModelPanel: View {
                         .lineLimit(2)
                         .textSelection(.enabled)
                     HStack(spacing: 6) {
-                        HStack(spacing: 4) {
-                            StatusDot(color: model.tint, size: 6)
-                            Text(model.running && model.port > 0 ? "Serving · :\(String(model.port))" : model.running ? "Serving" : model.stopped ? "Stopped" : model.caption)
-                                .lineLimit(1).truncationMode(.tail)
+                        if model.canRequestStart && !dashboard.busy {
+                            StoppedStartBadge(name: model.name) { dashboard.act(.confirmStart(model.id)) }
+                        } else if model.endpointVerified {
+                            Menu {
+                                Button("Chat") { dashboard.act(.chat(index)) }
+                                Button("Stop…") { dashboard.act(.stop(model.id)) }
+                            } label: {
+                                ModelActionPill { _ in
+                                    HStack(spacing: 4) {
+                                        StatusDot(color: model.tint, size: 6)
+                                        Text(model.running ? "Serving · :\(String(model.port))" : model.chatReadiness)
+                                        Image(systemName: "chevron.down")
+                                    }
+                                }
+                            }
+                            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                            .disabled(dashboard.busy)
+                            .help("Chat with or stop \(model.name)")
+                        } else if !model.isStarting {
+                            HStack(spacing: 4) {
+                                StatusDot(color: model.tint, size: 6)
+                                Text(model.running && model.port > 0 ? "Serving · :\(String(model.port))" : model.running ? "Serving" : model.stopped ? "Stopped" : model.caption)
+                                    .lineLimit(1).truncationMode(.tail)
+                            }
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(model.running ? model.tint : Color.secondary)
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .tintedPill(model.tint)
+                            .help(model.caption)
                         }
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(model.running ? model.tint : Color.secondary)
-                        .padding(.horizontal, 7).padding(.vertical, 2)
-                        .tintedPill(model.tint)
-                        .help(model.caption)
                         ModelSizeBadge(model: model)
                             .contentShape(Capsule()).fixedSize()
                             .help("Total weight size on disk for this model.")
@@ -474,35 +516,12 @@ struct ModelPanel: View {
                         }
                     }
                 }
-                let chatButton = Button { dashboard.act(.chat(index)) } label: {
-                    Label("Chat", systemImage: "bubble.left")
-                }.buttonStyle(.borderedProminent).controlSize(.small)
-                let appSettingsButton = Button { dashboard.act(.settings) } label: {
-                    Label("App Settings", systemImage: "slider.horizontal.3")
-                }.buttonStyle(.bordered).controlSize(.small)
-                    .help("Open app-wide preferences, updates and model connections")
-                if width < 560 {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(alignment: .center, spacing: 12) {
-                            IconTile(symbol: model.icon, color: model.tint, size: 40, corner: 10)
-                            titleBlock
-                        }
-                        HStack(spacing: 6) {
-                            Spacer(minLength: 0)
-                            appSettingsButton
-                            if model.endpointVerified { chatButton }
-                        }
-                    }
-                } else {
+                VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .center, spacing: 12) {
                         IconTile(symbol: model.icon, color: model.tint, size: 40, corner: 10)
                         titleBlock
-                        Spacer(minLength: 4)
-                        HStack(spacing: 6) {
-                            appSettingsButton
-                            if model.endpointVerified { chatButton }
-                        }
                     }
+                    modelActions(model, registered: registered)
                 }
                 PanelSection("Inference", symbol: "cpu") {
                     ModelInferenceSettings(model: model, allModels: dashboard.models, controlRoot: controlRoot,
@@ -512,7 +531,6 @@ struct ModelPanel: View {
                 }
                 PanelSection("Server", symbol: "server.rack") {
                     VStack(alignment: .leading, spacing: 0) {
-                        let registered = PanelModel.registered(model.state)
                         HStack(spacing: 8) {
                             Image(systemName: "server.rack").frame(width: 20).foregroundStyle(.secondary)
                             if model.endpointVerified {
@@ -525,8 +543,8 @@ struct ModelPanel: View {
                                 }.buttonStyle(.plain).hoverSurface(cornerRadius: 5).padding(.leading, -5).help("Copy API URL")
                             } else {
                                 VStack(alignment: .leading, spacing: 1) {
-                                    Text("Server").font(.callout)
-                                    Text(model.chatReadiness).font(.caption).foregroundStyle(.secondary)
+                                    Text("Local API endpoint").font(.callout)
+                                    Text("No verified endpoint").font(.caption).foregroundStyle(.secondary)
                                 }
                             }
                             Spacer(minLength: 4)
@@ -535,15 +553,10 @@ struct ModelPanel: View {
                             } else if registered && !model.needsSetup {
                                 serverAction("Restart model…", "arrow.clockwise") { dashboard.act(.restart(model.id)) }.disabled(dashboard.busy)
                             }
-                            Toggle("Run model", isOn: Binding(get: { registered }, set: { enable in
-                                dashboard.act(enable ? .confirmStart(model.id) : .stop(model.id))
-                            }))
-                            .labelsHidden().toggleStyle(.switch)
-                            .disabled(dashboard.busy || (!registered && !model.canRequestStart))
                         }.controlSize(.small).padding(.vertical, 9)
                         Divider().padding(.leading, 28)
                         ModelPortEditor(model: model) { dashboard.act(.setPort(model.id, $0)) }
-                            .disabled(dashboard.busy || model.needsSetup || (!model.stopped && !PanelModel.registered(model.state)))
+                            .disabled(dashboard.busy || model.needsSetup || (!model.stopped && !registered))
                         if model.running {
                             Divider().padding(.leading, 28)
                             VStack(alignment: .leading, spacing: 6) {
@@ -1187,6 +1200,41 @@ private struct ModelBenchmarkRow: View {
     }
 }
 
+private struct ModelActionPill<Content: View>: View {
+    private final class Hover: ObservableObject { @Published var active = false }
+    @StateObject private var hover = Hover()
+    @ViewBuilder let content: (Bool) -> Content
+
+    var body: some View {
+        content(hover.active)
+            .font(.caption2.weight(.medium))
+            .padding(.horizontal, 7).padding(.vertical, 3)
+            .foregroundStyle(hover.active ? Color.accentColor : Color.secondary)
+            .tintedPill(hover.active ? .accentColor : .secondary)
+            .contentShape(Capsule())
+            .onHover { hover.active = $0 }
+    }
+}
+
+private struct StoppedStartBadge: View {
+    let name: String, action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            ModelActionPill { hovered in
+                ZStack {
+                    Label("Stopped", systemImage: "play.fill").hidden()
+                    Label(hovered ? "Start" : "Stopped", systemImage: "play.fill")
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .help("Start \(name)")
+        .accessibilityLabel("Start \(name)")
+        .accessibilityValue("Stopped")
+    }
+}
+
 private struct ModelProfileIdentity: Hashable {
     let id: String, path: String?, needsSetup: Bool, mlx: Bool
     init(_ model: PanelModel) {
@@ -1201,10 +1249,11 @@ private final class ModelLaunchPreview: ObservableObject {
     @Published var loading = true
     @Published var overrides: [String] = []
     @Published var backend = SplashPreference.automatic
+    @Published var splashFeedback = ""
     @Published var revision = 0
 
     func refresh() {
-        profile = nil; loading = true; message = "Checking next start…"; revision += 1
+        profile = nil; overrides = []; loading = true; message = "Checking next start…"; revision += 1
     }
 
     @MainActor func load(_ model: PanelModel, controlRoot: URL) async {
@@ -1212,22 +1261,29 @@ private final class ModelLaunchPreview: ObservableObject {
         defer { if !Task.isCancelled && revision == request { loading = false } }
         if model.isDraftHelper { message = "Pair this draft with a target model in its advanced settings."; return }
         if model.needsSetup { message = "Install or locate this model to preview its next start."; return }
-        let (choice, names, (ok, text)) = await Task.detached(priority: .utility) {
+        let expectedPath = model.weightsPath
+        let (choice, names, nextProfile, ok, text) = await Task.detached(priority: .utility) {
             let choice = SplashPreference.read(id: id, controlRoot: controlRoot)
+            let (ok, text) = control("next-profile", LocalModel(id: id, name: id, logPath: ""))
+            let profile = ok ? NextStartProfile(text, expectedPath: expectedPath) : nil
             var names = [String]()
             if choice != .automatic { names.append("backend") }
-            if ContextPreference.read(id: id, controlRoot: controlRoot) != .auto { names.append("context") }
-            if ParallelSlotsPreference.read(id: id, controlRoot: controlRoot) != 1 { names.append("slots") }
-            if !SlotCachePreference.read(id: id, controlRoot: controlRoot) { names.append("idle cache") }
-            if DraftModelPreference.read(id: id, controlRoot: controlRoot) != nil { names.append("draft") }
-            if SpeculativePreference.read(id: id, controlRoot: controlRoot) != .auto { names.append("speculation") }
-            if ReasoningBudget.read(id: id, controlRoot: controlRoot) != .runtimeDefault { names.append("reasoning") }
-            if SamplingPreset.override(id: id, controlRoot: controlRoot) != nil { names.append("sampling") }
-            return (choice, names, control("next-profile", LocalModel(id: id, name: id, logPath: "")))
+            if let profile, profile.backend == .splash {
+                if profile.context != SplashContextPreference.defaultTokens { names.append("Splash context") }
+            } else if choice != .splash {
+                if ContextPreference.read(id: id, controlRoot: controlRoot) != .auto { names.append("context") }
+                if ParallelSlotsPreference.read(id: id, controlRoot: controlRoot) != 1 { names.append("slots") }
+                if !SlotCachePreference.read(id: id, controlRoot: controlRoot) { names.append("idle cache") }
+                if DraftModelPreference.read(id: id, controlRoot: controlRoot) != nil { names.append("draft") }
+                if SpeculativePreference.read(id: id, controlRoot: controlRoot) != .auto { names.append("speculation") }
+                if ReasoningBudget.read(id: id, controlRoot: controlRoot) != .runtimeDefault { names.append("reasoning") }
+                if SamplingPreset.override(id: id, controlRoot: controlRoot) != nil { names.append("sampling") }
+            }
+            return (choice, names, profile, ok, text)
         }.value
         guard !Task.isCancelled, revision == request else { return }
         backend = choice; overrides = names
-        profile = ok ? NextStartProfile(text, expectedPath: model.weightsPath) : nil
+        profile = nextProfile
         message = !ok && text.hasPrefix("blocked ") ? String(text.dropFirst(8)) : "Next-start profile unavailable."
     }
 }
@@ -1277,7 +1333,7 @@ private struct ModelInferenceSettings: View {
                         .font(.callout)
                     Text(verbatim: "\(profile.slots) \(profile.slots == 1 ? "slot" : "slots") · \(profile.kv) KV · reserves \(SizeText.gib(Double(profile.reservedMiB) / 1024)) on start")
                     if profile.backend == .splash {
-                        Text("Fixed profile with prepared DFlash2 draft. llama.cpp overrides are not applied.")
+                        Text("Splash uses the prepared DFlash2 draft. llama.cpp overrides are not applied.")
                     } else if profile.backend == .mlx {
                         Text("MLX manages decoding and serves one request at a time.")
                     } else if let strategy = profile.speculation {
@@ -1301,7 +1357,10 @@ private struct ModelInferenceSettings: View {
                     backendEditor
                     if preview.loading {
                         Text("Checking next start…")
-                    } else if preview.profile?.backend != .splash && preview.backend != .splash {
+                    } else if let profile = preview.profile, profile.backend == .splash {
+                        SplashContextEditor(model: model, controlRoot: controlRoot, tokens: profile.context,
+                                            applySettingsRestart: applySettingsRestart, saved: preview.refresh, feedback: $preview.splashFeedback)
+                    } else if preview.backend != .splash {
                         if preview.profile == nil {
                             Text("These are saved preferences, not a verified launch profile.")
                         }
@@ -1318,6 +1377,8 @@ private struct ModelInferenceSettings: View {
                         ModelSamplingEditor(model: model, controlRoot: controlRoot, applySettingsRestart: applySettingsRestart, saved: preview.refresh)
                     }
                 }.disabled(busy)
+                    .onChange(of: model.workerPID) { _, _ in preview.splashFeedback = "" }
+                    .onChange(of: preview.backend) { _, _ in preview.splashFeedback = "" }
             }
         }
     }
@@ -1388,6 +1449,77 @@ private struct SplashBackendEditor: View {
                 }
             }
         Divider()
+    }
+}
+
+private final class SplashContextForm: ObservableObject {
+    @Published var budgetGiB: Double?
+    @Published var message = "Checking model memory budget…"
+}
+
+private struct SplashContextEditor: View {
+    let model: PanelModel, controlRoot: URL, tokens: Int
+    let applySettingsRestart: (String) -> Void, saved: () -> Void
+    @Binding var feedback: String
+    @StateObject private var form = SplashContextForm()
+
+    private func apply(_ choice: Int) {
+        guard choice != tokens else { return }
+        do {
+            try SplashContextPreference.write(choice, id: model.id, controlRoot: controlRoot)
+            let registered = PanelModel.registered(model.state) && form.budgetGiB.map {
+                Double(SplashContextPreference.reservationMiB(for: choice)) <= $0 * 1024
+            } == true
+            feedback = registered ? "Applying and restarting…" : "Saved for next start."
+            ModelActivity.shared.record("Saved Splash context window.", model: model.name)
+            saved()
+            if registered { applySettingsRestart(model.id) }
+        } catch {
+            feedback = error.localizedDescription
+            ModelActivity.shared.record("Could not save Splash context window.", model: model.name, error: true)
+        }
+    }
+
+    private func label(_ choice: Int) -> String {
+        let size = choice == SplashContextPreference.defaultTokens ? "Auto (4K)" : ContextPreference.formatTokens(choice)
+        let gib = Double(SplashContextPreference.reservationMiB(for: choice)) / 1024
+        return "\(size) · \(SizeText.gib(gib))"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("Splash context window").font(.callout)
+                Spacer()
+                Menu {
+                    ForEach(SplashContextPreference.options, id: \.self) { choice in
+                        let over = form.budgetGiB.map { Double(SplashContextPreference.reservationMiB(for: choice)) > $0 * 1024 } == true
+                        Button(label(choice) + (over ? " · over budget" : "")) { apply(choice) }
+                    }
+                } label: { Text(verbatim: label(tokens)) }
+                    .accessibilityLabel("Splash context window").accessibilityValue(label(tokens))
+                    .frame(maxWidth: 190, alignment: .trailing)
+            }
+            if let budgetGiB = form.budgetGiB {
+                if Double(SplashContextPreference.reservationMiB(for: tokens)) / 1024 > budgetGiB {
+                    Text("Saved context exceeds the \(SizeText.gib(budgetGiB)) budget. Choose a smaller window before starting.")
+                        .foregroundStyle(.orange)
+                } else {
+                    Text("Reservation per window · \(SizeText.gib(budgetGiB)) model memory budget")
+                }
+            }
+            if !form.message.isEmpty { Text(verbatim: form.message) }
+            if !feedback.isEmpty { Text(verbatim: feedback) }
+        }.font(.caption).foregroundStyle(.secondary).controlSize(.small).padding(.vertical, 9)
+            .task(id: model.id) {
+                let id = model.id
+                let (ok, text) = await Task.detached(priority: .utility) {
+                    control("context-info", LocalModel(id: id, name: id, logPath: ""))
+                }.value
+                guard !Task.isCancelled else { return }
+                form.budgetGiB = ok ? ModelContextInfo.parse(text)?.budgetGiB : nil
+                form.message = form.budgetGiB != nil ? "" : text.hasPrefix("blocked ") ? String(text.dropFirst(8)) : "Model memory budget unavailable."
+            }
     }
 }
 
@@ -1690,6 +1822,7 @@ private struct ModelContextEditor: View {
         @Published var saved: ContextPreference = .auto
         @Published var selectedTokens: Int = 0 // 0 = auto
         @Published var kvCache: KVCacheQuantization = .q8
+        @Published var customK: String?
         @Published var feedback = ""
     }
     @StateObject private var draft = Draft()
@@ -1700,21 +1833,31 @@ private struct ModelContextEditor: View {
     let saved: () -> Void
 
     private var proposed: ContextPreference {
-        draft.selectedTokens == 0 ? .auto : .fixed(tokens: draft.selectedTokens, kv: draft.kvCache)
+        if let tokens = customTokens { return .fixed(tokens: tokens, kv: draft.kvCache) }
+        return draft.selectedTokens == 0 ? .auto : .fixed(tokens: draft.selectedTokens, kv: draft.kvCache)
+    }
+
+    private var customTokens: Int? {
+        guard let text = draft.customK, let k = Int(text), k >= ContextPreference.minTokens / 1024,
+              k <= info.maxSelectableTokens / 1024 else { return nil }
+        return k * 1024
     }
 
     private var options: [Int] {
+        let nativeK = min(info.trainedContext, info.maxSelectableTokens) / 1024
+        let maxK = info.maxSelectableTokens / 1024
         var list = ContextPreference.presets.filter { $0 <= info.maxSelectableTokens }
-        if draft.selectedTokens > 0 && !list.contains(draft.selectedTokens) {
-            list.append(draft.selectedTokens)
-            list.sort()
+        for k in [nativeK, maxK] where k >= ContextPreference.minTokens / 1024 && !list.contains(k * 1024) {
+            list.append(k * 1024)
         }
-        return list
+        if draft.selectedTokens > 0 && !list.contains(draft.selectedTokens) { list.append(draft.selectedTokens) }
+        return list.sorted()
     }
 
     private func load() {
         let current = ContextPreference.read(id: model.id, controlRoot: controlRoot)
         draft.saved = current
+        draft.customK = nil
         switch current {
         case .auto:
             draft.selectedTokens = 0
@@ -1753,8 +1896,13 @@ private struct ModelContextEditor: View {
                 Spacer(minLength: 8)
                 if info.allowsOverrides {
                     Picker("Context window", selection: Binding(
-                        get: { draft.selectedTokens },
+                        get: { draft.customK == nil ? draft.selectedTokens : -1 },
                         set: { tokens in
+                            if tokens == -1 {
+                                draft.customK = String((draft.selectedTokens == 0 ? info.estimate(for: .auto, parallel: parallel).tokens : draft.selectedTokens) / 1024)
+                                return
+                            }
+                            draft.customK = nil
                             let kv = tokens == 0 ? info.effectiveCache(for: .auto) : draft.kvCache
                             apply(tokens: tokens, kv: kv)
                         }
@@ -1765,8 +1913,21 @@ private struct ModelContextEditor: View {
                             Text(tokens > info.maxSelectableTokens ? "\(label) (capped)" :
                                  info.isExtended(tokens) && !model.isMLX ? "\(label) (extended · YaRN)" : label).tag(tokens)
                         }
+                        if info.maxSelectableTokens >= ContextPreference.minTokens { Text("Custom…").tag(-1) }
                     }.labelsHidden().frame(maxWidth: 200, alignment: .trailing)
                 } else { Text("\(ContextPreference.formatTokens(info.defaultTokens)) (fixed)").font(.caption).foregroundStyle(.secondary) }
+            }
+            if draft.customK != nil {
+                HStack {
+                    TextField("Context (Ki tokens)", text: Binding(get: { draft.customK ?? "" }, set: { draft.customK = $0 }))
+                        .textFieldStyle(.roundedBorder)
+                    Text("× 1,024 tokens").font(.caption)
+                    Button("Set window") {
+                        guard let tokens = customTokens else { return }
+                        draft.customK = nil
+                        apply(tokens: tokens, kv: draft.kvCache)
+                    }.disabled(customTokens == nil)
+                }.padding(.leading, 28)
             }
             Group {
                 let est = info.estimate(for: proposed, parallel: parallel)

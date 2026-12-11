@@ -149,7 +149,7 @@ enum ModelBenchmark {
                 backend = "mlx"; slots = 1; mtp = nil
                 switch value("--kv-bits") { case "4": kv = "q4"; case "8": kv = "q8"; case "16": kv = "f16"; default: return nil }
             case "splash-worker":
-                guard pool == 4096, value("--package") == path + ".splash" else { return nil }
+                guard SplashContextPreference.options.contains(pool), value("--package") == path + ".splash" else { return nil }
                 backend = "splash"; slots = 1; kv = "bf16"; mtp = false
             case "llama-server":
                 switch value("--gpu-layers") { case "0": backend = "cpu"; case "all": backend = "metal"; default: return nil }

@@ -18,12 +18,20 @@ if [ "$2" = hub-draft ] && [ -f "$INFERENCE_FIXTURE_ROOT/draft/$2" ]; then
 fi
 case "$1" in
     splash-available) exit 0;;
-    context-info) echo '65536 8192 131072 6 16 0 adjustable';;
+    context-info)
+        if [ "$2" = hub-splash ]; then
+            budget=$(cat "$INFERENCE_FIXTURE_ROOT/splash-budget")
+            echo "65536 4096 0 52 $budget 0 fixed"
+        else echo '65536 8192 131072 6 16 0 adjustable'; fi;;
     next-profile)
         case "$2" in
             hub-metal) echo '8192 metal 32768 2 q8 none none mtp-k1';;
             hub-blocked|hub-draft) echo '7168 metal 8192 1 q8 none none';;
-            hub-splash) echo '53248 splash 4096 1 bf16 none none';;
+            hub-splash)
+                tokens=4096
+                if [ -f "$INFERENCE_FIXTURE_ROOT/splash-ctx/$2" ]; then tokens=$(cat "$INFERENCE_FIXTURE_ROOT/splash-ctx/$2"); fi
+                if [ "$tokens" -gt 65536 ]; then charge=90112; else charge=$((53248 + (tokens - 4096) / 4)); fi
+                echo "$charge splash $tokens 1 bf16 none none";;
             hub-mlx) echo '6144 mlx 8192 1 q4 none none';;
             *) exit 2;;
         esac

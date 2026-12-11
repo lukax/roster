@@ -62,13 +62,14 @@ import WebKit
         }
     }
 
-    func press(_ title: String, excluding excluded: String? = nil, right: Bool = false) async {
+    func press(_ title: String, excluding excluded: String? = nil, right: Bool = false, actionLabel: Bool = false) async {
+        let pattern = actionLabel ? "\\b" + NSRegularExpression.escapedPattern(for: title) + "\\b" : title
         var text: [String] = []
         for attempt in 0..<15 {
             let hits = lines()
             for line in hits {
                 if let excluded, line.string.localizedCaseInsensitiveContains(excluded) { continue }
-                guard let range = line.string.range(of: title, options: .caseInsensitive),
+                guard let range = line.string.range(of: pattern, options: actionLabel ? .regularExpression : .caseInsensitive),
                       let box = try? line.boundingBox(for: range)?.boundingBox else { continue }
                 click(at: NSPoint(x: view.bounds.width * box.midX,
                     y: view.bounds.height * (view.isFlipped ? 1 - box.midY : box.midY)), right: right)
@@ -85,6 +86,7 @@ import WebKit
     @MainActor private final class MenuSelection: NSObject {
         var action = "Model settings…"
         var requiredItem: String?
+        var unavailable: [String] = []
         @objc func began(_ notification: Notification) {
             guard let menu = notification.object as? NSMenu else { return }
             perform(#selector(selectSettings(_:)), with: menu, afterDelay: 0,
@@ -95,6 +97,9 @@ import WebKit
             if let requiredItem, !menu.items.contains(where: { $0.title == requiredItem && $0.isEnabled }) {
                 print("Missing \(requiredItem) in row menu: \(menu.items.map(\.title))"); exit(1)
             }
+            if let unexpected = menu.items.first(where: { $0.isEnabled && unavailable.contains($0.title) }) {
+                print("Over-budget option enabled: \(unexpected.title)"); exit(1)
+            }
             guard let index = menu.items.firstIndex(where: { $0.title == action && $0.isEnabled }) else {
                 print("Missing enabled \(action) in menu: \(menu.items.map(\.title))"); exit(1)
             }
@@ -103,10 +108,11 @@ import WebKit
         }
     }
 
-    func selectPopup(_ title: String, excluding: String? = nil, item: String) async {
+    func selectPopup(_ title: String, excluding: String? = nil, item: String, unavailable: [String] = []) async {
         let center = NotificationCenter.default
         let observer = MenuSelection()
         observer.action = item
+        observer.unavailable = unavailable
         center.addObserver(observer, selector: #selector(MenuSelection.began(_:)),
                            name: NSMenu.didBeginTrackingNotification, object: nil)
         defer { center.removeObserver(observer) }
@@ -354,6 +360,7 @@ import WebKit
             let ui = PanelControls(view: host.view)
             dashboard.act(.addModel)
             let catalog = content.catalog
+            await ui.press("Filters")
             await ui.press("Coding")
             guard catalog.workload == .coding else { print("Could not choose a 64K workload"); exit(1) }
             if ProcessInfo.processInfo.environment["PANEL_TEST_INSTALLED_FIT"] == "1" {
@@ -771,6 +778,7 @@ import WebKit
                 print("Add model search did not receive keyboard focus"); exit(1)
             }
             let foldersBefore = host.rootView.catalog.modelFolders
+            await ui.press("Add from Mac")
             await ui.press("Scan folder")
             var picker: NSOpenPanel?
             for _ in 0..<30 {
@@ -782,9 +790,9 @@ import WebKit
                 print("Scan did not present the macOS folder access dialog"); exit(1)
             }
             picker.cancel(nil)
-            await ui.expect("catalog after cancelling folder access") { $0.contains { $0.contains("Scan folder") } }
+            await ui.expect("local import after cancelling folder access") { $0.contains { $0.contains("Scan folder") } }
             guard panel.isShown, host.rootView.catalog.modelFolders == foldersBefore,
-                  !host.rootView.catalog.showingLocalImport else { print("Cancelling scan changed the library or left Add model"); exit(1) }
+                  host.rootView.catalog.showingLocalImport else { print("Cancelling scan changed the library or left local import"); exit(1) }
             print("Verified chat menu settings and draft restoration, Settings, Activity, catalog and cancellation of the native folder scan picker.")
             exit(0)
         }
@@ -1192,7 +1200,7 @@ import WebKit
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         Task { @MainActor in
-            do { try await check(); print("Verified next-start summaries, override recovery and fixed backends."); exit(0) }
+            do { try await check(); print("Verified next-start summaries, backend-specific settings and override recovery."); exit(0) }
             catch { print(error); exit(1) }
         }
         app.run()
@@ -1208,11 +1216,14 @@ import WebKit
         let catalog = CatalogModel(onInstall: {}, requestScanFolder: {})
         try (root.appendingPathComponent(SplashPackage.first).path + "\n").write(to: root.appendingPathComponent("splash-path"), atomically: true, encoding: .utf8)
         var settingsRestarts: [String] = []
-        func panel(_ id: String, state: String = "sleeping", mlx: Bool = false) -> some View {
+        var actions: [PanelAction] = []
+        func panel(_ id: String, state: String = "sleeping", mlx: Bool = false, launchPending: Bool = false) -> some View {
             var model = PanelModel(id: id, name: "Fixture model", state: state, port: 48000)
             model.isMLX = mlx
+            model.launchPending = launchPending
+            model.plan = "start fits"
             model.weightsPath = root.appendingPathComponent(id == "hub-splash" ? SplashPackage.first : id).path
-            return ModelPanel(route: .modelSettings(id), dashboard: Dashboard(models: [model], busy: false) { _ in preconditionFailure() },
+            return ModelPanel(route: .modelSettings(id), dashboard: Dashboard(models: [model], busy: false) { actions.append($0) },
                 guide: guide, focusLocalServices: false, catalog: catalog, workspace: nil, localChat: nil, historyChat: nil,
                 settingsOrigin: nil, settings: guide.settings, changed: {}, notice: nil, banner: nil, back: {}, confirm: {},
                 expanded: false, size: size, capsDirectory: root.appendingPathComponent("caps"),
@@ -1227,6 +1238,36 @@ import WebKit
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
         window.contentView = host; window.makeKeyAndOrderFront(nil)
         let ui = PanelControls(view: host)
+        host.rootView = panel("hub-metal", state: "stopped")
+        await ui.press("Stopped", actionLabel: true)
+        guard actions.count == 1, case .confirmStart("hub-metal") = actions[0] else {
+            preconditionFailure("Start did not request confirmation for the selected model: \(actions)")
+        }
+        for state in ["stopped", "queued/loading"] {
+            host.rootView = panel("hub-metal", state: state, launchPending: state == "stopped")
+            await ui.expect("starting indicator for \(state)") { rows in
+                let text = rows.joined(separator: " ")
+                return (text.contains("Starting…") || text.contains("Starting...")) &&
+                    !rows.contains("Chat") && (state != "stopped" || !rows.contains("Stop"))
+            }
+            await ui.press("Starting", actionLabel: true)
+            precondition(actions.count == 1, "Starting submitted a duplicate action")
+        }
+        await ui.press("Stop", actionLabel: true)
+        guard actions.count == 2, case .stop("hub-metal") = actions[1] else {
+            preconditionFailure("Stop did not target the registered loading model: \(actions)")
+        }
+        host.rootView = panel("hub-metal")
+        await ui.selectPopup("Sleeping", item: "Chat")
+        guard actions.count == 3, case .chat(0) = actions[2] else {
+            preconditionFailure("Chat did not open the verified model: \(actions)")
+        }
+        host.rootView = panel("hub-metal", state: "ready")
+        await ui.selectPopup("Serving", item: "Stop…")
+        guard actions.count == 4, case .stop("hub-metal") = actions[3] else {
+            preconditionFailure("Serving badge did not request Stop for the selected model")
+        }
+        host.rootView = panel("hub-metal")
         await ui.expect("per-chat context rather than total pool", scrolling: true) { rows in
             let text = rows.joined(separator: " ")
             return text.contains("16K context per chat") && text.contains("2 slots") && text.contains("Saved overrides: slots") &&
@@ -1238,10 +1279,16 @@ import WebKit
         await ui.press("Advanced inference")
         await ui.expect("editable slots behind disclosure", scrolling: true) { $0.joined().contains("Parallel slots") }
         guard host.bounds.size == size else { preconditionFailure("Disclosure resized the panel") }
-        await ui.selectPopup("Auto (", excluding: "Recommended", item: "32K")
+        await ui.selectPopup("Auto (", excluding: "Recommended", item: "Custom…")
+        await ui.expect("custom context edits do not restart until applied", scrolling: true) { $0.joined().contains("× 1,024 tokens") }
+        precondition(settingsRestarts.isEmpty)
+        await ui.press("Set window", actionLabel: true)
+        await ui.expect("applied explicit context window") { _ in settingsRestarts == ["hub-metal"] }
+        settingsRestarts.removeAll()
+        await ui.selectPopup("64K", excluding: "context per chat", item: "24K")
         await ui.expect("immediate context apply without apply bar", scrolling: true) { rows in
             let text = rows.joined(separator: " ")
-            return !text.contains("Restart to apply") && ContextPreference.read(id: "hub-metal", controlRoot: root) == .fixed(tokens: 32_768, kv: .q8)
+            return !text.contains("Restart to apply") && ContextPreference.read(id: "hub-metal", controlRoot: root) == .fixed(tokens: 24_576, kv: .q8)
         }
         precondition(settingsRestarts == ["hub-metal"], "expected immediate applySettingsRestart, got \(settingsRestarts)")
         try ContextPreference.write(.auto, id: "hub-metal", controlRoot: root)
@@ -1262,7 +1309,10 @@ import WebKit
         settingsRestarts.removeAll()
 
         host.rootView = panel("hub-metal", state: "stopped")
-        await ui.expect("stopped model preview", scrolling: true) { $0.joined().contains("Advanced inference") }
+        await ui.expect("stopped model preview", scrolling: true) { rows in
+            let text = rows.joined(separator: " ")
+            return text.contains("16K context per chat") && text.contains("Advanced inference")
+        }
         await ui.press("Advanced inference")
         await ui.expect("stopped model context editor", scrolling: true) { $0.joined().contains("Context window") }
         await ui.selectPopup("Auto (", excluding: "Recommended", item: "32K")
@@ -1283,17 +1333,46 @@ import WebKit
         precondition(SpeculativePreference.read(id: "hub-draft", controlRoot: root) == .auto)
         precondition(settingsRestarts == ["hub-draft"], "expected immediate restart on performance defaults, got \(settingsRestarts)")
 
+        let budgetFile = root.appendingPathComponent("splash-budget")
+        try "88\n".write(to: budgetFile, atomically: true, encoding: .utf8)
+        let llamaContext = ContextPreference.fixed(tokens: 32_768, kv: .q4)
+        try ContextPreference.write(llamaContext, id: "hub-splash", controlRoot: root)
+        try ParallelSlotsPreference.write(2, id: "hub-splash", controlRoot: root)
+        settingsRestarts.removeAll()
         for (id, caption) in [("hub-splash", "BF16 KV"), ("hub-mlx", "MLX manages")] {
             host.rootView = panel(id, mlx: id == "hub-mlx")
-            await ui.expect("fixed backend", scrolling: true) { rows in
+            await ui.expect("single-slot backend", scrolling: true) { rows in
                 let text = rows.joined(separator: " ")
-                return text.contains(caption) && text.contains("1 slot")
+                return text.contains(caption) && text.contains("1 slot") && (id != "hub-splash" || text.contains("Automatic settings"))
             }
             await ui.press("Advanced inference")
             await ui.expect("backend-appropriate advanced controls", scrolling: true) { rows in
                 let text = rows.joined(separator: " ")
-                return text.contains(id == "hub-splash" ? "Backend for next start" : "Sampling preset") &&
-                    !text.contains("Parallel slots") && !text.contains("Thinking budget") && !text.contains("Speculative decoding")
+                return text.contains(id == "hub-splash" ? "Splash context window" : "Sampling preset") &&
+                    !text.contains("Parallel slots") && !text.contains("Thinking budget") && !text.contains("Speculative decoding") &&
+                    (id != "hub-splash" || !text.contains("Sampling preset"))
+            }
+            if id == "hub-splash" {
+                await ui.expect("current Splash reservation and budget", scrolling: true) { $0.joined().contains("88 GiB model memory budget") }
+                // The selected 512K fits exactly until the next budget refresh.
+                try "52\n".write(to: budgetFile, atomically: true, encoding: .utf8)
+                await ui.selectPopup("Auto (", item: "512K · 88 GiB")
+                await ui.expect("saved Splash profile with its full charge", scrolling: true) { rows in
+                    let text = rows.joined(separator: " ")
+                    return text.contains("512K context per chat") && text.contains("reserves 88 GiB") && text.contains("Saved overrides: Splash context")
+                }
+                precondition(settingsRestarts == [id] && SplashContextPreference.read(id: id, controlRoot: root) == 524_288)
+                await ui.expect("over-budget Splash context recovery", scrolling: true) { $0.joined().contains("Saved context exceeds") }
+                await ui.selectPopup("512K", excluding: "context per chat", item: "256K · 88 GiB · over budget")
+                precondition(settingsRestarts == [id] && SplashContextPreference.read(id: id, controlRoot: root) == 262_144)
+                await ui.selectPopup("256K", excluding: "context per chat", item: "Auto (4K) · 52 GiB")
+                await ui.expect("restored default Splash profile", scrolling: true) { rows in
+                    let text = rows.joined(separator: " ")
+                    return text.contains("4K context per chat") && text.contains("reserves 52 GiB") && text.contains("Automatic settings")
+                }
+                precondition(settingsRestarts == [id, id] && SplashContextPreference.read(id: id, controlRoot: root) == 4096)
+                precondition(ContextPreference.read(id: id, controlRoot: root) == llamaContext)
+                precondition(ParallelSlotsPreference.read(id: id, controlRoot: root) == 2)
             }
         }
     }

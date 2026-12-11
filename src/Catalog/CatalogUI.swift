@@ -546,6 +546,7 @@ final class CatalogModel: ObservableObject {
 private final class CatalogInteraction: ObservableObject {
     @Published var targeted = false
     @Published var searchFocusRequest = 0
+    @Published var optionsExpanded = false
 }
 
 // A field editor receives actual paste commands (keyboard and contextual menu).
@@ -703,6 +704,21 @@ struct CatalogBrowser: View {
             .help("Automatic reuses a local model, including short-window models. Chat and Coding require the selected window per chat. None of these options change settings or download files.")
     }
 
+    private var optionsButton: some View {
+        Button { interaction.optionsExpanded.toggle() } label: {
+            HStack(spacing: 4) {
+                Label("Filters", systemImage: "line.3.horizontal.decrease")
+                if model.workload != .automatic { Text(verbatim: model.workload.label) }
+                if model.repo != nil, !model.filter.isEmpty {
+                    Text(verbatim: "· \(model.filter)").lineLimit(1).truncationMode(.middle)
+                }
+                Image(systemName: interaction.optionsExpanded ? "chevron.up" : "chevron.down")
+                    .imageScale(.small).accessibilityHidden(true)
+            }
+        }.controlSize(.small)
+            .accessibilityValue(interaction.optionsExpanded ? "Expanded" : "Collapsed")
+    }
+
     private var localImport: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: 12) {
@@ -767,6 +783,9 @@ struct CatalogBrowser: View {
                 Button("Add this model folder") { model.addModelFolder(folder) }
                     .buttonStyle(.borderedProminent).disabled(model.scanningFolders)
             }
+            Button(action: model.requestScanFolder) {
+                Label("Scan folder…", systemImage: "doc.text.magnifyingglass")
+            }.disabled(model.scanningFolders)
             if !model.modelFolders.isEmpty || model.scanningFolders || model.folderIssue != nil {
                 HStack {
                     Text("Model folders").font(.headline)
@@ -831,16 +850,16 @@ struct CatalogBrowser: View {
             }
             .padding(.horizontal, 14).padding(.vertical, 10)
             HStack(spacing: 8) {
+                optionsButton
+                Spacer(minLength: 4)
                 Button { model.showingLocalImport = true } label: {
                     Label("Add from Mac…", systemImage: "folder.badge.plus")
                 }.help("Import a GGUF file or manage your model folders.")
-                Button(action: model.requestScanFolder) {
-                    Label("Scan folder…", systemImage: "doc.text.magnifyingglass")
-                }.disabled(model.scanningFolders)
-                    .help("Find GGUF models in a folder without copying them.")
             }.buttonStyle(.bordered).controlSize(.small)
                 .padding(.horizontal, 14).padding(.bottom, 10)
-            workloadPicker.padding(.horizontal, 14).padding(.bottom, 8)
+            if interaction.optionsExpanded {
+                workloadPicker.padding(.horizontal, 14).padding(.bottom, 8)
+            }
             Divider()
             if model.searching {
                 loading("Searching for “\(model.submitted)”…").padding()
@@ -916,7 +935,6 @@ struct CatalogBrowser: View {
                             Button("Find similar GGUF models") { model.findGGUFs(for: repo) }
                         }
                     } else {
-                        workloadPicker
                         fileControls(model.modelFiles.count)
                         if model.visibleFiles.isEmpty {
                             message("line.3.horizontal.decrease.circle", "No matching files",
@@ -959,8 +977,12 @@ struct CatalogBrowser: View {
                 if !model.chosen.isEmpty {
                     Button("Clear selection") { model.clearSelection() }
                 }
+                optionsButton
             }.controlSize(.small)
-            PanelSearchField(text: $model.filter).help("Filter GGUF models by path")
+            if interaction.optionsExpanded {
+                workloadPicker
+                PanelSearchField(text: $model.filter).help("Filter model files by path")
+            }
             if !model.filter.isEmpty {
                 Text("Showing \(model.visibleFiles.count) of \(count) files.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -990,7 +1012,7 @@ struct CatalogBrowser: View {
                     if model.offersSplash {
                         VStack(alignment: .leading, spacing: 4) {
                             Toggle("Include Splash acceleration", isOn: $model.includeSplash)
-                            Text("Uses the verified IQ4_XS revision \(Hub.splashRevision.sha.prefix(8)) and a \(SizeText.bytes(Hub.splashExtraBytes)) draft. Text only · 4,096 tokens · one slot. Turn off to install the listed revision for llama.cpp.")
+                            Text("Uses the verified IQ4_XS revision \(Hub.splashRevision.sha.prefix(8)) and a \(SizeText.bytes(Hub.splashExtraBytes)) draft. Text only · one slot · 4K context by default. You can select up to 512K in Model settings; larger windows need more memory. Turn off to install the listed revision for llama.cpp.")
                                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }.padding(9).rowSurface()
                     }
@@ -1015,11 +1037,15 @@ struct CatalogBrowser: View {
                                         .foregroundStyle(.secondary).fixedSize()
                                 }
                                 if model.installingSplash && file.path == SplashPackage.first {
-                                    Text("Splash reserves 52 GiB when this model starts.")
+                                    Text("Splash reserves 52 GiB at the default 4K context.")
                                         .font(.caption).foregroundStyle(.secondary)
                                 } else {
-                                    Text(CatalogFit(bytes: file.bytes, budget: budget, workload: model.workload).caption(showHeadroom: true))
-                                        .font(.caption).foregroundStyle(.secondary)
+                                    let fit = CatalogFit(bytes: file.bytes, budget: budget, workload: model.workload)
+                                    if let remaining = fit.remaining, remaining < 0 {
+                                        Label("Over budget for this Mac. You can install these files, but the model may not start.", systemImage: "exclamationmark.triangle")
+                                            .font(.caption.weight(.medium)).foregroundStyle(.orange)
+                                    }
+                                    Text(fit.caption(showHeadroom: true)).font(.caption).foregroundStyle(.secondary)
                                     if let quality = model.qualityCaptions[file.path] {
                                         Text(quality).font(.caption).foregroundStyle(.secondary)
                                     }

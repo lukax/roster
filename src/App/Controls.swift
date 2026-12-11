@@ -75,6 +75,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var inspectedStates = [String]()
     // Keep the initiating page until the accepted launch is actually ready or failed.
     private var submitted = [String: PanelRoute]()
+    private var submittingLaunchID: String?
     private struct PendingContextReload {
         let modelID: String
         let label: String
@@ -554,7 +555,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let index = activeIndex
         let dependenciesFailed = ToolInventory.shared.hasChecked && !ToolInventory.shared.healthy
         let failed = dependenciesFailed || states.contains { $0.hasPrefix("not running") }
-        let waiting = !didAutoStart || states.contains { $0 != "stopped" && !$0.hasPrefix("not running") }
+        let waiting = !didAutoStart || submittingLaunchID != nil || !submitted.isEmpty || states.contains { $0 != "stopped" && !$0.hasPrefix("not running") }
         let activeLabel = index.map { i in
             (states[i] == "ready" ? "Serving " : states[i] == "sleeping" ? "Sleeping: " : "Checking readiness: ") + models[i].name
         }
@@ -568,7 +569,8 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let pinnedRoles = ModelRole.allCases.filter { roleAssignments[$0.aliasID] == model.id }
             return PanelModel(id: model.id, name: displayName(for: model),
                        state: state, port: model.port, workerPID: model.workerPID, originalName: model.name, logURL: root.appendingPathComponent(model.logPath),
-                       portMode: model.portMode, needsSetup: model.needsSetup, plan: humanizePlan(model.plan),
+                       portMode: model.portMode, launchPending: submittingLaunchID == model.id || (state == "stopped" && submitted[model.id] != nil),
+                       needsSetup: model.needsSetup, plan: humanizePlan(model.plan),
                        sharedFolderPath: WorkspaceFolder.configuredPath(modelID: model.id), source: model.source, weightsPath: model.weightsPath, sourceRoot: model.sourceRoot, healthWarning: model.healthWarning,
                        benchmark: model.benchmark, contextTokens: LocalModelRouter.shared.context(for: .init(id: model.id, port: model.port, pid: model.workerPID)),
                        plannedContextTokens: state == "stopped" && model.slotContext > 0 ? model.slotContext : nil,
@@ -1479,6 +1481,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func start(_ i: Int, openChat: Bool = false) {
+        guard submitted[models[i].id] == nil else { return }
         guard !busy, states[i] == "stopped", !models[i].needsSetup else {
             ModelActivity.shared.record(busy ? "Start blocked: another operation is in progress." : "Start blocked: model is not available for launch.", model: models[i].name, error: true)
             return
@@ -1546,12 +1549,14 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 states[i] = "Unavailable"
             }
         }
+        if verb != "stop" && verb != "set-port" { submittingLaunchID = model.id }
         busy = true; render()
         let requestPage = route
         let cancellation = routed?.cancellation
         queue.async { [self] in
             let (ok, text) = cancellation?.isCancelled == true ? (false, "Launch cancelled.") : control(verb, model, argument: argument)
             DispatchQueue.main.async {
+                self.submittingLaunchID = nil
                 if verb == "switch-sleeping", !ok, PlanContract.decision(text) == "switch", let routed {
                     routed.submission = .success(.reviewSwitch)
                     self.busy = false

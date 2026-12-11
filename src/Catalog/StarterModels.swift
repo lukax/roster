@@ -142,13 +142,50 @@ struct RecommendedModels: View {
         return gpu > 0 ? ModelFootprint.budgetGiB(physical: Self.physicalGiB, metal: gpu) : nil
     }
 
+    enum Category: String, CaseIterable, Identifiable {
+        case recommended, performance, mlx, compact, frontier
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .recommended: return "Recommended"
+            case .performance: return "Performance"
+            case .mlx: return "MLX"
+            case .compact: return "Compact"
+            case .frontier: return "Frontier"
+            }
+        }
+        var symbol: String {
+            switch self {
+            case .recommended: return "star.fill"
+            case .performance: return "bolt.fill"
+            case .mlx: return "cpu"
+            case .compact: return "hare"
+            case .frontier: return "sparkles"
+            }
+        }
+        var tint: Color {
+            switch self {
+            case .recommended: return .accentColor
+            case .performance: return .orange
+            case .mlx: return .teal
+            case .compact: return .indigo
+            case .frontier: return .purple
+            }
+        }
+    }
+
     // Curated architecture dimensions, not a measurement of the remote files.
     struct DownloadPick: Identifiable {
         let name: String, id: String, file: String, bytes: Int64, nativeContext: Int
         let layers: Int, kvHeads: Int, width: Int
         var sparse = false
+        var subtitle = ""
+        var fixedNeedGiB: Double? = nil
 
         func need(_ workload: ModelWorkload, physical: Double) -> Double? {
+            if let fixedNeedGiB {
+                return nativeContext >= workload.tokens ? fixedNeedGiB : nil
+            }
             guard nativeContext >= workload.tokens,
                   !ModelFootprint.compactCandidate(bytes: Double(bytes), physicalGiB: physical) else { return nil }
             let perToken = Double(layers * kvHeads * width * 4)
@@ -159,57 +196,152 @@ struct RecommendedModels: View {
         }
     }
 
-    private static let smaller: [DownloadPick] = [
-        ("Qwen3-14B", "unsloth", 9_001_753_984, 40_960, 40, 8, 128),
-        ("Qwen3-8B", "unsloth", 5_027_784_512, 40_960, 36, 8, 128),
-        ("Qwen2.5-3B-Instruct", "bartowski", 1_929_903_264, 32_768, 36, 2, 128),
-        ("SmolLM2-1.7B-Instruct", "bartowski", 1_055_609_824, 8192, 24, 32, 64),
-        ("SmolLM2-360M-Instruct", "bartowski", 270_590_880, 8192, 32, 5, 64),
-        ("SmolLM2-135M-Instruct", "bartowski", 105_454_432, 8192, 30, 3, 64)
-    ].map { (name, owner, bytes, native, layers, heads, width) in
-        DownloadPick(name: name, id: "\(owner)/\(name)-GGUF", file: "\(name)-Q4_K_M.gguf", bytes: Int64(bytes),
-                     nativeContext: native, layers: layers, kvHeads: heads, width: width)
-    }
+    private static let qwen4GGUF = DownloadPick(
+        name: "Qwen4-35B-A3B", id: "unsloth/Qwen4-35B-A3B-GGUF",
+        file: "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+        bytes: 32_036_540_704, nativeContext: 1_048_576, layers: 10, kvHeads: 2, width: 256,
+        sparse: true, subtitle: "Latest Qwen4 MoE · 1M ctx · built-in MTP")
+    private static let qwen4Compact = DownloadPick(
+        name: "Qwen4-35B-A3B (UD-IQ2_XXS)", id: "unsloth/Qwen4-35B-A3B-GGUF",
+        file: "UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
+        bytes: 23_396_782_368, nativeContext: 1_048_576, layers: 10, kvHeads: 2, width: 256,
+        sparse: true, subtitle: "Compact Qwen4 MoE · 1M ctx · UD-IQ2_XXS")
+    private static let qwen4Splash = DownloadPick(
+        name: "Qwen4-35B-A3B (Splash)", id: Hub.splashRevision.repo,
+        file: SplashPackage.first, bytes: Hub.splashTargetBytes,
+        nativeContext: 4096, layers: 10, kvHeads: 2, width: 256,
+        sparse: true, subtitle: "Splash Metal + DFlash2 · 4K default · fastest decode", fixedNeedGiB: 52.0)
+    private static let gemma4MoE = DownloadPick(
+        name: "Gemma 4 26B-A4B", id: "unsloth/gemma-4-26B-A4B-it-GGUF",
+        file: "gemma-4-26B-A4B-it-UD-IQ4_XS.gguf",
+        bytes: 13_597_177_568, nativeContext: 262_144, layers: 5, kvHeads: 2, width: 512,
+        sparse: true, subtitle: "Google Gemma 4 MoE · 256K ctx")
+    private static let gemma4_12B = DownloadPick(
+        name: "Gemma 4 12B", id: "unsloth/gemma-4-12b-it-GGUF",
+        file: "gemma-4-12b-it-UD-Q4_K_XL.gguf",
+        bytes: 7_366_423_360, nativeContext: 262_144, layers: 8, kvHeads: 1, width: 512,
+        subtitle: "Google Gemma 4 dense · 256K ctx")
+    private static let gemma4E4B = DownloadPick(
+        name: "Gemma 4 E4B", id: "unsloth/gemma-4-E4B-it-GGUF",
+        file: "gemma-4-E4B-it-UD-Q4_K_XL.gguf",
+        bytes: 5_126_306_944, nativeContext: 131_072, layers: 7, kvHeads: 2, width: 512,
+        subtitle: "Lightweight Gemma 4 · 128K ctx")
+    private static let gemma4E2B = DownloadPick(
+        name: "Gemma 4 E2B", id: "unsloth/gemma-4-E2B-it-GGUF",
+        file: "gemma-4-E2B-it-UD-Q4_K_XL.gguf",
+        bytes: 3_184_496_736, nativeContext: 131_072, layers: 7, kvHeads: 1, width: 512,
+        subtitle: "Ultra-compact Gemma 4 · 128K ctx")
+
     private static let mlxPicks: [DownloadPick] = [
-        DownloadPick(name: "Qwen3-30B-A3B (MLX 4-bit)", id: "mlx-community/Qwen3-30B-A3B-4bit", file: "config.json", bytes: 18_468_359_372, nativeContext: 40_960, layers: 48, kvHeads: 4, width: 128, sparse: true),
-        DownloadPick(name: "Qwen3-30B-A3B (MLX 3-bit)", id: "mlx-community/Qwen3-30B-A3B-3bit", file: "config.json", bytes: 14_500_000_000, nativeContext: 40_960, layers: 48, kvHeads: 4, width: 128, sparse: true)
-    ] + zip(smaller, [Int64(9_019_431_321), 4_939_212_390, 1_825_361_100]).map { gguf, bytes in
-        return DownloadPick(name: gguf.name + " (MLX 4-bit)", id: "mlx-community/\(gguf.name)-4bit", file: "config.json", bytes: bytes,
-                            nativeContext: gguf.nativeContext, layers: gguf.layers, kvHeads: gguf.kvHeads, width: gguf.width)
-    }
-    private static let compactPicks = [
-        ("UD-Q3_K_XL", 16_800_000_000), ("UD-Q2_K_XL", 12_300_000_000)
-    ].map { quant, bytes in
-        DownloadPick(name: "Qwen3.6-35B-A3B (\(quant))", id: "unsloth/Qwen3.6-35B-A3B-GGUF", file: quant, bytes: Int64(bytes),
-                     nativeContext: 65_536, layers: 10, kvHeads: 2, width: 256, sparse: true)
-    }
+        DownloadPick(name: "Qwen4-35B-A3B (MLX MTP)", id: "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+                     file: "config.json", bytes: 35_215_477_491, nativeContext: 1_048_576, layers: 10, kvHeads: 2, width: 256,
+                     sparse: true, subtitle: "Native MLX · compiled MTP · 1M ctx"),
+        DownloadPick(name: "Gemma 4 26B-A4B (MLX 4-bit)", id: "unsloth/gemma-4-26b-a4b-it-UD-MLX-4bit",
+                     file: "config.json", bytes: 16_104_634_373, nativeContext: 262_144, layers: 5, kvHeads: 2, width: 512,
+                     sparse: true, subtitle: "Native MLX Gemma 4 MoE · 256K ctx"),
+        DownloadPick(name: "Gemma 4 E4B (MLX 4-bit)", id: "unsloth/gemma-4-E4B-it-UD-MLX-4bit",
+                     file: "config.json", bytes: 6_574_700_807, nativeContext: 131_072, layers: 7, kvHeads: 2, width: 512,
+                     subtitle: "Native MLX Gemma 4 · 128K ctx"),
+        DownloadPick(name: "Gemma 4 E2B (MLX 4-bit)", id: "unsloth/gemma-4-E2B-it-UD-MLX-4bit",
+                     file: "config.json", bytes: 4_517_847_503, nativeContext: 131_072, layers: 7, kvHeads: 1, width: 512,
+                     subtitle: "Native MLX compact Gemma 4 · 128K ctx")
+    ]
 
     private static func starterPick(_ starter: StarterModel) -> DownloadPick? {
-        // The pinned Flash launches at a fixed 4K. Qwen uses full attention on ten layers.
+        // The pinned Flash launches at a fixed 4K/32K. Qwen uses full attention on ten layers.
         guard starter.id == "qwen", let file = starter.artifacts.first?.file else { return nil }
-        return DownloadPick(name: starter.name, id: starter.repo, file: file, bytes: starter.bytes, nativeContext: 65_536,
+        return DownloadPick(name: starter.name, id: starter.repo, file: file, bytes: starter.bytes, nativeContext: 262_144,
                             layers: 10, kvHeads: 2, width: 256, sparse: true)
+    }
+
+    private static var deepSeekFrontier: DownloadPick? {
+        guard let starter = StarterModel.defaults.first(where: { $0.id == "deepseek" }),
+              let file = starter.artifacts.first?.file else { return nil }
+        return DownloadPick(name: starter.name, id: starter.repo, file: file, bytes: starter.bytes,
+                            nativeContext: 32_768, layers: 0, kvHeads: 0, width: 0, sparse: true,
+                            subtitle: "Pinned DeepSeek V4 Flash · UD-IQ2_M",
+                            fixedNeedGiB: ModelFootprint.baseGiB(id: "deepseek", weightBytes: Double(starter.bytes)))
     }
 
     static func starterNeed(_ starter: StarterModel, workload: ModelWorkload) -> Double? {
         starterPick(starter)?.need(workload, physical: physicalGiB)
     }
 
-    private static let otherPicks = mlxPicks + compactPicks + smaller
-    private static let curated = StarterModel.defaults.compactMap(starterPick) + otherPicks
+    private static let recommendedPicks: [DownloadPick] = [
+        qwen4GGUF, qwen4Compact, gemma4MoE, gemma4_12B, gemma4E4B, gemma4E2B
+    ]
+    private static let performancePicks: [DownloadPick] = [
+        DownloadPick(name: gemma4MoE.name, id: gemma4MoE.id, file: gemma4MoE.file, bytes: gemma4MoE.bytes,
+                     nativeContext: gemma4MoE.nativeContext, layers: gemma4MoE.layers, kvHeads: gemma4MoE.kvHeads,
+                     width: gemma4MoE.width, sparse: true, subtitle: "4B active MoE · fast decode · 256K ctx"),
+        DownloadPick(name: gemma4E4B.name, id: gemma4E4B.id, file: gemma4E4B.file, bytes: gemma4E4B.bytes,
+                     nativeContext: gemma4E4B.nativeContext, layers: gemma4E4B.layers, kvHeads: gemma4E4B.kvHeads,
+                     width: gemma4E4B.width, subtitle: "Fast Gemma 4 · 128K ctx"),
+        gemma4E2B
+    ]
+    private static let compactPicks: [DownloadPick] = [gemma4E4B, gemma4E2B]
+    private static let curated: [DownloadPick] = mlxPicks + recommendedPicks
+
+    static func categoryPicks(budget: Double, workload: ModelWorkload, physical: Double = physicalGiB,
+                              hasMLX: Bool = StarterSetup.hasMLXWorker,
+                              supportsSplash: Bool = Hub.supportsSplashInstall()) -> [(category: Category, pick: DownloadPick, need: Double)] {
+        guard budget > 0 else { return [] }
+        var seen = Set<String>()
+        var result: [(category: Category, pick: DownloadPick, need: Double)] = []
+        func key(_ pick: DownloadPick) -> String { "\(pick.id)|\(pick.file)" }
+        func pickBest(_ candidates: [DownloadPick], for category: Category) {
+            for pick in candidates {
+                guard !seen.contains(key(pick)),
+                      let need = pick.need(workload, physical: physical), need <= budget else { continue }
+                seen.insert(key(pick))
+                result.append((category, pick, need))
+                return
+            }
+        }
+        pickBest(recommendedPicks, for: .recommended)
+        if supportsSplash && workload != .coding && budget >= (qwen4Splash.fixedNeedGiB ?? 52.0) {
+            seen.insert(key(qwen4Splash))
+            result.append((.performance, qwen4Splash, qwen4Splash.fixedNeedGiB ?? 52.0))
+        } else {
+            pickBest(performancePicks, for: .performance)
+        }
+        if hasMLX { pickBest(mlxPicks, for: .mlx) }
+        pickBest(compactPicks, for: .compact)
+        if workload == .automatic, let frontier = deepSeekFrontier,
+           let need = frontier.fixedNeedGiB, need <= budget {
+            seen.insert(key(frontier))
+            result.append((.frontier, frontier, need))
+        }
+        return result
+    }
+
+    private func installedMatch(for pick: DownloadPick) -> PanelModel? {
+        let mlx = pick.file == "config.json"
+        return installed.first { model in
+            guard !model.needsSetup, let path = model.weightsPath else { return false }
+            if mlx { return model.isMLX && (model.source?.url.path.hasPrefix("/\(pick.id)/") == true || path.contains("/Hub/\(pick.id)/")) }
+            return (path as NSString).lastPathComponent.localizedCaseInsensitiveContains(pick.file) &&
+                (pick.file.hasSuffix(".gguf") || model.source?.url.path.hasPrefix("/\(pick.id)/") == true)
+        }
+    }
+
+    private func queuedDownload(for pick: DownloadPick) -> Downloads.Item? {
+        let starter = StarterModel.defaults.first { $0.repo == pick.id && $0.artifacts.first?.file == pick.file }
+        return downloads.items.first { item in
+            switch item.source {
+            case .starter(let id): return starter?.id == id
+            case .catalog(let revision, let paths), .splash(let revision, let paths):
+                return revision.repo == pick.id && paths.contains { $0.localizedCaseInsensitiveContains(pick.file) }
+            }
+        }
+    }
 
     private func suggested(_ workload: ModelWorkload, budget: Double) -> (DownloadPick, Double)? {
         for pick in Self.curated {
             let mlx = pick.file == "config.json"
             guard !mlx || StarterSetup.hasMLXWorker,
                   let need = pick.need(workload, physical: Self.physicalGiB), need <= budget else { continue }
-            let present = installed.contains { model in
-                guard !model.needsSetup, let path = model.weightsPath else { return false }
-                if mlx { return model.isMLX && (model.source?.url.path.hasPrefix("/\(pick.id)/") == true || path.contains("/Hub/\(pick.id)/")) }
-                return (path as NSString).lastPathComponent.localizedCaseInsensitiveContains(pick.file) &&
-                    (pick.file.hasSuffix(".gguf") || model.source?.url.path.hasPrefix("/\(pick.id)/") == true)
-            }
-            if !present { return (pick, need) }
+            if installedMatch(for: pick) == nil { return (pick, need) }
         }
         return nil
     }
@@ -318,20 +450,18 @@ struct RecommendedModels: View {
                         : "Without a memory budget, Roster can’t recommend a download. Add local files or search the catalog.",
                     action: "Add from Mac…", perform: { catalog.showingLocalImport = true })
             }
-            DisclosureGroup("Other download options") {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(StarterModel.defaults) { m in starterRow(m, budget: budget, knownLimit: gpu > 0) }
-                    ForEach(Self.otherPicks, id: \.name) { pick in
-                        if pick.file != "config.json" || StarterSetup.hasMLXWorker {
-                            Button { browse(pick.id, pick.file) } label: {
-                                Label(pick.name, systemImage: "doc.text.magnifyingglass")
-                            }.buttonStyle(.link)
-                        }
+            if setup.pending == nil {
+                let picks = Self.categoryPicks(budget: gpu > 0 ? budget : 0, workload: workload)
+                if !picks.isEmpty {
+                    PanelSection("Best by category", symbol: "sparkles") {
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(picks.enumerated()), id: \.element.category.id) { index, entry in
+                                if index > 0 { Divider().padding(.leading, 40) }
+                                categoryRow(entry.category, pick: entry.pick, need: entry.need)
+                            }
+                        }.padding(.horizontal, 10).padding(.vertical, 4).rowSurface()
                     }
-                    if StarterSetup.hasMLXWorker {
-                        Button("Qwen4-35B-A3B (MLX MTP)") { browse("mlx-community/Qwen4-35B-A3B-oQ4e-mtp", "config.json") }.buttonStyle(.link)
-                    }
-                }.padding(.top, 6)
+                }
             }
             if let error = downloads.storageError { Text(error).font(.caption).foregroundStyle(.red) }
             if !setup.status.isEmpty { Text(setup.status).font(.callout).textSelection(.enabled) }
@@ -348,48 +478,49 @@ struct RecommendedModels: View {
         }
     }
 
-    private func starterRow(_ m: StarterModel, budget: Double, knownLimit: Bool) -> some View {
-        let installed = self.installed.contains { $0.id == m.id && !$0.needsSetup }
-        let footprint = Self.starterNeed(m, workload: catalog.workload)
-        let fits = footprint.map { $0 <= budget } == true
-        return VStack(alignment: .leading, spacing: 8) {
-            ModelInstallRow(m, restart: { setup.install(m) }) {
+    @ViewBuilder
+    private func categoryRow(_ category: Category, pick: DownloadPick, need: Double) -> some View {
+        if let queued = queuedDownload(for: pick) {
+            DownloadActivity.nativeRow(queued).padding(.vertical, 6)
+        } else {
+            let match = installedMatch(for: pick)
+            let starter = StarterModel.defaults.first { $0.repo == pick.id && $0.artifacts.first?.file == pick.file }
+            Button {
+                if let match { review(match.id) }
+                else if let starter { setup.install(starter) }
+                else { browse(pick.id, pick.file) }
+            } label: {
                 HStack(spacing: 10) {
-                    IconTile(symbol: installed ? "checkmark.circle" : "shippingbox", color: installed ? .green : .secondary)
+                    IconTile(symbol: category.symbol, color: category.tint, size: 28, corner: 7)
                         .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(m.name).font(.headline).lineLimit(1)
-                        HStack(spacing: 5) {
-                            Text("\(m.id == "qwen" ? "UD-Q4_K_M" : "UD-IQ2_M") · \(m.size)")
-                                .foregroundStyle(.secondary)
-                            if installed {
-                                Text("Installed").font(.caption2.weight(.semibold)).foregroundStyle(.green)
-                                    .padding(.horizontal, 6).padding(.vertical, 1.5).tintedPill(.green)
-                            } else {
-                                Text("· Not installed").foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(pick.name).font(.callout.weight(.semibold)).lineLimit(1)
+                            Text(category.title)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(category.tint)
+                                .padding(.horizontal, 6).padding(.vertical, 1.5)
+                                .tintedPill(category.tint)
+                            if match != nil {
+                                Text("Installed")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.green)
+                                    .padding(.horizontal, 6).padding(.vertical, 1.5)
+                                    .tintedPill(.green)
                             }
-                        }.font(.caption)
-                        if !installed && fits {
-                            Text("\(catalog.workload.contextLabel) fit estimated · Speed unmeasured").font(.caption2).foregroundStyle(.secondary)
                         }
+                        Text("\(pick.subtitle) · \(SizeText.bytes(pick.bytes)) · ~\(SizeText.gib(need))")
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
                     Spacer(minLength: 4)
-                    if !installed && setup.pending?.model.id != m.id {
-                        Button("Download…") { setup.install(m) }
-                            .controlSize(.small).accessibilityLabel("Review download of \(m.name)")
-                    }
+                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary).accessibilityHidden(true)
                 }
-                if let footprint, knownLimit, !installed {
-                    Label(fits
-                          ? "Estimated \(SizeText.gib(footprint)) to run at \(catalog.workload.contextLabel) · fit unverified until checked locally."
-                          : "Estimated \(SizeText.gib(footprint)) to run at \(catalog.workload.contextLabel), over this Mac’s model budget.",
-                          systemImage: fits ? "memorychip" : "exclamationmark.triangle")
-                        .font(.caption).foregroundStyle(fits ? Color.secondary : Color.orange)
-                } else if footprint == nil {
-                    Text("Fixed 4K launch profile · below the \(catalog.workload.contextLabel) download target.").font(.caption).foregroundStyle(.secondary)
-                }
-            }
-        }.padding(12).frame(maxWidth: .infinity, alignment: .leading).rowSurface()
+                .padding(.vertical, 8).padding(.horizontal, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .hoverSurface(cornerRadius: 8)
+            }.buttonStyle(.plain)
+        }
     }
 }
 

@@ -234,6 +234,7 @@ struct TestModelDelete {
                "returning to automatic must clear the backend override")
         try SplashPreference.write(.splash, id: id, controlRoot: control)
         expect(SplashPreference.read(id: id, controlRoot: control) == .splash, "Splash override must persist")
+        try SplashContextPreference.write(32_768, id: id, controlRoot: control)
 
         func review() throws -> Hub.ModelRemovalPlan {
             try Hub.removalPlan(for: id, weightsPath: shard1.path, sourceRoot: nil, root: root)
@@ -277,6 +278,7 @@ struct TestModelDelete {
         expect(ContextPreference.read(id: id, controlRoot: control) == .auto, "ctx sidecar should be removed")
         expect(ReasoningBudget.read(id: id, controlRoot: control) == .runtimeDefault, "reasoning sidecar should be removed")
         expect(SplashPreference.read(id: id, controlRoot: control) == .automatic, "re-import must not inherit a backend override")
+        expect(SplashContextPreference.read(id: id, controlRoot: control) == 4096, "re-import must not inherit a larger Splash reservation")
         try checkPreparedRemoval(root: root, control: control, home: home)
 
         // 4. Folder-indexed model (sourceRoot != nil) must NEVER be deleted

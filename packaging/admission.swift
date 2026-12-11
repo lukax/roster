@@ -10,12 +10,13 @@ private struct Unavailable: Error { let reason: String; init(_ reason: String) {
 
 // Inputs and results are in GiB. Active jobs may be queued, only partly loaded, or
 // fully resident. Without evidence of residency never credit them against live demand.
-private func plan(physical: Double, metal: Double, live: Double, candidate: Double, active: Double, allowsTrial: Bool = false, compactHeadroom: Bool = false) -> String {
+private func plan(physical: Double, metal: Double, live: Double, candidate: Double, active: Double, allowsTrial: Bool = false, compactHeadroom: Bool = false, normalSplash: Bool = false) -> String {
     let reserve = ModelFootprint.reserveGiB(physical: physical)
     let budget = ModelFootprint.budgetGiB(physical: physical, metal: metal)
-    // Live free/inactive memory already excludes the resident OS. Only a lone,
-    // bounded CPU launch under normal pressure may use the smaller live margin.
-    let margin = compactHeadroom && active == 0 ? 1.0 : reserve
+    // Splash is charged its full pool cap. For a lone launch at normal pressure,
+    // require that cap to fit live memory without subtracting the OS reserve again.
+    // The physical/Metal budget above still includes the normal OS reserve.
+    let margin = normalSplash && active == 0 ? 0.0 : compactHeadroom && active == 0 ? 1.0 : reserve
     let available = min(physical, live) - margin
     // The library shows the first clause before launch; the remaining clauses are the full estimate.
     let need = String(format: "needs about %.1f GiB", candidate)
@@ -273,8 +274,6 @@ private func verifySplashRuntime(fullSeal: Bool) throws {
           hash.map({ String(format: "%02x", $0) }).joined() == expected else { throw invalid }
 }
 
-private let splashReservationMiB = 52 * 1024
-
 private func splashPackage(_ entry: InstalledEntry, id: String, budget: Double? = nil) throws -> URL {
     guard entry.url.lastPathComponent == SplashPackage.first, id.hasPrefix("hub-"), entry.mlx == nil, entry.projector == nil else {
         throw Unavailable("Splash requires the prepared text-only AtomicChat Qwen4 AD IQ4_XS model.")
@@ -294,7 +293,7 @@ private func checkSplashSupport(budget: Double? = nil, fullSeal: Bool) throws {
         let limits = try hardwareLimits()
         capacity = ModelFootprint.budgetGiB(physical: limits.physical, metal: limits.metal)
     }
-    guard capacity * 1024 >= Double(splashReservationMiB) else {
+    guard capacity * 1024 >= Double(SplashContextPreference.reservationMiB(for: SplashContextPreference.defaultTokens)) else {
         throw Unavailable("Splash needs a model memory budget of at least 52 GiB. Select llama.cpp for a smaller profile.")
     }
 }
@@ -333,10 +332,9 @@ private struct LaunchProfile {
             }
         }
         if package != nil {
-            // Peak measured for the prepared target, DFlash2 draft, scratch space
-            // and full BF16 KV at 4096. Do not extrapolate a 64K window or apply
-            // llama.cpp's sparse-residency and quantized-cache discounts.
-            totalTokens = 4096; slots = 1; reservationMiB = splashReservationMiB
+            totalTokens = SplashContextPreference.read(id: id, controlRoot: controlRoot)
+            slots = 1
+            reservationMiB = SplashContextPreference.reservationMiB(for: totalTokens)
             info = ModelContextInfo(trainedContext: totalTokens, defaultTokens: totalTokens, kvBytesPerToken: 0,
                                     baseGiB: Double(reservationMiB) / 1024, budgetGiB: budget,
                                     draftKVBytesPerToken: 0, allowsOverrides: false, supportsQuantizedKV: false)
@@ -645,10 +643,26 @@ private struct GGUFMetadata {
         return true
     }
 
+    // Head counts can be scalar or per-layer. Prefer declared K/V widths;
+    // infer a missing width only when every attention layer agrees.
+    private var attentionWidths: (key: Int, value: Int)? {
+        guard let heads = list(".attention.head_count"), let blocks = one(".block_count"),
+              heads.count == 1 || heads.count == blocks, let first = heads.first(where: { $0 > 0 }) else { return nil }
+        var key = one(".attention.key_length"), value = one(".attention.value_length")
+        if key == nil || value == nil {
+            guard heads.allSatisfy({ $0 == 0 || $0 == first }), let width = one(".embedding_length"),
+                  width > 0, width % first == 0 else { return nil }
+            key = key ?? width / first
+            value = value ?? width / first
+        }
+        guard let key, let value, key > 0, value > 0 else { return nil }
+        return (key, value)
+    }
+
     // F16 K and V per token. An explicit mask identifies full-attention layers
     // directly; older files encode their distribution with head counts or an interval.
     private func calculateKVBytesPerToken() -> Double? {
-        guard let blocks = one(".block_count"), blocks > 0, let heads = list(".attention.head_count")?.max(), heads > 0,
+        guard let blocks = one(".block_count"), blocks > 0, let widths = attentionWidths,
               let kv = list(".attention.head_count_kv") ?? list(".attention.head_count") else { return nil }
         let mask = recurrentMasks[architecture + Self.recurrentLayers]
         let kvHeads: Double
@@ -668,19 +682,13 @@ private struct GGUFMetadata {
             guard interval > 0 else { return nil }
             kvHeads = Double(kv[0]) * Double(blocks / interval)
         } else { return nil }
-        let width = one(".embedding_length").map { $0 / heads }
-        guard let key = one(".attention.key_length") ?? width, let value = one(".attention.value_length") ?? width,
-              kvHeads > 0, key > 0, value > 0 else { return nil }
-        return kvHeads * (Double(key) + Double(value)) * 2
+        guard kvHeads > 0 else { return nil }
+        return kvHeads * (Double(widths.key) + Double(widths.value)) * 2
     }
 
     var supportsQ8KV: Bool {
-        guard let heads = one(".attention.head_count"), heads > 0 else { return false }
-        let width = one(".embedding_length").map { $0 / heads }
-        guard let key = one(".attention.key_length") ?? width,
-              let value = one(".attention.value_length") ?? width,
-              key > 0, value > 0 else { return false }
-        return key % 32 == 0 && value % 32 == 0
+        guard let widths = attentionWidths else { return false }
+        return widths.key % 32 == 0 && widths.value % 32 == 0
     }
 }
 
@@ -698,10 +706,12 @@ struct AdmissionMain {
             return
         }
         // Pure policy harness: physical, Metal, live, candidate footprint, registered footprint (GiB).
-        let fixture = args.compactMap(Double.init)
-        if fixture.count == args.count {
+        let normalSplash = args.last == "normal-splash"
+        let values = args.prefix(args.count - (normalSplash ? 1 : 0))
+        let fixture = values.compactMap(Double.init)
+        if fixture.count == values.count {
             guard fixture.count == 5, fixture.allSatisfy({ $0.isFinite && $0 >= 0 }) else { exit(2) }
-            print(plan(physical: fixture[0], metal: fixture[1], live: fixture[2], candidate: fixture[3], active: fixture[4]))
+            print(plan(physical: fixture[0], metal: fixture[1], live: fixture[2], candidate: fixture[3], active: fixture[4], normalSplash: normalSplash))
             return
         }
         #endif
@@ -755,9 +765,11 @@ struct AdmissionMain {
             let machine = try snapshot(), candidate = args[1], cpu = args[2] == "cpu"
             let candidateGiB = try reservationGiB(args[3])
             let active = try args.dropFirst(4).reduce(0.0) { try $0 + reservationGiB($1) }
-            let normal = active == 0 && (cpu || candidate == CoderModel.id) && normalMemoryPressure()
+            let splash = args[2] == "splash"
+            let normal = active == 0 && (cpu || splash || candidate == CoderModel.id) && normalMemoryPressure()
             print(plan(physical: machine.physical, metal: machine.metal, live: machine.live, candidate: candidateGiB, active: active,
-                       allowsTrial: normal && candidate == CoderModel.id, compactHeadroom: normal && cpu))
+                       allowsTrial: normal && candidate == CoderModel.id, compactHeadroom: normal && cpu,
+                       normalSplash: normal && splash))
         } catch let problem as Unavailable { print("blocked " + problem.reason) }
         catch { print("blocked Cannot inspect the machine memory budget.") }
     }

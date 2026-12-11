@@ -177,6 +177,35 @@ import Vision
         let download = RecommendedModels.DownloadPick(name: "Dense", id: "repo", file: "model", bytes: 8_000_000_000,
                                                      nativeContext: 32_768, layers: 32, kvHeads: 4, width: 128)
         precondition(download.need(.chat, physical: 128) != nil && download.need(.coding, physical: 128) == nil)
+
+        // Category picks keep the single best & latest model per category within budget.
+        let largeSplash = RecommendedModels.categoryPicks(budget: 64, workload: .automatic, physical: 128, hasMLX: true, supportsSplash: true)
+        precondition(largeSplash.map(\.category) == [.recommended, .performance, .mlx, .compact])
+        precondition(largeSplash[0].pick.name == "Qwen4-35B-A3B")
+        precondition(largeSplash[1].pick.name == "Qwen4-35B-A3B (Splash)")
+        precondition(largeSplash[2].pick.name == "Qwen4-35B-A3B (MLX MTP)")
+        precondition(largeSplash[3].pick.name == "Gemma 4 E4B")
+
+        let largeNoSplash = RecommendedModels.categoryPicks(budget: 64, workload: .automatic, physical: 128, hasMLX: true, supportsSplash: false)
+        precondition(largeNoSplash[1].pick.name == "Gemma 4 26B-A4B")
+
+        let mid = RecommendedModels.categoryPicks(budget: 25, workload: .automatic, physical: 32, hasMLX: true, supportsSplash: false)
+        precondition(mid.map(\.category) == [.recommended, .performance, .mlx, .compact])
+        precondition(mid[0].pick.name == "Qwen4-35B-A3B (UD-IQ2_XXS)" && mid[1].pick.name == "Gemma 4 26B-A4B" && mid[2].pick.name == "Gemma 4 26B-A4B (MLX 4-bit)" && mid[3].pick.name == "Gemma 4 E4B")
+
+        let smallNoMLX = RecommendedModels.categoryPicks(budget: 12, workload: .automatic, physical: 16, hasMLX: false, supportsSplash: false)
+        precondition(!smallNoMLX.contains(where: { $0.category == .mlx }))
+        precondition(smallNoMLX.first(where: { $0.category == .recommended })?.pick.name == "Gemma 4 12B")
+        precondition(smallNoMLX.first(where: { $0.category == .performance })?.pick.name == "Gemma 4 E4B")
+        precondition(smallNoMLX.first(where: { $0.category == .compact })?.pick.name == "Gemma 4 E2B")
+        precondition(Set(smallNoMLX.map { "\($0.pick.id)|\($0.pick.file)" }).count == smallNoMLX.count)
+        for group in [largeSplash, largeNoSplash, mid, smallNoMLX] {
+            precondition(!group.contains(where: { $0.pick.name.contains("Qwen3") }))
+        }
+
+        let frontier = RecommendedModels.categoryPicks(budget: 100, workload: .automatic, physical: 128, hasMLX: true, supportsSplash: true)
+        precondition(frontier.last?.category == .frontier && frontier.last?.pick.name == "DeepSeek-V4-Flash")
+        precondition(RecommendedModels.categoryPicks(budget: 1, workload: .coding, physical: 16, hasMLX: true, supportsSplash: false).isEmpty)
     }
 
     // Exercise the actual Add model screen without a signed helper, network, or inference.
@@ -231,7 +260,12 @@ import Vision
         }
         press("Open chat", in: live)
         await until("Automatic didn't reuse the verified short-context endpoint") { opened == splash.id }
-        catalog.workload = .chat
+        precondition(words.contains("Filters") && !words.contains("Coding"), words)
+        press("Filters", in: live)
+        let options = await snapshot("filters-expanded")
+        press("Chat", in: options.filter { $0.string.contains("8K") })
+        await until("Workload choice did not update recommendations") { catalog.workload == .chat }
+        press("Filters", in: options)
         let chat = await snapshot("chat-fit").map(\.string).joined(separator: " ")
         precondition(chat.contains("Local assistant") && chat.contains("Open chat") && !chat.contains("Small Splash"), chat)
         catalog.workload = .coding

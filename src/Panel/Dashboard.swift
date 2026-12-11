@@ -9,6 +9,7 @@ struct PanelModel: Identifiable {
     var originalName: String? = nil
     var logURL: URL? = nil
     var portMode = "auto"
+    var launchPending = false
     static func aliasKey(_ id: String) -> String { "ModelDisplayAlias." + id }
     func matchesFilter(_ term: String) -> Bool {
         name.localizedCaseInsensitiveContains(term) || id.localizedCaseInsensitiveContains(term) || originalName?.localizedCaseInsensitiveContains(term) == true
@@ -85,7 +86,7 @@ struct PanelModel: Identifiable {
     }
     var decision: String { String(plan.prefix { !$0.isWhitespace }) }
     var canRequestStart: Bool {
-        !isDraftHelper && stopped && !needsSetup && ["start", "switch", "trial", "start-anyway"].contains(decision)
+        !isStarting && !isDraftHelper && stopped && !needsSetup && ["start", "switch", "trial", "start-anyway"].contains(decision)
     }
     var running: Bool { state == "ready" }
     // The controller verifies listener ownership and HTTP health separately
@@ -96,6 +97,7 @@ struct PanelModel: Identifiable {
     var endpointVerified: Bool { Self.verifiedEndpointState(state) && (1...65535).contains(port) }
     var offersWorkerWebUI: Bool { endpointVerified && !isSplash }
     var chatReadiness: String {
+        if isStarting { return "Starting…" }
         if endpointVerified {
             if running { return "Ready" }
             if state == "sleeping" { return "Sleeping" }
@@ -106,6 +108,7 @@ struct PanelModel: Identifiable {
     var stopped: Bool { state == "stopped" }
     var failed: Bool { state.hasPrefix("not running") }
     var loading: Bool { state.hasPrefix("queued/loading") }
+    var isStarting: Bool { launchPending || loading }
     var unavailable: Bool {
         state == "Unavailable" || state.hasPrefix("unknown")
             || (!Self.verifiedEndpointState(state) && !stopped && !failed && !loading)
@@ -127,6 +130,7 @@ struct PanelModel: Identifiable {
         return "shippingbox"
     }
     var caption: String {
+        if launchPending { return "Starting model…" }
         if running { return "Serving on localhost:\(port)" }
         if state == "sleeping" { return "Sleeping · send a message to wake" }
         if state == "checking" { return "Checking model readiness" }
@@ -421,7 +425,7 @@ struct Dashboard: View {
     @ViewBuilder private func modelRow(_ i: Int, _ m: PanelModel, compact: Bool) -> some View {
         let canStart = !busy && m.canRequestStart
         let showReport = m.stopped && !m.needsSetup && m.decision == "blocked"
-        let transitioning = m.loading || (m.state == "checking" && !m.endpointVerified)
+        let transitioning = m.isStarting || (m.state == "checking" && !m.endpointVerified)
         let lowMemory = m.stopped && (m.decision == "trial" || m.decision == "start-anyway")
         let ctxTag = m.contextTokens.map { ContextPreference.formatTokens($0) }
         let compactBench = m.benchmark?.compactDecode

@@ -53,6 +53,12 @@ import Foundation
             precondition(!model(state, port: 0).endpointVerified)
         }
         precondition(!stopped.endpointVerified && stopped.chatReadiness == "Stopped")
+        var launching = stopped
+        launching.plan = "start fits"
+        launching.launchPending = true
+        precondition(launching.isStarting && !launching.canRequestStart && !launching.endpointVerified)
+        launching.launchPending = false
+        precondition(!launching.isStarting && launching.canRequestStart, "Submission failure must allow Start again")
         precondition(!model("queued/loading (see server.log)").endpointVerified)
         for corruptState in ["none 0 stopped", ""] {
             let corrupt = model(corruptState)

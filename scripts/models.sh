@@ -356,8 +356,15 @@ EOF
       [ -f "$helpers/splash-worker" ] && [ ! -L "$helpers/splash-worker" ] && [ -x "$helpers/splash-worker" ] || {
       verdict='blocked Cannot verify the bundled Splash helper location.'; return 1
     }
-    [ "$ctx:$draft_id:$draft_weights:$mmproj_file:$yarn:$spec_hint" = "4096:none:-:-:none:" ] &&
-      [ "$reservation" -ge 53248 ] && [ "$splash_package" = "$weights.splash" ] || return 1
+    # Independently enforce the prepared package's BF16 reservation floor.
+    case "$ctx" in
+      4096|8192|16384|32768|65536) splash_min_mib=$((53248 + (ctx - 4096) / 4));;
+      131072|262144|524288) splash_min_mib=90112;;
+      *) return 1;;
+    esac
+    [ "$reservation" -ge "$splash_min_mib" ] &&
+      [ "$draft_id:$draft_weights:$mmproj_file:$yarn:$spec_hint" = "none:-:-:none:" ] &&
+      [ "$splash_package" = "$weights.splash" ] || return 1
     # Before evicting or submitting any job, verify all signed runtime resources.
     if [ -n "${action:-}" ]; then
       verdict=$("$helpers/model-admission" --verify-splash-runtime) || {

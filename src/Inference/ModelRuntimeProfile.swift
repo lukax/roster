@@ -3,11 +3,13 @@ import Foundation
 
 enum ModelRuntimeProfileError: LocalizedError {
     case invalidIdentifier
+    case invalidSplashContext
     case unsafeLocation
 
     var errorDescription: String? {
         switch self {
         case .invalidIdentifier: return "Invalid model identifier."
+        case .invalidSplashContext: return "Unsupported Splash context window."
         case .unsafeLocation: return "Cannot write setting to an unsafe or symlinked location."
         }
     }
@@ -70,6 +72,29 @@ enum SplashPreference: String {
     }
 }
 
+enum SplashContextPreference {
+    static let defaultTokens = 4096
+    static let options = [defaultTokens, 8192, 16384, 32768, 65536, 131072, 262144, 524288]
+
+    // Qualified caps for the prepared BF16, single-slot package, not a general KV estimator.
+    static func reservationMiB(for tokens: Int) -> Int {
+        // Use the tested 512K budget for the long-window tier rather than
+        // extending the short-window slope or assuming a cheaper intermediate cap.
+        tokens > 65_536 ? 88 * 1024 : 52 * 1024 + (tokens - defaultTokens) / 4
+    }
+
+    static func read(id: String, controlRoot: URL) -> Int {
+        guard let line = SafeProfileFile.readLine(subdirectory: "splash-ctx", id: id, controlRoot: controlRoot),
+              let tokens = Int(line), options.contains(tokens) else { return defaultTokens }
+        return tokens
+    }
+
+    static func write(_ tokens: Int, id: String, controlRoot: URL) throws {
+        guard options.contains(tokens) else { throw ModelRuntimeProfileError.invalidSplashContext }
+        try SafeProfileFile.writeLine(tokens == defaultTokens ? nil : String(tokens), subdirectory: "splash-ctx", id: id, controlRoot: controlRoot)
+    }
+}
+
 enum KVCacheQuantization: String, CaseIterable, Equatable, Hashable, Sendable {
     case f16
     case q8
@@ -106,7 +131,7 @@ enum ContextPreference: Equatable, Sendable {
 
     static let minTokens = 4_096
     static let maxTokens = 1_048_576
-    static let presets: [Int] = [8_192, 32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]
+    static let presets = [4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024].map { $0 * 1024 }
 
     static func formatTokens(_ tokens: Int) -> String {
         if tokens >= 1_048_576 && tokens % 1_048_576 == 0 { return "\(tokens / 1_048_576)M" }
@@ -230,7 +255,9 @@ struct NextStartProfile {
               let mib = Int(parts[0]), mib > 0, let pool = Int(parts[2]), pool > 0,
               let slots = Int(parts[3]), ParallelSlotsPreference.options.contains(slots), pool.isMultiple(of: slots) else { return nil }
         switch backend {
-        case .splash: guard pool == 4096, slots == 1, parts[4] == "bf16", files.last == target + ".splash" else { return nil }
+        case .splash:
+            guard SplashContextPreference.options.contains(pool), mib >= SplashContextPreference.reservationMiB(for: pool),
+                  slots == 1, parts[4] == "bf16", files.last == target + ".splash" else { return nil }
         case .cpu: guard slots == 1, parts[4] == "f16" else { return nil }
         case .metal, .mlx:
             guard backend != .mlx || slots == 1, KVCacheQuantization(rawValue: String(parts[4])) != nil else { return nil }
