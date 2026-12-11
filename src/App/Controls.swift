@@ -350,7 +350,15 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         landing = nil
         notice = nil
         banner = nil
-        if route != page { path.append(page) }
+        if route != page {
+            // Every header reaches Settings: keep one entry so Back returns to the caller.
+            if page == .settings {
+                path.removeAll { $0 == .settings }
+                // Removing it can leave the same page twice in a row; Back must always move.
+                path = path.reduce(into: []) { if $0.last != $1 { $0.append($1) } }
+            }
+            path.append(page)
+        }
         if panel.isShown { render() } else { presentPanel() }
     }
     private func back() {
