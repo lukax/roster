@@ -13,21 +13,19 @@ ROOT = Path(__file__).resolve().parents[1]
 ROSTER_CLI = ROOT / 'scripts/roster'
 
 
+def row(model, context=65536, status='ready', **extra):
+    return {'id': model, 'roster_name': model, 'roster_status': status, 'meta': {'n_ctx': context}, **extra}
+
+
 class MockRouter(BaseHTTPRequestHandler):
     def log_message(self, *_): pass
 
     def do_GET(self):
+        self.server.requests.append(('GET', self.path))
         if self.path == '/health':
-            data = json.dumps({'status': 'ok', 'models': 1}).encode()
+            data = json.dumps({'status': 'ok', 'models': len(self.server.rows)}).encode()
         elif self.path == '/v1/models':
-            data = json.dumps({
-                'object': 'list',
-                'data': [
-                    {'id': 'hub-1111', 'roster_name': 'Qwen3', 'roster_status': 'ready', 'meta': {'n_ctx': 65536}},
-                    {'id': 'roster/code', 'roster_name': 'Qwen3', 'roster_status': 'ready',
-                     'roster_role': 'code', 'roster_target': 'hub-1111', 'meta': {'n_ctx': 65536}},
-                ]
-            }).encode()
+            data = json.dumps({'object': 'list', 'data': self.server.rows}).encode()
         else:
             self.send_error(404)
             return
@@ -37,12 +35,22 @@ class MockRouter(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def do_POST(self):
+        self.server.requests.append(('POST', self.path))
+        self.send_error(405)
+
 
 class RosterCLITests(unittest.TestCase):
     def setUp(self):
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), MockRouter)
+        self.server.rows = [
+            row('hub-1111', 4096, 'stopped'),
+            row('roster/code', 4096, 'stopped', roster_role='code', roster_target='hub-1111'),
+            row('hub-long'),
+        ]
+        self.server.requests = []
         self.port = self.server.server_address[1]
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True)
         self.thread.start()
         self.addCleanup(self.stop_server)
         self.tmp = tempfile.TemporaryDirectory()
@@ -91,6 +99,7 @@ class RosterCLITests(unittest.TestCase):
         self.assertIn('ANTHROPIC_MODEL=roster/code\n', res.stdout)
         self.assertIn('ARGS=--model roster/code --print\n', res.stdout)
         self.assertEqual(list(self.home.iterdir()), [])
+        self.assertEqual(self.server.requests, [('GET', '/health'), ('GET', '/v1/models')])
 
     def test_start_codex_explicit_model(self):
         res = self.run_cli('start', 'codex', '--model', 'hub-1111')
@@ -98,45 +107,97 @@ class RosterCLITests(unittest.TestCase):
         self.assertIn(f'OPENAI_BASE_URL=http://127.0.0.1:{self.port}/v1\n', res.stdout)
         self.assertIn('OPENAI_API_KEY=roster-local\n', res.stdout)
         self.assertIn('ARGS=-m hub-1111\n', res.stdout)
+        self.assertEqual(self.server.requests, [('GET', '/health')])
 
-    def test_start_opencode_and_omp(self):
-        oc = self.run_cli('start', 'opencode')
+    def test_opencode_uses_reviewed_physical_model(self):
+        oc = self.run_cli('start', 'opencode', '--', '--agent', 'plan')
         self.assertEqual(oc.returncode, 0, oc.stderr)
-        self.assertIn(f'OPENAI_BASE_URL=http://127.0.0.1:{self.port}/v1\n', oc.stdout)
+        self.assertIn('ARGS=--model roster/hub-1111 --agent plan\n', oc.stdout)
+        self.assertEqual(self.server.requests, [('GET', '/health'), ('GET', '/v1/models')])
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_opencode_explicit_and_passthrough_models(self):
+        for args, expected in [
+            (['--model', 'hub-long', '--', 'run', 'hello world'], 'run --model roster/hub-long hello world'),
+            (['--', 'run', '-m', 'roster/hub-long', 'hello'], 'run -m roster/hub-long hello'),
+            (['--', '--model=roster/hub-long'], '--model=roster/hub-long'),
+        ]:
+            with self.subTest(args=args):
+                self.server.requests.clear()
+                oc = self.run_cli('start', 'opencode', *args)
+                self.assertEqual(oc.returncode, 0, oc.stderr)
+                self.assertIn(f'ARGS={expected}\n', oc.stdout)
+                self.assertEqual(self.server.requests, [('GET', '/health')])
+
+    def test_opencode_rejects_remote_or_conflicting_model_options(self):
+        for args in [
+            ['--', 'run', '--model', 'remote/chat'],
+            ['--model', 'hub-long', '--', '-m', 'roster/hub-1111'],
+        ]:
+            with self.subTest(args=args):
+                oc = self.run_cli('start', 'opencode', *args)
+                self.assertEqual(oc.returncode, 2)
+                self.assertNotIn('AGENT=', oc.stdout)
+
+    def test_opencode_does_not_substitute_for_missing_explicit_role(self):
+        oc = self.run_cli('start', 'opencode', '--model', 'roster/vision')
+        self.assertNotEqual(oc.returncode, 0)
+        self.assertNotIn('AGENT=', oc.stdout)
+
+    def test_omp_default_role(self):
         omp = self.run_cli('start', 'omp')
         self.assertEqual(omp.returncode, 0, omp.stderr)
         self.assertIn('ARGS=--model roster/roster/code\n', omp.stdout)
 
-    def test_default_prefers_fastest_measured_or_mlx_when_no_role(self):
-        class FastRouter(BaseHTTPRequestHandler):
-            def log_message(self, *_): pass
-            def do_GET(self):
-                if self.path == '/health':
-                    body = {'status': 'ok', 'models': 2}
-                else:
-                    body = {'object': 'list', 'data': [
-                        {'id': 'hub-gguf', 'roster_name': 'GGUF', 'roster_status': 'ready', 'meta': {'n_ctx': 8192}},
-                        {'id': 'hub-mlx', 'roster_name': 'MLX', 'roster_status': 'ready', 'roster_backend': 'mlx',
-                         'roster_decode_tps': 218.9, 'meta': {'n_ctx': 8192}},
-                    ]}
-                data = json.dumps(body).encode()
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.send_header('Content-Length', str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-        srv = ThreadingHTTPServer(('127.0.0.1', 0), FastRouter)
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
-        try:
-            env = dict(self.env, ROSTER_PORT=str(srv.server_address[1]))
-            res = subprocess.run([str(ROSTER_CLI), 'start', 'claude'], env=env, capture_output=True, text=True, timeout=10)
-            self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertIn('ANTHROPIC_MODEL=hub-mlx\n', res.stdout)
-        finally:
-            srv.shutdown()
-            srv.server_close()
-            t.join()
+    def assert_default(self, rows, expected):
+        self.server.rows = rows
+        result = self.run_cli('start', 'claude')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'ANTHROPIC_MODEL={expected}\n', result.stdout)
+        self.assertEqual(self.server.requests, [('GET', '/health'), ('GET', '/v1/models')])
+
+    def test_coding_context_beats_fast_chat_and_unrelated_role(self):
+        self.assert_default([
+            row('hub-chat', 4096, roster_decode_tps=221),
+            row('roster/fast', roster_role='fast', roster_target='hub-code', roster_decode_tps=999),
+            row('hub-code', roster_decode_tps=40),
+        ], 'hub-code')
+
+    def test_sleeping_coding_model_beats_cold_start(self):
+        self.assert_default([
+            row('hub-cold', 131072, 'stopped', roster_decode_tps=200),
+            row('hub-sleep', 32768, 'sleep'),
+        ], 'hub-sleep')
+
+    def test_measured_speed_breaks_ties_not_backend_name(self):
+        self.assert_default([
+            row('hub-mlx', roster_backend='mlx'), row('hub-slower', roster_decode_tps=32),
+            row('hub-faster', roster_decode_tps=51),
+        ], 'hub-faster')
+
+    def test_automatic_choice_skips_larger_profiles_requiring_review(self):
+        self.assert_default([
+            row('hub-blocked', 65536, 'stopped', roster_start_plan='blocked'),
+            row('hub-switch', 65536, 'stopped', roster_start_plan='switch'),
+            row('hub-pressure', 65536, 'stopped', roster_start_plan='start-anyway'),
+            row('hub-trial', 65536, 'stopped', roster_start_plan='trial'),
+            row('hub-ordinary', 4096, 'stopped', roster_start_plan='start'),
+        ], 'hub-ordinary')
+
+    def test_short_only_is_usable(self):
+        self.assert_default([None, row('', 65536), row('hub-small', 4096, 'stopped')], 'hub-small')
+
+    def test_no_viable_rows_does_not_launch(self):
+        self.server.rows = [
+            None, {}, row(42), row(' '), row('bad-status', status='error'), row('no-context', 0),
+            row('roster/code', roster_role='code', roster_target='not-installed'),
+            row('roster/vision', roster_role='vision', roster_target='bad-status'),
+        ]
+        result = self.run_cli('start', 'claude')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('No usable local model', result.stderr)
+        self.assertNotIn('AGENT=', result.stdout)
+        self.assertEqual(self.server.requests, [('GET', '/health'), ('GET', '/v1/models')])
 
 
 if __name__ == '__main__':

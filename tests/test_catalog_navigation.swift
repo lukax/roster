@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Vision
 
 @main @MainActor enum CatalogNavigationChecks {
     static func main() {
@@ -10,8 +11,10 @@ import SwiftUI
             checkQualityEvidence()
             await checkNavigation()
             await checkCatalogFit()
+            checkPlans()
+            await checkRecommendationView()
             await checkNativeInput()
-            print("Verified catalog link parsing, search navigation, pre-download fit, and native library typing and paste.")
+            print("Verified catalog navigation, workload plans, rendered recommendations, review-only actions and native input.")
             exit(0)
         }
         app.run()
@@ -148,6 +151,139 @@ import SwiftUI
         precondition(withDraft.badges(for: "Q8_0/model-Q8_0.gguf", budget: 16) == [.largest])
         precondition(withDraft.badges(for: "Q6_K/model-Q6_K.gguf", budget: 16) == [.smaller])
         precondition(withDraft.badges(for: "UD-IQ4_XS/model-UD-IQ4_XS.gguf", budget: 16) == [.fast4Bit])
+    }
+
+    private static func checkPlans() {
+        func plan(_ tokens: Int, trained: Int = 65_536, reservation: Double = 24,
+                  availability: InstalledRecommendation.Availability = .start) -> InstalledRecommendation {
+            let info = ModelContextInfo(trainedContext: trained, defaultTokens: 65_536, kvBytesPerToken: 524_288,
+                                        baseGiB: 18, budgetGiB: 32, draftKVBytesPerToken: 0, allowsOverrides: true, supportsQuantizedKV: true)
+            return .init(id: "model-\(tokens)", info: info, kv: "Q4", slots: 2, plannedTokens: tokens,
+                         reservationGiB: reservation, benchmark: nil, availability: availability)
+        }
+        let short = plan(32_768), long = plan(65_536)
+        precondition(short.fits(.chat) && !short.fits(.coding), "A model's theoretical maximum isn't the scheduled window")
+        precondition(!plan(65_536, reservation: 40).fits(.chat), "The full next-start reservation must fit even for a short chat")
+        precondition(!plan(65_536, trained: 32_768).fits(.coding), "Don't recommend a RoPE extension for coding")
+        precondition(plan(4096).fits(.automatic) && !plan(4096).fits(.chat))
+        precondition(InstalledRecommendation.preferred([plan(16_384, availability: .waitForMemory), short],
+                                                       workload: .automatic)?.id == short.id)
+        precondition(InstalledRecommendation.preferred([short, long], workload: .coding)?.id == long.id)
+        precondition(InstalledRecommendation.preferred([plan(65_536, reservation: 16, availability: .reviewSwitch), long],
+                                                       workload: .coding)?.availability == .start,
+                     "Don't recommend displacing another server if an ordinary start is available")
+        let flash = StarterModel.defaults.first { $0.id == "deepseek" }!
+        precondition(ModelWorkload.allCases.allSatisfy { RecommendedModels.starterNeed(flash, workload: $0) == nil })
+        let download = RecommendedModels.DownloadPick(name: "Dense", id: "repo", file: "model", bytes: 8_000_000_000,
+                                                     nativeContext: 32_768, layers: 32, kvHeads: 4, width: 128)
+        precondition(download.need(.chat, physical: 128) != nil && download.need(.coding, physical: 128) == nil)
+    }
+
+    // Exercise the actual Add model screen without a signed helper, network, or inference.
+    private static func checkRecommendationView() async {
+        let setup = StarterSetup(root: FileManager.default.temporaryDirectory, onInstall: { preconditionFailure("Unexpected install") })
+        let catalog = CatalogModel(searchRepositories: { _ in preconditionFailure("Unexpected search") },
+                                   loadRevision: { id in
+                                       HubRevision(repo: id, sha: String(repeating: "a", count: 40),
+                                                   files: id == Hub.splashRevision.repo ? Hub.splashRevision.files : [])
+                                   }, splashSupport: { true },
+                                   onInstall: { preconditionFailure("Unexpected install") }, requestScanFolder: {})
+        var opened: String?
+        func browser(_ rows: [PanelModel], wiredMB: UInt64) -> some View {
+            let rec = RecommendedModels(setup: setup, catalog: catalog, installed: rows,
+                settings: { SettingsStatus(login: "", wiredMB: wiredMB) },
+                review: { _ in preconditionFailure("Expected live chat, not settings") },
+                openChat: { opened = $0 }, browse: { repo, file in catalog.select(repo); catalog.filter = file })
+            return CatalogBrowser(model: catalog, budget: { rec.budgetGiB }, recommendations: rec)
+                .background(Color(nsColor: .windowBackgroundColor))
+        }
+        let ready = PanelModel(id: "local", name: "Local assistant", state: "ready", port: 9101, contextTokens: 8192)
+        let splash = PanelModel(id: "splash", name: "Small Splash", state: "ready", port: 9102, contextTokens: 4096, isSplash: true)
+        let host = NSHostingView(rootView: browser([splash, ready], wiredMB: 1024))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 460), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+        func snapshot(_ label: String) async -> [VNRecognizedText] {
+            try! await Task.sleep(for: .milliseconds(150))
+            host.layoutSubtreeIfNeeded()
+            let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            if let dir = ProcessInfo.processInfo.environment["CATALOG_CAPTURE"] {
+                try! bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: dir).appendingPathComponent(label + ".png"))
+            }
+            let request = VNRecognizeTextRequest()
+            request.usesCPUOnly = true
+            try! VNImageRequestHandler(cgImage: bitmap.cgImage!).perform([request])
+            return (request.results ?? []).compactMap { $0.topCandidates(1).first }
+        }
+        let live = await snapshot("live")
+        let words = live.map(\.string).joined(separator: " ")
+        precondition(words.contains("Small Splash") && words.contains("Open chat") && !words.contains("Review files"), words)
+        func press(_ title: String, in lines: [VNRecognizedText]) {
+            let line = lines.first { $0.string.contains(title) }!
+            let box = try! line.boundingBox(for: line.string.range(of: title)!)!.boundingBox
+            let point = host.convert(NSPoint(x: host.bounds.width * box.midX, y: host.bounds.height * (host.isFlipped ? 1 - box.midY : box.midY)), to: nil)
+            for kind: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+                NSApp.postEvent(NSEvent.mouseEvent(with: kind, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                   windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!, atStart: false)
+            }
+        }
+        press("Open chat", in: live)
+        await until("Automatic didn't reuse the verified short-context endpoint") { opened == splash.id }
+        catalog.workload = .chat
+        let chat = await snapshot("chat-fit").map(\.string).joined(separator: " ")
+        precondition(chat.contains("Local assistant") && chat.contains("Open chat") && !chat.contains("Small Splash"), chat)
+        catalog.workload = .coding
+        let fallback = await snapshot("no-fit").map(\.string).joined(separator: " ")
+        precondition(fallback.contains("Check another model") && !fallback.contains("Open chat") && !fallback.contains("Review files"), fallback)
+        catalog.workload = .chat
+        host.rootView = browser([], wiredMB: 64 * 1024)
+        let candidate = await snapshot("first-model")
+        let first = candidate.map(\.string).joined(separator: " ")
+        precondition(first.contains("Review files") && first.localizedCaseInsensitiveContains("unverified") && !first.contains("Open chat"), first)
+        precondition(catalog.chosen.isEmpty && catalog.repo == nil && setup.pending == nil, "Opening recommendations selected files")
+        let queued = Downloads.shared.items.map(\.id)
+        press("Review files", in: candidate)
+        await until("Recommended candidate didn't open file review") { setup.pending != nil || catalog.revision != nil }
+        precondition(Downloads.shared.items.map(\.id) == queued && catalog.chosen.isEmpty, "Review started a download or preselected files")
+        if let pending = setup.pending {
+            let review = await snapshot("review").map(\.string).joined(separator: " ")
+            precondition(review.contains("Review download") && pending.detail.contains(pending.model.artifacts[0].file), review)
+        }
+
+        // Opening or opting out of a pinned accelerator review must not transfer bytes.
+        catalog.select(Hub.splashRevision.repo)
+        await until("Missing Splash catalog selection") { !catalog.loading }
+        let selected = catalog.modelFiles.first { $0.path == SplashPackage.first }!
+        catalog.set(selected, selected: true)
+        catalog.confirming = true
+        precondition(catalog.installingSplash && catalog.reviewRevisions(catalog.revision!) == [Hub.splashRevision.sha])
+        let review = await snapshot("splash-install")
+        let text = review.map(\.string).joined(separator: " ")
+        precondition(text.contains("Include Splash acceleration") && text.contains("220263cd") && text.contains("52 GiB"), text)
+        press("Include Splash acceleration", in: review)
+        await until("Splash opt-out didn't change the reviewed revision") { !catalog.installingSplash }
+        precondition(catalog.reviewRevisions(catalog.revision!) == [catalog.revision!.sha])
+        precondition(Downloads.shared.items.map(\.id) == queued, "Opening or editing a review must never start a transfer")
+
+        let target = Hub.splashRevision
+        let other = HubFile(path: "ordinary-Q4_K_M.gguf", bytes: 1024)
+        let projector = HubFile(path: "mmproj-Qwen4-35B-A3B-Uncensored-AD-F16.gguf", bytes: 1024)
+        for invalid in [HubRevision(repo: "fork/same", sha: target.sha, files: target.files),
+                        HubRevision(repo: target.repo, sha: target.sha, files: [target.files[0]]),
+                        HubRevision(repo: target.repo, sha: target.sha, files: target.files + [projector]),
+                        HubRevision(repo: target.repo, sha: target.sha, files: [other])] {
+            precondition(!Hub.splashCandidate(invalid))
+        }
+        let head = HubRevision(repo: target.repo, sha: String(repeating: "a", count: 40), files: target.files + [other])
+        let multi = Downloads.Source.splash(head, [SplashPackage.first, other.path]).installations
+        precondition(multi.map { $0.0.sha } == [target.sha, head.sha] && multi.map { $0.1 } == [[SplashPackage.first], [other.path]])
+        let unsupported = CatalogModel(loadRevision: { _ in head }, splashSupport: { false }, onInstall: {}, requestScanFolder: {})
+        unsupported.select(head.repo)
+        await until("Missing ordinary Qwen4 review") { !unsupported.loading }
+        unsupported.set(selected, selected: true)
+        precondition(!unsupported.offersSplash && unsupported.reviewRevisions(head) == [head.sha])
     }
 
     private static func until(_ reason: String, _ condition: () -> Bool) async {

@@ -1,0 +1,155 @@
+"""Exercise the real preparation CLI in a disposable home. Set ROSTER_SPLASH_TEST_PACKAGE
+ to a prepared .gguf.splash directory for the opt-in full-shard derivation comparison.
+"""
+from contextlib import closing
+import filecmp
+import os
+from pathlib import Path
+import select
+import shutil
+import signal
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+FIRST = 'Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf'
+SECOND = FIRST.replace('00001-of', '00002-of')
+REAL = os.environ.get('ROSTER_SPLASH_TEST_PACKAGE')
+
+
+def sparse(file, size):
+    with file.open('wb') as stream:
+        stream.truncate(size)
+
+
+def await_entry(parent, pattern):
+    # Arm the directory notification *before* enumerating: creation can happen
+    # concurrently at any point, including before this function is called.
+    fd = os.open(parent, os.O_RDONLY)
+    try:
+        with closing(select.kqueue()) as queue:
+            queue.control([select.kevent(fd, filter=select.KQ_FILTER_VNODE, flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                                         fflags=select.KQ_NOTE_WRITE)], 0, 0)
+            while True:
+                match = next(parent.glob(pattern), None)
+                if match is not None:
+                    return match
+                if not queue.control(None, 1, 5):
+                    raise TimeoutError(f'no {pattern} in {parent}')
+    finally:
+        os.close(fd)
+
+
+class SplashPreparation(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        build = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(build.cleanup)
+        cls.tool = Path(build.name) / 'prepare'
+        subprocess.run(['/usr/bin/xcrun', 'swiftc', '-O', '-parse-as-library', 'src/Inference/SplashPackage.swift',
+                        'packaging/splash-prepare.swift', '-o', cls.tool], cwd=ROOT, check=True)
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.models = self.home / 'Model files'
+        self.models.mkdir()
+        self.model = self.models / FIRST
+        self.root = self.models / (FIRST + '.splash')
+        self.draft = self.home / 'draft'
+        self.draft.mkdir()
+        self.tokenizer = self.home / 'tokenizer'
+        self.env = dict(os.environ, HOME=str(self.home), CFFIXED_USER_HOME=str(self.home))
+        self.receipts = self.home / 'Library/Application Support/Roster/SplashReceipts'
+        self.command = [self.tool, self.model, self.draft, self.tokenizer]
+        sparse(self.model, 22_629_933_344)
+        sparse(self.models / SECOND, 12_800_286_912)
+
+    def prepare(self, ok=False):
+        result = subprocess.run(self.command, env=self.env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+        return result.stderr
+
+    def assert_unpublished(self):
+        self.assertFalse(self.root.exists())
+        self.assertFalse(list(self.models.glob('.roster-splash-*')))
+        self.assertFalse(list(self.receipts.glob('*.json')))
+
+    def test_same_size_wrong_digest_and_partial_supplied_tokenizer(self):
+        sparse(self.draft / 'config.json', 2072)
+        self.assertIn('SHA-256 mismatch: ' + str(self.draft / 'config.json'), self.prepare())
+        self.assert_unpublished()
+        self.tokenizer.mkdir()
+        (self.tokenizer / 'config.json').write_bytes(b'not the verified tokenizer')
+        self.assertIn(str(self.tokenizer) + '/', self.prepare())
+        self.assert_unpublished()
+
+    def test_existing_unreceipted_directory_is_not_adopted_or_replaced(self):
+        self.root.mkdir(mode=0o700)
+        keep = self.root / 'local file'
+        keep.write_bytes(b'user data')
+        self.prepare()
+        self.assertEqual(keep.read_bytes(), b'user data')
+        self.assertFalse(list(self.receipts.glob('*.json')))
+
+    def test_interruption_during_large_hash_and_copy_rolls_back(self):
+        # The 2,072-byte fixture is config.json verbatim from the pinned RadixArk
+        # draft. Its sparse weights are the correct length, but cannot pass SHA-256.
+        shutil.copyfile(ROOT / 'tests/fixtures/splash-draft-config.json', self.draft / 'config.json')
+        weights = self.draft / 'model.safetensors'
+        sparse(weights, 790_326_352)
+        for force_copy in (False, True):
+            with self.subTest(force_copy=force_copy):
+                if force_copy:
+                    subprocess.run(['/usr/bin/xattr', '-w', 'local.roster.test', 'not to be cloned', weights], check=True)
+                with subprocess.Popen(self.command, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+                    try:
+                        stage = await_entry(self.models, '.roster-splash-*')
+                        draft = await_entry(stage, 'draft')
+                        await_entry(draft, 'model.safetensors')
+                        proc.send_signal(signal.SIGINT)
+                        _, error = proc.communicate(timeout=5)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                    self.assertIn('Preparation cancelled', error)
+                    self.assertNotEqual(proc.returncode, 0)
+                self.assert_unpublished()
+                self.assertEqual(weights.stat().st_size, 790_326_352)
+
+    @unittest.skipUnless(REAL, 'set ROSTER_SPLASH_TEST_PACKAGE to compare against the real pinned extraction')
+    def test_real_generation_idempotence_and_same_size_tampering(self):
+        source = Path(REAL).resolve()
+        for name in (FIRST, SECOND):
+            (self.models / name).unlink()
+            (self.models / name).symlink_to(source / 'target' / name)
+        self.draft.rmdir()
+        self.draft.symlink_to(source / 'draft', target_is_directory=True)
+        self.prepare(ok=True)
+        receipt, = self.receipts.glob('*.json')
+        self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+        for file in (source / 'tokenizer').iterdir():
+            self.assertTrue(filecmp.cmp(self.root / 'tokenizer' / file.name, file, shallow=False), file.name)
+        self.assertTrue(filecmp.cmp(self.root / 'config.json', source / 'config.json', shallow=False))
+        before = receipt.stat()
+        self.draft.unlink()
+        self.prepare(ok=True)  # No companions available on this call.
+        self.assertEqual(receipt.stat().st_ctime_ns, before.st_ctime_ns)
+        # The verified private copy must not mask substitution of the selected sibling.
+        sibling = self.models / SECOND
+        sibling.unlink()
+        sparse(sibling, (source / 'target' / SECOND).stat().st_size)
+        self.assertIn('assets changed', self.prepare())
+        sibling.unlink()
+        sibling.symlink_to(source / 'target' / SECOND)
+        with (self.root / 'tokenizer/chat_template.jinja').open('r+b') as stream:
+            stream.write(b'!')
+        self.assertIn('assets changed', self.prepare())
+        self.assertEqual(receipt.stat().st_ctime_ns, before.st_ctime_ns)
+
+
+if __name__ == '__main__':
+    unittest.main()

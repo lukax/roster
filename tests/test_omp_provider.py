@@ -93,7 +93,7 @@ class OmpProvider(unittest.IsolatedAsyncioTestCase):
         self.table.write_text(''.join(f'{os.getpid()} 0 local.roster.{key} {server.server_port}\n'
                                       for key, server in services.items()))
 
-    async def start_host(self, *, tools='read', router=None):
+    async def start_host(self, *, tools='read', router=None, through_cli=False):
         tmp = tempfile.TemporaryDirectory(prefix='roster omp ')
         self.addCleanup(tmp.cleanup)
         home = Path(tmp.name).resolve()
@@ -144,9 +144,10 @@ fi''')
         out, err = await asyncio.wait_for(link.communicate(), 20)
         self.assertEqual(link.returncode, 0, (out, err))
         self.ids = itertools.count(1)
+        command = [str(ROOT / 'scripts/roster'), 'start', 'omp', '--port', str(router.server_port), '--'] if through_cli else [OMP]
         with self.stderr.open('w') as log:
             self.proc = await asyncio.create_subprocess_exec(
-                OMP, '--mode', 'rpc', '--no-session', '--offline', '--no-title', '--no-lsp',
+                *command, '--mode', 'rpc', '--no-session', '--offline', '--no-title', '--no-lsp',
                 '--no-skills', '--no-context-files',
                 '--no-rules', f'--tools={tools}', '--system-prompt', 'Answer the user.',
                 cwd=work, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -243,6 +244,16 @@ fi''')
         self.write_prefs(unifiedRouterEnabled=True, unifiedRouterPort=router.server_port)
         await self.refresh()
         self.assertEqual(await self.models(), {})
+
+    async def test_cli_auto_selects_installed_wire_id_without_guessing_picker_name(self):
+        router = self.daemon('Unified', 8192)
+        router.metadata = [dict(advertised(HUB, 65536), roster_name='Local coding model', roster_status='stopped')]
+        await self.start_host(tools='', router=router, through_cli=True)
+        self.assertIn(HUB, await self.models())
+        self.assertEqual(router.chats + self.hub.chats, [])
+        self.assertEqual((await self.prompt('First CLI turn'))['status'], 'completed')
+        self.assertEqual([body['model'] for body in router.chats], [HUB])
+        self.assertEqual(self.hub.chats, [])
 
     async def test_tool_free_plugin_turn(self):
         await self.start_host(tools='')

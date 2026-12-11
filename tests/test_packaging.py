@@ -49,6 +49,15 @@ class OfflinePackaging(unittest.TestCase):
                 if corrupt:
                     self.assertEqual(archive.read_bytes(), b'incomplete cached download')
 
+    def test_corrupt_offline_splash_source_is_not_built_or_shipped(self):
+        archive = self.cache / 'splash-src-5c70870d77156074615081e173eecc09db3fee31.tar.gz'
+        archive.write_bytes(b'unverified source')
+        result = self.shell('packaging/build-splash-engine.sh', 'offline', self.work)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Offline: missing or corrupt', result.stderr)
+        self.assertFalse((self.work / 'splash-engine').exists())
+        self.assertEqual(archive.read_bytes(), b'unverified source')
+
     def test_partial_patched_cache_is_not_shipped(self):
         name = subprocess.check_output(['/bin/sh', '-c', '. ./packaging/runtime.sh; printf %s "$patched_runtime"'], cwd=ROOT, text=True)
         patched = self.cache / name; patched.mkdir()
@@ -157,10 +166,20 @@ class OfflinePackaging(unittest.TestCase):
         shutil.rmtree(app)
         restored = self.shell(launcher, cwd=self.work, timeout=30,
             deny=f'(deny file-read* (subpath {json.dumps(str(ROOT))}))'
-                 '(deny process-exec (literal "/usr/bin/open") (literal "/usr/bin/xcrun"))')
+                 '(deny process-exec (literal "/usr/bin/open") (literal "/usr/bin/xcrun")'
+                 ' (subpath "/Library/Developer/CommandLineTools") (regex #"^/Applications/Xcode[^/]*/")'
+                 ' (regex #"/([Pp]ython(w|[0-9.]*)[dt]?|pypy[0-9.]*)$"))')
         self.assertEqual(restored.returncode, 0, restored.stderr)
         for path in ('Contents/Helpers/llama-server', 'Contents/Resources/WebChat.html'):
             self.assertTrue((app / path).is_file())
+        if 'RosterSplashWorkerCDHash' in plistlib.loads((app / 'Contents/Info.plist').read_bytes()):
+            probe = ['-c', '. ./packaging/runtime.sh; splash_component_intact "$1"', 'test', str(app)]
+            self.assertEqual(self.shell(*probe).returncode, 0)
+            # A linked shader must never be accepted, even with its original bytes.
+            shader = app / 'Contents/Resources/splash-engine/splash.metallib'
+            outside = self.work / 'original.metallib'
+            shader.rename(outside); shader.symlink_to(outside)
+            self.assertNotEqual(self.shell(*probe).returncode, 0)
         self.assertTrue(filecmp.cmp(kit / 'recovery.zip', source, shallow=False))
         self.assertTrue(os.access(launcher, os.X_OK))
 

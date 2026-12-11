@@ -16,7 +16,7 @@ For popover changes, install with `./install.sh --no-open`, open Roster, and sta
 
 After changing the bundled llama.cpp version, run `python3 tests/test_packaging.py`. With a patched source build installed and a local Qwen4 GGUF, `sh tests/check-qwen4-runtime.sh /path/to/first-shard.gguf` loads the actual vocabulary with the installed library and round-trips text without allocating the model weights.
 
-Source packaging uses the Apple toolchain, not Python. With the pinned runtime cached, run `sh tests/check-runtime-tool.sh` for Mach-O staging and Web UI inventory checks. Run `/usr/bin/sandbox-exec -f tests/no-python.sb ./install.sh --offline --package-only` for the release packaging gate without replacing your installed app. Existing Python integration suites are development tools; prefer standalone Swift for new native tests.
+Portable source builds need full Xcode with the macOS 26.4+ SDK and Metal toolchain. `./install.sh --package-only` builds the release archive without replacing your app; add `--offline` once the pinned llama.cpp and Splash inputs are cached. Splash uses Xcode's Python at build time only. The release recovery installer needs neither Python nor Xcode. `sh tests/check-runtime-tool.sh` checks Mach-O staging and the Web UI inventory.
 
 For the MLX worker, build with `sh packaging/build-mlx-worker.sh`, then run the offline test on a Mac with Metal:
 

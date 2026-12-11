@@ -50,6 +50,25 @@ class Stream(BaseHTTPRequestHandler):
                 if monotonic() > limit: raise TimeoutError('UI never observed the provisional answer')
                 sleep(.005)
 
+        if 'chat-parallel-' in question:
+            tag = next((f'chat-parallel-{case}' for case in ('success', 'failure')
+                        if f'chat-parallel-{case}' in question), None)
+            name = parallel_assignment(payload)
+            if not tag or not name:
+                event({'content': 'Unexpected parallel request.'}); finish()
+                return
+            if name == 'squared':
+                release(tag + '-first-waiting')
+                event({'content': 'def squared(n: int) -> int:\n    return n * n'}); finish()
+                (self.server.home / (tag + '-second-done')).touch()
+            else:
+                (self.server.home / (tag + '-first-waiting')).touch()
+                release(tag + '-release-first')
+                event({'content': 'def doubled(n: int) -> int:\n    return n * 2'})
+                if tag.endswith('success'): finish()
+                # Otherwise close mid-completion: even the finished sibling is private.
+            return
+
         if question == 'history-stream':
             event({'content': 'First '}); release()
             event({'content': 'second.'}); finish()
@@ -122,6 +141,11 @@ class Stream(BaseHTTPRequestHandler):
         else: raise AssertionError(question)
 
 
+def parallel_assignment(payload):
+    prompt = payload['messages'][0]['content']
+    return next((name for name in ('doubled', 'squared') if f'Implement only {name}' in prompt), None)
+
+
 def is_research(payload):
     first = payload['messages'][0]
     return first.get('role') == 'system' and first['content'].startswith(
@@ -131,6 +155,20 @@ def is_research(payload):
 def check_requests(requests):
     # Assert on the main thread: an HTTP handler assertion must not masquerade as
     # the expected client-side protocol error.
+    parallel = [(q, p) for q, p in requests if 'chat-parallel-' in q]
+    assert len(parallel) == 4, [q for q, _ in parallel]  # No calls for invalid or general.
+    for case in ('success', 'failure'):
+        tag = 'chat-parallel-' + case
+        contract = ('Use integer arithmetic.\n\n'
+                    f'def doubled(n: int) -> int: # {tag}: return twice the input.\n'
+                    'def squared(n: int) -> int: # Return the square.')
+        workers = [p for q, p in parallel if q == contract]
+        assert len(workers) == 2 and {parallel_assignment(p) for p in workers} == {'doubled', 'squared'}, workers
+        for p in workers:
+            assert [m['role'] for m in p['messages']] == ['system', 'user']
+            assert 'tools' not in p and 'tool_choice' not in p
+    requests = [(q, p) for q, p in requests if 'chat-parallel-' not in q]
+
     media = {q: p for q, p in requests if q.startswith('attachments-')}
     assert set(media) == {'attachments-browser-before-send', 'attachments-vision', 'attachments-followup', 'attachments-restored', 'attachments-ocr'}
     before = media['attachments-browser-before-send']['messages']

@@ -15,11 +15,11 @@ Roster lives in the Mac menu bar. You can also chat in its native panel or brows
 | In the current source build | What you can decide |
 | --- | --- |
 | **Model library** | Browse Hugging Face (GGUF and MLX repos), import a GGUF, or index GGUF and MLX weights on an external drive without copying them. Complete split models appear once, at their combined size, with paired vision projectors (`mmproj`) shown before install. |
-| **Hardware recommendations** | In **Add model**, choose **Chat · 8K** or **Coding · 64K**. Look for an installed model before downloading another. Compare download size separately from launch memory; a catalog base estimate alone cannot verify context fit. Local benchmark rates distinguish prompt processing from output. Published quant comparisons apply only to the listed files and revision. |
-| **Serving** | Start a GGUF (`llama.cpp`) or native MLX (`mlx-swift`, zero Python) model after a live memory check. Copy its verified loopback endpoint, pin role aliases (`roster/code`, `roster/fast`, `roster/vision`), apply per-family sampling presets, or let an idle model sleep and reload on the next request. |
+| **Hardware recommendations** | **Add model → Automatic** reuses a ready local model, including a 4K Splash server, before suggesting a download. Choose **Chat · 8K** or **Coding · 64K** when you need that much context per chat. Downloads are estimates and always open file review first. |
+| **Serving** | Start a GGUF or native MLX model after a live memory check. Roster chooses the context and cache for your Mac and leaves sampling to the model and runtime unless you choose a preset. Copy a verified loopback endpoint, pin a role (`roster/code`, `roster/fast`, `roster/vision`), or let an idle model sleep. |
 | **Workspace** | Open a model’s Workspace to read source files, draft code changes, and fetch public HTTPS documentation. Models default to `~/Models/shared`; a model’s custom folder or removed access takes precedence. Each new `.txt` or `.md` file requires approval of its destination and exact contents. Workspace cannot overwrite files or run code. |
 
-## Apple Silicon performance (GGUF vs. native MLX)
+## Apple Silicon performance
 
 Roster bundles `llama.cpp` for GGUF models and supports an optional ~22 MB native Swift `mlx-worker` (`mlx-swift`, zero Python or `uv` runtime) behind the same memory admission engine and unified loopback router.
 
@@ -34,7 +34,35 @@ Measured on an **Apple M5 Max (128 GiB)** running `Qwen2.5-3B-Instruct` 4-bit (`
 | **Total wall time (192 tok)** | `1.23 s` | **`0.91 s`** | **26% faster** |
 | **Resident memory (RSS)** | `2.23 GiB` | **`1.71 GiB`** | **23% less RAM** |
 
+**Qwen4-35B-A3B AD-IQ4_XS on Apple M5 Max (128 GiB).** Single stream, 4K context, greedy sampling, no prompt-cache hits. In the paired comparison, each backend generated 16 compact answers per suite: eight algorithm tasks run twice and four short Python scaffolding tasks run four times. A separate Splash-only run used six fresh scaffolding tasks twice each. All answers finished before the 768-token cap.
+
+| Compact code generation | llama.cpp + Q4_K_M DFlash2 | Splash + RadixArk DFlash2 |
+| --- | ---: | ---: |
+| Algorithms: peak decode | 199 tok/s | **327 tok/s** |
+| Algorithms: sustained decode (time-weighted) | 157.2 tok/s | 272.5 tok/s |
+| Algorithms: end-to-end output rate | 144.1 tok/s | 257.8 tok/s |
+| Short scaffolding: peak decode | 232 tok/s | **391 tok/s** |
+| Short scaffolding: sustained decode (time-weighted) | 198.1 tok/s | 348.1 tok/s |
+| Fresh scaffolding: peak decode | Not measured | **411.4 tok/s** |
+| Fresh scaffolding: sustained decode (time-weighted) | Not measured | 385.9 tok/s |
+| Fresh scaffolding: end-to-end output rate | Not measured | 357.7 tok/s |
+
+The **411.4 tok/s** answer generated a weather-record CSV serializer: 247 tokens after the first batch in 600.35 ms of decode time. Two of the 12 fresh answers exceeded 400 decode tok/s. All 12 contained a syntactically valid named function; functional correctness was not tested.
+
+Reproduce the paired comparison with [`tests/bench_splash.py`](tests/bench_splash.py) and `--compact --reservation-mib 53248`; add `--suite scaffolding --repeat 2` for short scaffolding.
+
 Results vary by Mac chip, model, and context size. Run your own hardware measurements and compare installed models side-by-side in **Model settings → Local benchmark**.
+
+**Qwen4 Uncensored (GGUF).** If you use the [Unsloth Q4_K_M or Q8_0 DFlash2 drafter](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/MTP), the patched worker supplies the attention input that this drafter was trained to predict from. A draft that declares its own feature source takes precedence; an unrecognized draft keeps the previous behavior. No target weights or sampling settings change.
+
+For longer code generation, select the drafter in **Model settings**, then choose **Speculative decoding → Qwen4 code (DFlash2 · 7)** and restart the model. This preset needs a compatible Qwen4 target whose extra verification memory can be sized. The target still verifies every token. Longer blocks helped new code but slowed some chat and copy-edit tasks; **Auto** keeps its shorter block.
+On M5 Max the code preset also enables a Metal verifier optimization. On 24 original Python requests, it improved sustained single-stream decode from 130 to 138 tok/s; all greedy outputs matched with it on or off. This is not a 300 tok/s claim.
+
+**Automatic Splash on M5 Max.** In **Add model**, open [AtomicChat’s Qwen4 GGUF repository](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) and select the root **AD-IQ4_XS** variant. On an **M5 Max running macOS 26.4 or later**, with at least **52 GiB of model memory budget**, **Review installation → Include Splash acceleration** is on by default. Roster installs the [verified target revision `220263cd`](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/tree/220263cd4e7087d6f95292b1facd6445b2326a07) and a [790 MB RadixArk DFlash2 draft](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8), checks their hashes, and prepares the tokenizer locally. The engine ships in the app; no Xcode, shell command or separate drafter selection is needed. Preparation keeps the original GGUFs and uses copy-on-write where available. If setup is interrupted, resume in the same download row.
+
+On the next start, **Automatic** uses Splash for that verified package: **text only, 4,096 tokens, one slot**. Turn off acceleration in the review to download the ordinary catalog revision instead. Other Macs and variants keep their usual backend without the extra download. Select **llama.cpp** in Model settings for longer contexts or concurrent slots; an explicit backend choice is preserved. An app update alone does not download weights or change a running chat.
+
+On the M5 Max above, an old/new/new/old comparison with the **AtomicChat Uncensored-AD IQ4_XS** target and Q4_K_M drafter improved single-stream decode from **104 to 147 output tok/s** on four fresh code prompts. All four greedy token sequences matched (4K context, 128 output tokens, depth 7, `p_min=0.4`, prompt cache off). Reproduce with `python3 tests/bench_dflash.py OLD_SERVER NEW_SERVER TARGET.gguf DRAFT.gguf NEW_OUTPUT_DIR --tokens 128`. Aggregate throughput from simultaneous requests is not the speed of one answer.
 
 ## Install from a release
 
@@ -48,15 +76,19 @@ Results vary by Mac chip, model, and context size. Run your own hardware measure
 
 1. Open **Add model**. Paste a Hugging Face model link, or choose **Scan folder…** if the weights are already on disk.
 2. For a download, choose a quantization and select **Review Install…**. Check the download size and estimated memory headroom. A recommendation does not select or install anything.
-3. Click the model in the library to start it. The catalog estimate is not a launch guarantee: Roster also checks context memory, running models, and current capacity. Once the model is ready, click it again to chat or copy its API URL from the chat header.
+3. Click **Start** in the library. No tuning is required. For adjustable models, Automatic chooses up to 64K of native context per chat within this Mac’s model memory budget, including all selected slots and any paired draft. Without enough cache metadata it uses at most 8K; fixed profiles such as Splash keep their own limits. Current memory pressure and other running models are checked again before launch.
+
+**Model settings → Next start** shows the actual backend, context per chat, slot count, KV format and reservation. Open **Advanced inference** only if you want a different tradeoff. A saved context is not silently shortened to make it fit. Selecting Off, n-gram only, or built-in MTP leaves an external draft pairing saved without charging memory for it.
 
 If the model fits the hardware budget but available memory is low, **Start Anyway** tries it once. Your Mac may slow down or the model may fail to load. Cancel leaves it stopped.
 
-Activity shows each worker slot separately on the patched runtime. Opening Activity does not keep a model awake. To reuse prompt state after idle sleep, enable **Warm KV cache across sleep** before starting the model. The worker keeps private temporary checkpoints during sleep; stopping it discards them.
+Activity shows each worker slot separately on the patched runtime. Opening Activity does not keep a model awake. **Warm KV cache across sleep** is on by default where the worker supports it. Temporary checkpoints are discarded when the model stops.
 
 Open Workspace from the model menu in native chat. Use **Access** there to turn off new file requests for the current session, or uncheck **Workspace folder access** in Settings to disable folder tools for all models. General chat and browser chat have no Workspace folder access.
 
 When a model proposes several new files together, Workspace previews every destination and its full contents. **Approve All Shown** authorizes those file creations once. Later proposals require another review. If a destination already exists, that file is skipped with an error; the others can still be created.
+
+For independent Python functions, type `/` in Workspace and choose **/parallel**. Replace the example with two to four single-line `def` signatures, each followed by `#` and its requirements. You can put shared context above the signatures. Each tool-free request sees the entire contract but implements only one function; Workspace returns one code preview in the original order. Review and test it yourself: Roster does not run it or change the folder. For simultaneous decoding, the serving model needs multiple **Parallel slots** in Model settings; the command does not change the model’s memory allocation.
 
 History can save, restore, and delete snapshots of completed replies. General chat and each Workspace folder keep separate histories. Older history without a recorded chat mode is not offered for restore; clearing the model’s saved history also removes that older data.
 
@@ -74,11 +106,11 @@ Open **Settings → Local services → Model connections → Install roster CLI*
 roster status                   # list installed models, roles, context, and status
 roster start claude             # launches Claude Code against Roster's /v1/messages endpoint
 roster start codex              # launches Codex against Roster's /v1/responses endpoint
-roster start opencode           # launches OpenCode with session-scoped loopback env vars
+roster start opencode           # uses the reviewed roster provider and selected local model
 roster start omp --model ID     # launches omp with a specific model or role alias
 ```
 
-`roster start` injects session-scoped environment variables (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, model ID) without modifying global dotfiles, and relies on the unified router for memory-checked lazy startup and warm KV sleep.
+Without `--model`, Roster prefers your `roster/code` role. Otherwise it looks for a usable coding window (at least 32K when available), prefers a ready or sleeping model over a cold start within that group, then compares context up to 64K and measured decode speed. A shorter-window model still works if it is the only choice. `roster start` does not edit global dotfiles: it passes the choice to that client session and relies on the unified router for memory-checked startup.
 
 ## Use a Roster model in omp
 
@@ -98,7 +130,7 @@ If you use copied `models.yml` settings instead of the plugin, re-copy the **omp
 
 ## Install from source
 
-Use this path for changes on `main` that are not yet in a release. Install current Xcode Command Line Tools (`xcode-select --install`) or Xcode, then run:
+Use this path for changes not yet in a release. To build the portable app, install full Xcode with the macOS 26.4+ SDK and Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`), then run:
 
 ```sh
 git clone https://github.com/lukax/roster.git

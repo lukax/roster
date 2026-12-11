@@ -50,7 +50,7 @@ submitted_value() {
   # a prediction from a preference or from today's automatic selection rules.
   args=$(launchctl list "$1") || return 1
   printf '%s\n' "$args" | LC_ALL=C awk -v field="$2" -v service="$1" -v deepseek="${prefix}deepseek-flash" \
-    -v server="$helpers/llama-server" -v mlx="$helpers/mlx-worker" -v wrapper="$scripts/deepseek/run.sh" '
+    -v server="$helpers/llama-server" -v mlx="$helpers/mlx-worker" -v splash="$helpers/splash-worker" -v wrapper="$scripts/deepseek/run.sh" '
     /^[[:space:]]*"ProgramArguments" = \($/ {if (opened++) bad=1; args=1; next}
     args && /^[[:space:]]*\);$/ {args=0; next}
     args {
@@ -69,20 +69,26 @@ submitted_value() {
             argv[4] !~ /^ROSTER_IDLE_SWITCH_TOKEN=[[:xdigit:]-]+$/) exit 1
         if (service==deepseek) {
           if (argv[5]!="/bin/sh" || argv[6]!=wrapper || argv[7]!="--worker" || argv[8]!=server) exit 1
-        } else if (argv[5]!=server && argv[5]!=mlx) exit 1
+        } else if (argv[5]!=server && argv[5]!=mlx && argv[5]!=splash) exit 1
         token=argv[4]; sub(/^ROSTER_IDLE_SWITCH_TOKEN=/,"",token)
         if (split(token,g,"-")!=5 || length(g[1])!=8 || length(g[2])!=4 || length(g[3])!=4 ||
             length(g[4])!=4 || length(g[5])!=12) exit 1
       }
-      # Discovery can also report the per-slot window of a loading worker.
-      # Read the submitted settings, not preferences for the next launch.
-      ctx=slots=0
+      # Inspect the registered executable and its arguments, not next-start preferences.
       if (field=="endpoint") {
+        exe=1
+        if (argv[1]=="/usr/bin/env") for (exe=2; exe<=n && argv[exe] ~ /^[A-Za-z_][A-Za-z_0-9]*=/; exe++) {}
+        backend=(argv[exe] ~ /\/splash-worker$/ ? "splash" : argv[exe] ~ /\/mlx-worker$/ ? "mlx" : "default")
+        ctx=slots=0
+        budget=(backend=="default" ? "default" : "-")
         for (i=1; i<n; i++) {
           if (argv[i]=="--ctx-size") ctx=argv[i+1]
-          if (argv[i]=="--parallel") slots=argv[i+1]
-          if (service==deepseek && argv[i] ~ /\/deepseek\/run\.sh$/ && argv[i+1]=="--worker") {ctx=4096; slots=1}
+          if (backend=="default" && argv[i]=="--parallel") slots=argv[i+1]
+          if (backend=="default" && argv[i]=="--reasoning-budget" && argv[i+1] ~ /^(-1|0|[1-9][0-9]*)$/ &&
+              argv[i+1]+0<=2147483647) budget=argv[i+1]
+          if (service==deepseek && argv[i] ~ /\/deepseek\/run\.sh$/ && argv[i+1]=="--worker") {if (ctx==0) ctx=4096; slots=1}
         }
+        if (backend!="default") slots=1
         window=(ctx ~ /^[1-9][0-9]*$/ && ctx+0<=2147483647 && slots ~ /^[124]$/) ? int(ctx/slots) : 0
       }
       for (i=1; i<=n; i++) if (argv[i]=="--port") {
@@ -90,7 +96,7 @@ submitted_value() {
         if (++count>1 || value !~ /^[1-9][0-9]*$/ || value+0>65535) exit 1
       }
       if (count==1) {
-        if (field=="endpoint") print value+0,window
+        if (field=="endpoint") print value+0,window,backend,budget
         else if (field=="idle-generation") print value+0,token
         else print value+0
         exit
@@ -100,7 +106,7 @@ submitted_value() {
       if (service==deepseek && argv[1]=="/bin/sh" && argv[2] ~ /^\/.*\/deepseek\/run\.sh$/ &&
           argv[3]=="--worker" && argv[4] ~ /^\/.*\/llama-server$/ && argv[5] ~ /^\/.*\/DeepSeek-V4-Flash-0731$/ &&
           (n==5 || (n==7 && argv[6]=="--capabilities" && length(argv[7])))) {
-        if (field=="endpoint") print 8088,window; else print 8088; exit
+        if (field=="endpoint") print 8088,window,"default","default"; else print 8088; exit
       }
       exit 1
     }'
@@ -200,12 +206,14 @@ EOF
 }
 
 status() {
-  worker=-; actual=0; slot_ctx=0; state='unknown (cannot read launchd)'
+  worker=-; actual=0; slot_ctx=0; registered_backend=default; submitted_budget=-; state='unknown (cannot read launchd)'
   snapshot || return
   pid=$(lookup_pid "$label")
   if [ -z "$pid" ]; then state=stopped; return; fi
   endpoint=$(submitted_value "$label" endpoint) || { state='unknown (cannot verify endpoint)'; return; }
-  actual=${endpoint% *}; slot_ctx=${endpoint#* }
+  read -r actual slot_ctx registered_backend submitted_budget <<EOF
+$endpoint
+EOF
   if [ "$pid" = - ]; then
     last=$(printf '%s\n' "$jobs" | awk -v label="$label" '$2 == label {print $3}')
     case "$last" in
@@ -312,13 +320,19 @@ capture_profile() {
   {
     read -r reservation mode_kind ctx slots cache_type draft_id yarn spec_hint extra && [ -z "$extra" ] &&
       IFS= read -r weights && IFS= read -r draft_weights && IFS= read -r mmproj_file &&
+      { [ "$mode_kind" != splash ] || IFS= read -r splash_package; } &&
       ! IFS= read -r extra
   } <<EOF || return 1
 $profile
 EOF
   case "$reservation:$ctx" in *[!0-9:]*|0*|*:0*|:*|*:) return 1;; esac
-  case "$mode_kind:$slots:$cache_type" in metal:[124]:q4|metal:[124]:q8|metal:[124]:f16|cpu:1:f16|mlx:1:q4|mlx:1:q8|mlx:1:f16) ;; *) return 1;; esac
-  case "$spec_hint" in ""|mtp|draft-dflash|draft-dflash2|draft-eagle3|draft-dspark) ;; *) return 1;; esac
+  case "$mode_kind:$slots:$cache_type" in metal:[124]:q4|metal:[124]:q8|metal:[124]:f16|cpu:1:f16|mlx:1:q4|mlx:1:q8|mlx:1:f16|splash:1:bf16) ;; *) return 1;; esac
+  case "$spec_hint" in ""|off|ngram-simple|mtp|mtp-k1|draft-simple|draft-dflash|draft-dflash2|draft-dflash2-prob|draft-dflash2-code|draft-eagle3|draft-dspark) ;; *) return 1;; esac
+  case "$spec_hint:$draft_id" in
+    draft-*:none) return 1;;
+    draft-*:*|*:none) ;;
+    *) return 1;;
+  esac
   case "$yarn" in
     none) yarn_scale=; yarn_orig=;;
     *:*)
@@ -336,6 +350,25 @@ EOF
   fi
   case "$draft_id:$draft_weights" in none:-|qwen:/*|hub-*:/*) ;; *) return 1;; esac
   case "$mmproj_file" in -|/*) ;; *) return 1;; esac
+  if [ "$mode_kind" = splash ]; then
+    case "$id" in hub-*) ;; *) return 1;; esac
+    [ ! -L "$helpers" ] && [ ! -L "$helpers/model-admission" ] &&
+      [ -f "$helpers/splash-worker" ] && [ ! -L "$helpers/splash-worker" ] && [ -x "$helpers/splash-worker" ] || {
+      verdict='blocked Cannot verify the bundled Splash helper location.'; return 1
+    }
+    [ "$ctx:$draft_id:$draft_weights:$mmproj_file:$yarn:$spec_hint" = "4096:none:-:-:none:" ] &&
+      [ "$reservation" -ge 53248 ] && [ "$splash_package" = "$weights.splash" ] || return 1
+    # Before evicting or submitting any job, verify all signed runtime resources.
+    if [ -n "${action:-}" ]; then
+      verdict=$("$helpers/model-admission" --verify-splash-runtime) || {
+        case "$verdict" in 'blocked '*) ;; *) verdict='blocked Cannot verify signed Splash runtime.';; esac
+        return 1
+      }
+      [ "$verdict" = ok ] && /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin "$helpers/splash-worker" --version >/dev/null 2>&1 || {
+        verdict='blocked The signed Splash worker could not load. Restore the complete Splash build.'; return 1
+      }
+    fi
+  fi
   profile_slot=$((ctx / slots))
   return 0
 }
@@ -609,7 +642,7 @@ mutate() (
 
 submit_job() {
   if [ "$id" = deepseek ]; then
-    set -- /bin/sh "$scripts/deepseek/run.sh" --worker "$server" "$dir" --port "$port"
+    set -- /bin/sh "$scripts/deepseek/run.sh" --worker "$server" "$dir" --port "$port" --ctx-size "$ctx"
   else
     # Clients see the same short name as the library, not the internal registry hash.
     case "$id" in
@@ -621,7 +654,9 @@ submit_job() {
         alias=$(printf '%s\n' "$alias" | LC_ALL=C sed -E 's/-[0-9]+-of-[0-9]+$//; s/(-[Uu][Dd])?-([Ii]?[Qq][0-9][A-Za-z0-9_]*|[Bb]?[Ff]16|[Ff]32)$//')
       fi;;
     esac
-    if [ "$mode_kind" = mlx ]; then
+    if [ "$mode_kind" = splash ]; then
+      set -- "$helpers/splash-worker" --model "$weights" --package "$splash_package" --alias "$alias" --host 127.0.0.1 --port "$port" --ctx-size "$ctx"
+    elif [ "$mode_kind" = mlx ]; then
       case "$cache_type" in
         q4) kv_bits=4;;
         q8) kv_bits=8;;
@@ -630,7 +665,9 @@ submit_job() {
       set -- "$helpers/mlx-worker" --model "$weights" --alias "$alias" --host 127.0.0.1 --port "$port" --ctx-size "$ctx" --kv-bits "$kv_bits"
     else
       if [ "$id" = deepseek41-coder ]; then
-        set -- --ctx-size 4096 --parallel 1 --batch-size 512 --ubatch-size 128 --load-mode mmap --lazy-mode on --gpu-layers all
+        # A 64K window fits coding agents; the sparse indexer keeps decode flat.
+        # Batch/ubatch 1024 measured ~55% faster prefill than 512/128 on M5 Max.
+        set -- --ctx-size "$ctx" --parallel 1 --batch-size 1024 --ubatch-size 1024 --load-mode mmap --lazy-mode on --gpu-layers all
       else
         # The helper has already admitted this exact total pool, not a per-slot window.
         case "$mode_kind" in
@@ -663,48 +700,44 @@ submit_job() {
     *) if [ "$minutes" -le 35791394 ]; then sleep_seconds=$((minutes * 60)); else sleep_seconds=900; fi;;
   esac
   set -- "$@" --sleep-idle-seconds "$sleep_seconds"
+  metal_expert_tiles=
+  if [ "$mode_kind" = splash ]; then
+    # No llama.cpp sampler, draft, capabilities or cache preferences apply.
+    launch_worker "$@"; return $?
+  fi
   scfile="$control/slotcache/$id"
   if [ "$mode_kind" != mlx ] && [ -f "$helpers/../Resources/llama-idle-cache" ] && [ ! -L "$control/slotcache" ]; then
     if [ ! -e "$scfile" ] || { [ -f "$scfile" ] && [ ! -L "$scfile" ] && [ "$(/usr/bin/head -n 1 "$scfile")" != off ]; }; then
       set -- "$@" --warm-slots-on-sleep
     fi
   fi
-  spec_pref=auto
-  spfile="$control/spec/$id"
-  if [ -f "$spfile" ] && [ ! -L "$spfile" ] && [ -s "$spfile" ]; then
-    spec_pref=$(/usr/bin/head -n 1 "$spfile" | /usr/bin/tr -d '[:space:]')
-  fi
-  if [ "$spec_pref" = off ] && [ "$mode_kind" != mlx ]; then
-    set -- "$@" --spec-type none
-  elif [ "$spec_pref" = ngram-only ] && [ "$mode_kind" = metal ] && [ "$id" != deepseek41-coder ]; then
-    set -- "$@" --spec-type ngram-simple
-  elif [ "$draft_weights" != - ]; then
-    case "$spec_hint" in
+  # This strategy and draft path were sized together in the approved manifest.
+  # Never reread the preference after admission or load a previously disabled draft.
+  case "$spec_hint" in
+      draft-dflash2-code)
+        # Depth seven is valid only when its rollback buffers were admitted.
+        # Only opt in on the GPU for which the packed reduction was validated.
+        if [ "$(/usr/sbin/sysctl -n machdep.cpu.brand_string 2>/dev/null)" = 'Apple M5 Max' ]; then
+          metal_expert_tiles=GGML_METAL_K512_MIN_ROWS=2
+        fi
+        set -- "$@" --spec-type ngram-simple,draft-dflash2 --spec-draft-p-min 0.4 --spec-draft-n-max 7 --model-draft "$draft_weights";;
+      draft-dflash2-prob)
+        set -- "$@" --spec-type ngram-simple,draft-dflash2 --spec-draft-sampling probabilistic --model-draft "$draft_weights";;
       draft-dflash2)
-        if [ "$spec_pref" = dflash2-prob ]; then
-          set -- "$@" --spec-type ngram-simple,draft-dflash2 --spec-draft-sampling probabilistic --model-draft "$draft_weights"
-        else
-          set -- "$@" --spec-type ngram-simple,draft-dflash2 --spec-draft-p-min 0.4 --model-draft "$draft_weights"
-        fi;;
+        set -- "$@" --spec-type ngram-simple,draft-dflash2 --spec-draft-p-min 0.4 --model-draft "$draft_weights";;
       draft-dflash|draft-eagle3|draft-dspark)
         set -- "$@" --spec-type "$spec_hint" --model-draft "$draft_weights";;
-      *)
+      draft-simple)
         set -- "$@" --spec-type draft-simple --model-draft "$draft_weights";;
-    esac
-  elif [ "$mode_kind" = metal ] && [ "$id" != deepseek41-coder ]; then
-    if [ "$spec_hint" = mtp ]; then
-      if [ "$spec_pref" = mtp-k1 ]; then
-        set -- "$@" --spec-type draft-mtp,ngram-simple --spec-draft-sampling probabilistic --spec-draft-n-max 1
-      else
-        set -- "$@" --spec-type draft-mtp,ngram-simple --spec-draft-sampling probabilistic --spec-draft-n-max 2
-      fi
-    else
-      set -- "$@" --spec-type ngram-simple
-    fi
-  fi
+      mtp|mtp-k1)
+        depth=2; [ "$spec_hint" != mtp-k1 ] || depth=1
+        set -- "$@" --spec-type draft-mtp,ngram-simple --spec-draft-sampling probabilistic --spec-draft-n-max "$depth";;
+      off) set -- "$@" --spec-type none;;
+      ngram-simple) set -- "$@" --spec-type ngram-simple;;
+  esac
   if [ "$mmproj_file" != - ]; then set -- "$@" --mmproj "$mmproj_file"; fi
   rfile="$control/reasoning/$id"
-  if [ -f "$rfile" ] && [ ! -L "$rfile" ] && [ -s "$rfile" ]; then
+  if [ "$mode_kind" != mlx ] && [ -f "$rfile" ] && [ ! -L "$rfile" ] && [ -s "$rfile" ]; then
     rbudget=$(/usr/bin/head -n 1 "$rfile" | /usr/bin/tr -d '[:space:]')
     case "$rbudget" in
       off) set -- "$@" --reasoning-budget 0;;
@@ -732,17 +765,9 @@ submit_job() {
         set -- "$@" --min-p "${srest%% *}" --repeat-penalty "${srest#* }"
       fi
     fi
-  elif [ ! -e "$sfile" ]; then
-    salias=$(printf '%s' "${alias:-}" | /usr/bin/tr '[:upper:]' '[:lower:]')
-    case "$salias" in
-      *qwen*) set -- "$@" --temp 0.60 --top-p 0.95 --min-p 0.00 --repeat-penalty 1.00;;
-      *deepseek*) set -- "$@" --temp 0.60 --top-p 0.95 --min-p 0.05 --repeat-penalty 1.00;;
-      *gemma*) set -- "$@" --temp 1.00 --top-p 0.95 --min-p 0.01 --repeat-penalty 1.00;;
-      *llama*) set -- "$@" --temp 0.60 --top-p 0.90 --min-p 0.05 --repeat-penalty 1.05;;
-    esac
   fi
   capfile="$control/caps/$id"
-  if [ -f "$capfile" ] && [ ! -L "$capfile" ] && [ -s "$capfile" ]; then
+  if [ "$mode_kind" != mlx ] && [ -f "$capfile" ] && [ ! -L "$capfile" ] && [ -s "$capfile" ]; then
     if [ -f "$helpers/../Resources/llama-capabilities" ]; then
       caps=$(/usr/bin/tr '\n' ',' < "$capfile" | /usr/bin/sed 's/,$//')
       [ -z "$caps" ] || set -- "$@" --capabilities "$caps"
@@ -750,10 +775,14 @@ submit_job() {
       echo 'The installed runtime does not support capability overrides; using its defaults.'
     fi
   fi
+  launch_worker "$@"
+}
+
+launch_worker() {
   # env execs in place: launchd still owns the actual worker PID. Its submitted
   # arguments retain the admission decision even if files/preferences disappear.
   idle_token=$(/usr/bin/uuidgen) || { echo 'Could not create the worker launch identity.'; return 1; }
-  set -- /usr/bin/env "ROSTER_RESERVATION_MIB=$reservation" "ROSTER_DRAFT_ID=$draft_id" "ROSTER_IDLE_SWITCH_TOKEN=$idle_token" "$@"
+  set -- /usr/bin/env "ROSTER_RESERVATION_MIB=$reservation" "ROSTER_DRAFT_ID=$draft_id" "ROSTER_IDLE_SWITCH_TOKEN=$idle_token" ${metal_expert_tiles:+"$metal_expert_tiles"} "$@"
   launchctl submit -l "$label" -o "$log" -e "$log" -- "$@" >&2 || {
     code=$?; printf 'launchd could not submit the model server (exit status %s).\n' "$code"; exit "$code"
   }
@@ -774,7 +803,7 @@ if [ "$#" -eq 1 ] && [ "$1" = external ]; then
   printf '%s\n' "$listing" | awk -v jobs="$jobs" '
     BEGIN { n=split(jobs, lines, "\n"); for (i=1;i<=n;i++) {split(lines[i], f, " "); managed[f[1]]=1} }
     /^p/ {pid=substr($0,2); llama=0}
-    /^c/ {llama=($0=="cllama-server" || $0=="cmlx-worker")}
+    /^c/ {llama=($0=="cllama-server" || $0=="cmlx-worker" || $0=="csplash-worker")}
     /^n/ && llama && !(pid in managed) {print "PID " pid " · " substr($0,2)}' | sort -u
   exit 0
 fi
@@ -814,6 +843,10 @@ $jobs
 EOF
   stop_job "$label" "$3"; exit $?
 fi
+if [ "$#" -eq 1 ] && [ "$1" = splash-install-supported ]; then
+  [ -x "$helpers/splash-worker" ] && exec "$helpers/model-admission" --splash-install-supported
+  exit 1
+fi
 if [ "$#" -eq 1 ] && [ "$1" = registered ]; then
   snapshot || { echo 'Cannot inspect managed jobs.' >&2; exit 1; }
   printf '%s\n' "$jobs" | awk '$2 ~ /^local\.roster\.hub-/ {sub(/^local\.roster\./,"",$2); print $2}'
@@ -835,16 +868,35 @@ if [ "$#" -gt 0 ]; then
     state) status; printf '%s\n' "$state";;
     inspect) status; printf '%s %s %s\n' "$worker" "$actual" "$state";;
     inspect-port) status; mode=$(read_port "$control/ports" auto) || mode=invalid; printf '%s %s %s %s\n' "$worker" "$actual" "$mode" "$state";;
-    inspect-library) status; mode=$(read_port "$control/ports" auto) || mode=invalid; printf '%s %s %s %s %s\n' "$worker" "$actual" "$mode" "$slot_ctx" "$state";;
+    inspect-library) status; mode=$(read_port "$control/ports" auto) || mode=invalid; printf '%s %s %s %s %s %s %s\n' "$worker" "$actual" "$mode" "$slot_ctx" "$registered_backend" "$submitted_budget" "$state";;
+    inspect-library-kv)
+      status
+      mode=$(read_port "$control/ports" auto) || mode=invalid
+      printf 'worker=%s\nport=%s\nmode=%s\ncontext=%s\nbackend=%s\nbudget=%s\nstate=%s\n' \
+        "$worker" "$actual" "$mode" "$slot_ctx" "$registered_backend" "$submitted_budget" "$state";;
     endpoint) status; printf '%s %s\n' "$actual" "$state";;
+    next-profile)
+      if runtime_available && capture_profile; then printf '%s\n' "$profile"
+      else printf '%s\n' "$verdict"; exit 1; fi;;
     context-info|recommendation-info) runtime_available >/dev/null 2>&1 && "$helpers/model-admission" "--$1" "$id";;
+    splash-available)
+      [ -x "$helpers/splash-worker" ] || { echo 'blocked This Roster build does not include the optional Splash worker.'; exit 1; }
+      runtime_available || { printf '%s\n' "$verdict"; exit 1; }
+      "$helpers/model-admission" --splash-available "$id";;
     plan) plan; printf '%s\n' "$verdict";;
-    plan-slot)
+    plan-slot|plan-library)
       profile_slot=0
       plan
       # A verified GGUF remains discoverable when memory admission denies launch.
-      window=$profile_slot
-      printf '%s %s\n' "$window" "$verdict";;
+      if [ "$1" = plan-library ]; then
+        printf '%s %s %s\n' "$profile_slot" "${mode_kind:-default}" "$verdict"
+      else
+        printf '%s %s\n' "$profile_slot" "$verdict"
+      fi;;
+    plan-library-kv)
+      profile_slot=0
+      plan
+      printf 'context=%s\nbackend=%s\nplan=%s\n' "$profile_slot" "${mode_kind:-default}" "$verdict";;
     start|start-anyway|restart|switch|switch-sleeping|stop) mutate "$1";;
     trial) [ "$id" = deepseek41-coder ] || exit 2; mutate trial;;
     *) exit 2;;

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import PDFKit
 
 @main struct ChatStreamCheck {
@@ -101,6 +102,57 @@ import PDFKit
         await restored.manageHistory(.restore(workspaceSnapshot.id))
         precondition(restored.entries.last?.text == "Read the Swift source." && restored.entries.last?.blocks != nil)
         restored.invalidate()
+
+        func parallelContract(_ tag: String) -> String {
+            """
+            Use integer arithmetic.
+
+            def doubled(n: int) -> int: # \(tag): return twice the input.
+            def squared(n: int) -> int: # Return the square.
+            """
+        }
+        for scenario in ["success", "failure"] {
+            let workers = session(.workspace)
+            precondition(workers.folder?.path == root.path)
+            let tag = "chat-parallel-" + scenario
+            var visibleAnswers: [String] = []
+            let observation = workers.$entries.sink { entries in
+                if let entry = entries.last, entry.kind == .assistant { visibleAnswers.append(entry.text) }
+            }
+            defer { observation.cancel() }
+            send("/parallel\n\n" + parallelContract(tag) + "  \n", to: workers)
+            // The server finishes squared only while doubled is in flight. Don't
+            // let doubled finish until the transcript has been observed here.
+            let secondDone = root.appendingPathComponent(tag + "-second-done").path
+            try await waitFor(tag + " concurrent workers", in: workers) {
+                FileManager.default.fileExists(atPath: secondDone) || workers.status == nil
+            }
+            precondition(workers.status != nil && visibleAnswers.isEmpty, "\(workers.entries.map(\.text))")
+            try release(tag + "-release-first")
+            try await waitFor(tag + " settled", in: workers) { workers.status == nil }
+            if scenario == "success" {
+                guard let answer = workers.entries.last, answer.kind == .assistant else { fatalError("Missing parallel preview") }
+                precondition(visibleAnswers == [answer.text])
+                let fences = answer.text.components(separatedBy: "```")
+                precondition(fences.count == 3 && fences[1].split(separator: "\n") == [
+                    "python", "def doubled(n: int) -> int:", "    return n * 2",
+                    "def squared(n: int) -> int:", "    return n * n"
+                ], answer.text)
+            } else {
+                precondition(visibleAnswers.isEmpty && workers.entries.last?.kind == .error)
+                precondition(!workers.entries.contains { $0.text.contains("return n *") })
+            }
+        }
+        let invalidParallel = session(.workspace)
+        send("/parallel\ndef alone(n: int) -> int: # chat-parallel-invalid: return the input.", to: invalidParallel)
+        try await waitFor("invalid parallel contract", in: invalidParallel) { invalidParallel.status == nil }
+        precondition(invalidParallel.entries.last?.kind == .error || invalidParallel.entries.last?.kind == .notice)
+        let generalParallel = session(.general)
+        send("/parallel\n" + parallelContract("chat-parallel-general"), to: generalParallel)
+        try await waitFor("general parallel refusal", in: generalParallel) { generalParallel.status == nil }
+        precondition(generalParallel.entries.last?.kind == .error || generalParallel.entries.last?.kind == .notice)
+        precondition(generalParallel.entries.last?.text.localizedCaseInsensitiveContains("workspace") == true)
+
         let otherRoot = root.appendingPathComponent("other-scope")
         try FileManager.default.createDirectory(at: otherRoot, withIntermediateDirectories: false)
         let other = session(.workspace, id: "model-b")

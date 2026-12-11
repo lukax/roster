@@ -133,6 +133,13 @@ import Foundation
         let siblings = try fm.contentsOfDirectory(atPath: applications.path)
         precondition(siblings == ["Roster.app"])
         try fm.removeItem(at: marker); try sign(installed)
+        // Standard updates cannot silently replace a signed opt-in Splash build.
+        let installedPlist = installed.appendingPathComponent("Contents/Info.plist")
+        let originalPlist = try Data(contentsOf: installedPlist)
+        try run(URL(fileURLWithPath: "/usr/bin/plutil"), ["-insert", "RosterSplashWorkerCDHash", "-string", String(repeating: "a", count: 40), installedPlist.path])
+        try sign(installed)
+        rejected { _ = try AppUpdateInstall.stage(dmg: dmg, version: version, installed: installed) }
+        try originalPlist.write(to: installedPlist); try sign(installed)
 
         let staged = try AppUpdateInstall.stage(dmg: dmg, version: version, installed: installed)
         let root = staged.deletingLastPathComponent()

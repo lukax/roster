@@ -82,6 +82,55 @@ struct TestModelDelete {
         } catch let error as URLError where error.code == .dataLengthExceedsMaximum { }
     }
 
+    // Exercise the planner's stat-based receipt contract on sparse local fixtures.
+    // No real weights are read, copied, downloaded or sent to the user's Trash.
+    private static func checkPreparedRemoval(root: URL, control: URL, home: URL) throws {
+        let fm = FileManager.default, folder = root.appendingPathComponent("Hub/org/prepared")
+        let shard = folder.appendingPathComponent(SplashPackage.first)
+        let bundle = shard.appendingPathExtension("splash")
+        let privateMode: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
+        for path in ["target", "tokenizer", "draft"] {
+            try fm.createDirectory(at: bundle.appendingPathComponent(path), withIntermediateDirectories: true, attributes: privateMode)
+        }
+        try fm.setAttributes(privateMode, ofItemAtPath: bundle.path)
+        func sparse(_ url: URL, bytes: Int64) throws {
+            try Data().write(to: url)
+            let file = try FileHandle(forWritingTo: url)
+            defer { try? file.close() }
+            try file.truncate(atOffset: UInt64(bytes))
+        }
+        for (path, asset) in SplashPackage.assets {
+            try sparse(bundle.appendingPathComponent(path), bytes: asset.bytes)
+            if path.hasPrefix("target/") { try sparse(folder.appendingPathComponent(String(path.dropFirst(7))), bytes: asset.bytes) }
+        }
+        try SplashPackage.descriptor.write(to: bundle.appendingPathComponent("model.json"))
+        let key = ModelFolderGrant.registryKey(for: shard.path), id = "hub-" + key
+        try JSONEncoder().encode(Hub.RegistryEntry(name: "fixture", path: shard.path, sizes: nil))
+            .write(to: control.appendingPathComponent("installed/\(key).json"))
+        func review() throws -> Hub.ModelRemovalPlan {
+            try Hub.removalPlan(for: id, weightsPath: shard.path, sourceRoot: nil, root: root)
+        }
+        refused("a similarly named directory without a receipt must not authorize Trash") { _ = try review() }
+        let receipt = SplashPackage.receipt(shard)
+        try fm.createDirectory(at: receipt.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: privateMode)
+        try JSONEncoder().encode(SplashPackage.inventory(root: bundle, model: shard)).write(to: receipt)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: receipt.path)
+        let plan = try review()
+        expect(plan.packageFileCount == SplashPackage.assets.count + 1, "missing prepared assets in removal review")
+        let extra = bundle.appendingPathComponent("unrelated-note")
+        refused("a new unreviewed file must invalidate prepared removal") {
+            try Hub.trashManagedModel(plan, drain: { _ in try Data([1]).write(to: extra) },
+                                      moveToTrash: { _ in fail("trashed a changed package") })
+        }
+        expect(try Data(contentsOf: extra) == Data([1]), "user file lost on refused removal")
+        try fm.removeItem(at: extra)
+        let trashed = home.appendingPathComponent("Prepared removal")
+        try Hub.trashManagedModel(try review(), drain: { _ in }, moveToTrash: { try fm.moveItem(at: $0, to: trashed) })
+        expect(!fm.fileExists(atPath: bundle.path) && !fm.fileExists(atPath: receipt.path) &&
+               fm.fileExists(atPath: trashed.appendingPathComponent(SplashPackage.directoryName + "/draft/model.safetensors").path),
+               "verified prepared bundle must be recoverable in Trash without leaving a duplicate library entry")
+    }
+
     @MainActor static func main() async throws {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser
@@ -178,6 +227,13 @@ struct TestModelDelete {
         try JSONEncoder().encode(record).write(to: receipt)
         try ContextPreference.write(.fixed(tokens: 65_536, kv: .f16), id: id, controlRoot: control)
         try ReasoningBudget.write(.tokens(4096), id: id, controlRoot: control)
+        try SplashPreference.write(.llama, id: id, controlRoot: control)
+        expect(SplashPreference.read(id: id, controlRoot: control) == .llama, "llama.cpp override must persist")
+        try SplashPreference.write(.automatic, id: id, controlRoot: control)
+        expect(!fm.fileExists(atPath: control.appendingPathComponent("backend/\(id)").path),
+               "returning to automatic must clear the backend override")
+        try SplashPreference.write(.splash, id: id, controlRoot: control)
+        expect(SplashPreference.read(id: id, controlRoot: control) == .splash, "Splash override must persist")
 
         func review() throws -> Hub.ModelRemovalPlan {
             try Hub.removalPlan(for: id, weightsPath: shard1.path, sourceRoot: nil, root: root)
@@ -220,6 +276,8 @@ struct TestModelDelete {
         expect(!fm.fileExists(atPath: receipt.path), "receipt should be removed")
         expect(ContextPreference.read(id: id, controlRoot: control) == .auto, "ctx sidecar should be removed")
         expect(ReasoningBudget.read(id: id, controlRoot: control) == .runtimeDefault, "reasoning sidecar should be removed")
+        expect(SplashPreference.read(id: id, controlRoot: control) == .automatic, "re-import must not inherit a backend override")
+        try checkPreparedRemoval(root: root, control: control, home: home)
 
         // 4. Folder-indexed model (sourceRoot != nil) must NEVER be deleted
         let extDir = home.appendingPathComponent("ExternalModels", isDirectory: true)
@@ -313,6 +371,15 @@ struct TestModelDelete {
         try SpeculativePreference.write(.auto, id: id, controlRoot: control)
         expect(SpeculativePreference.read(id: id, controlRoot: control) == .auto, "spec reset failed")
 
+        let badgeBenchCfg = ModelBenchmarkResult.Config(modelID: id, artifact: "art-1", backend: "metal", contextTokens: 65536, kvCache: "q8", parallelSlots: 1, draftPath: nil, mtp: true, generation: nil)
+        let firstBench = ModelBenchmarkResult(timestamp: Date(), prefillTokPerSec: 1000, decodeTokPerSec: 120.0, rssGiB: 32.0, promptTokens: 50, predictedTokens: 96, config: badgeBenchCfg)
+        let updatedBench = ModelBenchmarkResult(timestamp: Date(), prefillTokPerSec: 1100, decodeTokPerSec: 145.5, rssGiB: 32.0, promptTokens: 50, predictedTokens: 96, config: badgeBenchCfg)
+        try ModelBenchmarkResult.save(firstBench, id: id, controlRoot: control)
+        expect(ModelBenchmarkResult.load(id: id, controlRoot: control).first?.compactDecode == "120 tok/s", "first benchmark save failed")
+        try ModelBenchmarkResult.save(updatedBench, id: id, controlRoot: control)
+        let reloadedBench = ModelBenchmarkResult.load(id: id, controlRoot: control)
+        expect(reloadedBench.count == 1 && reloadedBench.first?.compactDecode == "146 tok/s", "re-benchmark did not update saved speed")
+
         try SlotCachePreference.write(true, id: id, controlRoot: control)
         expect(SlotCachePreference.read(id: id, controlRoot: control) == true, "slotcache on failed")
         try SlotCachePreference.write(false, id: id, controlRoot: control)
@@ -357,14 +424,13 @@ struct TestModelDelete {
         expect(String(decoding: codexOut, as: UTF8.self) == "\(base)|-m|\(wire)",
                "codex snippet must preserve baseURL and literal model")
 
-        expect(SamplingPreset.effective(id: "hub-unconfigured", modelName: "Qwen3.6-35B-A3B", controlRoot: control) == .qwen3,
-               "unconfigured Qwen model must default to qwen3 sampling preset")
+        expect(SamplingPreset.override(id: "hub-unconfigured", controlRoot: control) == nil, "fresh model must inherit runtime sampling")
         try SamplingPreset.write(.runtimeDefault, id: id, controlRoot: control, explicitDefault: true)
-        expect(SamplingPreset.effective(id: id, modelName: "Qwen3.6-35B-A3B", controlRoot: control) == .runtimeDefault,
-               "explicit runtimeDefault opt-out must override family default")
+        expect(SamplingPreset.override(id: id, controlRoot: control) == .runtimeDefault, "explicit model defaults must survive an upgrade")
         try SamplingPreset.write(.qwen3, id: id, controlRoot: control)
-        expect(SamplingPreset.read(id: id, controlRoot: control) == .qwen3, "sampling preset round-trip failed")
-        expect(SamplingPreset.recommended(forName: "Qwen3.6-35B-A3B") == .qwen3, "recommended sampling preset mismatch")
+        expect(SamplingPreset.override(id: id, controlRoot: control) == .qwen3, "sampling preset round-trip failed")
+        try SamplingPreset.write(.runtimeDefault, id: id, controlRoot: control)
+        expect(SamplingPreset.override(id: id, controlRoot: control) == nil, "automatic must clear just the sampler override")
         try ModelRole.write(id, for: .code, controlRoot: control)
         expect(ModelRole.read(.code, controlRoot: control) == id && ModelRole.allAssignments(controlRoot: control)["roster/code"] == id,
                "model role round-trip failed")
@@ -432,6 +498,12 @@ struct TestModelDelete {
                       benchmarkConfig(kv: "q8"), benchmarkConfig(mtp: false), benchmarkConfig(mtp: nil)] {
             expect(!bench.matches(other), "benchmark was reused for different weights or launch settings")
         }
+        var depthSeven = benchCfg
+        depthSeven.speculation = "draft-dflash2-code"
+        var measuredDepthSeven = bench; measuredDepthSeven.config = depthSeven
+        var lowerDepth = depthSeven; lowerDepth.speculation = "draft-dflash2"
+        expect(!measuredDepthSeven.matches(lowerDepth) && !measuredDepthSeven.matches(benchCfg),
+               "a depth-seven speed must not be advertised for a shorter or unknown verifier profile")
         var mlxBench = bench; mlxBench.config = benchmarkConfig(backend: "mlx", generation: "17")
         expect(mlxBench.matches(benchmarkConfig(backend: "mlx", mtp: nil, generation: "17")) &&
                !mlxBench.matches(benchmarkConfig(backend: "mlx", mtp: nil, generation: "18")),
@@ -448,30 +520,6 @@ struct TestModelDelete {
         try fm.removeItem(at: pieceTwo)
         expect(Hub.benchmarkIdentity(path: pieceOne.path, mlx: false) == nil,
                "partial shard families must not get benchmark evidence")
-
-        func installedFit(_ modelID: String, trained: Int = 65_536, budget: Double = 32, records: [ModelBenchmarkResult] = []) -> InstalledRecommendation {
-            let info = ModelContextInfo(trainedContext: trained, defaultTokens: 32_768, kvBytesPerToken: 524_288,
-                                        baseGiB: 18, budgetGiB: budget, draftKVBytesPerToken: 0, allowsOverrides: true)
-            return .init(id: modelID, path: "weights", info: info, kv: .q4, slots: 2, plannedTokens: 32_768, backend: "metal",
-                         draftPath: nil, mtp: true, evidence: records, artifact: "weights-A", live: nil)
-        }
-        let tight = installedFit("tight")
-        expect(tight.fit(.chat) != nil && tight.fit(.coding) == nil, "weights alone must not establish fit at 64K")
-        expect(installedFit("short", trained: 32_768, budget: 128).fit(.coding) == nil,
-               "a 32K trained context is not verified native 64K even if memory permits an extension")
-        let withEvidence = installedFit(id, budget: 64, records: records)
-        let firstFit = installedFit("other", budget: 64)
-        expect(InstalledRecommendation.preferred([tight, firstFit, withEvidence], workload: .coding)?.benchmark == bench &&
-               withEvidence.fit(.chat)?.benchmark == chatBench, "prefer matching local evidence without mixing workloads")
-        expect(InstalledRecommendation.preferred([tight, firstFit], workload: .coding)?.profile.id == "other",
-               "an eligible unmeasured installation must still precede a download")
-        let deepseek = StarterModel.defaults.first { $0.id == "deepseek" }!
-        expect(RecommendedModels.starterNeed(deepseek, workload: .chat) == nil &&
-               RecommendedModels.starterNeed(deepseek, workload: .coding) == nil, "4K fixed starter is not an 8K or 64K recommendation")
-        let shortDownload = RecommendedModels.DownloadPick(name: "Dense", id: "repo", file: "model", bytes: 8_000_000_000,
-                                                          nativeContext: 32_768, layers: 32, kvHeads: 4, width: 128)
-        expect(shortDownload.need(.chat, physical: 128) != nil && shortDownload.need(.coding, physical: 128) == nil,
-               "a short-context download must not be recommended for coding on a roomy Mac")
 
         let mlxDir = control.appendingPathComponent("mlx-test-model", isDirectory: true)
         try fm.createDirectory(at: mlxDir, withIntermediateDirectories: true)
@@ -514,6 +562,13 @@ struct TestModelDelete {
                "Hub.modelFiles must surface MLX repo as single config.json choice")
         let discovered = try Hub.localModels(at: control)
         expect(discovered.contains(where: { $0.path == mlxDir.path }), "Hub.localModels must discover MLX directories")
+        let scanRoot = home.appendingPathComponent("Scan prepared")
+        let bundle = scanRoot.appendingPathComponent(SplashPackage.directoryName)
+        try fm.createDirectory(at: bundle, withIntermediateDirectories: true)
+        let preparedDraft = bundle.appendingPathComponent("draft")
+        try fm.copyItem(at: mlxDir, to: preparedDraft)
+        expect(try Hub.localModels(at: scanRoot).isEmpty, "discovery must not publish a second MLX model from the private draft")
+        refused("manual selection of a prepared draft must also be rejected") { _ = try Hub.localModels(at: preparedDraft) }
 
         let modelsRoot = control.deletingLastPathComponent()
         let managedMLX = modelsRoot.appendingPathComponent("Hub/mlx-community/test/0123456789abcdef0123456789abcdef01234567", isDirectory: true)

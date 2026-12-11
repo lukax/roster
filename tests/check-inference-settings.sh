@@ -1,0 +1,40 @@
+#!/bin/sh
+# Render the production settings route with isolated controller responses, never a live server.
+set -eu
+cd "$(dirname "$0")/.."
+: "${1:?Usage: sh tests/check-inference-settings.sh SCREENSHOT.png}"
+work=$(mktemp -d "$HOME/roster-settings.XXXXXXXX")
+work=$(cd "$work" && pwd -P)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/scripts" "$work/home" "$work/control"
+cat > "$work/scripts/models.sh" <<'FIXTURE'
+#!/bin/sh
+set -eu
+if [ "$2" = hub-blocked ] && [ -f "$INFERENCE_FIXTURE_ROOT/ctx/$2" ]; then
+    echo 'blocked Profile cannot fit the current context.'; exit 1
+fi
+if [ "$2" = hub-draft ] && [ -f "$INFERENCE_FIXTURE_ROOT/draft/$2" ]; then
+    echo 'blocked Choose another draft.'; exit 1
+fi
+case "$1" in
+    splash-available) exit 0;;
+    context-info) echo '65536 8192 131072 6 16 0 adjustable';;
+    next-profile)
+        case "$2" in
+            hub-metal) echo '8192 metal 32768 2 q8 none none mtp-k1';;
+            hub-blocked|hub-draft) echo '7168 metal 8192 1 q8 none none';;
+            hub-splash) echo '53248 splash 4096 1 bf16 none none';;
+            hub-mlx) echo '6144 mlx 8192 1 q4 none none';;
+            *) exit 2;;
+        esac
+        if [ "$2" = hub-splash ]; then cat "$INFERENCE_FIXTURE_ROOT/splash-path"
+        else printf '%s\n' "$INFERENCE_FIXTURE_ROOT/$2"; fi
+        printf '%s\n' - -
+        if [ "$2" = hub-splash ]; then printf '%s.splash\n' "$(cat "$INFERENCE_FIXTURE_ROOT/splash-path")"; fi;;
+    *) exit 2;;
+esac
+FIXTURE
+chmod +x "$work/scripts/models.sh"
+. ./scripts/sources.sh
+xcrun swiftc -D INFERENCE_SETTINGS_TEST $(app_library_sources) tests/test_web_chat.swift tests/test_panel.swift -o "$work/check"
+HOME="$work/home" CFFIXED_USER_HOME="$work/home" INFERENCE_FIXTURE_ROOT="$work/control" INFERENCE_SCREENSHOT="$1" "$work/check"

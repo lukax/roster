@@ -93,6 +93,9 @@ if [ "$sealed" = yes ]; then
     record package 'Runtime package' failed 'The signed runtime package identifier or version inventory is missing or invalid.'
   elif [ "${kind##* b}" != "$recorded_build" ] || { [ -n "${build:-}" ] && [ "$reported" != "$version" ]; }; then
     record package 'Runtime package' failed 'The signed runtime inventory does not match the loaded server version.'
+  elif /usr/bin/plutil -extract RosterSplashWorkerCDHash raw -o /dev/null "$c/Info.plist" 2>/dev/null; then
+    if splash_component_intact "$app"; then record package 'Runtime package' ready "$kind + signed Qwen4 Splash worker"
+    else record package 'Runtime package' failed 'The optional Splash worker, engine or shaders failed verification.'; fi
   else record package 'Runtime package' ready "$kind"; fi
   if readable "$manifest" && ui=$(field webVersion "$manifest") &&
       printf '%s\n' "$ui" | /usr/bin/grep -Eq '^(build [A-Za-z0-9][A-Za-z0-9._+:-]{0,127}|bootstrap SHA-256 [0-9a-f]{64})$'; then

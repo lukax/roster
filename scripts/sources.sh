@@ -1,7 +1,7 @@
 #!/bin/sh
 # Production targets and the testable app source set. Paths are relative to the checkout.
 inference_sources() {
-    printf '%s\n' src/Inference/GGUFReader.swift src/Inference/MLXMetadata.swift src/Inference/ModelFootprint.swift src/Inference/CoderModel.swift src/Inference/ModelRuntimeProfile.swift
+    printf '%s\n' src/Inference/GGUFReader.swift src/Inference/MLXMetadata.swift src/Inference/ModelFootprint.swift src/Inference/CoderModel.swift src/Inference/ModelRuntimeProfile.swift src/Inference/SplashPackage.swift
 }
 
 admission_sources() {
@@ -25,7 +25,7 @@ app_library_sources() {
         src/Catalog/DownloadQueue.swift src/Catalog/Downloads.swift src/Catalog/ExternalTransfer.swift \
         src/Catalog/StarterModels.swift src/Catalog/CatalogUI.swift src/Catalog/CatalogQuality.swift src/Catalog/Hub.swift \
         src/Chat/ChatHistory.swift src/Chat/ChatSession.swift src/Chat/ChatView.swift src/Chat/LocalChatAPI.swift src/Chat/FetchGate.swift \
-        src/Chat/ChatMarkdown.swift src/Chat/ChatAttachment.swift src/Chat/WorkspaceFolder.swift \
+        src/Chat/ChatMarkdown.swift src/Chat/ChatAttachment.swift src/Chat/WorkspaceFolder.swift src/Chat/ParallelCodeDraft.swift \
         src/Chat/SharedWebChat.swift src/Chat/WebChatHTTP.swift
 }
 

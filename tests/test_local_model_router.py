@@ -76,7 +76,7 @@ class Worker(BaseHTTPRequestHandler):
             if body['messages'][-1].get('content') == 'broken tool':
                 return self.send_json(200, {
                     'object': 'chat.completion', 'model': model,
-                    'timings': {'prompt_n': 100, 'cache_n': 80},
+                    'timings': {'prompt_n': 100, 'cache_n': 80, 'predicted_per_second': 123.5},
                     'choices': [{'message': {
                         'role': 'assistant', 'content': None,
                         'tool_calls': [{'id': 'c1', 'type': 'function',
@@ -161,7 +161,7 @@ def check_http(port, first, second, loading):
     assert first.calls == [(CHAT, dict(body, model=first.model['id'], reasoning_budget_tokens=3))], first.calls
     assert not second.calls, second.calls
 
-    body = {'model': 'fixture-b', 'prompt': 'Complete this', 'stop': ['END', '\n']}
+    body = {'model': 'fixture-b', 'prompt': 'Complete this', 'stop': ['END', '\n'], 'max_tokens': 24}
     reply = fetch(port, COMPLETION, body)
     assert reply['choices'][0] == {'text': 'Worker completion.', 'finish_reason': 'stop'}, reply
     assert second.calls == [(COMPLETION, dict(body, model=second.model['id']))], second.calls
@@ -204,6 +204,13 @@ def check_http(port, first, second, loading):
     repaired = fetch(port, CHAT, chat('fixture-a', 'broken tool', tools=[{'type': 'function', 'function': {'name': 'read_file'}}]))
     args = repaired['choices'][0]['message']['tool_calls'][0]['function']['arguments']
     assert json.loads(args) == {'path': 'a.txt'}, args
+    # This worker does not implement a llama.cpp reasoning budget. Neither
+    # the request budget nor the model's observed speed should be guessed.
+    plain = chat('fixture-b', 'broken tool', max_tokens=24)
+    fetch(port, CHAT, plain)
+    assert second.calls[-1] == (CHAT, dict(plain, model=second.model['id']))
+    measured = next(r for r in fetch(port, '/v1/models')['data'] if r['id'] == 'fixture-b')
+    assert measured['roster_decode_tps'] == 123.5, measured
 
 
 def check_lazy_start(port, proc, home, second):
@@ -230,6 +237,11 @@ def check_lazy_start(port, proc, home, second):
     assert catalog['fixture-a']['meta']['n_ctx'] == 16384  # Verified slot wins over a smaller plan.
     assert catalog['fixture-b']['roster_name'] == 'Cold Writer' and catalog['fixture-b']['meta']['n_ctx'] == 4096
     assert catalog['fixture-b']['roster_status'] == 'stopped'
+    assert catalog['fixture-b']['roster_start_plan'] == catalog['roster/fast']['roster_start_plan'] == 'start'
+    assert catalog['denied']['roster_start_plan'] == 'blocked'
+    assert 'roster_start_plan' not in catalog['fixture-a']
+    for name in ('fixture-b', 'roster/fast'):
+        assert catalog[name]['roster_backend'] == 'splash' and catalog[name]['roster_parallel_slots'] == 1
     assert fetch(port, '/health')['models'] == 1
     for model in ('unknown', 'Writer'):  # "Writer" names both a cold and a ready installation.
         assert fetch(port, CHAT, chat(model, 'q'), 404)['error']['message']
@@ -243,7 +255,8 @@ def check_lazy_start(port, proc, home, second):
     # Send the second request while the first is still waiting for admission.
     # A separate health request must also be served while both are outstanding.
     with ThreadPoolExecutor(max_workers=1) as pool, closing(HTTPConnection(HOST, port, timeout=6)) as other:
-        first_body = chat('fixture-b', 'cold chat')
+        # A positive max_tokens must not inject a llama.cpp thinking budget into Splash.
+        first_body = chat('fixture-b', 'cold chat', max_tokens=128)
         other_body = {'model': 'Cold Writer', 'prompt': 'cold completion'}
         a = pool.submit(fetch, port, CHAT, first_body)
         until(lambda: 'start fixture-b' in events())

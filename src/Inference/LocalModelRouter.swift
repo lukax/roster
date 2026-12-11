@@ -28,6 +28,8 @@ final class LocalModelRouter: ObservableObject {
         var cachedTokens = 0
         var toolRepairs = 0
         var lastDecodeTokPerSec: Double? = nil
+        fileprivate var splashTiming = false
+        fileprivate var timingWorker: Worker?
 
         var cacheHitPercent: Int? {
             guard promptTokens > 0 else { return nil }
@@ -41,7 +43,9 @@ final class LocalModelRouter: ObservableObject {
         let context: Int
         var status: String = "stopped"
         var isMLX: Bool = false
+        var isSplash: Bool = false
         var decodeTokPerSec: Double? = nil
+        var startPlan: String? = nil
     }
 
     struct Worker: Hashable, Sendable {
@@ -55,8 +59,9 @@ final class LocalModelRouter: ObservableObject {
         let alias: String
         let originalName: String
         var id: String { worker.id }
-        let reasoningBudget: ReasoningBudget
+        let reasoningBudget: ReasoningBudget? // nil when the worker has no llama.cpp reasoning-budget contract
         var sleeping = false
+        var isSplash = false
 
         func matchesName(_ name: String) -> Bool {
             alias.caseInsensitiveCompare(name) == .orderedSame ||
@@ -83,10 +88,10 @@ final class LocalModelRouter: ObservableObject {
             advertised = row
         }
 
-        func forwarding(_ payload: [String: Any], budget: ReasoningBudget, path: String = "/v1/chat/completions") -> [String: Any] {
+        func forwarding(_ payload: [String: Any], budget: ReasoningBudget?, path: String = "/v1/chat/completions") -> [String: Any] {
             var body = payload
             body["model"] = wireID
-            if path == "/v1/chat/completions" || path == "/v1/completions" {
+            if let budget, path == "/v1/chat/completions" || path == "/v1/completions" {
                 LocalModelRouter.applyThinkingHeadroom(&body, budget: budget)
             }
             return body
@@ -136,19 +141,26 @@ final class LocalModelRouter: ObservableObject {
         roleAliases = aliases
     }
 
-    func stats(for id: String) -> ModelStats? { stats[id] }
+    func stats(for id: String, isSplash: Bool = false) -> ModelStats? {
+        guard var entry = stats[id] else { return nil }
+        if entry.splashTiming != isSplash || entry.timingWorker.flatMap({ metadata[$0] }) == nil { entry.lastDecodeTokPerSec = nil }
+        return entry
+    }
 
-    private func recordStats(modelID: String, promptTokens: Int, cachedTokens: Int, toolRepairs: Int, decodeTokPerSec: Double? = nil) {
-        var entry = stats[modelID] ?? ModelStats()
+    private func recordStats(worker: Worker, isSplash: Bool, promptTokens: Int, cachedTokens: Int, toolRepairs: Int, decodeTokPerSec: Double? = nil) {
+        var entry = stats[worker.id] ?? ModelStats()
         entry.requests += 1
         entry.promptTokens += max(0, promptTokens)
         entry.cachedTokens += max(0, cachedTokens)
         entry.toolRepairs += max(0, toolRepairs)
         if let tps = decodeTokPerSec, tps.isFinite, tps > 0 {
+            if entry.timingWorker != worker || entry.splashTiming != isSplash { entry.lastDecodeTokPerSec = nil }
+            entry.timingWorker = worker
+            entry.splashTiming = isSplash
             let smoothed = entry.lastDecodeTokPerSec.map { $0 * 0.7 + tps * 0.3 } ?? tps
             entry.lastDecodeTokPerSec = (smoothed * 10.0).rounded() / 10.0
         }
-        stats[modelID] = entry
+        stats[worker.id] = entry
     }
 
     func updateRoutes(_ latest: [Route]) {
@@ -462,8 +474,13 @@ final class LocalModelRouter: ObservableObject {
                 var row = info?.advertised ?? ["id": id, "object": "model", "owned_by": "roster"]
                 row["roster_name"] = name
                 row["roster_status"] = status
+                if status == "stopped", let plan = installed[id]?.startPlan { row["roster_start_plan"] = plan }
                 if installed[id]?.isMLX == true { row["roster_backend"] = "mlx" }
-                if let tps = installed[id]?.decodeTokPerSec ?? stats[id]?.lastDecodeTokPerSec { row["roster_decode_tps"] = tps }
+                if installed[id]?.isSplash == true {
+                    row["roster_backend"] = "splash"
+                    row["roster_parallel_slots"] = 1
+                }
+                if let tps = installed[id]?.decodeTokPerSec ?? stats(for: id, isSplash: installed[id]?.isSplash == true)?.lastDecodeTokPerSec { row["roster_decode_tps"] = tps }
                 if let context, info?.context == nil {
                     var meta = row["meta"] as? [String: Any] ?? [:]
                     meta["n_ctx"] = context
@@ -483,7 +500,12 @@ final class LocalModelRouter: ObservableObject {
                 ]
                 if let name = target["roster_name"] { roleRow["roster_name"] = name }
                 if let status = target["roster_status"] { roleRow["roster_status"] = status }
+                if let plan = target["roster_start_plan"] { roleRow["roster_start_plan"] = plan }
                 if let meta = target["meta"] { roleRow["meta"] = meta }
+                if target["roster_backend"] as? String == "splash" {
+                    roleRow["roster_backend"] = "splash"
+                    roleRow["roster_parallel_slots"] = 1
+                }
                 rows.append(roleRow)
             }
             sendJSON(to: client, status: 200, object: ["object": "list", "data": rows])
@@ -601,18 +623,19 @@ final class LocalModelRouter: ObservableObject {
     private func forward(_ payload: [String: Any], path: String, extraHeaders: [(String, String)], client: Client, route: Route, info: ModelInfo,
                          disableThinkingByDefault: Bool = false) {
         let callerSetThinking = payload["enable_thinking"] != nil ||
+            payload["reasoning_effort"] != nil ||
             payload["reasoning_budget_tokens"] != nil ||
             payload["thinking_budget_tokens"] != nil ||
             (payload["chat_template_kwargs"] as? [String: Any])?["enable_thinking"] != nil
-        let effectiveBudget: ReasoningBudget = (disableThinkingByDefault && route.reasoningBudget == .runtimeDefault && !callerSetThinking)
+        let effectiveBudget: ReasoningBudget? = (disableThinkingByDefault && route.reasoningBudget == .runtimeDefault && !callerSetThinking)
             ? .off : route.reasoningBudget
-        guard let body = try? JSONSerialization.data(withJSONObject: info.forwarding(payload, budget: effectiveBudget, path: path)) else {
+        // Splash has no numeric thinking-budget control; never synthesize one.
+        guard let body = try? JSONSerialization.data(withJSONObject: info.forwarding(payload, budget: route.isSplash ? nil : effectiveBudget, path: path)) else {
             sendJSON(to: client, status: 500, object: ["error": ["message": "Failed to encode routed request"]])
             return
         }
         let hadTools = (payload["tools"] as? [Any])?.isEmpty == false
         let repairEnabled = UserDefaults.standard.object(forKey: Self.toolRepairKey) as? Bool ?? true
-        let modelID = route.id
         routedRequests += 1
         client.worker = route.worker
         setDeadline(client, seconds: 600)
@@ -621,7 +644,7 @@ final class LocalModelRouter: ObservableObject {
                                            hadTools: hadTools, repairEnabled: repairEnabled, connection: client?.connection)
             guard let self, let client else { return }
             if let metrics {
-                self.recordStats(modelID: modelID, promptTokens: metrics.promptTokens,
+                self.recordStats(worker: route.worker, isSplash: route.isSplash, promptTokens: metrics.promptTokens,
                                  cachedTokens: metrics.cachedTokens, toolRepairs: metrics.toolRepairs,
                                  decodeTokPerSec: metrics.decodeTokPerSec)
             }

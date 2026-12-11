@@ -8,7 +8,7 @@ import Foundation
         let first = LocalModelRouter.Route(worker: .init(id: "fixture-a", port: Int(args[2])!, pid: 1),
                                            alias: "Writer", originalName: "Twin", reasoningBudget: .tokens(3))
         let second = LocalModelRouter.Route(worker: .init(id: "fixture-b", port: Int(args[3])!, pid: 2),
-                                            alias: first.id, originalName: "Twin", reasoningBudget: .runtimeDefault)
+                                            alias: first.id, originalName: "Twin", reasoningBudget: nil)
         let unavailable = LocalModelRouter.Route(worker: .init(id: "fixture-loading", port: Int(args[4])!, pid: 3),
                                                  alias: "Loading", originalName: "Loading", reasoningBudget: .runtimeDefault)
         let router = LocalModelRouter(startupTimeout: .seconds(3))
@@ -47,14 +47,17 @@ import Foundation
         var releaseCold = false
         for try await command in FileHandle.standardInput.bytes.lines {
             switch command {
-            case "retire-b": router.updateRoutes([first, unavailable])
+            case "retire-b":
+                router.updateRoutes([first, unavailable])
+                precondition(router.stats(for: second.id)?.lastDecodeTokPerSec == nil,
+                             "A retired worker's speed must not rank a future start.")
             case "release-b": releaseCold = true
             case "install":
                 router.updateRoleAliases(["roster/code": first.id, "roster/fast": second.id])
                 router.updateInstalled([
                     .init(id: first.id, name: first.alias, context: 4096),
-                    .init(id: second.id, name: "Cold Writer", context: 4096),
-                    .init(id: "denied", name: first.alias, context: 2048),
+                    .init(id: second.id, name: "Cold Writer", context: 4096, isSplash: true, startPlan: "start"),
+                    .init(id: "denied", name: first.alias, context: 2048, startPlan: "blocked"),
                     .init(id: "abandoned", name: "Abandoned", context: 2048),
                     .init(id: "no-worker", name: "No worker", context: 2048),
                 ]) { [weak router] id in
@@ -62,7 +65,9 @@ import Foundation
                     switch id {
                     case second.id:
                         while !releaseCold { try await Task.sleep(for: .milliseconds(10)) }
-                        router?.updateRoutes([first, second, unavailable])
+                        var splash = second
+                        splash.isSplash = true
+                        router?.updateRoutes([first, splash, unavailable])
                     case "denied":
                         throw NSError(domain: "Fixture", code: 1,
                                       userInfo: [NSLocalizedDescriptionKey: "Insufficient memory for fixture"])

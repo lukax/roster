@@ -23,8 +23,11 @@ struct PanelModel: Identifiable {
     var healthWarning: String? = nil
     var benchmark: ModelBenchmarkResult? = nil
     var contextTokens: Int? = nil
+    var plannedContextTokens: Int? = nil
     var hasVision = false
     var isMLX = false
+    var isSplash = false
+    var submittedReasoningBudget: ReasoningBudget? = nil
     var roles: [ModelRole] = []
     var routerStats: LocalModelRouter.ModelStats? = nil
 
@@ -45,6 +48,38 @@ struct PanelModel: Identifiable {
         guard let tag, !name.localizedCaseInsensitiveContains(tag) else { return nil }
         return tag
     }
+
+    static func quantHelp(_ quant: String) -> String {
+        let q = quant.uppercased()
+        if q == "BF16" || q == "F16" || q == "F32" {
+            return "Full-precision weights (\(quant)): maximum accuracy, highest memory usage and slowest speed."
+        }
+        if q.hasPrefix("Q8") || q == "8BIT" {
+            return "8-bit quantization (\(quant)): near-lossless accuracy, uses more memory than 4-bit."
+        }
+        if q.hasPrefix("Q6") || q == "6BIT" {
+            return "6-bit quantization (\(quant)): very high accuracy with moderate memory savings."
+        }
+        if q.hasPrefix("Q5") {
+            return "5-bit quantization (\(quant)): strong accuracy with good memory efficiency."
+        }
+        if q.hasPrefix("Q4") || q.hasPrefix("IQ4") || q.hasPrefix("OQ4") || q == "4BIT" || q == "MXFP4" || q == "NVFP4" {
+            return "4-bit quantization (\(quant)): best balance of speed, quality, and memory on Apple Silicon."
+        }
+        if q.hasPrefix("Q3") || q.hasPrefix("IQ3") || q == "3BIT" {
+            return "3-bit quantization (\(quant)): compact download for tighter memory budgets, slightly lower accuracy."
+        }
+        if q.hasPrefix("Q2") || q.hasPrefix("IQ2") || q.hasPrefix("Q1") || q.hasPrefix("IQ1") || q == "2BIT" {
+            return "Ultra-compressed quantization (\(quant)): smallest footprint with noticeable accuracy trade-offs."
+        }
+        return "Weight quantization (\(quant)): lower bit-width uses less memory and generates faster."
+    }
+
+    var benchmarkHelp: String? {
+        benchmark.map {
+            "Measured speed on this Mac: \($0.shortDecode) (prompt: \(Int($0.prefillTokPerSec.rounded())) tok/s). Re-run anytime in Model settings."
+        }
+    }
     var isDraftHelper: Bool {
         weightsPath.map(Hub.isDraftSidecar) ?? false
     }
@@ -59,6 +94,7 @@ struct PanelModel: Identifiable {
         state == "ready" || state == "sleeping" || state == "checking"
     }
     var endpointVerified: Bool { Self.verifiedEndpointState(state) && (1...65535).contains(port) }
+    var offersWorkerWebUI: Bool { endpointVerified && !isSplash }
     var chatReadiness: String {
         if endpointVerified {
             if running { return "Ready" }
@@ -69,7 +105,11 @@ struct PanelModel: Identifiable {
     }
     var stopped: Bool { state == "stopped" }
     var failed: Bool { state.hasPrefix("not running") }
-    var unavailable: Bool { state == "Unavailable" || state.hasPrefix("unknown") }
+    var loading: Bool { state.hasPrefix("queued/loading") }
+    var unavailable: Bool {
+        state == "Unavailable" || state.hasPrefix("unknown")
+            || (!Self.verifiedEndpointState(state) && !stopped && !failed && !loading)
+    }
     static func registered(_ state: String) -> Bool {
         verifiedEndpointState(state) || state.hasPrefix("queued/loading") || state.hasPrefix("not running") || state == "unknown (cannot verify endpoint)"
     }
@@ -94,7 +134,8 @@ struct PanelModel: Identifiable {
             if needsSetup { return "Not installed" }
             let label: String
             switch decision {
-            case "start": label = "Ready to start"
+            case "start":
+                label = plannedContextTokens.map { "Ready to start · \(ContextPreference.formatTokens($0)) context" } ?? "Ready to start"
             case "switch": return "Other models may need to stop to free memory."
             case "trial": label = "Low-memory trial"
             case "start-anyway": label = "Low available memory"
@@ -105,8 +146,46 @@ struct PanelModel: Identifiable {
             return "\(label) · \(reason)"
         }
         if failed { return "Launch failed" }
-        if unavailable { return "Status unavailable · cannot verify server" }
-        return "Starting or waiting for weights"
+        if loading { return "Starting or waiting for weights" }
+        return "Status unavailable · cannot verify server"
+    }
+    var rowCaption: String {
+        guard stopped, !needsSetup else { return caption }
+        let reason = PlanContract.detail(plan).split(separator: ";", maxSplits: 1).first.map(String.init)
+        switch decision {
+        case "start-anyway":
+            guard let reason else { return "Low memory" }
+            return "Low memory · \(Self.compactMemoryReason(reason) ?? reason)"
+        case "trial":
+            guard let reason else { return "Low-memory trial" }
+            return "Low-memory trial · \(Self.compactMemoryReason(reason) ?? reason)"
+        case "blocked":
+            if let short = reason.flatMap(Self.compactMemoryReason) { return "Can’t start · \(short)" }
+            return caption
+        default:
+            return caption
+        }
+    }
+    private static func compactMemoryReason(_ reason: String) -> String? {
+        if reason.hasPrefix("needs about "),
+           let onlyRange = reason.range(of: " GiB, only "),
+           let liveRange = reason.range(of: " GiB live", range: onlyRange.upperBound..<reason.endIndex) {
+            let need = reason[reason.index(reason.startIndex, offsetBy: 12)..<onlyRange.lowerBound]
+            let live = reason[onlyRange.upperBound..<liveRange.lowerBound]
+            return "needs \(need) GiB, \(live) free"
+        }
+        if reason.hasPrefix("needs about "),
+           let budgetRange = reason.range(of: " GiB, budget is ") {
+            let need = reason[reason.index(reason.startIndex, offsetBy: 12)..<budgetRange.lowerBound]
+            let rawBudget = reason[budgetRange.upperBound...]
+            let budget = rawBudget.hasSuffix(" GiB") ? rawBudget.dropLast(4) : rawBudget
+            return "needs \(need) GiB, \(budget) budget"
+        }
+        if let availRange = reason.range(of: " GiB available") {
+            let avail = reason[..<availRange.lowerBound]
+            return "\(avail) GiB free"
+        }
+        return nil
     }
     var tint: Color { running ? .green : stopped ? .secondary : failed ? .red : .orange }
 }
@@ -136,7 +215,7 @@ struct Dashboard: View {
     private func transferRows() -> (matched: [String: Downloads.Item], pending: [Downloads.Item]) {
         var matched = [String: Downloads.Item](), pending = [Downloads.Item]()
         for item in downloads.items {
-            guard case .catalog = item.source else { continue }
+            guard item.source.catalogSelection != nil else { continue }
             let entries = downloads.entryIDs(for: item)
             if let model = models.first(where: { entries.contains($0.id) && matched[$0.id] == nil }) {
                 matched[model.id] = item
@@ -200,13 +279,13 @@ struct Dashboard: View {
                                                 title: "Add your first model",
                                                 detail: hover.dropping
                                                     ? "Drop to open this Hugging Face model in the catalog."
-                                                    : "Scan a folder, import a GGUF file, or search Hugging Face for a model that fits this Mac.",
+                                                    : "Choose a model for chat or coding, or add one you already have. Roster checks what fits before it starts.",
                                                 tint: .accentColor)
                                     .rowSurface()
                                     .contentShape(Rectangle())
                             }.buttonStyle(.plain)
-                            .help("Drop a Hugging Face model link to open it in the catalog.")
-                            .accessibilityHint("Drop a Hugging Face model link to open it in the catalog.")
+                            .help("See model recommendations, import local weights, or drop a Hugging Face link here.")
+                            .accessibilityHint("Opens model recommendations and import options. Nothing downloads automatically.")
                             .overlay {
                                 let outline = RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 outline.fill(Color.accentColor.opacity(hover.adding ? 0.12 : 0))
@@ -342,11 +421,10 @@ struct Dashboard: View {
     @ViewBuilder private func modelRow(_ i: Int, _ m: PanelModel, compact: Bool) -> some View {
         let canStart = !busy && m.canRequestStart
         let showReport = m.stopped && !m.needsSetup && m.decision == "blocked"
-        let transitioning = !m.stopped && !m.endpointVerified && !m.failed && !m.unavailable
+        let transitioning = m.loading || (m.state == "checking" && !m.endpointVerified)
         let lowMemory = m.stopped && (m.decision == "trial" || m.decision == "start-anyway")
         let ctxTag = m.contextTokens.map { ContextPreference.formatTokens($0) }
         let compactBench = m.benchmark?.compactDecode
-        let stoppedReason = PlanContract.detail(m.plan).split(separator: ";", maxSplits: 1).first.map(String.init)
         let highlighted = hover.modelID == m.id
         let rowContent = HStack(spacing: 10) {
             statusTile(m, i)
@@ -360,24 +438,29 @@ struct Dashboard: View {
                         Text(quant)
                             .font(.caption2.weight(.medium)).monospacedDigit().foregroundStyle(.secondary)
                             .padding(.horizontal, 5.5).padding(.vertical, 1.5).pillSurface()
+                            .contentShape(Capsule())
                             .fixedSize()
-                            .help("Quantization \(quant)")
+                            .help(PanelModel.quantHelp(quant))
                     }
                     if m.isDraftHelper {
                         Text("Draft")
                             .font(.caption2.weight(.semibold)).foregroundStyle(.indigo)
                             .padding(.horizontal, 5.5).padding(.vertical, 1.5)
                             .tintedPill(.indigo)
+                            .contentShape(Capsule())
                             .fixedSize()
-                            .help("Speculative draft model — pair it under a target model’s settings")
+                            .help("Speculative draft helper — cannot run chat alone. Pair it under a target model’s settings → Draft model to speed up generation.")
                     }
-                    if m.isMLX {
-                        Text("MLX")
+                    if m.isMLX || m.isSplash {
+                        Text(m.isSplash ? "Splash" : "MLX")
                             .font(.caption2.weight(.semibold)).foregroundStyle(.teal)
                             .padding(.horizontal, 6).padding(.vertical, 1.5)
                             .background(Color.teal.opacity(0.12), in: Capsule())
+                            .contentShape(Capsule())
                             .fixedSize()
-                            .help("Native Apple Silicon MLX model")
+                            .help(m.isSplash
+                                  ? "Splash accelerated backend — runs a prepared high-speed Metal package for this model (single slot)."
+                                  : "Native Apple Silicon MLX backend — runs directly on unified memory with Apple’s MLX framework.")
                     }
                     if m.hasVision {
                         HStack(spacing: 3) {
@@ -386,16 +469,18 @@ struct Dashboard: View {
                         }
                         .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
                         .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface()
+                        .contentShape(Capsule())
                         .fixedSize()
-                        .help("Vision projector (mmproj) detected — supports dropped images")
+                        .help("Supports image input — a matching vision projector (mmproj) is attached so you can drop images into chat.")
                     }
                     ForEach(m.roles) { role in
                         Text(role.rawValue)
                             .font(.caption2.weight(.medium)).foregroundStyle(Color.accentColor)
                             .padding(.horizontal, 6).padding(.vertical, 1.5)
                             .background(Color.accentColor.opacity(0.12), in: Capsule())
+                            .contentShape(Capsule())
                             .fixedSize()
-                            .help("Role alias \(role.aliasID)")
+                            .help("Assigned as your default \(role.rawValue.lowercased()) model (\(role.aliasID)) for connected tools and API clients.")
                     }
                     if !compact, let bench = m.benchmark {
                         HStack(spacing: 2.5) {
@@ -404,8 +489,9 @@ struct Dashboard: View {
                         }
                         .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
                         .padding(.horizontal, 5.5).padding(.vertical, 1.5).pillSurface()
+                        .contentShape(Capsule())
                         .fixedSize()
-                        .help("Measured speed: \(bench.shortDecode)")
+                        .help(m.benchmarkHelp ?? "Measured speed: \(bench.shortDecode)")
                     }
                 }
                 if m.endpointVerified {
@@ -434,16 +520,16 @@ struct Dashboard: View {
                         Text("Draft helper · pair in Model settings")
                             .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     } else {
-                        let baseDetail = m.decision == "start"
-                            ? (stoppedReason.map { "Ready to start · \($0)" } ?? "Ready to start")
-                            : m.caption
-                        let detail = compact && compactBench != nil ? "\(baseDetail) · \(compactBench!)" : baseDetail
-                        Text(verbatim: detail).font(.caption)
+                        let base = m.rowCaption
+                        let detail = compactBench.flatMap { compact ? "\(base) · \($0)" : nil } ?? base
+                        Text(verbatim: detail).font(.caption).monospacedDigit()
                             .foregroundStyle(lowMemory ? Color.orange : Color.secondary)
-                            .lineLimit(lowMemory ? 2 : 1)
-                            .fixedSize(horizontal: false, vertical: lowMemory)
-                            .help(PlanContract.detail(m.plan))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .help(lowMemory ? "\(m.caption). Starting may slow down your Mac or cause swapping." : PlanContract.detail(m.plan))
                     }
+                } else if m.unavailable {
+                    Text(verbatim: m.caption).font(.caption).foregroundStyle(.orange).lineLimit(1)
                 }
                 statusLine(m, i)
             }
@@ -682,5 +768,65 @@ enum PlanContract {
         default:
             return resolved
         }
+    }
+}
+
+// Self-describing line-delimited key=value responses from models.sh
+// (`inspect-library-kv`, `plan-library-kv`). Unknown keys are ignored so
+// future fields stay additive across in-place updates.
+enum LibraryContract {
+    struct Inspection: Equatable {
+        let workerPID: Int
+        let port: Int
+        let portMode: String
+        let slotContext: Int
+        let backend: String
+        let budget: String
+        let state: String
+    }
+
+    struct Plan: Equatable {
+        let slotContext: Int
+        let backend: String
+        let plan: String
+    }
+
+    static func parseKV(_ text: String) -> [String: String] {
+        var result: [String: String] = [:]
+        for line in text.split(whereSeparator: \.isNewline) {
+            guard let eq = line.firstIndex(of: "=") else { continue }
+            let key = String(line[..<eq]).trimmingCharacters(in: .whitespaces)
+            guard !key.isEmpty else { continue }
+            result[key] = String(line[line.index(after: eq)...])
+        }
+        return result
+    }
+
+    static func parseInspection(_ text: String) -> Inspection? {
+        let fields = parseKV(text)
+        guard let portText = fields["port"], let port = Int(portText),
+              let contextText = fields["context"], let context = Int(contextText),
+              let mode = fields["mode"], !mode.isEmpty,
+              let state = fields["state"], !state.isEmpty else { return nil }
+        return Inspection(
+            workerPID: fields["worker"].flatMap(Int.init) ?? 0,
+            port: port,
+            portMode: mode,
+            slotContext: context,
+            backend: fields["backend"] ?? "default",
+            budget: fields["budget"] ?? "-",
+            state: state
+        )
+    }
+
+    static func parsePlan(_ text: String) -> Plan? {
+        let fields = parseKV(text)
+        guard let contextText = fields["context"], let context = Int(contextText),
+              let plan = fields["plan"], !plan.isEmpty else { return nil }
+        return Plan(
+            slotContext: context,
+            backend: fields["backend"] ?? "default",
+            plan: plan
+        )
     }
 }

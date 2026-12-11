@@ -10,6 +10,7 @@ struct ModelBenchmarkResult: Codable, Equatable, Sendable {
         let kvCache: String, parallelSlots: Int, draftPath: String?
         var mtp: Bool?
         var generation: String?
+        var speculation: String?
     }
 
     let timestamp: Date
@@ -37,8 +38,12 @@ struct ModelBenchmarkResult: Codable, Equatable, Sendable {
 
     var configSummary: String? {
         guard let c = config, let mtp = c.mtp else { return nil }
+        if c.backend == "splash" {
+            return "Splash Metal · \(ContextPreference.formatTokens(c.contextTokens)) · BF16 KV · 1 slot · DFlash2"
+        }
         let backend = c.backend == "mlx" ? "MLX" : "llama.cpp \(c.backend == "cpu" ? "CPU" : "Metal")"
-        return "\(backend) · \(ContextPreference.formatTokens(c.contextTokens)) · \(c.kvCache.uppercased()) KV · \(c.parallelSlots) slot\(c.parallelSlots == 1 ? "" : "s") · MTP \(mtp ? "on" : "off")" + (c.draftPath == nil ? "" : " · draft model")
+        let strategy = c.speculation.flatMap(SpeculationStrategy.init(rawValue:))?.label ?? "MTP \(mtp ? "on" : "off")"
+        return "\(backend) · \(ContextPreference.formatTokens(c.contextTokens)) · \(c.kvCache.uppercased()) KV · \(c.parallelSlots) slot\(c.parallelSlots == 1 ? "" : "s") · \(strategy)"
     }
 
     var summary: String {
@@ -138,10 +143,14 @@ enum ModelBenchmark {
             guard args.count == argc, let first = args.first, value("--model") == path,
                   value("--port").flatMap(Int.init) == port, let pool = value("--ctx-size").flatMap(Int.init), pool > 0 else { return nil }
             let backend: String, slots: Int, kv: String, mtp: Bool?
+            var speculation: SpeculationStrategy?
             switch (first as NSString).lastPathComponent {
             case "mlx-worker":
                 backend = "mlx"; slots = 1; mtp = nil
                 switch value("--kv-bits") { case "4": kv = "q4"; case "8": kv = "q8"; case "16": kv = "f16"; default: return nil }
+            case "splash-worker":
+                guard pool == 4096, value("--package") == path + ".splash" else { return nil }
+                backend = "splash"; slots = 1; kv = "bf16"; mtp = false
             case "llama-server":
                 switch value("--gpu-layers") { case "0": backend = "cpu"; case "all": backend = "metal"; default: return nil }
                 guard let n = value("--parallel").flatMap(Int.init), ParallelSlotsPreference.options.contains(n),
@@ -149,14 +158,36 @@ enum ModelBenchmark {
                 slots = n
                 switch value("--cache-type-k") { case nil, "f16": kv = "f16"; case "q4_0": kv = "q4"; case "q8_0": kv = "q8"; default: return nil }
                 mtp = value("--spec-type")?.split(separator: ",").contains("draft-mtp") ?? false
+                if let method = value("--spec-type") {
+                    switch method {
+                    case "none": speculation = .off
+                    case "draft-mtp,ngram-simple":
+                        switch value("--spec-draft-n-max") {
+                        case "1": speculation = .mtp1
+                        case "2": speculation = .mtp2
+                        default: return nil
+                        }
+                    case "ngram-simple,draft-dflash2":
+                        switch (value("--spec-draft-n-max"), value("--spec-draft-sampling"), value("--spec-draft-p-min")) {
+                        case ("7", nil, "0.4"): speculation = .dflash2Code
+                        case (nil, "probabilistic", nil): speculation = .dflash2Prob
+                        case (nil, nil, "0.4"): speculation = .dflash2
+                        default: return nil
+                        }
+                    default:
+                        guard let known = SpeculationStrategy(rawValue: method) else { return nil }
+                        speculation = known
+                    }
+                }
             default: return nil
             }
             let started = Double(info.pbi_start_tvsec) + Double(info.pbi_start_tvusec) / 1e6
             guard pool % slots == 0, let artifact = Hub.benchmarkIdentity(path: path, mlx: backend == "mlx",
                     draft: value("--model-draft"), projector: value("--mmproj"), unchangedSince: started) else { return nil }
             return Self(config: .init(modelID: id, artifact: artifact, backend: backend, contextTokens: pool / slots,
-                                      kvCache: kv, parallelSlots: slots, draftPath: value("--model-draft"), mtp: mtp,
-                                      generation: "\(pid):\(info.pbi_start_tvsec):\(info.pbi_start_tvusec)"), port: port, pid: pid)
+                                      kvCache: kv, parallelSlots: slots, draftPath: value(backend == "splash" ? "--package" : "--model-draft"), mtp: mtp,
+                                      generation: "\(pid):\(info.pbi_start_tvsec):\(info.pbi_start_tvusec)",
+                                      speculation: speculation?.rawValue), port: port, pid: pid)
         }
     }
 
@@ -221,7 +252,8 @@ enum ModelBenchmark {
             }
             config.mtp = mtp
         }
-        let rss = residentGiB(pid: Int32(pid))
+        // Splash owns the weights in its sandboxed child, not the HTTP process.
+        let rss = config.backend == "splash" ? nil : residentGiB(pid: Int32(pid))
         return ModelBenchmarkResult(timestamp: Date(), prefillTokPerSec: prefill, decodeTokPerSec: decode,
                                     rssGiB: rss, promptTokens: promptN, predictedTokens: predictedN,
                                     config: config)

@@ -52,6 +52,7 @@ struct ModelPanel: View {
     let openHistory: () -> Void
     let lastControlFailure: PanelNotice?
     let review: (PanelNotice) -> Void
+    var onBenchmark: (String, ModelBenchmarkResult) -> Void = { _, _ in }
     @ViewBuilder private var setupAttention: some View {
         if inventory.hasChecked {
             if let component = LocalComponent.allCases.first(where: {
@@ -158,7 +159,7 @@ struct ModelPanel: View {
                                 dashboard.act(.selectChat(model.id))
                             } label: {
                                 if model.id == id { Label(model.name, systemImage: "checkmark") }
-                                else { Text("\(model.name) · \(model.endpointVerified ? model.chatReadiness : model.caption)") }
+                                else { Text("\(model.name) · \(model.endpointVerified ? model.chatReadiness : model.rowCaption)") }
                             }.disabled(dashboard.busy || (!model.endpointVerified && !model.stopped))
                         }
                         if let i = dashboard.models.firstIndex(where: { $0.id == id && $0.endpointVerified }) {
@@ -270,7 +271,10 @@ struct ModelPanel: View {
                 case .dashboard: dashboard
                 case .modelSettings(let id):
                     if let i = dashboard.models.firstIndex(where: { $0.id == id }) {
-                        modelSettings(dashboard.models[i], index: i).id(id)
+                        let model = dashboard.models[i]
+                        ModelBackendSettings(model: model, controlRoot: capsDirectory.deletingLastPathComponent(), changed: changed) { preview, editor in
+                            modelSettings(model, index: i, preview: preview, backendEditor: editor)
+                        }.id(ModelProfileIdentity(model))
                     } else {
                         PanelEmptyState(symbol: "questionmark.folder", title: "This model is no longer in the library",
                                         detail: "It may have been removed or reset. Return to the library to pick another model.") {
@@ -301,7 +305,8 @@ struct ModelPanel: View {
                 case .workspace: if let workspace { NativeChatView(chat: workspace, presentFilePanel: presentFilePanel, model: chatModel) }
                 case .catalog:
                     let recommendations = RecommendedModels(setup: guide.setup, catalog: catalog, installed: dashboard.models,
-                        settings: guide.settings, review: { dashboard.act(.modelSettings($0)) }) { repo, file in
+                        settings: guide.settings, review: { dashboard.act(.modelSettings($0)) },
+                        openChat: { dashboard.act(.selectChat($0)) }) { repo, file in
                         catalog.select(repo); catalog.filter = file
                     }
                     CatalogBrowser(model: catalog, budget: { recommendations.budgetGiB }, recommendations: recommendations)
@@ -385,7 +390,7 @@ struct ModelPanel: View {
         }.buttonStyle(.borderless).hoverSurface(cornerRadius: 6).help(title).accessibilityLabel(title)
     }
 
-    private func modelSettings(_ model: PanelModel, index: Int) -> some View {
+    private func modelSettings(_ model: PanelModel, index: Int, preview: ModelLaunchPreview, backendEditor: SplashBackendEditor?) -> some View {
         let controlRoot = capsDirectory.deletingLastPathComponent()
         return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -397,7 +402,7 @@ struct ModelPanel: View {
                     HStack(spacing: 6) {
                         HStack(spacing: 4) {
                             StatusDot(color: model.tint, size: 6)
-                            Text(model.running && model.port > 0 ? "Serving · :\(String(model.port))" : model.running ? "Serving" : model.caption)
+                            Text(model.running && model.port > 0 ? "Serving · :\(String(model.port))" : model.running ? "Serving" : model.stopped ? "Stopped" : model.caption)
                                 .lineLimit(1).truncationMode(.tail)
                         }
                         .font(.caption2.weight(.medium))
@@ -405,32 +410,40 @@ struct ModelPanel: View {
                         .padding(.horizontal, 7).padding(.vertical, 2)
                         .tintedPill(model.tint)
                         .help(model.caption)
-                        ModelSizeBadge(model: model).fixedSize()
+                        ModelSizeBadge(model: model)
+                            .contentShape(Capsule()).fixedSize()
+                            .help("Total weight size on disk for this model.")
                         if let quant = model.quantTag {
                             Text(quant)
                                 .font(.caption2.weight(.medium)).monospacedDigit().foregroundStyle(.secondary)
-                                .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface().fixedSize()
+                                .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface()
+                                .contentShape(Capsule()).fixedSize()
+                                .help(PanelModel.quantHelp(quant))
                         }
                         if model.isDraftHelper {
                             Text("Draft")
                                 .font(.caption2.weight(.semibold)).foregroundStyle(.indigo)
                                 .padding(.horizontal, 6).padding(.vertical, 1.5)
                                 .tintedPill(.indigo)
-                                .fixedSize()
-                                .help("Speculative draft model — pair it under a target model’s settings")
+                                .contentShape(Capsule()).fixedSize()
+                                .help("Speculative draft helper — cannot run chat alone. Pair it under a target model’s settings → Draft model to speed up generation.")
                         }
                         if let ctx = model.contextTokens {
                             Text(ContextPreference.formatTokens(ctx))
                                 .font(.caption2.weight(.medium)).monospacedDigit().foregroundStyle(.secondary)
-                                .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface().fixedSize()
+                                .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface()
+                                .contentShape(Capsule()).fixedSize()
+                                .help("Context window (\(ContextPreference.formatTokens(ctx)) tokens) — how much conversation history and code fits in one session.")
                         }
-                        if model.isMLX {
-                            Text("MLX")
+                        if model.isMLX || model.isSplash {
+                            Text(model.isSplash ? "Splash" : "MLX")
                                 .font(.caption2.weight(.semibold)).foregroundStyle(.teal)
                                 .padding(.horizontal, 6).padding(.vertical, 1.5)
                                 .background(Color.teal.opacity(0.12), in: Capsule())
-                                .fixedSize()
-                                .help("Native Apple Silicon MLX model")
+                                .contentShape(Capsule()).fixedSize()
+                                .help(model.isSplash
+                                      ? "Splash accelerated backend — runs a prepared high-speed Metal package for this model (single slot)."
+                                      : "Native Apple Silicon MLX backend — runs directly on unified memory with Apple’s MLX framework.")
                         }
                         if model.hasVision {
                             HStack(spacing: 3) {
@@ -438,7 +451,19 @@ struct ModelPanel: View {
                                 Text("Vision")
                             }
                             .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
-                            .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface().fixedSize()
+                            .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface()
+                            .contentShape(Capsule()).fixedSize()
+                            .help("Supports image input — a matching vision projector (mmproj) is attached so you can drop images into chat.")
+                        }
+                        if let bench = model.benchmark {
+                            HStack(spacing: 2.5) {
+                                Image(systemName: "bolt.fill").imageScale(.small)
+                                Text(bench.compactDecode).monospacedDigit()
+                            }
+                            .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+                            .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface()
+                            .contentShape(Capsule()).fixedSize()
+                            .help(model.benchmarkHelp ?? "Measured speed: \(bench.shortDecode)")
                         }
                     }
                 }
@@ -449,7 +474,7 @@ struct ModelPanel: View {
                     Label("App Settings", systemImage: "slider.horizontal.3")
                 }.buttonStyle(.bordered).controlSize(.small)
                     .help("Open app-wide preferences, updates and model connections")
-                if compactHeader {
+                if width < 560 {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(alignment: .center, spacing: 12) {
                             IconTile(symbol: model.icon, color: model.tint, size: 40, corner: 10)
@@ -471,6 +496,12 @@ struct ModelPanel: View {
                             if model.endpointVerified { chatButton }
                         }
                     }
+                }
+                PanelSection("Inference", symbol: "cpu") {
+                    ModelInferenceSettings(model: model, allModels: dashboard.models, controlRoot: controlRoot,
+                                           preview: preview, backendEditor: backendEditor, restartModel: capsRestart,
+                                           busy: dashboard.busy)
+                        .padding(.horizontal, 12).padding(.vertical, 2).rowSurface()
                 }
                 PanelSection("Server", symbol: "server.rack") {
                     VStack(alignment: .leading, spacing: 0) {
@@ -525,27 +556,14 @@ struct ModelPanel: View {
                                 }
                             }.padding(.vertical, 9)
                             Divider().padding(.leading, 28)
-                            ModelBenchmarkRow(model: model, allModels: dashboard.models, controlRoot: controlRoot)
+                            ModelBenchmarkRow(model: model, allModels: dashboard.models, controlRoot: controlRoot) { result in
+                                onBenchmark(model.id, result)
+                            }
                                 .id(model.workerPID)
                         }
                     }.padding(.horizontal, 12).padding(.vertical, 2).rowSurface()
                 }
                 toolAccess(model)
-                PanelSection("Inference", symbol: "cpu") {
-                    VStack(alignment: .leading, spacing: 0) {
-                        if model.id == "qwen" || model.id.hasPrefix("hub-") {
-                            ModelRuntimeEditors(model: model, allModels: dashboard.models, controlRoot: controlRoot, restartModel: capsRestart)
-                                .id(model.id)
-                                .disabled(dashboard.busy || model.needsSetup)
-                            Divider().padding(.leading, 28)
-                        }
-                        ModelReasoningEditor(model: model, controlRoot: controlRoot, restartModel: capsRestart)
-                            .disabled(dashboard.busy || model.needsSetup)
-                        Divider().padding(.leading, 28)
-                        ModelSamplingEditor(model: model, controlRoot: controlRoot, restartModel: capsRestart)
-                            .disabled(dashboard.busy || model.needsSetup)
-                    }.padding(.horizontal, 12).padding(.vertical, 2).rowSurface()
-                }
                 PanelSection("Configuration", symbol: "wrench.and.screwdriver") {
                     VStack(alignment: .leading, spacing: 0) {
                         ServiceRow("Display alias", status: model.name == model.originalName ? "Default" : model.name, icon: "pencil") {
@@ -588,8 +606,16 @@ struct ModelPanel: View {
                         Divider().padding(.leading, 28)
                         ServiceRow("Advanced", status: "API capabilities", icon: "slider.horizontal.3") {
                             if model.running { ReportedCapabilities(port: model.port) }
-                            PanelPreferences(kind: .modelCaps, current: settings, changed: changed, capsDirectory: capsDirectory,
-                                             model: model, restartModel: capsRestart)
+                            if model.isMLX {
+                                Text("MLX reports its own capabilities; overrides are unavailable.").font(.caption)
+                            } else if preview.profile == nil {
+                                Text("Capabilities can be edited once the next-start backend is verified.").font(.caption)
+                            } else if preview.profile?.backend == .splash {
+                                Text("Splash reports its own capabilities; overrides are unavailable.").font(.caption)
+                            } else {
+                                PanelPreferences(kind: .modelCaps, current: settings, changed: changed, capsDirectory: capsDirectory,
+                                                 model: model, restartModel: capsRestart)
+                            }
                         }
                     }.padding(.horizontal, 12).padding(.vertical, 2).rowSurface()
                 }
@@ -693,13 +719,15 @@ struct ModelPanel: View {
     }
 
     @ViewBuilder private func conversationActions(_ chat: ChatSession, port: Int) -> some View {
-        Button("Open model’s Web chat") {
-            guard !chat.invalidated else { return }
-            if let url = URL(string: "http://127.0.0.1:\(port)/"), NSWorkspace.shared.open(url) {
-                ModelActivity.shared.record("Opened the local Web UI.", model: chat.modelName)
-            } else {
-                ModelActivity.shared.record("Could not open the local Web UI.", model: chat.modelName, error: true)
-                webFailure("Your default browser could not open the model’s Web UI.")
+        if chatModel?.offersWorkerWebUI == true {
+            Button("Open model’s Web chat") {
+                guard !chat.invalidated else { return }
+                if let url = URL(string: "http://127.0.0.1:\(port)/"), NSWorkspace.shared.open(url) {
+                    ModelActivity.shared.record("Opened the local Web UI.", model: chat.modelName)
+                } else {
+                    ModelActivity.shared.record("Could not open the local Web UI.", model: chat.modelName, error: true)
+                    webFailure("Your default browser could not open the model’s Web UI.")
+                }
             }
         }
         Button("Continue this conversation in the browser") {
@@ -1028,6 +1056,7 @@ private struct ModelBenchmarkRow: View {
     let model: PanelModel
     let allModels: [PanelModel]
     let controlRoot: URL
+    var onSaved: (ModelBenchmarkResult) -> Void = { _ in }
 
     private func measuredModels(current: ModelBenchmarkResult) -> [(id: String, name: String, result: ModelBenchmarkResult)] {
         allModels.compactMap { m in
@@ -1117,6 +1146,7 @@ private struct ModelBenchmarkRow: View {
                     do {
                         try ModelBenchmarkResult.save(result, id: model.id, controlRoot: controlRoot)
                         ModelActivity.shared.record("Measured local speed: \(result.shortDecode).", model: model.name)
+                        onSaved(result)
                     } catch {
                         state.error = "Measured, but could not save: \(error.localizedDescription)"
                     }
@@ -1134,44 +1164,258 @@ private struct ModelBenchmarkRow: View {
     }
 }
 
+private struct ModelProfileIdentity: Hashable {
+    let id: String, path: String?, needsSetup: Bool, mlx: Bool
+    init(_ model: PanelModel) {
+        id = model.id; path = model.weightsPath; needsSetup = model.needsSetup; mlx = model.isMLX
+    }
+}
+
+
+private final class ModelLaunchPreview: ObservableObject {
+    @Published var profile: NextStartProfile?
+    @Published var message = "Checking next start…"
+    @Published var loading = true
+    @Published var overrides: [String] = []
+    @Published var backend = SplashPreference.automatic
+    @Published var revision = 0
+
+    func refresh() {
+        profile = nil; loading = true; message = "Checking next start…"; revision += 1
+    }
+
+    @MainActor func load(_ model: PanelModel, controlRoot: URL) async {
+        let id = model.id, request = revision
+        defer { if !Task.isCancelled && revision == request { loading = false } }
+        if model.isDraftHelper { message = "Pair this draft with a target model in its advanced settings."; return }
+        if model.needsSetup { message = "Install or locate this model to preview its next start."; return }
+        let (choice, names, (ok, text)) = await Task.detached(priority: .utility) {
+            let choice = SplashPreference.read(id: id, controlRoot: controlRoot)
+            var names = [String]()
+            if choice != .automatic { names.append("backend") }
+            if ContextPreference.read(id: id, controlRoot: controlRoot) != .auto { names.append("context") }
+            if ParallelSlotsPreference.read(id: id, controlRoot: controlRoot) != 1 { names.append("slots") }
+            if !SlotCachePreference.read(id: id, controlRoot: controlRoot) { names.append("idle cache") }
+            if DraftModelPreference.read(id: id, controlRoot: controlRoot) != nil { names.append("draft") }
+            if SpeculativePreference.read(id: id, controlRoot: controlRoot) != .auto { names.append("speculation") }
+            if ReasoningBudget.read(id: id, controlRoot: controlRoot) != .runtimeDefault { names.append("reasoning") }
+            if SamplingPreset.override(id: id, controlRoot: controlRoot) != nil { names.append("sampling") }
+            return (choice, names, control("next-profile", LocalModel(id: id, name: id, logPath: "")))
+        }.value
+        guard !Task.isCancelled, revision == request else { return }
+        backend = choice; overrides = names
+        profile = ok ? NextStartProfile(text, expectedPath: model.weightsPath) : nil
+        message = !ok && text.hasPrefix("blocked ") ? String(text.dropFirst(8)) : "Next-start profile unavailable."
+    }
+}
+
+private struct ModelBackendSettings<Content: View>: View {
+    let model: PanelModel, controlRoot: URL
+    let changed: () -> Void
+    @ViewBuilder let content: (ModelLaunchPreview, SplashBackendEditor?) -> Content
+    @StateObject private var preview = ModelLaunchPreview()
+    @StateObject private var form = SplashBackendForm()
+
+    var body: some View {
+        let candidate = model.id.hasPrefix("hub-") && !model.isMLX && model.weightsPath.map { URL(fileURLWithPath: $0).lastPathComponent } == SplashPackage.first
+        let editor = candidate || preview.backend != .automatic
+            ? SplashBackendEditor(model: model, controlRoot: controlRoot, preference: preview.backend, form: form) {
+                preview.refresh(); changed()
+            } : nil
+        content(preview, editor)
+            .task(id: preview.revision) { await preview.load(model, controlRoot: controlRoot) }
+            .onChange(of: model.plannedContextTokens) { _, _ in preview.refresh() }
+            .onChange(of: model.workerPID) { _, _ in preview.refresh() }
+    }
+}
+
+private struct ModelInferenceSettings: View {
+    let model: PanelModel, allModels: [PanelModel], controlRoot: URL
+    @ObservedObject var preview: ModelLaunchPreview
+    let backendEditor: SplashBackendEditor?, restartModel: (String) -> Void, busy: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Next start").font(.callout.weight(.semibold))
+                    Spacer()
+                    if !model.needsSetup && !model.isDraftHelper {
+                        Button { preview.refresh() } label: { Image(systemName: "arrow.clockwise") }
+                            .buttonStyle(.borderless).accessibilityLabel("Refresh next-start profile")
+                            .disabled(preview.loading)
+                            .help("Recheck this model and its saved settings")
+                    }
+                }
+                if let profile = preview.profile {
+                    let tokens = ContextPreference.formatTokens(profile.context)
+                    Text(verbatim: "\(profile.backend.title) · \(tokens) context per chat")
+                        .font(.callout)
+                    Text(verbatim: "\(profile.slots) \(profile.slots == 1 ? "slot" : "slots") · \(profile.kv) KV · reserves \(SizeText.gib(Double(profile.reservedMiB) / 1024)) on start")
+                    if profile.backend == .splash {
+                        Text("Fixed profile with prepared DFlash2 draft. llama.cpp overrides are not applied.")
+                    } else if profile.backend == .mlx {
+                        Text("MLX manages decoding and serves one request at a time.")
+                    } else if let strategy = profile.speculation {
+                        Text("Speculative decoding: \(strategy.label)")
+                    }
+                } else { Text(verbatim: preview.message) }
+                if !preview.overrides.isEmpty {
+                    Text("Saved overrides: \(preview.overrides.joined(separator: ", ")).")
+                } else if preview.profile != nil {
+                    Text("Automatic settings")
+                }
+                if preview.profile != nil && model.stopped && ["blocked", "switch", "trial", "start-anyway"].contains(model.decision) {
+                    Label(model.caption, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                }
+                if model.endpointVerified { Text("Changes do not affect the running server.") }
+            }.font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true).padding(.vertical, 9)
+            if !model.needsSetup && !model.isDraftHelper {
+                Divider()
+                ServiceRow("Advanced inference", status: preview.overrides.isEmpty ? "Optional" : "Customized", icon: "slider.horizontal.3") {
+                    backendEditor
+                    if preview.loading {
+                        Text("Checking next start…")
+                    } else if preview.profile?.backend != .splash && preview.backend != .splash {
+                        if preview.profile == nil {
+                            Text("These are saved preferences, not a verified launch profile.")
+                        }
+                        if model.id == "qwen" || model.id.hasPrefix("hub-") {
+                            ModelRuntimeEditors(model: model, allModels: allModels, controlRoot: controlRoot,
+                                                restartModel: restartModel, verified: preview.profile != nil, saved: preview.refresh)
+                            Divider()
+                        }
+                        if !model.isMLX && preview.profile?.backend != .mlx {
+                            ModelReasoningEditor(model: model, controlRoot: controlRoot, restartModel: restartModel, saved: preview.refresh)
+                            Divider()
+                        }
+                        ModelSamplingEditor(model: model, controlRoot: controlRoot, restartModel: restartModel, saved: preview.refresh)
+                    }
+                }.disabled(busy)
+            }
+        }
+    }
+}
+
+private final class SplashBackendForm: ObservableObject {
+    @Published var available: Bool?
+    @Published var saving = false
+    @Published var problem = ""
+
+    static func availability(id: String) async -> (Bool, String) {
+        await Task.detached(priority: .utility) {
+            control("splash-available", LocalModel(id: id, name: id, logPath: ""))
+        }.value
+    }
+}
+
+private struct SplashBackendEditor: View {
+    let model: PanelModel, controlRoot: URL, preference: SplashPreference
+    @ObservedObject var form: SplashBackendForm
+    let changed: () -> Void
+
+    private func select(_ choice: SplashPreference) {
+        guard choice != preference else { return }
+        form.saving = true
+        Task { @MainActor in
+            defer { form.saving = false }
+            if choice == .splash {
+                let (ok, detail) = await SplashBackendForm.availability(id: model.id)
+                form.available = ok
+                guard ok else { form.problem = detail; return }
+            }
+            do {
+                try SplashPreference.write(choice, id: model.id, controlRoot: controlRoot)
+                form.problem = ""
+                changed()
+            } catch { form.problem = error.localizedDescription }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Backend for next start").font(.callout)
+            Picker("Backend for next start", selection: Binding(get: { preference }, set: select)) {
+                Text("Automatic").tag(SplashPreference.automatic)
+                Text("llama.cpp").tag(SplashPreference.llama)
+                Text("Splash").tag(SplashPreference.splash).disabled(form.available != true)
+            }.pickerStyle(.segmented).labelsHidden().controlSize(.small).disabled(form.saving)
+            if let available = form.available {
+                Text(available ? "Automatic uses Splash on this Mac." : "Automatic uses llama.cpp on this Mac.")
+                if !available && preference == .splash {
+                    Text("Splash could not be verified. Select Automatic or llama.cpp to start this model.")
+                } else if PanelModel.registered(model.state) && model.isSplash != (preference == .automatic ? available : preference == .splash) {
+                    Text("Restart this model to apply the backend change.")
+                }
+            }
+            if !form.problem.isEmpty { Text(verbatim: form.problem).foregroundStyle(.orange) }
+        }.font(.caption).foregroundStyle(.secondary).padding(.vertical, 9)
+            .task(id: model.weightsPath) {
+                let (ok, detail) = await SplashBackendForm.availability(id: model.id)
+                if !Task.isCancelled {
+                    form.available = ok
+                    form.problem = !ok && detail.hasPrefix("blocked ") ? String(detail.dropFirst(8)) : ""
+                }
+            }
+        Divider()
+    }
+}
+
 private struct ModelRuntimeEditors: View {
     private final class Preview: ObservableObject {
         @Published var info: ModelContextInfo?
         @Published var activeParallel = 1
-        @Published var revision = 0
-        @Published var message = "Checking launch profile…"
+        @Published var message = "Checking context estimate…"
+        @Published var canResetContext = false
     }
     @StateObject private var preview = Preview()
     let model: PanelModel, allModels: [PanelModel], controlRoot: URL
     let restartModel: (String) -> Void
+    let verified: Bool, saved: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let info = preview.info {
                 ModelContextEditor(model: model, controlRoot: controlRoot, restartModel: restartModel,
-                                   info: info, parallel: preview.activeParallel)
+                                   info: info, parallel: preview.activeParallel, saved: saved)
             } else {
                 HStack(spacing: 8) {
                     Image(systemName: "arrow.left.and.right.text.vertical").frame(width: 20).foregroundStyle(.secondary)
                     Text(verbatim: preview.message).font(.caption).foregroundStyle(.secondary)
                 }.padding(.vertical, 9)
+                if preview.canResetContext {
+                    Button("Use automatic context for next start") {
+                        do {
+                            try ContextPreference.write(.auto, id: model.id, controlRoot: controlRoot)
+                            saved()
+                        } catch { preview.message = error.localizedDescription }
+                    }.controlSize(.small)
+                }
             }
-            Divider().padding(.leading, 28)
-            ModelPerformanceEditor(model: model, allModels: allModels, controlRoot: controlRoot, restartModel: restartModel,
-                                   adjustable: preview.info?.allowsOverrides == true,
-                                   onParallelChange: { preview.activeParallel = $0 }) {
-                preview.info = nil
-                preview.message = "Checking launch profile…"
-                preview.revision += 1
+            if !model.isMLX {
+                Divider().padding(.leading, 28)
+                ModelPerformanceEditor(model: model, allModels: allModels, controlRoot: controlRoot, restartModel: restartModel,
+                                       adjustable: preview.info?.allowsOverrides,
+                                       onParallelChange: { preview.activeParallel = $0 }, saved: saved)
             }
-        }.task(id: preview.revision) {
+        }.task(id: verified) {
+            preview.info = nil
+            preview.canResetContext = false
+            preview.message = "Checking context estimate…"
             let id = model.id
+            guard verified else {
+                preview.message = "Context estimate unavailable."
+                preview.canResetContext = ContextPreference.read(id: id, controlRoot: controlRoot) != .auto
+                return
+            }
             let (ok, text) = await Task.detached(priority: .utility) {
                 control("context-info", LocalModel(id: id, name: id, logPath: ""))
             }.value
             guard !Task.isCancelled else { return }
-            preview.activeParallel = ParallelSlotsPreference.read(id: id, controlRoot: controlRoot)
+            preview.activeParallel = model.isMLX ? 1 : ParallelSlotsPreference.read(id: id, controlRoot: controlRoot)
             preview.info = ok ? ModelContextInfo.parse(text) : nil
+            preview.canResetContext = preview.info == nil && ContextPreference.read(id: id, controlRoot: controlRoot) != .auto
             preview.message = text.hasPrefix("blocked ") ? String(text.dropFirst(8)) : "Context estimate unavailable."
         }
     }
@@ -1195,7 +1439,7 @@ private struct ModelPerformanceEditor: View {
     let allModels: [PanelModel]
     let controlRoot: URL
     let restartModel: (String) -> Void
-    let adjustable: Bool
+    let adjustable: Bool?
     let onParallelChange: (Int) -> Void
     let saved: () -> Void
 
@@ -1205,7 +1449,7 @@ private struct ModelPerformanceEditor: View {
 
     private var draftCandidates: [PanelModel] {
         allModels
-            .filter { $0.id != model.id && !$0.needsSetup && ($0.id == "qwen" || $0.id.hasPrefix("hub-")) }
+            .filter { $0.id != model.id && !$0.needsSetup && !$0.isMLX && ($0.id == "qwen" || $0.id.hasPrefix("hub-")) }
             .sorted { a, b in
                 if a.isDraftHelper != b.isDraftHelper { return a.isDraftHelper }
                 let sa = draft.candidateSizes[a.id] ?? Int64.max
@@ -1229,14 +1473,22 @@ private struct ModelPerformanceEditor: View {
 
     private func save(andRestart: Bool) {
         do {
-            try ParallelSlotsPreference.write(draft.parallel, id: model.id, controlRoot: controlRoot)
-            try SlotCachePreference.write(draft.slotCache, id: model.id, controlRoot: controlRoot)
-            try DraftModelPreference.write(draft.draftID.isEmpty ? nil : draft.draftID, id: model.id, controlRoot: controlRoot)
-            try SpeculativePreference.write(draft.spec, id: model.id, controlRoot: controlRoot)
-            draft.savedParallel = draft.parallel
-            draft.savedSlotCache = draft.slotCache
-            draft.savedDraft = draft.draftID
-            draft.savedSpec = draft.spec
+            if draft.parallel != draft.savedParallel {
+                try ParallelSlotsPreference.write(draft.parallel, id: model.id, controlRoot: controlRoot)
+                draft.savedParallel = draft.parallel
+            }
+            if draft.slotCache != draft.savedSlotCache {
+                try SlotCachePreference.write(draft.slotCache, id: model.id, controlRoot: controlRoot)
+                draft.savedSlotCache = draft.slotCache
+            }
+            if draft.draftID != draft.savedDraft {
+                try DraftModelPreference.write(draft.draftID.isEmpty ? nil : draft.draftID, id: model.id, controlRoot: controlRoot)
+                draft.savedDraft = draft.draftID
+            }
+            if draft.spec != draft.savedSpec {
+                try SpeculativePreference.write(draft.spec, id: model.id, controlRoot: controlRoot)
+                draft.savedSpec = draft.spec
+            }
             draft.feedback = andRestart ? "" : "Saved for next start."
             ModelActivity.shared.record("Saved performance settings.", model: model.name)
             saved()
@@ -1248,15 +1500,6 @@ private struct ModelPerformanceEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if model.isDraftHelper {
-                HStack(spacing: 8) {
-                    Image(systemName: "hare").frame(width: 20).foregroundStyle(.indigo)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Speculative draft model").font(.callout)
-                        Text("Pair this helper under a target model’s settings → Draft model.").font(.caption).foregroundStyle(.secondary)
-                    }
-                }.padding(.vertical, 9)
-            } else {
             HStack(spacing: 8) {
                 Image(systemName: "square.stack.3d.up").frame(width: 20).foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 1) {
@@ -1264,13 +1507,13 @@ private struct ModelPerformanceEditor: View {
                     Text("Concurrent requests sharing the KV pool").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
-                if adjustable {
+                if adjustable == true {
                     Picker("Parallel slots", selection: $draft.parallel) {
                         ForEach(ParallelSlotsPreference.options, id: \.self) { n in
                             Text("\(n)").tag(n)
                         }
                     }.labelsHidden().pickerStyle(.segmented).frame(width: 108)
-                } else { Text("1 (fixed)").font(.caption).foregroundStyle(.secondary) }
+                } else { Text(adjustable == false ? "1 (fixed)" : "Not verified").font(.caption).foregroundStyle(.secondary) }
             }.padding(.vertical, 9)
             Divider().padding(.leading, 28)
             Toggle(isOn: $draft.slotCache) {
@@ -1307,21 +1550,24 @@ private struct ModelPerformanceEditor: View {
                     }.labelsHidden().frame(maxWidth: 190, alignment: .trailing)
                 }.padding(.vertical, 9)
             }
-            if !model.isMLX {
-                Divider().padding(.leading, 28)
-                HStack(spacing: 8) {
-                    Image(systemName: "bolt.horizontal").frame(width: 20).foregroundStyle(.secondary)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Speculative decoding").font(.callout)
-                        Text("Auto selects tuned MTP or DFlash2 for this model").font(.caption).foregroundStyle(.secondary)
+            Divider().padding(.leading, 28)
+            HStack(spacing: 8) {
+                Image(systemName: "bolt.horizontal").frame(width: 20).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Speculative decoding").font(.callout)
+                    Text("Auto uses a compatible mode when available").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                Picker("Speculative decoding", selection: $draft.spec) {
+                    ForEach(SpeculativePreference.allCases) { mode in
+                        Text(mode.label).tag(mode)
                     }
-                    Spacer(minLength: 8)
-                    Picker("Speculative decoding", selection: $draft.spec) {
-                        ForEach(SpeculativePreference.allCases) { mode in
-                            Text(mode.label).tag(mode)
-                        }
-                    }.labelsHidden().frame(maxWidth: 190, alignment: .trailing)
-                }.padding(.vertical, 9)
+                }.labelsHidden().frame(maxWidth: 190, alignment: .trailing)
+            }.padding(.vertical, 9)
+            if !dirty && (draft.savedParallel != 1 || !draft.savedSlotCache || !draft.savedDraft.isEmpty || draft.savedSpec != .auto) {
+                Button("Use performance defaults") {
+                    draft.parallel = 1; draft.slotCache = true; draft.draftID = ""; draft.spec = .auto
+                }.controlSize(.small).padding(.bottom, 6)
             }
             if dirty {
                 InlineApplyBar(registered: PanelModel.registered(model.state), onCancel: load,
@@ -1331,13 +1577,12 @@ private struct ModelPerformanceEditor: View {
             if !draft.feedback.isEmpty {
                 Text(draft.feedback).font(.caption).foregroundStyle(.secondary).padding(.leading, 28).padding(.bottom, 8)
             }
-            }
         }.controlSize(.small)
             .onAppear(perform: load)
             .onChange(of: model.id) { _, _ in load() }
             .onChange(of: draft.parallel) { _, next in onParallelChange(next) }
             .task(id: allModels.map(\.id)) {
-                let candidates = allModels.filter { $0.id != model.id && !$0.needsSetup && ($0.id == "qwen" || $0.id.hasPrefix("hub-")) }
+                let candidates = allModels.filter { $0.id != model.id && !$0.needsSetup && !$0.isMLX && ($0.id == "qwen" || $0.id.hasPrefix("hub-")) }
                     .map { ($0.id, $0.weightsPath, $0.sourceRoot) }
                 let sizes = await Task.detached(priority: .utility) {
                     var map = [String: Int64]()
@@ -1404,6 +1649,7 @@ private struct ModelContextEditor: View {
     let controlRoot: URL
     let restartModel: (String) -> Void
     let info: ModelContextInfo, parallel: Int
+    let saved: () -> Void
 
     private var proposed: ContextPreference {
         draft.selectedTokens == 0 ? .auto : .fixed(tokens: draft.selectedTokens, kv: draft.kvCache)
@@ -1411,7 +1657,7 @@ private struct ModelContextEditor: View {
 
     private var options: [Int] {
         var list = ContextPreference.presets.filter { $0 <= info.maxSelectableTokens }
-        if draft.selectedTokens > 0 && !list.contains(draft.selectedTokens) && draft.selectedTokens <= info.maxSelectableTokens {
+        if draft.selectedTokens > 0 && !list.contains(draft.selectedTokens) {
             list.append(draft.selectedTokens)
             list.sort()
         }
@@ -1424,7 +1670,7 @@ private struct ModelContextEditor: View {
         switch current {
         case .auto:
             draft.selectedTokens = 0
-            draft.kvCache = .q8
+            draft.kvCache = info.effectiveCache(for: .auto)
         case let .fixed(tokens, kv):
             draft.selectedTokens = tokens
             draft.kvCache = kv
@@ -1438,6 +1684,7 @@ private struct ModelContextEditor: View {
             draft.saved = proposed
             draft.feedback = andRestart ? "" : "Saved for next start."
             ModelActivity.shared.record("Saved context window setting.", model: model.name)
+            saved()
             if andRestart { restartModel(model.id) }
         } catch {
             draft.feedback = error.localizedDescription
@@ -1453,10 +1700,11 @@ private struct ModelContextEditor: View {
                 Spacer(minLength: 8)
                 if info.allowsOverrides {
                     Picker("Context window", selection: $draft.selectedTokens) {
-                        Text("Auto (\(ContextPreference.formatTokens(info.defaultTokens)))").tag(0)
+                        Text("Auto (\(ContextPreference.formatTokens(info.estimate(for: .auto, parallel: parallel).tokens)))").tag(0)
                         ForEach(options, id: \.self) { tokens in
                             let label = ContextPreference.formatTokens(tokens)
-                            Text(info.isExtended(tokens) ? "\(label) (extended · YaRN)" : label).tag(tokens)
+                            Text(tokens > info.maxSelectableTokens ? "\(label) (capped)" :
+                                 info.isExtended(tokens) && !model.isMLX ? "\(label) (extended · YaRN)" : label).tag(tokens)
                         }
                     }.labelsHidden().frame(maxWidth: 200, alignment: .trailing)
                 } else { Text("\(ContextPreference.formatTokens(info.defaultTokens)) (fixed)").font(.caption).foregroundStyle(.secondary) }
@@ -1480,7 +1728,7 @@ private struct ModelContextEditor: View {
                         }
                     }
                 }.padding(.leading, 28)
-                if info.allowsOverrides && draft.selectedTokens > 0 {
+                if info.allowsOverrides && info.supportsQuantizedKV && draft.selectedTokens > 0 {
                     HStack(spacing: 8) {
                         Text("KV cache").font(.caption).foregroundStyle(.secondary)
                         Spacer(minLength: 8)
@@ -1495,7 +1743,7 @@ private struct ModelContextEditor: View {
                     .padding(.leading, 28)
                     .help("F16 keeps full precision; Q8 roughly halves context memory; Q4 cuts context memory by ~70% for tight RAM budgets.")
                 }
-                if let yarn = info.yarnExtension(for: est.tokens) {
+                if !model.isMLX, let yarn = info.yarnExtension(for: est.tokens) {
                     HStack(alignment: .top, spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill").font(.caption2).foregroundStyle(.orange).padding(.top, 1.5)
                         Text("Exceeds native \(ContextPreference.formatTokens(yarn.origCtx)) context; uses \(yarn.scale)× YaRN scaling. Experimental — quality may degrade at long range.")
@@ -1536,6 +1784,7 @@ private struct ModelReasoningEditor: View {
     let model: PanelModel
     let controlRoot: URL
     let restartModel: (String) -> Void
+    let saved: () -> Void
 
     private func load() {
         let current = ReasoningBudget.read(id: model.id, controlRoot: controlRoot)
@@ -1550,6 +1799,7 @@ private struct ModelReasoningEditor: View {
             draft.saved = draft.selected
             draft.feedback = andRestart ? "" : "Saved for next start."
             ModelActivity.shared.record("Saved thinking budget setting.", model: model.name)
+            saved()
             if andRestart { restartModel(model.id) }
         } catch {
             draft.feedback = error.localizedDescription
@@ -1567,7 +1817,8 @@ private struct ModelReasoningEditor: View {
                 }
                 Spacer(minLength: 8)
                 Picker("Thinking budget", selection: $draft.selected) {
-                    ForEach(ReasoningBudget.allOptions, id: \.self) { option in
+                    let options = ReasoningBudget.allOptions
+                    ForEach(options.contains(draft.saved) ? options : options + [draft.saved], id: \.self) { option in
                         Text(option.label).tag(option)
                     }
                 }.labelsHidden().frame(maxWidth: 160, alignment: .trailing)
@@ -1587,8 +1838,8 @@ private struct ModelReasoningEditor: View {
 
 private struct ModelSamplingEditor: View {
     private final class Draft: ObservableObject {
-        @Published var saved: SamplingPreset = .runtimeDefault
-        @Published var selected: SamplingPreset = .runtimeDefault
+        @Published var saved: SamplingPreset?
+        @Published var selected: SamplingPreset?
         @Published var feedback = ""
     }
     @StateObject private var draft = Draft()
@@ -1596,12 +1847,10 @@ private struct ModelSamplingEditor: View {
     let controlRoot: URL
     let restartModel: (String) -> Void
 
-    private var recommended: SamplingPreset? {
-        SamplingPreset.recommended(forName: model.originalName ?? model.name)
-    }
+    let saved: () -> Void
 
     private func load() {
-        let current = SamplingPreset.effective(id: model.id, modelName: model.originalName ?? model.name, controlRoot: controlRoot)
+        let current = SamplingPreset.override(id: model.id, controlRoot: controlRoot)
         draft.saved = current
         draft.selected = current
         draft.feedback = ""
@@ -1609,10 +1858,12 @@ private struct ModelSamplingEditor: View {
 
     private func save(andRestart: Bool) {
         do {
-            try SamplingPreset.write(draft.selected, id: model.id, controlRoot: controlRoot, explicitDefault: recommended != nil)
+            try SamplingPreset.write(draft.selected ?? .runtimeDefault, id: model.id, controlRoot: controlRoot,
+                                     explicitDefault: draft.selected != nil)
             draft.saved = draft.selected
             draft.feedback = andRestart ? "" : "Saved for next start."
-            ModelActivity.shared.record("Saved sampling preset (\(draft.selected.label)).", model: model.name)
+            ModelActivity.shared.record("Saved sampling preset (\(draft.selected?.label ?? "Automatic")).", model: model.name)
+            saved()
             if andRestart { restartModel(model.id) }
         } catch {
             draft.feedback = error.localizedDescription
@@ -1622,23 +1873,24 @@ private struct ModelSamplingEditor: View {
 
     var body: some View {
         let options: [SamplingPreset] = {
-            if case .custom = draft.saved, !SamplingPreset.presets.contains(draft.saved) {
-                return SamplingPreset.presets + [draft.saved]
+            if let current = draft.saved, case .custom = current, !SamplingPreset.presets.contains(current) {
+                return SamplingPreset.presets + [current]
             }
-            return SamplingPreset.presets
+            return SamplingPreset.presets.filter { $0 != .runtimeDefault || draft.saved == .runtimeDefault }
         }()
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Image(systemName: "dial.medium").frame(width: 20).foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Sampling preset").font(.callout)
-                    Text(draft.selected.summary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text(draft.selected?.summary ?? "Model and runtime defaults")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
                 Picker("Sampling preset", selection: $draft.selected) {
+                    Text("Automatic (model defaults)").tag(nil as SamplingPreset?)
                     ForEach(options, id: \.self) { option in
-                        let suffix = option == recommended ? " (recommended)" : ""
-                        Text(option.label + suffix).tag(option)
+                        Text(option.label).tag(Optional(option))
                     }
                 }.labelsHidden().frame(maxWidth: 185, alignment: .trailing)
             }

@@ -57,6 +57,19 @@ private enum SafeProfileFile {
     }
 }
 
+enum SplashPreference: String {
+    case automatic, llama, splash
+
+    static func read(id: String, controlRoot: URL) -> Self {
+        guard let value = SafeProfileFile.readLine(subdirectory: "backend", id: id, controlRoot: controlRoot) else { return .automatic }
+        return Self(rawValue: value) ?? .llama
+    }
+
+    static func write(_ choice: Self, id: String, controlRoot: URL) throws {
+        try SafeProfileFile.writeLine(choice == .automatic ? nil : choice.rawValue, subdirectory: "backend", id: id, controlRoot: controlRoot)
+    }
+}
+
 enum KVCacheQuantization: String, CaseIterable, Equatable, Hashable, Sendable {
     case f16
     case q8
@@ -185,27 +198,81 @@ enum ReasoningBudget: Equatable, Hashable, Sendable {
     }
 }
 
+/// Parsed once from admission's launch manifest. Sharing the parser keeps
+/// the library recommendation and the settings preview on the same contract.
+struct NextStartProfile {
+    enum Backend: String {
+        case cpu, metal, mlx, splash
+        var title: String {
+            switch self {
+            case .cpu: "llama.cpp (CPU)"
+            case .metal: "llama.cpp (Metal)"
+            case .mlx: "MLX"
+            case .splash: "Splash"
+            }
+        }
+    }
+    let backend: Backend
+    let context: Int, slots: Int, kv: String, reservedMiB: Int
+    let speculation: SpeculationStrategy?
+    let draftPath: String?, projectorPath: String?, packagePath: String?
+
+    init?(_ manifest: String, expectedPath: String?) {
+        self.init(lines: manifest.split(separator: "\n")[...], expectedPath: expectedPath)
+    }
+
+    init?(lines: ArraySlice<Substring>, expectedPath: String?) {
+        guard let header = lines.first else { return nil }
+        let parts = header.split(separator: " "), files = lines.dropFirst()
+        guard (7...8).contains(parts.count), let backend = Backend(rawValue: String(parts[1])),
+              files.count == (backend == .splash ? 4 : 3),
+              let target = files.first, expectedPath.map({ $0 == target }) ?? true,
+              let mib = Int(parts[0]), mib > 0, let pool = Int(parts[2]), pool > 0,
+              let slots = Int(parts[3]), ParallelSlotsPreference.options.contains(slots), pool.isMultiple(of: slots) else { return nil }
+        switch backend {
+        case .splash: guard pool == 4096, slots == 1, parts[4] == "bf16", files.last == target + ".splash" else { return nil }
+        case .cpu: guard slots == 1, parts[4] == "f16" else { return nil }
+        case .metal, .mlx:
+            guard backend != .mlx || slots == 1, KVCacheQuantization(rawValue: String(parts[4])) != nil else { return nil }
+        }
+        let strategy = parts.count == 8 ? SpeculationStrategy(rawValue: String(parts[7])) : nil
+        guard parts.count == 7 || strategy != nil else { return nil }
+        self.backend = backend; reservedMiB = mib; self.slots = slots
+        context = pool / slots; kv = parts[4].uppercased(); speculation = strategy
+        let draft = files[files.startIndex + 1], projector = files[files.startIndex + 2]
+        draftPath = draft == "-" ? nil : String(draft)
+        projectorPath = projector == "-" ? nil : String(projector)
+        packagePath = backend == .splash ? files.last.map(String.init) : nil
+    }
+}
+
 struct ModelContextInfo: Equatable, Sendable {
     let trainedContext: Int
-    let defaultTokens: Int
+    var defaultTokens: Int
     let kvBytesPerToken: Double
     let baseGiB: Double
     let budgetGiB: Double
     let draftKVBytesPerToken: Double
     let allowsOverrides: Bool
+    let supportsQuantizedKV: Bool
+    var extraReplayBytesPerSlot = 0.0
 
     static func parse(_ line: String) -> ModelContextInfo? {
         let parts = line.trimmingCharacters(in: .whitespacesAndNewlines).split(whereSeparator: \.isWhitespace)
-        guard parts.count == 7,
+        guard (7...8).contains(parts.count),
               let trained = Int(parts[0]), trained > 0,
               let defaultTokens = Int(parts[1]), defaultTokens > 0,
               let kvPerToken = Double(parts[2]), kvPerToken.isFinite, kvPerToken >= 0,
               let base = Double(parts[3]), base.isFinite, base >= 0,
               let budget = Double(parts[4]), budget.isFinite, budget >= 0,
               let draftKV = Double(parts[5]), draftKV.isFinite, draftKV >= 0,
-              parts[6] == "fixed" || (parts[6] == "adjustable" && kvPerToken > 0) else { return nil }
+              parts[6] == "fixed" || (["adjustable", "adjustable-f16"].contains(parts[6]) && kvPerToken > 0) else { return nil }
+        let replay = parts.count == 8 ? Double(parts[7]) : 0
+        guard let replay, replay.isFinite, replay >= 0 else { return nil }
         return ModelContextInfo(trainedContext: trained, defaultTokens: defaultTokens, kvBytesPerToken: kvPerToken,
-                                baseGiB: base, budgetGiB: budget, draftKVBytesPerToken: draftKV, allowsOverrides: parts[6] == "adjustable")
+                                baseGiB: base, budgetGiB: budget, draftKVBytesPerToken: draftKV,
+                                allowsOverrides: parts[6] != "fixed", supportsQuantizedKV: parts[6] == "adjustable",
+                                extraReplayBytesPerSlot: replay)
     }
 
     static let maxYarnFactor = 4
@@ -236,22 +303,45 @@ struct ModelContextInfo: Equatable, Sendable {
         return (scale, trainedContext)
     }
 
-    func estimate(for pref: ContextPreference, parallel: Int = 1) -> (tokens: Int, totalGiB: Double, kvDeltaGiB: Double, fitsBudget: Bool) {
-        let tokens: Int
-        let effectivePerToken: Double
-        switch allowsOverrides ? pref : .auto {
-        case .auto:
-            tokens = defaultTokens
-            effectivePerToken = allowsOverrides ? kvBytesPerToken * KVCacheQuantization.q8.memoryMultiplier : kvBytesPerToken
-        case let .fixed(requested, kv):
-            tokens = min(requested, maxSelectableTokens)
-            effectivePerToken = kvBytesPerToken * kv.memoryMultiplier
+    func effectiveCache(for pref: ContextPreference) -> KVCacheQuantization {
+        guard supportsQuantizedKV else { return .f16 }
+        switch pref {
+        case .auto: return .q8
+        case let .fixed(_, kv): return kv
         }
-        let pool = Double(tokens) * Double(allowsOverrides ? max(1, parallel) : 1)
-        let kvDeltaGiB = (max(0, effectivePerToken * pool - kvBytesPerToken * 8192)
-                          + draftKVBytesPerToken * pool) / ModelFootprint.gib
-        let totalGiB = baseGiB + kvDeltaGiB
-        return (tokens, totalGiB, kvDeltaGiB, totalGiB <= budgetGiB)
+    }
+
+    typealias Estimate = (tokens: Int, totalGiB: Double, kvDeltaGiB: Double, fitsBudget: Bool)
+
+    func estimate(for pref: ContextPreference, parallel: Int = 1) -> Estimate {
+        let slots = Double(allowsOverrides ? max(1, parallel) : 1)
+        let perToken = kvBytesPerToken * effectiveCache(for: pref).memoryMultiplier
+        let coveredKV = kvBytesPerToken * 8192
+        let baseWithReplay = baseGiB + extraReplayBytesPerSlot * slots / ModelFootprint.gib
+        func price(_ tokens: Int) -> Estimate {
+            let pool = Double(tokens) * slots
+            let delta = (max(0, perToken * pool - coveredKV) + draftKVBytesPerToken * pool) / ModelFootprint.gib
+            let total = baseWithReplay + delta
+            // Preflight and live admission receive whole MiB, rounded up.
+            return (tokens, total, delta, ceil(total * 1024) <= budgetGiB * 1024)
+        }
+
+        guard allowsOverrides else { return price(defaultTokens) }
+        if case let .fixed(tokens, _) = pref { return price(min(tokens, maxSelectableTokens)) }
+
+        // Preserve a native (possibly non-aligned) ceiling if affordable. Below
+        // it, search in 1K steps without ever trying an extended context or Q4.
+        let ceiling = min(trainedContext, 65_536)
+        let full = price(ceiling)
+        if full.fitsBudget || ceiling <= ContextPreference.minTokens { return full }
+        var low = ContextPreference.minTokens / 1024, high = (ceiling - 1) / 1024
+        while low < high {
+            let mid = (low + high + 1) / 2
+            if price(mid * 1024).fitsBudget { low = mid } else { high = mid - 1 }
+        }
+        // If even the minimum cannot fit, return its actual cost; don't discount
+        // weights, replay, or the draft to manufacture a positive admission.
+        return price(low * 1024)
     }
 }
 
@@ -302,6 +392,7 @@ enum SpeculativePreference: String, CaseIterable, Equatable, Hashable, Sendable,
     case mtpK2 = "mtp-k2"
     case mtpK1 = "mtp-k1"
     case dflash2P04 = "dflash2-p04"
+    case dflash2Code = "dflash2-code"
     case dflash2Prob = "dflash2-prob"
     case ngramOnly = "ngram-only"
     case off = "off"
@@ -313,6 +404,7 @@ enum SpeculativePreference: String, CaseIterable, Equatable, Hashable, Sendable,
         case .mtpK2: return "MTP (k=2 · balanced)"
         case .mtpK1: return "MTP (k=1 · prose)"
         case .dflash2P04: return "DFlash2 (p-min 0.4)"
+        case .dflash2Code: return "Qwen4 code (DFlash2 · 7)"
         case .dflash2Prob: return "DFlash2 (probabilistic)"
         case .ngramOnly: return "N-gram only"
         case .off: return "Off"
@@ -327,6 +419,31 @@ enum SpeculativePreference: String, CaseIterable, Equatable, Hashable, Sendable,
 
     static func write(_ value: Self, id: String, controlRoot: URL) throws {
         try SafeProfileFile.writeLine(value == .auto ? nil : value.rawValue, subdirectory: "spec", id: id, controlRoot: controlRoot)
+    }
+}
+
+// The strategy in a launch manifest is resolved from preferences and inspected
+// model metadata. Unlike the preference it describes one actual worker setup.
+enum SpeculationStrategy: String {
+    case off, ngram = "ngram-simple", mtp2 = "mtp", mtp1 = "mtp-k1"
+    case simple = "draft-simple", dflash = "draft-dflash", dflash2 = "draft-dflash2"
+    case dflash2Code = "draft-dflash2-code", dflash2Prob = "draft-dflash2-prob"
+    case eagle3 = "draft-eagle3", dspark = "draft-dspark"
+
+    var label: String {
+        switch self {
+        case .off: return "Off"
+        case .ngram: return "N-gram"
+        case .mtp1: return "MTP · 1 draft token"
+        case .mtp2: return "MTP · 2 draft tokens"
+        case .simple: return "Draft model"
+        case .dflash: return "DFlash"
+        case .dflash2: return "DFlash2"
+        case .dflash2Code: return "DFlash2 · 7 draft tokens"
+        case .dflash2Prob: return "DFlash2 · probabilistic"
+        case .eagle3: return "EAGLE-3"
+        case .dspark: return "DSpark"
+        }
     }
 }
 
@@ -374,17 +491,8 @@ enum SamplingPreset: Equatable, Hashable, Sendable {
     }
 
     var summary: String {
-        guard let p = parameters else { return "llama.cpp server defaults" }
+        guard let p = parameters else { return "Model and runtime defaults" }
         return String(format: "temp %.2f · top-p %.2f · min-p %.2f · repeat %.2f", p.temp, p.topP, p.minP, p.repeatPenalty)
-    }
-
-    static func recommended(forName name: String) -> SamplingPreset? {
-        let lower = name.lowercased()
-        if lower.contains("qwen") { return .qwen3 }
-        if lower.contains("deepseek") { return .deepseek }
-        if lower.contains("gemma") { return .gemma }
-        if lower.contains("llama") { return .llama }
-        return nil
     }
 
     private static func valid(_ temp: Double, _ topP: Double, _ minP: Double, _ repeatPenalty: Double) -> Bool {
@@ -394,18 +502,8 @@ enum SamplingPreset: Equatable, Hashable, Sendable {
         repeatPenalty.isFinite && (0.5...2.0).contains(repeatPenalty)
     }
 
-    static func effective(id: String, modelName: String, controlRoot: URL) -> SamplingPreset {
-        if let line = SafeProfileFile.readLine(subdirectory: "sampling", id: id, controlRoot: controlRoot) {
-            if line == "default" { return .runtimeDefault }
-            return read(id: id, controlRoot: controlRoot)
-        }
-        return recommended(forName: modelName) ?? .runtimeDefault
-    }
-
-    static func read(id: String, controlRoot: URL) -> SamplingPreset {
-        guard let line = SafeProfileFile.readLine(subdirectory: "sampling", id: id, controlRoot: controlRoot) else {
-            return .runtimeDefault
-        }
+    static func override(id: String, controlRoot: URL) -> SamplingPreset? {
+        guard let line = SafeProfileFile.readLine(subdirectory: "sampling", id: id, controlRoot: controlRoot) else { return nil }
         if line == "default" { return .runtimeDefault }
         let parts = line.split(whereSeparator: \.isWhitespace)
         guard (4...5).contains(parts.count),

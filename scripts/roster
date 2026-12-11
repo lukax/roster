@@ -72,38 +72,55 @@ format_models() {
   '
 }
 
-pick_default_model() {
+select_model() {
   /usr/bin/osascript -l JavaScript -e '
     ObjC.import("Foundation");
-    function run() {
+    function run(argv) {
       var data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
       var text = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding));
       var parsed = JSON.parse(text);
-      var rows = parsed.data || [];
-      for (var i = 0; i < rows.length; i++) {
-        if (rows[i].id === "roster/code") return rows[i].id;
+      var rows = Array.isArray(parsed.data) ? parsed.data : [];
+      var status = ["stopped", "loading", "sleep", "ready"];
+      function viable(r) {
+        if (!r || typeof r.id !== "string" || status.indexOf(r.roster_status) < 0) return false;
+        var ctx = r.meta && r.meta.n_ctx;
+        return typeof ctx === "number" && Math.floor(ctx) === ctx && ctx >= 2 && ctx <= 2147483647;
       }
-      if (rows.length === 0) return "";
-      var best = rows[0];
+      function physical(r) {
+        return viable(r) && !r.roster_role && !r.roster_target && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(r.id);
+      }
+      // OpenCode registers the installed ID, not the router-only role alias.
+      var role = argv[1] || "roster/code";
+      var alias = rows.find(function(r) { return viable(r) && r.id === role; });
+      if (alias && rows.some(function(r) { return physical(r) && r.id === alias.roster_target; })) {
+        return argv[0] === "opencode" ? alias.roster_target : alias.id;
+      }
+      if (argv[1]) return ""; // Explicit role: never substitute a different model.
+
       function rank(r) {
-        var ready = r.roster_status === "ready" ? 1 : 0;
-        var tps = (typeof r.roster_decode_tps === "number" && r.roster_decode_tps > 0) ? r.roster_decode_tps : 0;
-        var mlx = r.roster_backend === "mlx" ? 1 : 0;
-        return [ready, tps, mlx];
+        var availability = status.indexOf(r.roster_status), ctx = r.meta.n_ctx;
+        // Prefer a coding-sized window, then avoid a cold start. Above 64K
+        // extra capacity is less useful for a default than measured speed.
+        var tps = r.roster_decode_tps;
+        return [ctx >= 32768 ? 1 : 0, availability, Math.min(ctx, 65536),
+                typeof tps === "number" && isFinite(tps) && tps > 0 ? tps : 0];
       }
-      var bestRank = rank(best);
-      for (var i = 1; i < rows.length; i++) {
-        var cur = rank(rows[i]);
-        if (cur[0] > bestRank[0] ||
-            (cur[0] === bestRank[0] && (cur[1] > bestRank[1] ||
-            (cur[1] === bestRank[1] && cur[2] > bestRank[2])))) {
-          best = rows[i];
-          bestRank = cur;
-        }
+      function better(a, b) {
+        for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] > b[i];
+        return false;
       }
-      return best.id;
+      var best = "", score;
+      for (var i = 0; i < rows.length; i++) {
+        // Do not select a confirmation-only profile for an unattended launch.
+        var r = rows[i];
+        if (!physical(r)) continue;
+        if (r.roster_status === "stopped" && r.roster_start_plan !== undefined && r.roster_start_plan !== "start") continue;
+        var candidate = rank(r);
+        if (!score || better(candidate, score)) { best = rows[i].id; score = candidate; }
+      }
+      return best;
     }
-  '
+  ' "$@"
 }
 
 if [ "$#" -lt 1 ]; then
@@ -160,13 +177,40 @@ case "$cmd" in
       exit 127
     }
     require_router
-    if [ -z "$model" ]; then
-      model=$(fetch_models | pick_default_model)
-      if [ -z "$model" ]; then
-        printf 'No models are installed in Roster.\n' >&2
-        exit 1
-      fi
+    if [ "$agent" = opencode ]; then
+      # A model option after the launcher separator belongs to OpenCode.
+      # Keep its argv intact rather than passing two competing model flags.
+      client_model=
+      take_model=false
+      for arg do
+        if [ "$take_model" = true ]; then
+          take_model=false
+        else
+          case "$arg" in
+            --) break;;
+            --model|-m) take_model=true; continue;;
+            --model=*|-m=*) arg=${arg#*=};;
+            -m?*) arg=${arg#-m};;
+            *) continue;;
+          esac
+        fi
+        [ -z "$client_model$model" ] || { printf 'Specify only one model in roster or OpenCode arguments.\n' >&2; exit 2; }
+        case "$arg" in
+          roster/?*) client_model=$arg;;
+          *) printf 'Use an OpenCode model from the reviewed roster provider: --model roster/ID.\n' >&2; exit 2;;
+        esac
+      done
+      [ "$take_model" = false ] || { printf 'Missing OpenCode model ID.\n' >&2; exit 2; }
+      if [ -n "$client_model" ]; then exec opencode "$@"; fi
     fi
+    case "$agent:$model" in
+      opencode:roster/*|*:)
+        model=$(fetch_models | select_model "$agent" "$model")
+        if [ -z "$model" ]; then
+          printf 'No usable local model or matching role found in Roster. Check roster models.\n' >&2
+          exit 1
+        fi;;
+    esac
     base="http://127.0.0.1:$port"
     case "$agent" in
       claude)
@@ -181,10 +225,14 @@ case "$cmd" in
         export OPENAI_API_KEY="roster-local"
         exec codex -m "$model" "$@";;
       opencode)
-        export OPENAI_BASE_URL="$base/v1"
-        export OPENAI_API_KEY="roster-local"
-        exec opencode "$@";;
+        # The reviewed roster provider defines the loopback URL and model
+        # catalog. Never write a config or substitute a built-in provider.
+        case "${1:-}" in
+          run) shift; exec opencode run --model "roster/$model" "$@";;
+          *) exec opencode --model "roster/$model" "$@";;
+        esac;;
       omp)
+        export ROSTER_LAUNCH_MODEL="$model" ROSTER_LAUNCH_PORT="$port"
         exec omp --model "roster/$model" "$@";;
     esac;;
   *)

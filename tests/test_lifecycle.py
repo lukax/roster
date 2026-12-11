@@ -665,6 +665,102 @@ esac''')
         self.assertTrue(self.job(B).exists())
         self.assertFalse(self.job(A).exists())
 
+    def test_model_settings_preview_and_sampling_defaults(self):
+        weights = self.home / 'Models/Hub/Qwen4-Q4_K_M.gguf'
+        self.record(A).write_text(json.dumps({'path': str(weights)}))
+        manifest = self.assert_command('next-profile', A).splitlines()
+        self.assertEqual(manifest, ['5120 metal 65536 1 f16 none none', str(weights), '-', '-'])
+        self.assertFalse(self.job(A).exists())
+        self.assert_command('start', A)
+        argv = self.home / 'job-argv' / (PREFIX + A)
+        self.assertNotIn('--temp', argv.read_text().splitlines())
+        sampler = self.control / 'sampling' / A
+        sampler.parent.mkdir()
+        sampler.write_text('0.75 0.90 0.02 1.15 custom\n')
+        self.assert_command('restart', A)
+        args = argv.read_text().splitlines()
+        for flag, value in [('--temp', '0.75'), ('--top-p', '0.90'), ('--min-p', '0.02'), ('--repeat-penalty', '1.15')]:
+            self.assertEqual(args[args.index(flag) + 1], value)
+
+    def test_splash_uses_one_fixed_slot_and_ignores_llama_settings(self):
+        # This private launchctl records argv without registering or executing a worker.
+        weights = self.home / 'Models/Hub/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf'
+        worker = self.helpers / 'splash-worker'
+        executable(worker, '[ "$#" = 1 ] && [ "$1" = --version ]')
+        executable(self.helpers / 'model-admission', '''
+case "$1" in
+  --profile|--preflight)
+    printf '%s splash %s 1 bf16 none none\\n%s\\n-\\n-\\n%s\\n' "${CHARGE:-53248}" "${CTX:-4096}" "$WEIGHTS" "${PACKAGE:-$WEIGHTS.splash}";;
+  --verify-splash-runtime) [ -z "$DAMAGED" ] || { echo 'blocked untrusted helper'; exit 1; }; echo ok;;
+  --admit) echo 'start fits';;
+  *) exit 1;;
+esac''')
+        self.env.update(WEIGHTS=str(weights), IDLE_MINUTES='5')
+        for directory, value in [('parallel', '4'), ('ctx', '65536 q4'), ('spec', 'off'), ('draft', B),
+                                 ('reasoning', '4096'), ('sampling', '0.6 0.9 0.0 1.0'), ('caps', 'vision')]:
+            (self.control / directory).mkdir()
+            (self.control / directory / A).write_text(value + '\n')
+        self.assertEqual(self.assert_command('plan-library', A), '4096 splash start fits')
+        self.assertEqual(self.assert_command('next-profile', A).splitlines(),
+                         ['53248 splash 4096 1 bf16 none none', str(weights), '-', '-', str(weights) + '.splash'])
+        for unsafe in [dict(CHARGE='5120'), dict(CTX='65536'), dict(PACKAGE=str(self.home / 'foreign')),
+                       dict(DAMAGED='1')]:
+            self.assert_command('start', A, code=1, **unsafe)
+            self.assertFalse(self.job(A).exists())
+        self.assert_command('start', A)
+        argv = (self.home / 'job-argv' / (PREFIX + A)).read_text().splitlines()
+        self.assertEqual(argv[:3], ['/usr/bin/env', 'ROSTER_RESERVATION_MIB=53248', 'ROSTER_DRAFT_ID=none'])
+        self.assertEqual(argv[4:], [str(worker), '--model', str(weights), '--package', str(weights) + '.splash',
+                                    '--alias', 'Qwen4-35B-A3B-Uncensored-AD', '--host', '127.0.0.1',
+                                    '--port', '8091', '--ctx-size', '4096', '--sleep-idle-seconds', '300'])
+        # The submitted identity, not the current preference, controls discovery/web UI.
+        self.assertEqual(self.assert_command('inspect-library', A).split(maxsplit=6)[3:6], ['4096', 'splash', '-'])
+        self.assertIn('untrusted helper', self.assert_command('restart', A, code=1, DAMAGED='1'))
+        self.assertTrue(self.job(A).exists())
+
+    def test_queued_mlx_reports_submitted_window_without_llama_controls(self):
+        weights = self.home / 'Models/Hub/Model-4bit'
+        weights.mkdir()
+        executable(self.helpers / 'mlx-worker', 'exit 1')
+        executable(self.helpers / 'model-admission', '''
+case "$1" in
+  --profile|--preflight) printf '5120 mlx 32768 1 q8 none none\\n%s\\n-\\n-\\n' "$WEIGHTS";;
+  --admit) echo 'start fits';;
+  *) exit 1;;
+esac''')
+        marker = self.helpers.parent / 'Resources/llama-capabilities'
+        marker.parent.mkdir()
+        marker.touch()
+        for directory, value in [('reasoning', 'off'), ('caps', 'tools'), ('sampling', '0.7 0.9 0.1 1.1')]:
+            (self.control / directory).mkdir()
+            (self.control / directory / A).write_text(value + '\n')
+        self.assert_command('start', A, WEIGHTS=str(weights))
+        argv = self.home / 'job-argv' / (PREFIX + A)
+        args = argv.read_text().splitlines()
+        self.assertNotIn('--reasoning-budget', args)
+        self.assertNotIn('--capabilities', args)
+        self.assertEqual(args[args.index('--temp') + 1], '0.7')
+        # Older MLX registrations accepted these llama flags but ignored them.
+        with argv.open('a') as stream:
+            stream.write('--reasoning-budget\n0\n--parallel\n4\n')
+        self.job(A).write_text(str(os.getpid()))
+        self.assertEqual(self.assert_command('inspect-library', A).split(maxsplit=6)[3:],
+                         ['32768', 'mlx', '-', 'queued/loading (see server.log)'])
+
+    def test_forged_splash_preference_never_falls_back_to_llama(self):
+        helper = self.production_helper()
+        folder = self.home / 'Models/Hub'
+        path = folder / 'Qwen4-35B-A3B-Uncensored-AD-IQ4_XS.gguf'
+        path.write_bytes(profile_gguf('qwen4exp'))
+        self.record(A).write_text(json.dumps(dict(path=str(path), sizes=[path.stat().st_size])))
+        (self.control / 'backend').mkdir()
+        (self.control / 'backend' / A).write_text('splash\n')
+        env = dict(self.env, CFFIXED_USER_HOME=str(self.home))
+        for verb in ['--profile', '--splash-available']:
+            result = subprocess.run([helper, verb, A], capture_output=True, text=True, env=env, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue(result.stdout.startswith('blocked '), result.stdout)
+
     def test_admitted_pool_draft_projector_and_registered_reservation(self):
         helper = self.production_helper()
         self.env.update(CFFIXED_USER_HOME=str(self.home), FILE_ADMISSION=str(helper))
@@ -754,7 +850,10 @@ esac''')
         folder = self.home / 'Models/Hub'
         target_path = folder / 'Target-Q8.gguf'
         draft_path = folder / 'Draft-DFlash.gguf'
-        target_path.write_bytes(profile_gguf('qwen', 2))
+        target_path.write_bytes(profile_gguf('qwen4exp', 2, extra_uint32={
+            'ssm.inner_size': 4096, 'ssm.state_size': 128, 'ssm.group_count': 16,
+            'ssm.time_step_rank': 32, 'full_attention_interval': 4, 'hyper_connection.count': 4,
+        }))
         target = 'hub-' + hashlib.sha256(os.fsencode(target_path)).hexdigest()
         draft_id = 'hub-' + hashlib.sha256(os.fsencode(draft_path)).hexdigest()
         self.record(target).write_text(json.dumps({'path': str(target_path), 'sizes': [target_path.stat().st_size]}))
@@ -765,15 +864,29 @@ esac''')
             draft_path.write_bytes(data)
             self.record(draft_id).write_text(json.dumps({'path': str(draft_path), 'sizes': [draft_path.stat().st_size]}))
 
-        write_draft(profile_gguf('dflash', 1, extra_uint32={'conv_kernel_size': 2, 'selector_rank': 256}))
+        write_draft(profile_gguf('dflash', 1, extra_uint32={
+            'conv_kernel_size': 2, 'selector_rank': 256, 'block_size': 8, 'conv_group_size': 16, 'selector_top_k': 8,
+        }))
         self.assert_command('start', target)
         argv = (self.home / 'job-argv' / (PREFIX + target)).read_text().splitlines()
         self.assertEqual(argv[argv.index('--spec-type') + 1], 'ngram-simple,draft-dflash2')
         self.assertEqual(argv[argv.index('--spec-draft-p-min') + 1], '0.4')
         self.assertEqual(argv[argv.index('--model-draft') + 1], str(draft_path))
+        self.assertNotIn('--spec-draft-n-max', argv)
+        self.assertNotIn('GGML_METAL_K512_MIN_ROWS=2', argv)
         self.assert_command('stop', target)
 
         (self.control / 'spec').mkdir(exist_ok=True)
+        (self.control / 'spec' / target).write_text('dflash2-code\n')
+        self.assert_command('start', target)
+        argv = (self.home / 'job-argv' / (PREFIX + target)).read_text().splitlines()
+        self.assertEqual(argv[argv.index('--spec-draft-n-max') + 1], '7')
+        self.assertEqual(argv[argv.index('--spec-draft-p-min') + 1], '0.4')
+        m5_max = subprocess.check_output(['/usr/sbin/sysctl', '-n', 'machdep.cpu.brand_string'], text=True).strip() == 'Apple M5 Max'
+        self.assertEqual('GGML_METAL_K512_MIN_ROWS=2' in argv, m5_max)
+        self.assertEqual(argv[argv.index('--model-draft') + 1], str(draft_path))
+        self.assert_command('stop', target)
+
         (self.control / 'spec' / target).write_text('dflash2-prob\n')
         self.assert_command('start', target)
         argv = (self.home / 'job-argv' / (PREFIX + target)).read_text().splitlines()
@@ -1023,23 +1136,27 @@ esac''')
         self.assertEqual(args[-2:], ['--capabilities', 'tools'])
 
         rfile.write_text('off\n')
+        self.assertEqual(self.assert_command('inspect-library', A).split(maxsplit=6)[5], '4096')
         self.assert_command('restart', A)
         args = (self.home / 'argv').read_text().splitlines()
         self.assertEqual(args[args.index('--reasoning-budget') + 1], '0')
 
         rfile.write_text('unlimited\n')
+        self.assertEqual(self.assert_command('inspect-library', A).split(maxsplit=6)[5], '0')
         self.assert_command('restart', A)
         args = (self.home / 'argv').read_text().splitlines()
         self.assertEqual(args[args.index('--reasoning-budget') + 1], '-1')
+        rfile.unlink()
+        self.assertEqual(self.assert_command('inspect-library', A).split(maxsplit=6)[5], '-1')
 
         # Symlinked reasoning file must be ignored
         decoy = self.home / 'decoy-reasoning'
         decoy.write_text('off\n')
-        rfile.unlink()
         rfile.symlink_to(decoy)
         self.assert_command('restart', A)
         args = (self.home / 'argv').read_text().splitlines()
         self.assertNotIn('--reasoning-budget', args)
+        self.assertEqual(self.assert_command('inspect-library', A).split(maxsplit=6)[5], 'default')
 
         # Never enable a manual slot-file API or pass an unsupported runtime flag.
         scdir = self.control / 'slotcache'
@@ -1053,6 +1170,30 @@ esac''')
         self.assertIn('--warm-slots-on-sleep', args)
         self.assertNotIn('--slot-save-path', args)
         self.assertEqual(args[-2:], ['--capabilities', 'tools'])
+
+    def test_library_kv_contracts(self):
+        def parse_kv(text):
+            return dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
+
+        stopped = parse_kv(self.assert_command('inspect-library-kv', A))
+        self.assertEqual(stopped['port'], '0')
+        self.assertEqual(stopped['mode'], 'auto')
+        self.assertEqual(stopped['state'], 'stopped')
+
+        planned = parse_kv(self.assert_command('plan-library-kv', A))
+        self.assertEqual(planned['backend'], 'metal')
+        self.assertEqual(planned['plan'], 'start fits')
+
+        self.assert_command('start', A)
+        legacy = self.assert_command('inspect-library', A).split(maxsplit=6)
+        running = parse_kv(self.assert_command('inspect-library-kv', A))
+        self.assertEqual(running['worker'], legacy[0])
+        self.assertEqual(running['port'], legacy[1])
+        self.assertEqual(running['mode'], legacy[2])
+        self.assertEqual(running['context'], legacy[3])
+        self.assertEqual(running['backend'], legacy[4])
+        self.assertEqual(running['budget'], legacy[5])
+        self.assertEqual(running['state'], legacy[6])
 
     def test_persistent_folder_scan_and_launch(self):
         # Only memory policy and launchd are simulated. Use the production app

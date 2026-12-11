@@ -72,6 +72,9 @@ if [ -x "$mlx_cache/mlx-worker" ]; then
   fi
   /usr/bin/codesign --force --options runtime $timestamp --sign "${CODESIGN_IDENTITY:--}" "$app/Contents/Helpers/mlx-worker"
 fi
+if [ "$reuse" = no ]; then
+  /bin/sh packaging/bundle-splash.sh "$app" "$work" "$network"
+fi
 app_srcs=$(app_sources)
 xcrun swiftc -target "arm64-apple-macosx$minimum" -swift-version 5 -O $app_srcs -o "$app/Contents/MacOS/LocalModels"
 /usr/bin/plutil -create xml1 "$app/Contents/Info.plist"
@@ -82,6 +85,11 @@ p="$app/Contents/Info.plist"
 /usr/bin/plutil -insert CFBundleDisplayName -string Roster "$p"
 # The sealed installer and recovery helper must agree on the archive's root.
 /usr/bin/plutil -insert RosterRecoveryBundle -string "$bundle_name" "$p"
+if [ "$reuse" = no ]; then
+  splash_hash=$(/usr/bin/codesign -dvvv "$app/Contents/Helpers/splash-worker" 2>&1 | /usr/bin/sed -n 's/^CDHash=//p')
+  printf '%s\n' "$splash_hash" | /usr/bin/grep -Eq '^[0-9a-f]{40}$' || fail 'Cannot identify the signed Splash worker.'
+  /usr/bin/plutil -insert RosterSplashWorkerCDHash -string "$splash_hash" "$p"
+fi
 /usr/bin/plutil -insert CFBundlePackageType -string APPL "$p"
 /usr/bin/plutil -insert LSUIElement -bool YES "$p"
 /usr/bin/plutil -insert LSMinimumSystemVersion -string "$minimum" "$p"

@@ -3,11 +3,13 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum ModelWorkload: String, CaseIterable {
-    case chat, coding
+    case automatic, chat, coding
 
-    var tokens: Int { self == .chat ? 8192 : 65536 }
+    // An automatic download suggestion still targets an ordinary 8K chat.
+    // A local, already usable model doesn't need a download to clear that bar.
+    var tokens: Int { self == .coding ? 65_536 : 8192 }
     var contextLabel: String { ContextPreference.formatTokens(tokens) }
-    var label: String { "\(self == .chat ? "Chat" : "Coding") · \(contextLabel)" }
+    var label: String { self == .automatic ? "Automatic" : "\(self == .chat ? "Chat" : "Coding") · \(contextLabel)" }
 }
 
 /// A pre-download estimate for one runnable family, not a plan for a particular context.
@@ -41,13 +43,13 @@ struct CatalogFit {
 enum CatalogPick: String, CaseIterable {
     case largest = "Largest in base budget"
     case smaller = "More memory headroom"
-    case fast4Bit = "Fast 4-bit"
+    case fast4Bit = "4-bit alternative"
 
     var reason: String {
         switch self {
         case .largest: return "Largest model whose base estimate fits this budget."
         case .smaller: return "Next smaller download of the same model; speed on this Mac is unmeasured."
-        case .fast4Bit: return "4-bit speed/quality sweet spot on Apple Silicon — avoids heavy 8-bit bandwidth and slow 2-bit dequant."
+        case .fast4Bit: return "A 4-bit alternative in the base budget. Speed and workload fit have not been verified on this Mac."
         }
     }
 }
@@ -55,7 +57,7 @@ enum CatalogPick: String, CaseIterable {
 @MainActor
 final class CatalogModel: ObservableObject {
     @Published var query = ""
-    @Published var workload: ModelWorkload = .chat
+    @Published var workload: ModelWorkload = .automatic
     @Published var showingLocalImport = false
     @Published var localPath = "~/Models" {
         didSet { if oldValue != localPath { localEntries = []; localMessage = nil; detectedFolder = nil } }
@@ -180,6 +182,16 @@ final class CatalogModel: ObservableObject {
         didSet { updateVisibleFiles() }
     }
     @Published var confirming = false
+    @Published private(set) var splashSupported = false
+    @Published var includeSplash = true
+    var offersSplash: Bool { splashSupported && chosen.contains(SplashPackage.first) }
+    var installingSplash: Bool { offersSplash && includeSplash }
+    func reviewRevisions(_ revision: HubRevision) -> [String] {
+        guard installingSplash else { return [revision.sha] }
+        if chosen.count == 1 || revision.sha == Hub.splashRevision.sha { return [Hub.splashRevision.sha] }
+        return [Hub.splashRevision.sha, revision.sha]
+    }
+    private let splashSupport: @Sendable () -> Bool
     @Published var inspectedDownload: UUID?
     @Published private(set) var submitted = ""
     @Published private(set) var repos: [String] = []
@@ -213,9 +225,11 @@ final class CatalogModel: ObservableObject {
     let requestScanFolder: () -> Void
     init(searchRepositories: @escaping (String) async throws -> [String] = Hub.search,
          loadRevision: @escaping (String) async throws -> HubRevision = Hub.files,
+         splashSupport: @escaping @Sendable () -> Bool = { Hub.supportsSplashInstall() },
          onInstall: @escaping () -> Void, requestScanFolder: @escaping () -> Void) {
         self.searchRepositories = searchRepositories
         self.loadRevision = loadRevision
+        self.splashSupport = splashSupport
         self.onInstall = onInstall
         self.requestScanFolder = requestScanFolder
     }
@@ -375,6 +389,8 @@ final class CatalogModel: ObservableObject {
         fileError = nil
         destination = nil
         confirming = false
+        splashSupported = false
+        includeSplash = true
         inspectedDownload = nil
         filter = ""
         clearSelection()
@@ -384,6 +400,12 @@ final class CatalogModel: ObservableObject {
             guard !Task.isCancelled else { return }
             do {
                 let result = try await loadRevision(id)
+                if Hub.splashCandidate(result) {
+                    let probe = splashSupport
+                    let supported = await Task.detached(priority: .utility) { probe() }.value
+                    guard !Task.isCancelled else { return }
+                    splashSupported = supported
+                }
                 guard !Task.isCancelled else { return }
                 revision = result
             } catch {
@@ -440,8 +462,7 @@ final class CatalogModel: ObservableObject {
     private func recommendations(budget: Double?) -> [CatalogPick: String] {
         guard let budget else { return [:] }
         if let cachedBestFit, cachedBestFit.budget == budget { return cachedBestFit.paths }
-        let nonDraft = modelFiles.filter { !Hub.isDraftSidecar($0.path) }
-        let candidates = nonDraft.isEmpty ? modelFiles : nonDraft
+        let candidates = modelFiles.lazy.filter { !Hub.isDraftSidecar($0.path) }
         func preferred(_ file: HubFile, over other: HubFile?) -> Bool {
             guard let other else { return true }
             return file.bytes > other.bytes || (file.bytes == other.bytes && file.path < other.path)
@@ -501,7 +522,11 @@ final class CatalogModel: ObservableObject {
 
     var summary: String {
         let count = chosen.count
-        return "\(count) \(count == 1 ? "file" : "files") · \(SizeText.bytes(totalBytes))"
+        let bytes: Int64
+        if confirming && installingSplash, let file = modelFiles.first(where: { $0.path == SplashPackage.first }) {
+            bytes = totalBytes - file.bytes + Hub.splashTargetBytes + Hub.splashExtraBytes
+        } else { bytes = totalBytes }
+        return "\(count) \(count == 1 ? "file" : "files") · \(SizeText.bytes(bytes))"
     }
 
     func install() {
@@ -509,7 +534,8 @@ final class CatalogModel: ObservableObject {
         confirming = false
         let paths = modelFiles.compactMap { chosen.contains($0.path) ? $0.path : nil }
         destination = nil
-        inspectedDownload = Downloads.shared.start(.catalog(revision, paths)) { [weak self] url in
+        let source: Downloads.Source = installingSplash ? .splash(revision, paths) : .catalog(revision, paths)
+        inspectedDownload = Downloads.shared.start(source) { [weak self] url in
             if self?.revision?.sha == revision.sha && self?.revision?.repo == revision.repo { self?.destination = url }
             self?.onInstall()
         }
@@ -673,8 +699,8 @@ struct CatalogBrowser: View {
             ForEach(ModelWorkload.allCases, id: \.self) { workload in
                 Text(workload.label).tag(workload)
             }
-        }.pickerStyle(.segmented).controlSize(.small)
-            .help("Compare model fit at this context. This does not change launch settings.")
+        }.pickerStyle(.segmented).labelsHidden().controlSize(.small)
+            .help("Automatic reuses a local model, including short-window models. Chat and Coding require the selected window per chat. None of these options change settings or download files.")
     }
 
     private var localImport: some View {
@@ -877,7 +903,7 @@ struct CatalogBrowser: View {
                                   destination: model.destination, inspected: $model.inspectedDownload)
                     .padding(.vertical, 4)
                 if model.loading {
-                    loading("Looking for GGUF models…")
+                    loading("Looking for model files…")
                 } else if let error = model.fileError {
                     message("exclamationmark.triangle", "Couldn’t open repository", error) {
                         Button("Retry Loading Files") { model.select(repo) }
@@ -903,6 +929,7 @@ struct CatalogBrowser: View {
                                                badges: model.badges(for: file.path, budget: budget),
                                                projector: model.revision.flatMap { Hub.pairedProjector(for: file.path, in: $0) },
                                                quality: model.qualityCaptions[file.path],
+                                               splash: model.splashSupported && file.path == SplashPackage.first,
                                                selected: model.chosen.contains(file.path)) {
                                     model.set(file, selected: $0)
                                 }
@@ -914,7 +941,7 @@ struct CatalogBrowser: View {
             if !model.modelFiles.isEmpty {
                 Divider()
                 HStack {
-                    Text(model.chosen.isEmpty ? "Choose a GGUF model to install" : model.summary)
+                    Text(model.chosen.isEmpty ? "Choose model files to review" : model.summary)
                         .font(.callout).foregroundStyle(.secondary)
                     Spacer(minLength: 6)
                     Button("Review Install…") { model.confirming = true }
@@ -927,7 +954,7 @@ struct CatalogBrowser: View {
     private func fileControls(_ count: Int) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Text("GGUF models").font(.headline)
+                Text("Model files").font(.headline)
                 Spacer(minLength: 2)
                 if !model.chosen.isEmpty {
                     Button("Clear selection") { model.clearSelection() }
@@ -960,11 +987,20 @@ struct CatalogBrowser: View {
                     Text("Files download to your Mac. Nothing is run. Download sizes include all required shards and paired vision projectors.")
                         .font(.callout).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    if model.offersSplash {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Toggle("Include Splash acceleration", isOn: $model.includeSplash)
+                            Text("Uses the verified IQ4_XS revision \(Hub.splashRevision.sha.prefix(8)) and a \(SizeText.bytes(Hub.splashExtraBytes)) draft. Text only · 4,096 tokens · one slot. Turn off to install the listed revision for llama.cpp.")
+                                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }.padding(9).rowSurface()
+                    }
                     VStack(alignment: .leading, spacing: 3) {
                         Label("Save to", systemImage: "folder").font(.caption.weight(.semibold))
-                        Text(verbatim: "~/Models/Hub/\(revision.repo)/\(revision.sha)/")
-                            .font(.caption.monospaced()).textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
+                        ForEach(model.reviewRevisions(revision), id: \.self) { sha in
+                            Text(verbatim: "~/Models/Hub/\(revision.repo)/\(sha)/")
+                                .font(.caption.monospaced()).textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(9).rowSurface()
                     Text("Selected files").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary).padding(.top, 2).padding(.leading, 4)
                     let selectedFiles = model.modelFiles.filter { model.chosen.contains($0.path) }
@@ -975,13 +1011,18 @@ struct CatalogBrowser: View {
                                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                                     Text(verbatim: file.path).font(.callout).textSelection(.enabled)
                                     Spacer(minLength: 0)
-                                    Text(SizeText.bytes(file.bytes)).font(.caption.monospacedDigit())
+                                    Text(SizeText.bytes(model.installingSplash && file.path == SplashPackage.first ? Hub.splashTargetBytes : file.bytes)).font(.caption.monospacedDigit())
                                         .foregroundStyle(.secondary).fixedSize()
                                 }
-                                Text(CatalogFit(bytes: file.bytes, budget: budget, workload: model.workload).caption(showHeadroom: true))
-                                    .font(.caption).foregroundStyle(.secondary)
-                                if let quality = model.qualityCaptions[file.path] {
-                                    Text(quality).font(.caption).foregroundStyle(.secondary)
+                                if model.installingSplash && file.path == SplashPackage.first {
+                                    Text("Splash reserves 52 GiB when this model starts.")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                } else {
+                                    Text(CatalogFit(bytes: file.bytes, budget: budget, workload: model.workload).caption(showHeadroom: true))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                    if let quality = model.qualityCaptions[file.path] {
+                                        Text(quality).font(.caption).foregroundStyle(.secondary)
+                                    }
                                 }
                                 if let projector = Hub.pairedProjector(for: file.path, in: revision) {
                                     Label("Includes vision projector: \(projector.path) (\(SizeText.bytes(projector.bytes)))", systemImage: "eye")
@@ -1026,7 +1067,7 @@ struct CatalogBrowser: View {
 
 private extension Downloads.Item {
     func belongs(to repo: String, sha: String? = nil) -> Bool {
-        guard case .catalog(let revision, _) = source else { return false }
+        guard let (revision, _) = source.catalogSelection else { return false }
         return revision.repo.caseInsensitiveCompare(repo) == .orderedSame && (sha == nil || revision.sha == sha)
     }
 
@@ -1086,6 +1127,7 @@ private final class RowHover: ObservableObject {
     let badges: [CatalogPick]
     let projector: HubFile?
     let quality: String?
+    let splash: Bool
     let selected: Bool
     let setSelected: (Bool) -> Void
     @StateObject private var hover = RowHover()
@@ -1137,6 +1179,7 @@ private final class RowHover: ObservableObject {
                     Text(size).font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
                 }
                 Text(caption).font(.caption).foregroundStyle((fit.remaining ?? 0) < 0 ? Color.orange : Color.secondary)
+                if splash { Label("Automatic Splash available", systemImage: "bolt").font(.caption).foregroundStyle(.secondary) }
                 if let quality { Text(quality).font(.caption).foregroundStyle(.secondary) }
                 if !badges.isEmpty {
                     HStack(spacing: 6) {

@@ -526,19 +526,26 @@ struct NativeChatView: View {
         ("/new", "Clear this conversation"),
         ("/capabilities", "Show this model's advertised capabilities"),
         ("/research", "Answer from cited public https sources"),
+        ("/parallel", "Draft independent Python functions together"),
     ]
 
-    private static func commandCompletions(for draft: String) -> [(name: String, hint: String)] {
+    private func commandCompletions(for draft: String) -> [(name: String, hint: String)] {
         let token = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard token.hasPrefix("/"), !token.contains(" ") else { return [] }
-        return commands.filter { $0.name.hasPrefix(token) && $0.name != token }
+        return Self.commands.filter {
+            ($0.name != "/parallel" || chat.supportsParallelDrafts) && $0.name.hasPrefix(token) && $0.name != token
+        }
     }
 
     private func commandCompletionsView(_ completions: [(name: String, hint: String)]) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             ForEach(completions, id: \.name) { command in
                 Button {
-                    chat.draft = command.name
+                    chat.draft = command.name == "/parallel" ? """
+                    /parallel
+                    def encode_runs(values: list[int]) -> list[tuple[int, int]]: # Encode adjacent equal values as (value, count).
+                    def decode_runs(runs: list[tuple[int, int]]) -> list[int]: # Expand the runs back into values.
+                    """ : command.name
                     composing = true
                 } label: {
                     HStack(spacing: 8) {
@@ -566,7 +573,7 @@ struct NativeChatView: View {
                         .buttonStyle(.borderless).accessibilityLabel("Dismiss history message")
                 }
             }
-            let completions = Self.commandCompletions(for: chat.draft)
+            let completions = commandCompletions(for: chat.draft)
             if !completions.isEmpty {
                 commandCompletionsView(completions)
             }

@@ -7,6 +7,7 @@ struct MLXMetadata: Equatable, Sendable {
     let modelType: String
     let trainedContext: Int?
     let kvBytesPerToken: Double?
+    let supportsQuantizedKV: Bool
     let totalWeightBytes: Int64
     let shardSizes: [Int64]
     let quantizationBits: Int?
@@ -70,6 +71,7 @@ struct MLXMetadata: Equatable, Sendable {
             modelType: config.modelType,
             trainedContext: config.trainedContext,
             kvBytesPerToken: config.kvBytesPerToken,
+            supportsQuantizedKV: config.supportsQuantizedKV,
             totalWeightBytes: total,
             shardSizes: sizes,
             quantizationBits: config.quantizationBits,
@@ -92,6 +94,7 @@ struct MLXMetadata: Equatable, Sendable {
 
     private struct Config: Decodable {
         let modelType: String, trainedContext: Int?, kvBytesPerToken: Double?, quantizationBits: Int?, hasVision: Bool, isSparseMoE: Bool
+        let supportsQuantizedKV: Bool
         private enum Key: String, CodingKey {
             case model_type, text_config, vision_config, max_position_embeddings, num_hidden_layers
             case num_attention_heads, num_key_value_heads, hidden_size, head_dim, quantization, bits
@@ -129,6 +132,10 @@ struct MLXMetadata: Equatable, Sendable {
             } else {
                 headDim = nil
             }
+            // The native worker groups KV in 64s. Its custom Qwen4 path keeps
+            // full-precision attention/indexer caches during speculative decoding.
+            supportsQuantizedKV = headDim.map { $0 % 64 == 0 } == true
+                && modelType != "qwen4_moe" && modelType != "qwen4_moe_text"
             if let layers, let kvHeads, let headDim {
                 kvBytesPerToken = Double(layers) * Double(kvHeads) * Double(headDim) * 4 // K and V, two bytes each.
             } else {

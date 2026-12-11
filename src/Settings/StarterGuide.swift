@@ -22,7 +22,7 @@ enum APISetup: String {
         case .stopped: return "No managed server is running. Start an installed model from the library."
         case .starting: return "The server is loading; its API is not ready yet."
         case .missingRuntime: return "Restore the complete Roster.app from your offline copy or app ZIP."
-        case .needsModel: return "No complete model weights found. Restore your local files, or download a model when online."
+        case .needsModel: return "Choose Add model to find a fit for this Mac, or add files you already have. Downloads require your review."
         case .failed: return "Open the model’s launch log in the library."
         case .unknown: return "The app could not verify the local endpoint."
         }
@@ -175,7 +175,7 @@ struct StarterGuide: View {
                                         .font(.caption.monospaced()).textSelection(.enabled)
                                 }
                                 HStack {
-                                    if let url { Link("Open Web UI", destination: url) }
+                                    if let url, model.offersWorkerWebUI { Link("Open Web UI", destination: url) }
                                     Button("Restart server…") { restart(model.id) }
                                         .disabled(busy || model.needsSetup)
                                 }.controlSize(.small)

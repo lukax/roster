@@ -28,6 +28,11 @@ def exercise(app, weights, denied_reason=None):
         mid = 'hub-' + key
         label = 'local.roster.' + mid
         (registry / (key + '.json')).write_text(json.dumps({'name': model.stem, 'path': str(model), 'sizes': [model.stat().st_size]}))
+        # Even an installed, cheap GGUF sidecar is not a default for coding clients.
+        draft = model.with_name('dflash2-fixture.gguf')
+        shutil.copyfile(weights, draft)
+        draft_key = hashlib.sha256(os.fsencode(draft)).hexdigest()
+        (registry / (draft_key + '.json')).write_text(json.dumps({'path': str(draft), 'sizes': [draft.stat().st_size]}))
         with socket.socket() as reservation:
             reservation.bind(('127.0.0.1', 0))
             port = reservation.getsockname()[1]
@@ -42,13 +47,20 @@ def exercise(app, weights, denied_reason=None):
             while True:
                 try:
                     with urllib.request.urlopen(base + '/models', timeout=3) as response:
-                        if any(row['id'] == mid for row in json.load(response)['data']):
+                        rows = json.load(response)['data']
+                        assert not any(row['id'] == 'hub-' + draft_key for row in rows), 'Draft helper advertised as a server'
+                        candidate = next((row for row in rows if row['id'] == mid), None)
+                        if candidate and candidate.get('roster_status') == 'stopped':
                             break
                 except OSError:
                     pass
                 assert proc.poll() is None and time.monotonic() < deadline, 'Installed model not advertised'
                 time.sleep(.25)
             assert subprocess.run(['launchctl', 'list', label], capture_output=True).returncode != 0, 'Browsing launched a worker'
+            controller = app / 'Contents/Resources/scripts/models.sh'
+            profile = subprocess.check_output([controller, 'next-profile', mid], env=env, text=True).splitlines()[0].split()
+            assert candidate['meta']['n_ctx'] == int(profile[2]) // int(profile[3]), (candidate, profile)
+            assert candidate.get('roster_start_plan'), candidate
             body = json.dumps({'model': mid, 'prompt': 'Once upon a time', 'max_tokens': 3}).encode()
             req = urllib.request.Request(base + '/completions', body, {'Content-Type': 'application/json'})
             try:
@@ -64,6 +76,11 @@ def exercise(app, weights, denied_reason=None):
             assert denied_reason is None, 'Admission allowed a launch expected to be denied'
             assert isinstance(reply['choices'][0]['text'], str) and reply['usage']['completion_tokens'] > 0, reply
             assert subprocess.run(['launchctl', 'list', label], capture_output=True).returncode == 0, 'No fixture worker'
+            if out := os.environ.get('ROSTER_COLD_PANEL_OUTPUT'):
+                worker = subprocess.check_output([controller, 'inspect', mid], env=env, text=True).split()
+                assert int(worker[0]) > 0 and int(worker[1]) > 0, worker
+                subprocess.run(['sh', 'tests/check-panel.sh', mid, worker[1], out], check=True,
+                               env=dict(env, PANEL_TEST_APP=str(app), PANEL_TEST_DEFAULTS='1'))
             print('Fresh-profile Roster listed a stopped GGUF and served its first completion without a retry.')
         finally:
             proc.terminate()

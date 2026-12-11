@@ -75,6 +75,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var inspectedStates = [String]()
     // Keep the initiating page until the accepted launch is actually ready or failed.
     private var submitted = [String: PanelRoute]()
+    private var autoBenchmarkedIDs = Set<String>()
     private var registrationCheckFailed = false
     private var busy = false, refreshing = false
     private enum ExitIntent { case requestedRestart, restarting, quit }
@@ -534,7 +535,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.landing = nil
                 let m = models[target]
                 preferredModel = m.id
-                if conversations[m.id] == nil { conversations[m.id] = (m.id, m.port, m.workerPID, ChatSession(port: m.port, modelID: m.id, modelName: m.name, mode: .general)) }
+                if conversations[m.id] == nil { conversations[m.id] = (m.id, m.port, m.workerPID, ChatSession(port: m.port, modelID: m.id, modelName: m.name, mode: .general, isSplash: m.isSplash)) }
                 path = [.dashboard, .chat(id: m.id, name: m.name, port: m.port)]
             }
         }
@@ -557,22 +558,26 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                        state: state, port: model.port, workerPID: model.workerPID, originalName: model.name, logURL: root.appendingPathComponent(model.logPath),
                        portMode: model.portMode, needsSetup: model.needsSetup, plan: humanizePlan(model.plan),
                        sharedFolderPath: WorkspaceFolder.configuredPath(modelID: model.id), source: model.source, weightsPath: model.weightsPath, sourceRoot: model.sourceRoot, healthWarning: model.healthWarning,
-                       benchmark: model.benchmark, contextTokens: LocalModelRouter.shared.context(for: .init(id: model.id, port: model.port, pid: model.workerPID)), hasVision: model.hasVision,
-                       isMLX: model.isMLX, roles: pinnedRoles, routerStats: LocalModelRouter.shared.stats(for: model.id))
+                       benchmark: model.benchmark, contextTokens: LocalModelRouter.shared.context(for: .init(id: model.id, port: model.port, pid: model.workerPID)),
+                       plannedContextTokens: state == "stopped" && model.slotContext > 0 ? model.slotContext : nil,
+                       hasVision: model.hasVision, isMLX: model.isMLX, isSplash: model.isSplash, submittedReasoningBudget: model.submittedReasoningBudget,
+                       roles: pinnedRoles, routerStats: LocalModelRouter.shared.stats(for: model.id, isSplash: model.isSplash))
         }
-        let routerRoutes = rows.filter { $0.endpointVerified && $0.workerPID > 0 }.map { m in
+        let routerRoutes = rows.filter { !$0.isDraftHelper && $0.endpointVerified && $0.workerPID > 0 }.map { m in
             LocalModelRouter.Route(worker: .init(id: m.id, port: m.port, pid: m.workerPID),
                                    alias: m.name, originalName: m.originalName ?? m.name,
-                                   reasoningBudget: ReasoningBudget.read(id: m.id, controlRoot: controlRoot), sleeping: m.state == "sleeping")
+                                   reasoningBudget: m.submittedReasoningBudget,
+                                   sleeping: m.state == "sleeping", isSplash: m.isSplash)
         }
         LocalModelRouter.shared.updateRoutes(routerRoutes)
         LocalModelRouter.shared.updateRoleAliases(roleAssignments)
         let installed: [LocalModelRouter.Installed] = ToolInventory.shared.healthy ? zip(rows, models).compactMap { row, model in
-            guard !row.needsSetup, row.stopped || row.endpointVerified || row.state == "checking" || row.state.hasPrefix("queued/loading") else { return nil }
+            guard !row.needsSetup, !row.isDraftHelper, row.stopped || row.endpointVerified || row.state == "checking" || row.state.hasPrefix("queued/loading") else { return nil }
             let context = row.contextTokens ?? model.slotContext
             guard (2...Int(Int32.max)).contains(context) else { return nil }
             let status = row.state == "sleeping" ? "sleep" : row.stopped ? "stopped" : row.state == "ready" ? "ready" : "loading"
-            return .init(id: row.id, name: row.name, context: context, status: status, isMLX: row.isMLX, decodeTokPerSec: row.benchmark?.decodeTokPerSec)
+            return .init(id: row.id, name: row.name, context: context, status: status, isMLX: row.isMLX, isSplash: row.isSplash,
+                         decodeTokPerSec: row.benchmark?.decodeTokPerSec, startPlan: row.stopped ? row.decision : nil)
         } : []
         LocalModelRouter.shared.updateInstalled(installed) { [weak self] id in
             guard let self else { throw CancellationError() }
@@ -646,7 +651,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
             })
             self.render()
-        }, openActivity: { [weak self] in self?.navigate(.activity) }, openHistory: { [weak self] in self?.navigate(.history) }, lastControlFailure: lastControlFailure, review: { [weak self] notice in self?.notice = notice; self?.render() })
+        }, openActivity: { [weak self] in self?.navigate(.activity) }, openHistory: { [weak self] in self?.navigate(.history) }, lastControlFailure: lastControlFailure, review: { [weak self] notice in self?.notice = notice; self?.render() }, onBenchmark: { [weak self] id, result in self?.applyBenchmarkResult(result, for: id) })
         if let host { host.rootView = content }
         else { let controller = NSHostingController(rootView: content); host = controller; panel.contentViewController = controller }
         // Popover size is applied when closed (next open) or by the explicit expand/resize
@@ -661,6 +666,56 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         #endif
     }
+    private func applyBenchmarkResult(_ result: ModelBenchmarkResult, for id: String) {
+        if let idx = models.firstIndex(where: { $0.id == id }) {
+            models[idx].benchmark = result
+            render()
+        }
+    }
+
+    private func maybeRunFirstStartBenchmark() {
+        #if !PANEL_TEST
+        guard !busy, !ModelBenchmark.isMeasuring else { return }
+        let controlRoot = root.appendingPathComponent("LocalModels")
+        for (idx, model) in models.enumerated() where idx < states.count {
+            guard states[idx] == "ready", !model.needsSetup,
+                  let path = model.weightsPath, !Hub.isDraftSidecar(path),
+                  model.benchmark == nil, !autoBenchmarkedIDs.contains(model.id) else { continue }
+            if conversations[model.id]?.chat.status != nil { continue }
+            if workspace?.id == model.id && workspace?.chat.status != nil { continue }
+            guard ModelBenchmarkResult.load(id: model.id, controlRoot: controlRoot).isEmpty else {
+                autoBenchmarkedIDs.insert(model.id)
+                continue
+            }
+            autoBenchmarkedIDs.insert(model.id)
+            let id = model.id, pid = model.workerPID
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(500))
+                guard let self, !self.busy, !ModelBenchmark.isMeasuring,
+                      let curIdx = self.models.firstIndex(where: { $0.id == id }),
+                      curIdx < self.states.count, self.states[curIdx] == "ready",
+                      self.models[curIdx].workerPID == pid,
+                      self.conversations[id]?.chat.status == nil,
+                      !(self.workspace?.id == id && self.workspace?.chat.status != nil) else { return }
+                let current = self.models[curIdx]
+                let panelModel = PanelModel(id: current.id, name: self.displayName(for: current),
+                                            state: self.states[curIdx], port: current.port,
+                                            workerPID: current.workerPID, weightsPath: current.weightsPath,
+                                            isMLX: current.isMLX, isSplash: current.isSplash)
+                do {
+                    let result = try await ModelBenchmark.run(model: panelModel)
+                    try ModelBenchmarkResult.save(result, id: id, controlRoot: controlRoot)
+                    ModelActivity.shared.record("Measured local speed: \(result.shortDecode).", model: panelModel.name)
+                    self.applyBenchmarkResult(result, for: id)
+                } catch {
+                    // Non-fatal: user can always measure manually from Model settings.
+                }
+            }
+            break
+        }
+        #endif
+    }
+
     private func displayName(for model: LocalModel) -> String {
         UserDefaults.standard.string(forKey: PanelModel.aliasKey(model.id)) ?? model.name
     }
@@ -742,7 +797,8 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let model = models[i]
             if workspace?.id != model.id || workspace?.port != model.port {
                 closeWorkspace()
-                let chat = ChatSession(port: model.port, modelID: model.id, modelName: model.name, mode: .workspace)
+                let chat = ChatSession(port: model.port, modelID: model.id, modelName: model.name, mode: .workspace,
+                                       isSplash: model.isSplash)
                 chat.setFileCreation(true)
                 workspace = (model.id, model.port, model.workerPID, chat)
             }
@@ -837,9 +893,10 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     self.notice = PanelNotice(title: "Cannot delete \(model.name)", detail: error.localizedDescription)
                 case .success(let (plan, token)):
                     let sizeLine = plan.weightCount == 0 ? "No weight files were found on disk." :
-                        "\(SizeText.bytes(plan.totalBytes)) across \(plan.weightCount) weight \(plan.weightCount == 1 ? "file" : "files") in \(plan.location)."
+                        "\(SizeText.bytes(plan.totalBytes)) across \(plan.weightCount + plan.packageFileCount) model files in \(plan.location)."
                     let stop = worker.pid > 0
                     let detail = "\(sizeLine)\n\nThe reviewed weights, settings, cache files and log will be moved together to the macOS Trash." +
+                        (plan.packageFileCount > 0 ? "\nIncludes \(plan.packageFileCount) verified prepared Splash files and their preparation receipt." : "") +
                         (stop ? "\n\nThe running model (port \(worker.port)) will be stopped first." : "")
                     self.notice = PanelNotice(title: "Move \(model.name) to Trash?", detail: detail,
                         button: stop ? "Stop & Move to Trash" : "Move to Trash", action: { [weak self] in
@@ -981,6 +1038,11 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self?.perform(.stop(peerID))
             }
         }
+        if source.hasPrefix("blocked needs about "), source.contains(", budget is ") {
+            return failureNotice(title, detail: friendly, button: "Find a smaller model") { [weak self] in
+                self?.perform(.addModel)
+            }
+        }
         return failureNotice(title, detail: friendly)
     }
 
@@ -1011,6 +1073,9 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let activity = ModelActivity.shared
         var previous = Dictionary(uniqueKeysWithValues: models.indices.map { (models[$0].id, $0) })
         for (model, state) in snapshots {
+            if state == "ready" || state == "sleeping" || state == "stopped" {
+                activity.clearStatusVerificationError(for: model.name)
+            }
             let index = previous.removeValue(forKey: model.id)
             let old = index.map { inspectedStates[$0] }
             let replaced = index.map { models[$0].workerPID > 0 && model.workerPID > 0 && models[$0].workerPID != model.workerPID } ?? false
@@ -1061,6 +1126,12 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 launchFailed(model, reason: "The submitted model disappeared from the managed model list before readiness could be verified.", state: nil, requestPage: page)
             } else { activity.record("Server no longer visible in the managed model list.", model: model.name) }
         }
+        if let pending = activity.pendingError,
+           pending.message == "Could not verify server status.",
+           let missingModel = pending.model,
+           !snapshots.contains(where: { $0.0.name == missingModel }) {
+            activity.clearStatusVerificationError(for: missingModel)
+        }
     }
     private static func exitDetail(_ state: String) -> String {
         // Only persist validated numeric facts, never a command's output.
@@ -1104,36 +1175,54 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let (listed, registrations) = control("registered")
             let snapshots = LocalModel.candidates(in: root, registeredHubIDs: listed ? registrations.split(separator: "\n") : []).compactMap { entry -> (LocalModel, String)? in
                 var m = entry
-                let (ok, output) = control("inspect-library", m)
-                let parts = output.split(separator: " ", maxSplits: 4)
+                let (ok, output) = control("inspect-library-kv", m)
                 // Incomplete staging isn't a library entry. A registered server remains
                 // manageable even if its weights are moved after launch (or the UI restarts).
-                guard ok, parts.count == 5, let port = Int(parts[1]), let context = Int(parts[3]) else { return m.needsSetup ? nil : (m, "Unavailable") }
+                guard ok, let info = LibraryContract.parseInspection(output) else { return m.needsSetup ? nil : (m, "Unavailable") }
+                let port = info.port
                 m.port = port
-                m.workerPID = Int(parts[0]) ?? 0
-                m.portMode = String(parts[2])
-                m.slotContext = context
-                let state = String(parts[4])
+                m.workerPID = info.workerPID
+                m.portMode = info.portMode
+                m.slotContext = info.slotContext
+                m.isSplash = info.backend == "splash"
+                if info.port > 0 { m.isMLX = info.backend == "mlx" }
+                switch info.budget {
+                case "default": m.submittedReasoningBudget = .runtimeDefault
+                case "0": m.submittedReasoningBudget = .off
+                case "-1": m.submittedReasoningBudget = .unlimited
+                default: m.submittedReasoningBudget = Int(info.budget).map(ReasoningBudget.tokens)
+                }
+                let state = info.state
                 if m.needsSetup {
                     guard PanelModel.registered(state) else { return nil }
                 }
-                if PanelModel.verifiedEndpointState(state), !m.needsSetup, let path = m.weightsPath {
+                if state == "stopped" && !m.needsSetup {
+                    let (known, output) = control("plan-library-kv", m)
+                    if known, let planned = LibraryContract.parsePlan(output) {
+                        m.slotContext = planned.slotContext
+                        m.isSplash = planned.slotContext > 0 && planned.backend == "splash"
+                        m.plan = planned.plan
+                    } else { m.plan = "blocked Could not verify the launch profile." }
+                }
+                if !m.needsSetup, let path = m.weightsPath {
                     let records = ModelBenchmarkResult.load(id: m.id, controlRoot: root.appendingPathComponent("LocalModels"))
-                    if !records.isEmpty, let worker = ModelBenchmark.Worker.inspect(id: m.id, path: path, port: port, pid: m.workerPID) {
-                        m.benchmark = records.first { $0.matches(worker.config) }
+                    if !records.isEmpty {
+                        if PanelModel.verifiedEndpointState(state), let worker = ModelBenchmark.Worker.inspect(id: m.id, path: path, port: port, pid: m.workerPID) {
+                            m.benchmark = records.first { $0.matches(worker.config) }
+                        } else if m.isSplash {
+                            if state == "stopped", let artifact = Hub.benchmarkIdentity(path: path, mlx: false) {
+                                let config = ModelBenchmarkResult.Config(modelID: m.id, artifact: artifact, backend: "splash",
+                                    contextTokens: m.slotContext, kvCache: "bf16", parallelSlots: 1,
+                                    draftPath: path + ".splash", mtp: false, generation: nil)
+                                m.benchmark = records.first { $0.matches(config) }
+                            }
+                        }
                     }
                 }
                 if state == "ready" {
                     let (overflows, truncations) = LiveModelHealth.scanLog(root.appendingPathComponent(m.logPath))
                     if overflows > 0 { m.healthWarning = "Context limit hit" }
                     else if truncations > 0 { m.healthWarning = "Output limit hit" }
-                }
-                if state == "stopped" && !m.needsSetup {
-                    let (known, output) = control("plan-slot", m)
-                    let fields = output.split(separator: " ", maxSplits: 1)
-                    if known, fields.count == 2, let context = Int(fields[0]) {
-                        m.slotContext = context; m.plan = String(fields[1])
-                    } else { m.plan = "blocked Could not verify the launch profile." }
                 }
                 return (m, PanelModel.verifiedEndpointState(state) && (m.workerPID <= 0 || !(1...65535).contains(port)) ? "Unavailable" : state)
             }
@@ -1167,6 +1256,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     self.recordInspections(snapshots)
                     self.models = list; self.states = values; self.inspectedStates = values; self.settings = latest; self.render()
                 }
+                self.maybeRunFirstStartBenchmark()
                 // Startup is a one-shot decision, even if nothing was eligible.
                 // Otherwise a later explicit Stop can trigger an immediate restart.
                 // An automatic app update preserves deliberately stopped models, too.

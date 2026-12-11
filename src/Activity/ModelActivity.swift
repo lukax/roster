@@ -99,6 +99,7 @@ private actor ActivityFile {
     private let disk: ActivityFile
     private var worker: Task<Void, Never>?
     private var restored = false, dirty = false, changedPendingError = false
+    private var clearedStatusModels = Set<String>()
 
     convenience init(file: URL) { self.init(root: file.deletingLastPathComponent(), path: file.lastPathComponent) }
 
@@ -119,7 +120,10 @@ private actor ActivityFile {
                                   message: text, model: label?.isEmpty == false ? label : nil)
         if entries.count == Self.capacity { entries.removeFirst() }
         entries.append(entry)
-        if error { pendingError = entry; changedPendingError = true }
+        if error {
+            if text == "Could not verify server status.", let m = entry.model { clearedStatusModels.remove(m) }
+            pendingError = entry; changedPendingError = true
+        }
         markDirty()
     }
 
@@ -149,6 +153,18 @@ private actor ActivityFile {
         markDirty()
     }
 
+    func clearStatusVerificationError(for model: String) {
+        let label = Self.label(model, bytes: 96)
+        guard !label.isEmpty else { return }
+        clearedStatusModels.insert(label)
+        guard let current = pendingError,
+              current.model == label,
+              current.message == "Could not verify server status." else { return }
+        pendingError = nil
+        changedPendingError = true
+        markDirty()
+    }
+
     private func markDirty() {
         dirty = true
         if storageIssue == nil { startWorker() }
@@ -171,7 +187,17 @@ private actor ActivityFile {
                     if !saved.entries.isEmpty, entries.count < Self.capacity {
                         entries.insert(contentsOf: saved.entries.suffix(Self.capacity - entries.count), at: 0)
                     }
-                    if !changedPendingError { pendingError = saved.pendingError }
+                    if !changedPendingError {
+                        if let savedError = saved.pendingError,
+                           savedError.message == "Could not verify server status.",
+                           let m = savedError.model, clearedStatusModels.contains(m) {
+                            pendingError = nil
+                            changedPendingError = true
+                            dirty = true
+                        } else {
+                            pendingError = saved.pendingError
+                        }
+                    }
                     restored = true
                 } catch { report(.read); return } // Never overwrite an unreadable history.
             }
@@ -357,10 +383,20 @@ private struct ResourceReadout: View {
                 HStack(spacing: 8) {
                     let percent = reading.cpu.map { String(format: "%02d%%", $0) } ?? "––%"
                     let memory = reading.availableGiB.map { String(format: "%02d GiB", Int($0.rounded())) } ?? "–– GiB"
-                    Text(verbatim: "CPU 100%").hidden().overlay(alignment: .trailing) { Text(verbatim: "CPU \(percent)") }
-                        .accessibilityElement(children: .ignore).accessibilityLabel("CPU \(percent)")
-                    Text(verbatim: "MEM \(memory)")
-                        .help(reading.gpuAvailableGiB.map { "Estimated GPU headroom: \(Int($0.rounded())) GiB" } ?? "Available unified memory")
+                    HStack(spacing: 3) {
+                        Image(systemName: "cpu").font(.caption2).foregroundStyle(.tertiary).accessibilityHidden(true)
+                        Text(verbatim: "100%").hidden().overlay(alignment: .trailing) { Text(verbatim: percent) }
+                    }
+                    .contentShape(Rectangle())
+                    .accessibilityElement(children: .ignore).accessibilityLabel("CPU \(percent)")
+                    .help("CPU utilization: \(percent) (system-wide)")
+                    HStack(spacing: 3) {
+                        Image(systemName: "memorychip").font(.caption2).foregroundStyle(.tertiary).accessibilityHidden(true)
+                        Text(verbatim: memory)
+                    }
+                    .contentShape(Rectangle())
+                    .accessibilityElement(children: .ignore).accessibilityLabel("MEM \(memory)")
+                    .help(reading.gpuAvailableGiB.map { "Available unified memory: \(memory) (free + inactive) · GPU headroom: \(Int($0.rounded())) GiB" } ?? "Available unified memory: \(memory) (free + inactive)")
                 }.font(.caption).monospacedDigit().accessibilityElement(children: .combine)
             } else {
                 HStack(spacing: 12) {
@@ -370,9 +406,9 @@ private struct ResourceReadout: View {
                     Divider().frame(height: 28)
                     cell("Available memory", available, symbol: "memorychip")
                 }.padding(.horizontal, 12).padding(.vertical, 10).rowSurface()
+                    .help("System-wide utilization and available memory (free + inactive). A dash means no current reading.")
             }
         }
-        .help("System-wide utilization and available memory (free + inactive). A dash means no current reading.")
         .background { VisibleResourceMonitor(includeGPU: !compact) { snapshot.reading = $0 } }
     }
 

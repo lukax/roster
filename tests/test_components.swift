@@ -34,6 +34,18 @@ import Foundation
             row.plan = plan
             precondition(row.caption == expected, "Unexpected admission caption: \(row.caption)")
         }
+        let compactPlans = [
+            ("start-anyway needs about 69.3 GiB, only 48.6 GiB live after headroom; registered 0.0 GiB", "Low memory · needs 69.3 GiB, 48.6 free"),
+            ("trial 2.0 GiB available after OS reserve; starting may cause swapping", "Low-memory trial · 2.0 GiB free"),
+            ("blocked needs about 5.1 GiB, budget is 4.0 GiB; registered 0.0 GiB", "Can’t start · needs 5.1 GiB, 4.0 budget"),
+            ("blocked needs about 69.3 GiB, only 48.6 GiB live after headroom; registered 0.0 GiB", "Can’t start · needs 69.3 GiB, 48.6 free"),
+            ("blocked Port 8089 is already in use.", "Can’t start · Port 8089 is already in use.")
+        ]
+        for (plan, expected) in compactPlans {
+            var row = stopped
+            row.plan = plan
+            precondition(row.rowCaption == expected, "Unexpected compact row caption: \(row.rowCaption)")
+        }
         precondition(model("stopped", needsSetup: true).caption == "Not installed")
         for (state, text) in [("ready", "Ready"), ("sleeping", "Sleeping"), ("checking", "Checking…")] {
             let row = model(state)
@@ -42,6 +54,36 @@ import Foundation
         }
         precondition(!stopped.endpointVerified && stopped.chatReadiness == "Stopped")
         precondition(!model("queued/loading (see server.log)").endpointVerified)
+        for corruptState in ["none 0 stopped", ""] {
+            let corrupt = model(corruptState)
+            precondition(corrupt.unavailable && !corrupt.loading, "Unrecognized state must be unavailable: \(corruptState)")
+            precondition(corrupt.caption == "Status unavailable · cannot verify server", "Unexpected caption for corrupt state: \(corrupt.caption)")
+            precondition(APISetup(models: [corrupt], runtime: true) == .unknown)
+        }
+        let inspected = LibraryContract.parseInspection(
+            "worker=1234\nport=8091\nmode=auto\ncontext=65536\nbackend=mlx\nbudget=4096\nspec=draft-mtp\nextra=foo=bar\nstate=queued/loading (see server.log)\n"
+        )
+        precondition(inspected == LibraryContract.Inspection(
+            workerPID: 1234, port: 8091, portMode: "auto", slotContext: 65536,
+            backend: "mlx", budget: "4096", state: "queued/loading (see server.log)"
+        ))
+        let minimalInspect = LibraryContract.parseInspection("port=0\nmode=auto\ncontext=0\nstate=stopped\n")
+        precondition(minimalInspect == LibraryContract.Inspection(
+            workerPID: 0, port: 0, portMode: "auto", slotContext: 0,
+            backend: "default", budget: "-", state: "stopped"
+        ))
+        precondition(LibraryContract.parseInspection("port=bad\nmode=auto\ncontext=0\nstate=stopped\n") == nil)
+        precondition(LibraryContract.parseInspection("port=0\nmode=auto\ncontext=0\n") == nil)
+        let parsedPlan = LibraryContract.parsePlan(
+            "context=65536\nbackend=splash\nfuture=ignored\nplan=blocked flag --foo=bar\n"
+        )
+        precondition(parsedPlan == LibraryContract.Plan(
+            slotContext: 65536, backend: "splash", plan: "blocked flag --foo=bar"
+        ))
+        precondition(LibraryContract.parsePlan("context=4096\nplan=start fits\n") == LibraryContract.Plan(
+            slotContext: 4096, backend: "default", plan: "start fits"
+        ))
+        precondition(LibraryContract.parsePlan("context=4096\n") == nil)
         let rawHub = "local.roster.hub-6a0b99481f04dd668f146ea7e6e4e1df5069e5eafc8dc2c277ec3b1a8dfe148e"
         let memMsg = "Cannot verify the memory reserved by \(rawHub). Stop that model before starting another."
         precondition(PlanContract.referencedModelID(in: memMsg) == "hub-6a0b99481f04dd668f146ea7e6e4e1df5069e5eafc8dc2c277ec3b1a8dfe148e")
@@ -177,6 +219,9 @@ import Foundation
         var iq4Row = PanelModel(id: "iq4", name: "Qwen4-35B-A3B-Uncensored", state: "stopped", port: 0)
         iq4Row.weightsPath = "/Models/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf"
         precondition(iq4Row.quantTag == "IQ4_XS" && !iq4Row.isDraftHelper)
+        let splashRow = PanelModel(id: "iq4", name: iq4Row.name, state: "ready", port: 8091, isSplash: true)
+        precondition(splashRow.endpointVerified && !splashRow.offersWorkerWebUI,
+                     "Splash is an API endpoint; its raw port is not a browser chat")
 
         var dupRow = PanelModel(id: "dup", name: "Qwen4 (Q4_K_M)", state: "stopped", port: 0)
         dupRow.weightsPath = "/Models/Qwen4-UD-Q4_K_M.gguf"
@@ -191,6 +236,7 @@ import Foundation
         draftRow.plan = "start needs about 0.4 GiB"
         precondition(draftRow.quantTag == "Q4_K_M" && draftRow.isDraftHelper && !draftRow.canRequestStart)
         precondition(Hub.isDraftSidecar("MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf") && !Hub.isDraftSidecar("Qwen4-35B-A3B-Q8_0.gguf"))
+        precondition(PanelModel.quantHelp("Q8_0").contains("8-bit") && PanelModel.quantHelp("IQ4_XS").contains("4-bit") && PanelModel.quantHelp("BF16").contains("Full-precision"))
 
         print("Verified model-only catalog selection and repositories without weights.")
     }

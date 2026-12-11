@@ -10,6 +10,10 @@ const controller = join(homedir(), "Applications/Roster.app/Contents/Resources/s
 const preferences = join(homedir(), "Library/Preferences/local.roster.model-controls");
 const bundled = ["qwen", "deepseek", "deepseek41-coder"];
 const provider = "roster";
+// `roster start omp` selects a stable API id before omp loads this provider.
+// Bind just that selection to its wire id; leave normal /model labels alone.
+const launchModel = process.env.ROSTER_LAUNCH_MODEL;
+const launchPort = process.env.ROSTER_LAUNCH_PORT;
 
 async function preference(key: string) {
 	try {
@@ -23,7 +27,8 @@ async function preference(key: string) {
 async function routerURL() {
 	const [enabled, savedPort] = await Promise.all([preference("unifiedRouterEnabled"), preference("unifiedRouterPort")]);
 	if (/^(0|no|false)$/i.test(enabled ?? "")) return;
-	const port = Number(savedPort);
+	const port = Number(launchPort ?? savedPort);
+	if (launchPort !== undefined && (!Number.isInteger(port) || port < 1024 || port > 65535)) return;
 	return `http://127.0.0.1:${Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : 11435}`;
 }
 
@@ -85,6 +90,9 @@ async function discover() {
 				wire: row.id, url, context: row.meta.n_ctx, unified: true })),
 		};
 	}
+	// A session launched against the unified API must not silently rediscover
+	// a direct worker when the chosen router disappears.
+	if (launchPort !== undefined) return { ids: new Set<string>(), models: [] };
 	const ids = new Set([...bundled, ...(await inspect("registered")).split(/\s+/).filter(id => /^hub-[a-zA-Z0-9_-]+$/.test(id))]);
 	const observations = await Promise.allSettled(Array.from(ids, describe));
 	return { ids, models: observations.flatMap(obs => obs.status === "fulfilled" && obs.value ? [obs.value] : []) };
@@ -107,7 +115,7 @@ export default async function roster(pi: ExtensionAPI) {
 	let registered = false;
 	async function refresh() {
 		const { ids, models } = await discover();
-		const routes = new Map(models.map(r => [pickerID(r.id, r.name, ids), r] as const));
+		const routes = new Map(models.map(r => [r.unified && r.id === launchModel ? r.id : pickerID(r.id, r.name, ids), r] as const));
 		if (registered) { pi.unregisterProvider(provider); registered = false; }
 		if (!routes.size) return [];
 		const displayName = (r: typeof models[number]) => r.status ? `${r.name} (${r.status})` : r.name;

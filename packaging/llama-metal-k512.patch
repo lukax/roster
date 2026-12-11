@@ -1,0 +1,120 @@
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -7,6 +7,7 @@
+ #include "ggml-impl.h"
+ 
+ #include <cassert>
++#include <cstdlib>
+ #include <memory>
+ #include <string>
+ #include <unordered_map>
+@@ -1582,6 +1583,24 @@
+             }
+     };
+ 
++    // A K=512 expert row has two K blocks; the unsplit kernel only uses half
++    // the lanes. Pack two independent output tiles, only on complete row tiles.
++    if ((tsrc0 == GGML_TYPE_Q4_K || tsrc0 == GGML_TYPE_Q5_K) &&
++        ne00 == 512 && ne01 % (2 * nr0 * nsg) == 0) {
++        static const int min_rows = [] {
++            const char * value = std::getenv("GGML_METAL_K512_MIN_ROWS");
++            if (value && value[0] && !value[1] &&
++                (value[0] == '1' || value[0] == '2' || value[0] == '4' || value[0] == '8')) {
++                return value[0] - '0';
++            }
++            return 0;
++        }();
++        if (min_rows && op->src[2]->ne[1] >= min_rows) {
++            split = true;
++            nr0 *= 2;
++        }
++    }
++
+     snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
+     snprintf(name, 256, "%s_nsg=%d_split=%d", base, nsg, split);
+ 
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -1518,6 +1518,22 @@
+     kernel_mul_mv_q3_K_f32_impl<N_R0_Q3_K, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+ }
+ 
++// Match the unsplit simd_sum tree, including its inactive lanes, for each
++// independently packed row. Q5 uses two lanes per quartet; Q4 uses lanes 0–15.
++template<bool q5>
++inline float mul_mv_k512_sum(float x, ushort lane) {
++    if (!FC_mul_mv_split) {
++        return simd_sum(x);
++    }
++    const ushort src = q5 ? (lane / 4) * 2 + lane % 2 : lane % 16;
++    const bool live = q5 ? lane % 4 < 2 : lane < 16;
++    const float lo = simd_shuffle(x, src);
++    const float hi = simd_shuffle(x, ushort(src + 16));
++    const float a = simd_sum(live ? lo : 0.0f);
++    const float b = simd_sum(live ? hi : 0.0f);
++    return lane < 16 ? a : b;
++}
++
+ template<int nr0, typename args_t>
+ void kernel_mul_mv_q4_K_f32_impl(
+         args_t args,
+@@ -1534,7 +1550,7 @@
+     constexpr uint16_t kmask2 = 0x0f0f;
+     constexpr uint16_t kmask3 = 0xc0c0;
+ 
+-    const short ix = tiisg/8;  // 0...3
++    const short ix = (FC_mul_mv_split ? tiisg % 16 : tiisg) / 8;
+     const short it = tiisg%8;  // 0...7
+     const short iq = it/4;     // 0 or 1
+     const short ir = it%4;     // 0...3
+@@ -1545,7 +1561,7 @@
+     const int r1 = tgpig.y;
+     const int im = tgpig.z;
+ 
+-    const int first_row = (r0 * NSG + sgitg) * nr0;
++    const int first_row = ((r0 * NSG + sgitg) * (FC_mul_mv_split ? 2 : 1) + (FC_mul_mv_split ? tiisg / 16 : 0)) * nr0;
+ 
+     const uint i12 = im%FC_mul_mv_ne12;
+     const uint i13 = im/FC_mul_mv_ne12;
+@@ -1619,8 +1635,8 @@
+     device float * dst_f32 = (device float *) dst + (int64_t)im*args.ne0*args.ne1 + (int64_t)r1*args.ne0;
+ 
+     for (int row = 0; row < nr0 && first_row + row < args.ne0; ++row) {
+-        float sum_all = simd_sum(sumf[row]);
+-        if (tiisg == 0) {
++        float sum_all = mul_mv_k512_sum<false>(sumf[row], tiisg);
++        if ((FC_mul_mv_split ? tiisg % 16 : tiisg) == 0) {
+             dst_f32[first_row + row] = sum_all;
+         }
+     }
+@@ -1657,7 +1673,7 @@
+     const int r1 = tgpig.y;
+     const int im = tgpig.z;
+ 
+-    const int first_row = (r0 * NSG + sgitg) * nr0;
++    const int first_row = ((r0 * NSG + sgitg) * (FC_mul_mv_split ? 2 : 1) + (FC_mul_mv_split ? tiisg / 16 : 0)) * nr0;
+ 
+     const uint i12 = im%FC_mul_mv_ne12;
+     const uint i13 = im/FC_mul_mv_ne12;
+@@ -1676,8 +1692,8 @@
+     constexpr uint16_t kmask2 = 0x0f0f;
+     constexpr uint16_t kmask3 = 0xc0c0;
+ 
+-    const short tid = tiisg/4;
+-    const short ix  = tiisg%4;
++    const short tid = FC_mul_mv_split ? (tiisg % 16) / 2 : tiisg / 4;
++    const short ix  = FC_mul_mv_split ? tiisg % 2 : tiisg % 4;
+     const short iq  = tid/4;
+     const short ir  = tid%4;
+ 
+@@ -1750,8 +1766,8 @@
+     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
+ 
+     for (int row = 0; row < nr0 && first_row + row < args.ne0; ++row) {
+-        const float tot = simd_sum(sumf[row]);
+-        if (tiisg == 0) {
++        const float tot = mul_mv_k512_sum<true>(sumf[row], tiisg);
++        if ((FC_mul_mv_split ? tiisg % 16 : tiisg) == 0) {
+             dst_f32[first_row + row] = tot;
+         }
+     }

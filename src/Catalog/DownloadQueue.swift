@@ -6,16 +6,32 @@ import Combine
     enum Source: Codable {
         case starter(String)
         case catalog(HubRevision, [String])
+        case splash(HubRevision, [String])
+        var catalogSelection: (HubRevision, [String])? {
+            switch self {
+            case .starter: return nil
+            case let .catalog(revision, paths), let .splash(revision, paths): return (revision, paths)
+            }
+        }
+        // A Splash review can mix one pinned target with other variants at the
+        // browsed revision. Track the actual installed model IDs, not just the listing.
+        var installations: [(HubRevision, [String])] {
+            guard let (revision, paths) = catalogSelection else { return [] }
+            guard case .splash = self else { return [(revision, paths)] }
+            let others = paths.filter { $0 != SplashPackage.first }
+            return [(Hub.splashRevision, [SplashPackage.first])] + (others.isEmpty ? [] : [(revision, others)])
+        }
         var name: String {
             switch self {
             case .starter(let id): return StarterModel.defaults.first { $0.id == id }?.name ?? id
-            case .catalog(let revision, _): return revision.repo
+            case .catalog(let revision, _), .splash(let revision, _): return revision.repo
             }
         }
         func matches(_ other: Source) -> Bool {
             switch (self, other) {
             case let (.starter(a), .starter(b)): return a == b
-            case let (.catalog(a, paths), .catalog(b, otherPaths)): return a.repo == b.repo && a.sha == b.sha && paths == otherPaths
+            case let (.catalog(a, paths), .catalog(b, otherPaths)), let (.splash(a, paths), .splash(b, otherPaths)):
+                return a.repo == b.repo && a.sha == b.sha && paths == otherPaths
             default: return false
             }
         }
@@ -23,6 +39,9 @@ import Combine
             switch self {
             case .starter(let id): return StarterModel.defaults.first { $0.id == id }?.installed(in: Hub.models) == true
             case .catalog(let revision, let paths): return Hub.alreadyInstalled(revision, paths: paths)
+            case .splash:
+                return (try? SplashPackage(validating: Hub.splashTarget)) != nil
+                    && installations.allSatisfy { Hub.alreadyInstalled($0.0, paths: $0.1) }
             }
         }
     }
@@ -100,9 +119,11 @@ import Combine
         }
     }
     func entryIDs(for item: Item) -> Set<String> {
-        guard case .catalog(let revision, let paths) = item.source else { return [] }
+        guard item.source.catalogSelection != nil else { return [] }
         if let entries = cachedEntries[item.id] { return entries }
-        let entries = Hub.selectedEntryIDs(revision, paths: paths)
+        let entries = item.source.installations.reduce(into: Set<String>()) {
+            $0.formUnion(Hub.selectedEntryIDs($1.0, paths: $1.1))
+        }
         cachedEntries[item.id] = entries
         return entries
     }
@@ -166,6 +187,8 @@ import Combine
                     url = try await Hub.installStarter(m, configuration: configuration(), progress: update)
                 case .catalog(let revision, let paths):
                     url = try await Hub.install(revision, paths: paths, configuration: configuration(), progress: update)
+                case .splash(let revision, let paths):
+                    url = try await Hub.installWithSplash(revision, paths: paths, configuration: configuration(), progress: update)
                 }
                 ModelActivity.shared.record("Download finished.", model: label)
                 items.removeAll { $0.id == id }; cachedEntries[id] = nil; callbacks.removeValue(forKey: id)?(url)

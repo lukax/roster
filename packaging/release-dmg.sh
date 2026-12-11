@@ -22,6 +22,17 @@ app="$work/volume/Roster.app"
 grep -q '^portable ' "$app/Contents/Resources/runtime-kind"
 codesign --verify --deep --strict "$app"
 . ./packaging/runtime.sh
+[[ $(/usr/bin/plutil -extract LSMinimumSystemVersion raw -o - "$app/Contents/Info.plist") = 14.0 ]] ||
+  fail 'The portable app must still run on macOS 14.'
+splash_component_intact "$app" || fail 'Release DMGs require the signed Splash worker, engine, shaders and notices.'
+# A plist alone cannot lower a miscompiled binary's actual deployment target.
+check_target() {
+  local target
+  target=$(/usr/bin/xcrun vtool -arch arm64 -show-build "$app/Contents/$1" | awk '$1 == "minos" {print $2}')
+  [[ $target = "$2" ]] || fail "$1 has arm64 deployment target '$target', expected '$2'."
+}
+for entry in MacOS/LocalModels Helpers/model-admission Helpers/recovery-kit; do check_target "$entry" 14.0; done
+for entry in Helpers/splash-worker Resources/splash-engine/splash; do check_target "$entry" 26.4; done
 server_help "$app/Contents/Helpers" "$work/server-help"
 has_capabilities "$work/server-help" && [[ $(cat "$app/Contents/Resources/llama-capabilities") == "$release" ]] ||
   fail 'Release DMGs require a capability-enabled llama-server and matching capability marker.'

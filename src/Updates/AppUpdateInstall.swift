@@ -143,7 +143,8 @@ enum AppUpdateInstall {
         guard try version(of: candidate) == expected else {
             throw Failure("The staged release is not the expected Roster version.")
         }
-        let current = try version(of: bundleInfo(installed))
+        let installedInfo = try bundleInfo(installed)
+        let current = try version(of: installedInfo)
         guard current < expected else {
             throw AlreadyInstalled(version: current)
         }
@@ -156,6 +157,9 @@ enum AppUpdateInstall {
         let marker = "Contents/Resources/llama-capabilities"
         if fm.fileExists(atPath: installed.appendingPathComponent(marker).path),
            !canonicalFile(staged.appendingPathComponent(marker)) { throw Failure("This release would remove runtime capability overrides.") }
+        if installedInfo["RosterSplashWorkerCDHash"] != nil && candidate["RosterSplashWorkerCDHash"] == nil {
+            throw Failure("This release would remove the installed Splash worker. Choose a Roster release that includes Splash.")
+        }
         let existing = try verify(installed), replacement = try verify(staged)
         guard replacement.hash == pin, existing.team == nil || replacement.team == existing.team else {
             throw Failure("Roster's publisher or verified release signature changed.")

@@ -348,7 +348,8 @@ import WebKit
             if ProcessInfo.processInfo.environment["PANEL_TEST_INSTALLED_FIT"] == "1" {
                 await ui.expect("installed model fits coding workload", scrolling: true) { rows in
                     let text = rows.joined(separator: " ")
-                    return text.contains("Keep installed") && text.contains("Launch estimate at 64K")
+                    return text.contains("Keep installed") && text.contains("64K") &&
+                        ["Start and chat", "Open chat", "Review switch", "Model settings"].contains { text.contains($0) }
                 }
             }
             catalog.select(repo)
@@ -888,6 +889,60 @@ import WebKit
             v.cacheDisplay(in: v.bounds, to: bitmap)
             try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: output + suffix))
         }
+        if ProcessInfo.processInfo.environment["PANEL_TEST_DEFAULTS"] == "1" {
+            do {
+                verify(.chat(id: expectedID, name: ready.name, port: expectedPort))
+                host.rootView.back(); verify(.dashboard)
+                dashboard.act(.settings); verify(.settings)
+                host.rootView.guide.openModel(expectedID); verify(.modelSettings(expectedID))
+                let ui = PanelControls(view: host.view)
+                await ui.expect("admitted profile before advanced controls", scrolling: true) { rows in
+                    let text = rows.joined(separator: " ")
+                    return text.contains("Next start") && text.contains("context per chat") && text.contains("Automatic settings")
+                        && text.contains("Advanced inference") && !text.contains("Parallel slots")
+                }
+                try capture(".model-settings.png")
+                host.rootView.back(); host.rootView.back()
+                dashboard.act(.addModel); verify(.catalog)
+                await ui.expect("automatic recommends the running model", scrolling: true) { rows in
+                    let text = rows.joined(separator: " ")
+                    return text.contains("Open chat") && text.contains(ready.name) && !text.contains("Review files")
+                }
+                try capture(".catalog.png")
+                await ui.press("Open chat")
+                verify(.chat(id: expectedID, name: ready.name, port: expectedPort))
+                print("Verified the actual worker, next-start profile and automatic Open chat in the popover.")
+                exit(0)
+            } catch { print(error); exit(1) }
+        }
+        if ProcessInfo.processInfo.environment["PANEL_TEST_SPLASH"] == "1" {
+            do {
+                verify(.chat(id: expectedID, name: ready.name, port: expectedPort))
+                require(ready.isSplash && !ready.offersWorkerWebUI, "Splash must not offer an unmanaged browser frontend")
+                guard let chat = host.rootView.localChat else { require(false, "Missing native chat"); return }
+                chat.draft = "Implement a Python function named merge_ranges that merges overlapping half-open integer intervals. Include validation and three tests. Return code only."
+                chat.send()
+                var liveMetrics = false
+                for _ in 0..<1800 where chat.status != nil {
+                    if chat.status?.contains("tok/s") == true { liveMetrics = true }
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+                require(liveMetrics, "Missing engine-reported generation metrics in the native panel")
+                guard let reply = chat.entries.last, reply.kind == .assistant, reply.text.contains("def merge_ranges") else {
+                    require(false, "Missing completed code reply: \(chat.entries.last?.text ?? "empty")"); return
+                }
+                let web = try await host.rootView.webLocation(chat)
+                require(web.fragment != nil && web.port != expectedPort, "Expected session-bound browser continuation")
+                try capture(".chat.png")
+                host.rootView.back(); verify(.dashboard)
+                dashboard.act(.settings); verify(.settings)
+                host.rootView.guide.openModel(expectedID); verify(.modelSettings(expectedID))
+                try await Task.sleep(for: .milliseconds(350))
+                try capture(".model-settings.png")
+                print("Splash served new code in native chat with live decode metrics and a session-bound browser link.")
+                exit(0)
+            } catch { print(error); exit(1) }
+        }
         if ProcessInfo.processInfo.environment["PANEL_TEST_ATTACHMENTS"] == "1" {
             do {
                 verify(.chat(id: expectedID, name: ready.name, port: expectedPort))
@@ -1117,3 +1172,97 @@ import WebKit
         } catch { print(error); exit(1) }
     }
 }
+
+// Standalone, offline settings route. The fixture controller emits manifests or
+// a blocked reason; neither an installed application nor a worker is involved.
+#if INFERENCE_SETTINGS_TEST
+@main @MainActor enum InferenceSettingsCheck {
+    static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        Task { @MainActor in
+            do { try await check(); print("Verified next-start summaries, override recovery and fixed backends."); exit(0) }
+            catch { print(error); exit(1) }
+        }
+        app.run()
+    }
+
+    private static func check() async throws {
+        let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["INFERENCE_FIXTURE_ROOT"]!)
+        let output = URL(fileURLWithPath: ProcessInfo.processInfo.environment["INFERENCE_SCREENSHOT"]!)
+        let size = CGSize(width: 450, height: 660)
+        let guide = StarterGuide(setup: StarterSetup(root: root, onInstall: {}), models: [],
+            settings: { .init(login: "Off", wiredMB: nil) }, externalServers: "", busy: false,
+            restart: { _ in preconditionFailure() }, changed: {}, openModel: { _ in }, repair: {})
+        let catalog = CatalogModel(onInstall: {}, requestScanFolder: {})
+        try (root.appendingPathComponent(SplashPackage.first).path + "\n").write(to: root.appendingPathComponent("splash-path"), atomically: true, encoding: .utf8)
+        func panel(_ id: String, mlx: Bool = false) -> some View {
+            var model = PanelModel(id: id, name: "Fixture model", state: "sleeping", port: 48000)
+            model.isMLX = mlx
+            model.weightsPath = root.appendingPathComponent(id == "hub-splash" ? SplashPackage.first : id).path
+            return ModelPanel(route: .modelSettings(id), dashboard: Dashboard(models: [model], busy: false) { _ in preconditionFailure() },
+                guide: guide, focusLocalServices: false, catalog: catalog, workspace: nil, localChat: nil, historyChat: nil,
+                settingsOrigin: nil, settings: guide.settings, changed: {}, notice: nil, banner: nil, back: {}, confirm: {},
+                expanded: false, size: size, capsDirectory: root.appendingPathComponent("caps"),
+                capsRestart: { _ in preconditionFailure("Unexpected restart") }, toggleSize: {}, resize: { _ in }, resizeCommit: {},
+                presentFilePanel: { _, _ in }, webLocation: { _ in throw CancellationError() }, webFailure: { _ in },
+                shareFolder: { _, _ in }, openActivity: {}, openHistory: {}, lastControlFailure: nil, review: { _ in })
+                .background(Color(nsColor: .windowBackgroundColor))
+        }
+        try ParallelSlotsPreference.write(2, id: "hub-metal", controlRoot: root)
+        let host = NSHostingView(rootView: panel("hub-metal"))
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host; window.makeKeyAndOrderFront(nil)
+        let ui = PanelControls(view: host)
+        await ui.expect("per-chat context rather than total pool", scrolling: true) { rows in
+            let text = rows.joined(separator: " ")
+            return text.contains("16K context per chat") && text.contains("2 slots") && text.contains("Saved overrides: slots") &&
+                text.contains("1 draft token") && text.contains("running server") && text.contains("Advanced inference") && !text.contains("Parallel slots")
+        }
+        guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { throw CocoaError(.fileWriteUnknown) }
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        try bitmap.representation(using: .png, properties: [:])!.write(to: output)
+        await ui.press("Advanced inference")
+        await ui.expect("editable slots behind disclosure", scrolling: true) { $0.joined().contains("Parallel slots") }
+        guard host.bounds.size == size else { preconditionFailure("Disclosure resized the panel") }
+
+        try ContextPreference.write(.fixed(tokens: 32_768, kv: .q8), id: "hub-blocked", controlRoot: root)
+        host.rootView = panel("hub-blocked")
+        await ui.expect("blocked preview without stale pool") { rows in
+            let text = rows.joined(separator: " ")
+            return text.contains("Profile cannot fit") && !text.contains("16K context")
+        }
+        await ui.press("Advanced inference")
+        await ui.press("Use automatic context for next start")
+        await ui.expect("refreshed profile after resetting context", scrolling: true) { $0.joined().contains("8K context per chat") }
+        precondition(ContextPreference.read(id: "hub-blocked", controlRoot: root) == .auto)
+        precondition(ParallelSlotsPreference.read(id: "hub-metal", controlRoot: root) == 2)
+
+        try DraftModelPreference.write("hub-removed", id: "hub-draft", controlRoot: root)
+        try SpeculativePreference.write(.dflash2Code, id: "hub-draft", controlRoot: root)
+        host.rootView = panel("hub-draft")
+        await ui.expect("invalid draft diagnosis", scrolling: true) { $0.joined().contains("Choose another draft") }
+        await ui.press("Advanced inference")
+        await ui.press("Use performance defaults")
+        precondition(SpeculativePreference.read(id: "hub-draft", controlRoot: root) == .dflash2Code)
+        await ui.press("Save", excluding: "Saved")
+        await ui.expect("recovered draft profile", scrolling: true) { $0.joined().contains("8K context per chat") }
+        precondition(DraftModelPreference.read(id: "hub-draft", controlRoot: root) == nil)
+        precondition(SpeculativePreference.read(id: "hub-draft", controlRoot: root) == .auto)
+
+        for (id, caption) in [("hub-splash", "BF16 KV"), ("hub-mlx", "MLX manages")] {
+            host.rootView = panel(id, mlx: id == "hub-mlx")
+            await ui.expect("fixed backend", scrolling: true) { rows in
+                let text = rows.joined(separator: " ")
+                return text.contains(caption) && text.contains("1 slot")
+            }
+            await ui.press("Advanced inference")
+            await ui.expect("backend-appropriate advanced controls", scrolling: true) { rows in
+                let text = rows.joined(separator: " ")
+                return text.contains(id == "hub-splash" ? "Backend for next start" : "Sampling preset") &&
+                    !text.contains("Parallel slots") && !text.contains("Thinking budget") && !text.contains("Speculative decoding")
+            }
+        }
+    }
+}
+#endif

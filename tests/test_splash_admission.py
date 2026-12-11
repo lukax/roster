@@ -1,0 +1,168 @@
+"""Check production Splash selection in a private signed app, without launching a worker."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import plistlib
+import shutil
+import struct
+import subprocess
+import tempfile
+import unittest
+
+from test_lifecycle import compile_admission
+
+
+class SplashAdmission(unittest.TestCase):
+    def test_sealed_runtime_and_prepared_profile(self):
+        chip = subprocess.check_output(['/usr/sbin/sysctl', '-n', 'machdep.cpu.brand_string'], text=True).strip()
+        supported = chip == 'Apple M5 Max' and tuple(map(int, platform.mac_ver()[0].split('.')[:2])) >= (26, 4)
+        with tempfile.TemporaryDirectory(dir=Path.home()) as tmp:
+            home = Path(tmp).resolve()
+            app = home / 'Roster.app'
+            helpers = app / 'Contents/Helpers'
+            resources = app / 'Contents/Resources/splash-engine'
+            main = app / 'Contents/MacOS/LocalModels'
+            for directory in (helpers, resources, main.parent):
+                directory.mkdir(parents=True)
+            admission = helpers / 'model-admission'
+            compile_admission(admission)
+            worker = helpers / 'splash-worker'
+            for binary in (main, worker, resources / 'splash'):
+                shutil.copyfile('/usr/bin/true', binary)
+                binary.chmod(0o700)
+            shader = resources / 'splash.metallib'
+            for file in (shader, resources / 'host-step.metallib'):
+                file.write_bytes(b'sealed resource fixture')
+
+            def sign(path):
+                subprocess.run(['/usr/bin/codesign', '--force', '--timestamp=none', '-s', '-', path], check=True, capture_output=True)
+
+            for code in (worker, admission, resources / 'splash'):
+                sign(code)
+            info = subprocess.run(['/usr/bin/codesign', '-dvvv', worker], capture_output=True, check=True, text=True).stderr
+            pin = next(line.removeprefix('CDHash=') for line in info.splitlines() if line.startswith('CDHash='))
+            (app / 'Contents/Info.plist').write_bytes(plistlib.dumps(dict(CFBundleIdentifier='local.roster.model-controls',
+                CFBundleExecutable='LocalModels', CFBundlePackageType='APPL', CFBundleVersion='1', RosterSplashWorkerCDHash=pin)))
+            sign(app)
+
+            def call(*args, ok=True):
+                result = subprocess.run([admission, *args], env=dict(HOME=str(home), CFFIXED_USER_HOME=str(home), PATH='/usr/bin:/bin'),
+                                        capture_output=True, check=False, timeout=5, text=True)
+                self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+                return result.stdout.strip()
+
+            if supported:
+                self.assertEqual(call('--verify-splash-runtime'), 'ok')
+                shader.write_bytes(b'tampered')
+                self.assertIn('blocked ', call('--verify-splash-runtime', ok=False))
+                self.assertIn('blocked ', call('--splash-install-supported', ok=False))
+                shader.write_bytes(b'sealed resource fixture')
+            model = home / 'Models/Hub/org/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf'
+            model.parent.mkdir(parents=True)
+            token = hashlib.sha256(os.fsencode(model)).hexdigest()
+            model_id = 'hub-' + token
+            control = home / 'Models/LocalModels'
+            (control / 'installed').mkdir(parents=True)
+            first, second = model.name, model.name.replace('00001-of-', '00002-of-')
+            sizes = [22_629_933_344, 12_800_286_912]
+            (control / 'installed' / (token + '.json')).write_text(json.dumps(dict(path=str(model), sizes=sizes)))
+            bundle = model.with_suffix('.gguf.splash')
+            bundle.mkdir(mode=0o700)
+            stamps = {}
+
+            def sparse(base, path, length, key, prefix=b''):
+                file = base / path
+                file.parent.mkdir(mode=0o700, exist_ok=True)
+                with file.open('wb') as f:
+                    if path.endswith('.gguf'):
+                        f.write(struct.pack('<4sIQQ', b'GGUF', 3, 1, 1))
+                    else:
+                        f.write(prefix)
+                    f.truncate(length)
+                s = file.stat()
+                t, ns = divmod(s.st_ctime_ns, 10**9)
+                stamps[key] = f'{s.st_dev}:{s.st_ino}:{s.st_size}:{t}:{ns}'
+
+            for name, length in zip((first, second), sizes):
+                sparse(model.parent, name, length, 'selected/' + name)
+                sparse(bundle, 'target/' + name, length, 'target/' + name)
+            descriptor = b'{"version":1,"model":"AtomicChat/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS","target_format":"gguf","vision_format":"none"}\n'
+            for name, length in {'draft/model.safetensors': 790_326_352, 'draft/config.json': 2072, 'config.json': 317,
+                                 'tokenizer/config.json': 317, 'tokenizer/tokenizer.json': 10_085_554, 'tokenizer/tokenizer_config.json': 6192,
+                                 'tokenizer/chat_template.jinja': 11_670, 'model.json': len(descriptor)}.items():
+                sparse(bundle, name, length, name, descriptor if name == 'model.json' else b'')
+            choice = control / 'backend' / model_id
+            choice.parent.mkdir()
+
+            def llama_profile():
+                manifest = call('--profile', model_id).splitlines()
+                self.assertEqual(manifest[0].split()[1], 'metal')
+                self.assertEqual(manifest[1:], [str(model), '-', '-'])
+                return manifest
+
+            def unavailable():
+                self.assertIn('blocked ', call('--splash-available', model_id, ok=False))
+                llama_profile()  # Automatic retains the ordinary GGUF profile.
+                self.assertFalse(choice.exists())
+                choice.write_text('splash\n')
+                self.assertIn('blocked ', call('--profile', model_id, ok=False))
+                choice.unlink()
+
+            # File stamps are trusted only when pinned by the private, external preparation receipt.
+            unavailable()
+            receipt = home / 'Library/Application Support/Roster/SplashReceipts' / (token + '.json')
+            receipt.parent.mkdir(parents=True, mode=0o700)
+            receipt.write_text(json.dumps(stamps)); receipt.chmod(0o600)
+            if not supported:
+                self.assertIn('blocked ', call('--splash-install-supported', ok=False))
+                unavailable()
+                return
+            choice.write_text('llama\n')
+            budget = float(call('--context-info', model_id).split()[4])
+            original_llama = llama_profile()
+            choice.unlink()
+            if budget < 52:
+                self.assertIn('blocked ', call('--splash-install-supported', ok=False))
+                unavailable()
+                return
+
+            self.assertEqual(call('--splash-install-supported'), 'ok')
+            splash = ['53248 splash 4096 1 bf16 none none', str(model), '-', '-', str(bundle)]
+            self.assertEqual(call('--profile', model_id).splitlines(), splash)
+            self.assertEqual(call('--splash-available', model_id), 'ok')
+            self.assertFalse(choice.exists(), 'automatic selection must not persist an override')
+            remaining_mib = int(budget * 1024) - 53248
+            other = [str(remaining_mib)] if remaining_mib else []
+            self.assertEqual(call('--preflight', model_id, *other).splitlines(), splash)
+            self.assertIn('blocked ', call('--preflight', model_id, str(remaining_mib + 1), ok=False))
+
+            choice.write_text('llama\n')
+            self.assertEqual(call('--splash-available', model_id), 'ok')
+            self.assertEqual(llama_profile(), original_llama)
+            choice.unlink()
+            self.assertEqual(call('--profile', model_id).splitlines(), splash)
+
+            original = home / 'original-worker'
+            worker.rename(original)
+            self.assertIn('blocked ', call('--splash-install-supported', ok=False))
+            unavailable()
+            shutil.copy2(admission, worker)  # Valid nested code, but not the pinned worker.
+            unavailable()
+            original.replace(worker)
+
+            choice.write_text('splash\n')
+            for name, setting in [('ctx', '65536 q4'), ('parallel', '4'), ('spec', 'dflash2-code')]:
+                (control / name).mkdir()
+                (control / name / model_id).write_text(setting + '\n')
+            self.assertEqual(call('--profile', model_id).splitlines(), splash)
+            choice.unlink()
+            self.assertEqual(call('--profile', model_id).splitlines(), splash)
+            (control / 'spec' / model_id).unlink()  # llama.cpp would otherwise require a paired draft.
+            (bundle / 'draft/config.json').write_bytes(b'changed')
+            unavailable()
+
+
+if __name__ == '__main__':
+    unittest.main()

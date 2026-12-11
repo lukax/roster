@@ -25,6 +25,13 @@ jobs:
         with:
           ref: refs/tags/${{ env.TAG }}
           persist-credentials: false
+      - name: Require the Metal compiler for the bundled Splash engine
+        run: |
+          xcodebuild -version
+          if ! xcrun -sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun -sdk macosx metal --version
+          fi
       - name: Check launch contracts
         working-directory: tests
         run: python3 -m unittest test_status && sh check-launch-contracts.sh
@@ -64,8 +71,10 @@ jobs:
         id: cache-llama
         uses: actions/cache@v4
         with:
-          path: ~/Library/Caches/LocalModels-build/llama-*-patched-*
-          key: llama-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packaging/runtime.sh', 'packaging/llama-idle.patch', 'packaging/build-llama-patched.sh') }}
+          path: |
+            ~/Library/Caches/LocalModels-build/llama-patched-*
+            ~/Library/Caches/LocalModels-build/llamacpp-src-*.tar.gz
+          key: llama-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packaging/runtime.sh', 'packaging/llama-*.patch', 'packaging/build-inputs.sh', 'packaging/build-llama-patched.sh') }}
       - name: Build required capability-enabled runtime
         if: steps.cache-llama.outputs.cache-hit != 'true'
         run: sh packaging/build-llama-patched.sh online
@@ -86,13 +95,6 @@ jobs:
       - name: Build native MLX worker
         run: |
           if [ "${{ steps.cache-mlx.outputs.cache-hit }}" != "true" ]; then
-            if ! xcrun metal --version >/dev/null 2>&1; then
-              xcodebuild -downloadComponent MetalToolchain || true
-            fi
-            if ! xcrun metal --version >/dev/null 2>&1; then
-              echo "Skipping optional mlx-worker: Metal Toolchain unavailable on this runner." >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
             sh packaging/build-mlx-worker.sh
           fi
           mlx="$HOME/Library/Caches/LocalModels-build/mlx-worker-arm64/mlx-worker"
@@ -103,7 +105,11 @@ jobs:
         run: |
           test "$(uname -m)" = arm64
           /usr/bin/sandbox-exec -f tests/no-python.sb sh tests/check-runtime-tool.sh
-          APP_VERSION="${TAG#v}" /usr/bin/sandbox-exec -f tests/no-python.sb ./install.sh --package-only
+          # The audited upstream native build uses Xcode's Python for build
+          # identities. Verify the artifact restores without Python or Xcode.
+          APP_VERSION="${TAG#v}" ./install.sh --package-only
+          LOCAL_MODELS_TEST_RECOVERY_ZIP="$PWD/dist/Local Models-macOS-arm64.zip" \
+            python3 tests/test_packaging.py OfflinePackaging.test_installed_kit_restores_itself_without_checkout_or_app
           bash packaging/release-dmg.sh "${TAG#v}"
       - uses: actions/upload-artifact@v4
         with:

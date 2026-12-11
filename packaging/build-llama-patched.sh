@@ -11,17 +11,8 @@ mkdir -p "$cache"
 # Publish verified inputs and the complete output by rename, never into a live cache entry.
 work=$(mktemp -d "$cache/.llama-build.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-asset() { # filename sha256 url
-  dest="$cache/$1"
-  if [ -f "$dest" ] && printf '%s  %s\n' "$2" "$dest" | /usr/bin/shasum -a 256 -c - >/dev/null; then return; fi
-  [ "$mode" = online ] || { echo "Offline: missing or corrupt $dest" >&2; exit 1; }
-  /usr/bin/curl --disable --proto '=https' --proto-redir '=https' -fLsS "$3" -o "$work/$1"
-  printf '%s  %s\n' "$2" "$work/$1" | /usr/bin/shasum -a 256 -c - >/dev/null
-  mv -f "$work/$1" "$dest"
-}
-src_tar="llamacpp-src-$release.tar.gz"
-asset "$src_tar" 1c4ba891dd2411e1f09cf1b3c914439a272a0aaffd13f7314a1e1aea1b1e2f8d \
-    "https://github.com/ggml-org/llama.cpp/archive/refs/tags/$release.tar.gz"
+. "$(dirname "$0")/build-inputs.sh"
+llama_source
 cmake_tar=cmake-3.31.6-macos-universal.tar.gz
 asset "$cmake_tar" 330b9514f5112e5ed4fb08b8b05803b776fd9b539a6ae12927d14dcc0ee2ba8d \
     "https://github.com/Kitware/CMake/releases/download/v3.31.6/$cmake_tar"
@@ -32,6 +23,8 @@ src="$work/llama.cpp-$release"
 /usr/bin/patch -F0 -p1 -d "$src" < "$(dirname "$0")/llama-capabilities.patch"
 /usr/bin/patch -F0 -p1 -d "$src" < "$(dirname "$0")/llama-idle.patch"
 /usr/bin/patch -F0 -p1 -d "$src" < "$(dirname "$0")/llama-idle-switch.patch"
+/usr/bin/patch -F0 -p1 -d "$src" < "$(dirname "$0")/llama-dflash2-tap.patch"
+/usr/bin/patch -F0 -p1 -d "$src" < "$(dirname "$0")/llama-metal-k512.patch"
 
 # Use the matching upstream distribution: the source archive alone does not
 # contain the chat frontend. Never fetch a floating UI during the CMake build.

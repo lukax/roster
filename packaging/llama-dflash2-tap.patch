@@ -1,0 +1,199 @@
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -4,6 +4,7 @@
+ #include "ggml.h"
+ #include "ggml-cpp.h"
+ #include "llama.h"
++#include "../src/llama-ext.h"
+ #include "log.h"
+ #include "ngram-cache.h"
+ #include "ngram-map.h"
+@@ -1649,6 +1650,11 @@
+             /* .dev_features     = */ true,
+             /* .nextn_masked     = */ false,
+         });
++        llama_set_dflash2_draft(this->params.ctx_tgt, llama_get_model(this->params.ctx_dft));
++    }
++
++    ~common_speculative_impl_draft_dflash2() override {
++        llama_set_dflash2_draft(params.ctx_tgt, nullptr);
+     }
+ 
+     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -70,7 +70,7 @@
+ target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
+ 
+ find_package(Threads REQUIRED)
+-target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
++target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads vendor::hash)
+ 
+ if (BUILD_SHARED_LIBS)
+     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1449,6 +1449,20 @@
+ 
+     if (cparams.embeddings_layer_inp_dev) {
+         layer_inp_dev_alloc();
++    }
++}
++
++void llama_context::set_dflash2_draft(const llama_model * draft) {
++    if (model.arch != LLM_ARCH_QWEN4EXP) {
++        return;
++    }
++    const bool attn_mix = draft && draft->hparams.dflash2_attn_mix;
++    if (draft) {
++        LLAMA_LOG_INFO("%s: Qwen4 DFlash2 feature source = %s\n", __func__, attn_mix ? "attn_mix" : "mean");
++    }
++    if (cparams.dflash2_attn_mix != attn_mix) {
++        cparams.dflash2_attn_mix = attn_mix;
++        sched_need_reserve = true;
+     }
+ }
+ 
+@@ -4791,6 +4805,10 @@
+     ctx->set_embeddings_layer_inp(lid, value);
+ }
+ 
++void llama_set_dflash2_draft(llama_context * target, const llama_model * draft) {
++    target->set_dflash2_draft(draft);
++}
++
+ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
+     ctx->set_nextn_layer_offset(offset);
+ }
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -125,6 +125,7 @@
+     void set_embeddings_nextn(bool value, bool masked);
+     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+     void set_embeddings_layer_inp_dev(bool value);
++    void set_dflash2_draft(const llama_model * draft);
+ 
+     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
+     bool supports_embd_row() const;
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -61,6 +61,7 @@
+ 
+     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
++    bool dflash2_attn_mix = false; // capture Qwen4's learned attention input, not its stream mean
+     bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
+ 
+     enum llama_context_type ctx_type;
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -34,6 +34,9 @@
+ 
+ // FIXME temporary function for better error messages
+ LLAMA_API bool llama_arch_supports_save(llm_arch arch);
++
++// Select the Qwen4 layer input trained into this DFlash2 draft. nullptr restores the default.
++LLAMA_API void llama_set_dflash2_draft(llama_context * target, const llama_model * draft);
+ 
+ // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
+ LLAMA_API struct ggml_cgraph * llama_graph_reserve(
+--- a/src/llama-hparams.h
++++ b/src/llama-hparams.h
+@@ -309,6 +309,7 @@
+     uint32_t dflash_selector_rank    = 0;
+     uint32_t dflash_selector_top_k   = 0;
+     bool     dflash_softcap_post     = false; // DFlash2 softcaps the selector scores instead of the logits
++    bool     dflash2_attn_mix        = false; // draft trained on the next block's learned attention input
+     bool     dspark_f_rnn            = false; // rnn markov head reads f_rnn from embd_state
+     uint32_t lilicorr_hidden_size    = 0;
+     uint32_t lilicorr_candidate_topk = 0;
+--- a/src/models/dflash.cpp
++++ b/src/models/dflash.cpp
+@@ -3,6 +3,55 @@
+ #include "llama-impl.h"
+ #include "llama-kv-cache.h"
+ #include "llama-kv-cache-iswa.h"
++
++extern "C" {
++#include "hash/sha256/sha256.h"
++}
++
++// Resolve the training tap once, using the already-open draft (not its pathname).
++// Older Unsloth RadixArk GGUFs predate dflash.target.feature_source:
++// https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/MTP
++static bool dflash2_uses_attn_mix(const llama_model_loader & ml) {
++    const int64_t key = gguf_find_key(ml.metadata, "dflash.target.feature_source");
++    if (key >= 0) {
++        // Explicit mean, unrecognized values, and malformed types all keep the original capture.
++        return gguf_get_kv_type(ml.metadata, key) == GGUF_TYPE_STRING &&
++               std::strcmp(gguf_get_val_str(ml.metadata, key), "attn_mix") == 0;
++    }
++    if (ml.no_alloc || ml.files.size() != 1) {
++        return false;
++    }
++    auto & file = *ml.files.front();
++    const char * expected;
++    switch (file.size()) {
++        case 240357440: expected = "6105d5449d575c797247cd624b72fe8c36f5507d371285ce1036a902edb8b4ca"; break;
++        case 431124544: expected = "641fb7844ce537112ac48b6a73d24dc5069eddb206e8a4f9e2fe21511640546c"; break;
++        default: return false;
++    }
++
++    // Bounded reads also work when mmap is disabled. Leave the loader's cursor unchanged.
++    const size_t pos = file.tell();
++    file.seek(0, SEEK_SET);
++    sha256_t sha;
++    sha256_init(&sha);
++    uint8_t block[64 * 1024];
++    for (size_t left = file.size(); left > 0;) {
++        const size_t n = std::min(left, sizeof(block));
++        file.read_raw(block, n);
++        sha256_update(&sha, block, n);
++        left -= n;
++    }
++    file.seek(pos, SEEK_SET);
++    uint8_t digest[SHA256_DIGEST_SIZE];
++    sha256_final(&sha, digest);
++    const char hex[] = "0123456789abcdef";
++    for (size_t i = 0; i < sizeof(digest); ++i) {
++        if (hex[digest[i] >> 4] != expected[2*i] || hex[digest[i] & 15] != expected[2*i + 1]) {
++            return false;
++        }
++    }
++    return true;
++}
+ 
+ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
+ 
+@@ -47,6 +96,7 @@
+         }
+     } else if (has_selector) {
+         variant = VARIANT_DFLASH2;
++        hparams.dflash2_attn_mix = dflash2_uses_attn_mix(ml);
+         ml.get_key(LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION, hparams.dflash_softcap_post, false);
+     } else if (has_lilicorr) {
+         variant = VARIANT_LILICORR;
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -505,7 +505,8 @@
+     ggml_build_forward_expand(gf, res_hc);
+ 
+     for (int il = 0; il < n_layer; ++il) {
+-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
++        const bool capture = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
++        if (capture && !cparams.dflash2_attn_mix) {
+             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
+             cb(res->t_layer_inp[il], "layer_inp", il);
+             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+@@ -523,6 +524,11 @@
+                 model.layers[il].hc_attn_down_inject,
+                 il);
+         ggml_tensor * cur = attn_mix.cur;
++        if (capture && cparams.dflash2_attn_mix) {
++            // GGUF target layer ids already refer to the next block. Capture after PLE and
++            // the learned HC collapse, before attention (llama.cpp PR #33879).
++            res->t_layer_inp[il] = cur;
++        }
+ 
+         ggml_build_forward_expand(gf, cur);
+ 

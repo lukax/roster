@@ -212,7 +212,9 @@ final class ChatTextBuffer: @unchecked Sendable {
 final class LocalChatAPI {
     private let port: Int
     private let session: URLSession
-    init(port: Int) {
+    private let fitToolResults: Bool
+    init(port: Int, fitToolResults: Bool = false) {
+        self.fitToolResults = fitToolResults
         self.port = port
         session = LoopbackHTTP.session(timeout: 180, resourceTimeout: 300)
     }
@@ -313,6 +315,11 @@ final class LocalChatAPI {
 
     func complete(model: String, messages: [[String: Any]], tools: ChatTools, into output: ChatTextBuffer) async throws -> [ChatToolCall] {
         var payload: [String: Any] = ["model": model, "messages": messages, "max_tokens": 1536, "stream": true, "timings_per_token": true]
+        // Native chat may shorten explicitly marked tool excerpts in the 4K
+        // Splash profile. External API clients retain strict prompt-fit semantics.
+        if fitToolResults && messages.contains(where: { $0["role"] as? String == "tool" }) {
+            payload["roster_fit_tool_results"] = true
+        }
         switch tools {
         case .none: break
         case .fetchOnly: payload["tools"] = [Self.fetchTool]

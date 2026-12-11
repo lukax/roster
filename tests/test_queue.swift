@@ -54,8 +54,50 @@ private final class QueueTransport: URLProtocol {
             try await Task.sleep(for: .milliseconds(10))
         }
     }
+    // Optional real-package exercise. Run inside a signed Roster.app test copy,
+    // with a fresh isolated home. Reuse only the two large GGUFs via APFS clones.
+    @MainActor static func splashInstall(from folder: URL, home: URL) async throws {
+        let fm = FileManager.default, rev = Hub.splashRevision, first = SplashPackage.first
+        guard Hub.supportsSplashInstall() else { throw Failure(message: "Requires the signed runtime on a supported Mac") }
+        let listing = HubRevision(repo: rev.repo, sha: String(repeating: "a", count: 40), files: rev.files)
+        let source = Downloads.Source.splash(listing, [first])
+        let destination = Hub.splashTarget.deletingLastPathComponent()
+        try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+        for file in rev.files {
+            guard clonefile(folder.appendingPathComponent(file.path).path, destination.appendingPathComponent(file.path).path, 0) == 0
+            else { throw Failure(message: "Could not clone pinned GGUF: \(errno)") }
+        }
+        // The fixture returns a response of the wrong size for the pinned draft.
+        do {
+            _ = try await Hub.installWithSplash(listing, paths: [first], configuration: QueueTransport.configuration()) { _ in }
+            throw Failure(message: "Corrupt transport unexpectedly completed")
+        } catch where error.localizedDescription.contains("Splash setup did not finish") {}
+        precondition(Hub.alreadyInstalled(rev, paths: [first]) && !source.alreadyInstalled)
+        let checkpoint = Downloads.Item(id: UUID(), source: source, state: .failed)
+        let store = home.appendingPathComponent("splash-queue.json")
+        try JSONEncoder().encode([checkpoint]).write(to: store)
+        let downloads = Downloads(file: store)
+        precondition(downloads.items.first?.state == .failed && downloads.items.first?.id == checkpoint.id)
+        downloads.resume(checkpoint.id)
+        let deadline = ContinuousClock.now + .seconds(300)
+        while downloads.items.first?.state == .running {
+            guard ContinuousClock.now < deadline else { throw Failure(message: "Splash transfer timed out") }
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        guard downloads.items.isEmpty, source.alreadyInstalled else {
+            throw Failure(message: downloads.items.first?.error ?? "Missing verified Splash installation")
+        }
+        let id = Hub.selectedEntryIDs(rev, paths: [first]).first!
+        let (ok, profile) = control("next-profile", LocalModel(id: id, name: "Qwen4", logPath: ""))
+        guard ok, profile.contains("53248 splash 4096 1 bf16") else { throw Failure(message: profile) }
+        print("Verified real pinned installation, interrupted companion recovery and Automatic next start: \(profile)")
+    }
     @MainActor static func main() async throws {
         guard let home = ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"], FileManager.default.homeDirectoryForCurrentUser.path == home, !FileManager.default.fileExists(atPath: home + "/Models") else { throw Failure(message: "Requires a fresh isolated home") }
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--splash-fixture" {
+            try await splashInstall(from: URL(fileURLWithPath: CommandLine.arguments[2]), home: URL(fileURLWithPath: home))
+            return
+        }
         let repo = "fixture/offline", path = "models/tiny.gguf"
         let bytes = Int64(fixture.count)
         let rev = HubRevision(repo: repo, sha: String(repeating: "a", count: 40), files: [HubFile(path: path, bytes: bytes)])

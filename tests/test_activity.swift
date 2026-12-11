@@ -74,6 +74,18 @@ import Foundation
         await repaired.flush()
         precondition(recovering.storageIssue == nil && repaired.entries == recovering.entries)
         precondition(repaired.entries.last?.message == "Server stopped.")
+
+        // Transient status-verification errors clear automatically once the model is verified healthy.
+        repaired.record("Could not verify server status.", model: "stories260K", error: true)
+        await repaired.flush()
+        precondition(repaired.pendingError?.model == "stories260K")
+        let reopened = ModelActivity(file: file)
+        reopened.clearStatusVerificationError(for: "stories260K")
+        await reopened.flush()
+        precondition(reopened.pendingError == nil)
+        reopened.record("Start failed.", model: "stories260K", error: true)
+        reopened.clearStatusVerificationError(for: "stories260K")
+        precondition(reopened.pendingError?.message == "Start failed.")
         print("Activity journal: order, bounded retention, sticky errors, private persistence and recovery verified.")
     }
 }

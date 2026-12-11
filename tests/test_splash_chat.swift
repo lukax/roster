@@ -1,0 +1,56 @@
+import Foundation
+
+// Pure CPU projection/normalization cases for boundaries not reliably forced by a sampling prompt.
+@main struct SplashChatTest {
+    static func main() throws {
+        let params: SplashObject = ["type": "object", "additionalProperties": false, "required": ["path", "count"],
+                                    "properties": ["path": ["type": "string"], "count": ["type": "integer"]]]
+        let fn: SplashObject = ["name": "read_file", "description": "read a path", "parameters": params]
+        let messages: [SplashObject] = [
+            ["role": "user", "content": [["type": "text", "text": "Please "], ["type": "text", "text": "read a path"]]],
+            ["role": "assistant", "content": NSNull(), "reasoning_content": "private chain", "tool_calls": [
+                ["type": "function", "id": "call_one", "function": ["name": "read_file", "arguments": "{\"path\":\"007\",\"count\":1}"]]]],
+            ["role": "tool", "tool_call_id": "call_one", "content": "This is the file"]]
+        let chat = try SplashChat(["tools": [["type": "function", "function": fn]], "messages": messages])
+        precondition(chat.messages[0]["content"] as? String == "Please read a path" && chat.messages[2]["tool_call_id"] as? String == "call_one")
+        let history = chat.messages[1]["tool_calls"] as! [SplashObject], argument = (history[0]["function"] as! SplashObject)["arguments"] as! SplashObject
+        precondition(chat.messages[1]["reasoning_content"] == nil && argument["path"] as? String == "007" && argument["count"] as? Int == 1)
+        let long = String(repeating: "é😀", count: 30)
+        var evidence = SplashToolResults(messages + [["role": "tool", "tool_call_id": "unicode", "content": long],
+                                                     ["role": "tool", "tool_call_id": "second", "content": String(repeating: "a", count: 200)]])
+        evidence.apply(byteCap: SplashToolResults.marker.utf8.count + 4)
+        precondition(evidence.messages[3]["content"] as? String == "é" + SplashToolResults.marker)
+        precondition(evidence.messages[4]["content"] as? String == "aaaa" + SplashToolResults.marker)
+        precondition(evidence.messages[2]["content"] as? String == "This is the file" && evidence.messages[3]["tool_call_id"] as? String == "unicode")
+        evidence.apply(byteCap: 200)
+        precondition(evidence.messages[3]["content"] as? String == long)
+        let inner = "\n<function=read_file>\n<parameter=path>\n007\n</parameter>\n<parameter=count>\n1\n</parameter>\n</function>\n"
+        let literalCall = "<tool_call>" + inner + "</tool_call>"
+        for size in [1, 2, 7, 4096] {
+            var p = SplashProjection(thinking: true, schemas: chat.schemas)
+            var visible = ""
+            func text(_ value: String) throws {
+                var rest = value[...]
+                while !rest.isEmpty { let part = rest.prefix(size); visible += try p.push(String(part)); rest = rest.dropFirst(part.count) }
+            }
+            try text("secret </think> confused by a spelled tag" + literalCall)
+            visible += try p.control("</think>")
+            try text("Public café<think>hidden</think> ✓" + literalCall)
+            visible += try p.control("<tool_call>"); try text(inner); visible += try p.control("</tool_call>")
+            visible += try p.finish(truncated: false)
+            precondition(visible == "Public café ✓" + literalCall && p.calls.count == 1)
+            let function = p.calls[0]["function"] as! SplashObject, json = function["arguments"] as! String
+            let parsed = try JSONSerialization.jsonObject(with: Data(json.utf8)) as! SplashObject
+            precondition(function["name"] as? String == "read_file" && parsed["path"] as? String == "007" && parsed["count"] as? Int == 1)
+        }
+        var noTools = SplashProjection(thinking: false, schemas: [:])
+        do { _ = try noTools.control("<tool_call>"); fatalError("Undeclared tool was accepted") } catch is SplashHTTPError {}
+        var invalid = SplashProjection(thinking: false, schemas: chat.schemas)
+        _ = try invalid.control("<tool_call>"); _ = try invalid.push(inner.replacingOccurrences(of: "\n1\n", with: "\ntrue\n"))
+        do { _ = try invalid.control("</tool_call>"); fatalError("Boolean became an integer") } catch is SplashHTTPError {}
+        var cutoff = SplashProjection(thinking: false, schemas: chat.schemas)
+        let visible = try cutoff.push("yes<think>never print this</thi"), tail = try cutoff.finish(truncated: true)
+        precondition(visible == "yes" && tail.isEmpty)
+        print("Splash chat channels and tool history passed")
+    }
+}

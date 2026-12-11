@@ -19,7 +19,8 @@ export PATH="$work/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 cat > "$helpers/model-admission" <<'EOF'
 #!/bin/sh
 case $1 in
-  --profile) printf '512 %s 4096 1 f16 none none\n%s\n-\n-\n' "$MODE" "$WEIGHTS";;
+  --profile) ctx=4096; case "$2" in deepseek) ctx=32768;; deepseek41-coder) ctx=65536;; esac
+    printf '512 %s %s 1 f16 none none\n%s\n-\n-\n' "$MODE" "$ctx" "$WEIGHTS";;
   --admit) echo 'start fits';;
   *) exit 1;;
 esac
@@ -57,8 +58,28 @@ for n in 00001 00002 00003; do printf x > "$dir/DeepSeek-V4-Flash-0731-UD-IQ2_M-
 rm -f "$HOME/server-argv"
 MODE=metal WEIGHTS="$dir/DeepSeek-V4-Flash-0731-UD-IQ2_M-00001-of-00003.gguf" sh scripts/models.sh start deepseek >/dev/null
 assert_arg --alias DeepSeek-V4-Flash
-assert_arg --ctx-size 4096
+assert_arg --ctx-size 32768
 assert_arg --parallel 1
-assert_arg --batch-size 512
-assert_arg --ubatch-size 128
-echo 'launch contracts: library names, worker aliases and DeepSeek profile OK'
+assert_arg --batch-size 1024
+assert_arg --ubatch-size 1024
+
+cdir="$HOME/Models/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder/54229d38d588a66d1c6cff08af7b281b9326c656/IQ2_XXS"
+mkdir -p "$cdir"
+for n in 00001 00002 00003 00004 00005 00006; do
+  printf x > "$cdir/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-$n-of-00006.gguf"
+done
+rm -f "$HOME/server-argv"
+MODE=metal WEIGHTS="$cdir/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00001-of-00006.gguf" sh scripts/models.sh start deepseek41-coder >/dev/null
+assert_arg --alias DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder
+assert_arg --ctx-size 65536
+assert_arg --parallel 1
+assert_arg --batch-size 1024
+assert_arg --ubatch-size 1024
+assert_arg --load-mode mmap
+assert_arg --lazy-mode on
+assert_arg --gpu-layers all
+assert_arg --sleep-idle-seconds 900
+if awk '$0 == "--spec-type" {found=1} END {exit !found}' "$HOME/server-argv"; then
+  echo 'The DeepSeek V4.1 Coder must not enable speculative decoding.' >&2; exit 1
+fi
+echo 'launch contracts: library names, worker aliases and DeepSeek profiles OK'

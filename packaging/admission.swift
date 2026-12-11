@@ -1,7 +1,9 @@
 import CryptoKit
 import Darwin
 import Foundation
+import MachO
 import Metal
+import Security
 
 private let gib = 1_073_741_824.0
 private struct Unavailable: Error { let reason: String; init(_ reason: String) { self.reason = reason } }
@@ -36,7 +38,14 @@ private func normalMemoryPressure() -> Bool {
         && size == MemoryLayout<Int32>.size && level == 1
 }
 
-private func snapshot() throws -> (physical: Double, metal: Double, live: Double) {
+private func hardwareLimits() throws -> (physical: Double, metal: Double) {
+    #if ADMISSION_TEST
+    // Deterministic static limits for file-backed fixtures. Production never
+    // consults the environment for a hardware budget.
+    guard let value = ProcessInfo.processInfo.environment["ADMISSION_TEST_METAL_GIB"],
+          let metal = Double(value), metal.isFinite, metal >= 0 else { throw Unavailable("Missing test memory budget.") }
+    return (128, metal)
+    #else
     // The override is in MiB. Zero or an absent sysctl selects Metal's recommendation.
     var mb: UInt64 = 0, length = MemoryLayout<UInt64>.size
     if sysctlbyname("iogpu.wired_limit_mb", &mb, &length, nil, 0) != 0 {
@@ -49,6 +58,12 @@ private func snapshot() throws -> (physical: Double, metal: Double, live: Double
         guard let device = MTLCreateSystemDefaultDevice(), device.recommendedMaxWorkingSetSize > 0 else { throw Unavailable("Metal memory budget unavailable.") }
         metal = Double(device.recommendedMaxWorkingSetSize) / gib
     }
+    return (Double(ProcessInfo.processInfo.physicalMemory) / gib, metal)
+    #endif
+}
+
+private func snapshot() throws -> (physical: Double, metal: Double, live: Double) {
+    let limits = try hardwareLimits()
     let host = mach_host_self()
     defer { mach_port_deallocate(mach_task_self_, host) }
     var vm = vm_statistics64_data_t(), page: vm_size_t = 0
@@ -60,7 +75,7 @@ private func snapshot() throws -> (physical: Double, metal: Double, live: Double
         }
     }
     guard status == KERN_SUCCESS, host_page_size(host, &page) == KERN_SUCCESS, page > 0 else { throw Unavailable("Live VM statistics unavailable.") }
-    return (Double(ProcessInfo.processInfo.physicalMemory) / gib, metal, (Double(vm.free_count) + Double(vm.inactive_count)) * Double(page) / gib)
+    return (limits.physical, limits.metal, (Double(vm.free_count) + Double(vm.inactive_count)) * Double(page) / gib)
 }
 
 private let models = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Models")
@@ -80,7 +95,7 @@ private func hubEntry(_ key: String, asDraft: Bool) throws -> InstalledEntry {
     let record = try JSONDecoder().decode(Record.self, from: readLocalModelRecord(file, upTo: modelRegistryRecordLimit))
     let path = record.path
     let invalid = Unavailable("Invalid or no longer approved model location.")
-    guard ModelFolderGrant.clean(path) else { throw invalid }
+    guard ModelFolderGrant.clean(path), !SplashPackage.contains(URL(fileURLWithPath: path)) else { throw invalid }
     if record.backend == "mlx" {
         guard !asDraft else { throw Unavailable("MLX models cannot be used as llama.cpp draft models.") }
         let entry = URL(fileURLWithPath: path, isDirectory: true)
@@ -147,7 +162,7 @@ private func hubEntry(_ key: String, asDraft: Bool) throws -> InstalledEntry {
     return InstalledEntry(url: entry, bytes: total, sourceDevice: device, projector: projector)
 }
 
-private let baseContext = 8192, longContext = 65536
+private let baseContext = 8192
 private let controlRoot = models.appendingPathComponent("LocalModels")
 
 private func installed(_ id: String, asDraft: Bool = false) throws -> InstalledEntry {
@@ -173,22 +188,115 @@ private func installed(_ id: String, asDraft: Bool = false) throws -> InstalledE
     return InstalledEntry(url: models.appendingPathComponent(files[0].0), bytes: files.reduce(0) { $0 + Double($1.1) }, sourceDevice: nil)
 }
 
+// Pinned starters use a fixed window. The DeepSeek flash shard carries a 1M
+// trained window and 2 KiB per token of MLA cache at F16. Pick the largest
+// preset that fits the machine budget — 64K where the wired limit allows it,
+// 32K on a 96 GiB limit — and keep the compact profile if metadata cannot size it.
+private func pinnedContext(for id: String, meta: GGUFMetadata?, base: Double, budget: Double) -> (tokens: Int, kv: Double) {
+    if id == CoderModel.id { return (CoderModel.contextTokens, 0) }
+    if id == "deepseek", let meta, let trained = meta.trainedContext, let kv = meta.kvBytesPerToken, kv > 0 {
+        let native = min(trained, 65_536)
+        guard budget > base else { return (ModelFootprint.compactContext, kv) }
+        let available = budget - base
+        let covered = kv * 8_192
+        let tokens = [65_536, 32_768, 8_192].first { $0 <= native && Double($0) * kv - covered <= available * ModelFootprint.gib }
+        return (tokens ?? ModelFootprint.compactContext, kv)
+    }
+    return (ModelFootprint.compactContext, 0)
+}
+
 private func contextInfo(metadata: GGUFMetadata?, configurable: Bool, compactCandidate: Bool, weightBytes: Double,
-                         targetBase: Double, auxiliaryGiB: Double, draftKV: Double, budget: Double) -> (ModelContextInfo, Bool) {
+                         targetBase: Double, auxiliaryGiB: Double, draftKV: Double, budget: Double,
+                         defaultTokens: Int = 4096, fixedKV: Double = 0,
+                         extraReplayBytesPerSlot: Double = 0) -> (ModelContextInfo, Bool) {
     let trained: Int, tokens: Int, kv: Double, base: Double, adjustable: Bool, cpu: Bool
     if configurable, let context = metadata?.trainedContext, let perToken = metadata?.kvBytesPerToken {
         trained = context
         cpu = compactCandidate && metadata?.isLlama == true
         adjustable = !cpu
-        tokens = min(context, cpu ? ModelFootprint.compactContext : longContext)
+        tokens = cpu ? min(context, ModelFootprint.compactContext) : context
         kv = cpu ? 0 : perToken
         base = cpu ? ModelFootprint.compactGiB(bytes: weightBytes, cacheGiB: perToken * Double(tokens) / gib) : targetBase
     } else {
-        tokens = configurable ? baseContext : 4096
-        trained = tokens; kv = 0; base = targetBase; adjustable = false; cpu = false
+        trained = metadata?.trainedContext ?? (configurable ? baseContext : defaultTokens)
+        tokens = min(trained, configurable ? baseContext : defaultTokens)
+        kv = configurable ? 0 : fixedKV; base = targetBase; adjustable = false; cpu = false
     }
     return (ModelContextInfo(trainedContext: trained, defaultTokens: tokens, kvBytesPerToken: kv,
-                             baseGiB: base + auxiliaryGiB, budgetGiB: budget, draftKVBytesPerToken: draftKV, allowsOverrides: adjustable), cpu)
+                             baseGiB: base + auxiliaryGiB, budgetGiB: budget, draftKVBytesPerToken: draftKV,
+                             allowsOverrides: adjustable, supportsQuantizedKV: adjustable && metadata?.supportsQ8KV == true,
+                             extraReplayBytesPerSlot: extraReplayBytesPerSlot), cpu)
+}
+
+// Use the app's signed Info.plist, not an executable named by a receipt or a preference.
+// The inexpensive check is sufficient for a settings preview. Before a launch or
+// destructive switch, also verify the app's full resource and nested code seal.
+private func verifySplashRuntime(fullSeal: Bool) throws {
+    let invalid = Unavailable("The signed Splash runtime is missing or damaged. Use a Roster build with Splash, or select llama.cpp.")
+    var chip = [CChar](repeating: 0, count: 128), size = chip.count
+    guard #available(macOS 26.4, *),
+          sysctlbyname("machdep.cpu.brand_string", &chip, &size, nil, 0) == 0,
+          String(cString: chip) == "Apple M5 Max" else {
+        throw Unavailable("Splash requires Apple M5 Max and macOS 26.4 or newer.")
+    }
+    var path = [CChar](repeating: 0, count: Int(PATH_MAX)), capacity = UInt32(path.count)
+    guard _NSGetExecutablePath(&path, &capacity) == 0 else { throw invalid }
+    let helpers = URL(fileURLWithPath: String(cString: path)).resolvingSymlinksInPath().deletingLastPathComponent()
+    let app = helpers.deletingLastPathComponent().deletingLastPathComponent()
+    let worker = helpers.appendingPathComponent("splash-worker")
+    guard helpers.path == app.appendingPathComponent("Contents/Helpers").path,
+          worker.resolvingSymlinksInPath().path == worker.path, access(worker.path, X_OK) == 0 else { throw invalid }
+    let resources = app.appendingPathComponent("Contents/Resources/splash-engine")
+    let engine = resources.appendingPathComponent("splash")
+    for name in ["splash", "splash.metallib", "host-step.metallib"] {
+        let file = resources.appendingPathComponent(name)
+        var st = stat()
+        guard file.resolvingSymlinksInPath().path == file.path, lstat(file.path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG, st.st_size > 0 else { throw invalid }
+    }
+    guard access(engine.path, X_OK) == 0 else { throw invalid }
+    func signingInfo(_ url: URL, flags: UInt32) throws -> NSDictionary {
+        var code: SecStaticCode?, info: CFDictionary?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code,
+              SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: flags).union(.noNetworkAccess), nil) == errSecSuccess,
+              SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let info else { throw invalid }
+        return info as NSDictionary
+    }
+    let owner = try signingInfo(app, flags: fullSeal ? kSecCSCheckNestedCode | kSecCSStrictValidate : kSecCSBasicValidateOnly)
+    let signed = try signingInfo(worker, flags: kSecCSStrictValidate)
+    if fullSeal { _ = try signingInfo(engine, flags: kSecCSStrictValidate) }
+    guard owner[kSecCodeInfoIdentifier as String] as? String == "local.roster.model-controls",
+          let plist = owner[kSecCodeInfoPList as String] as? [String: Any],
+          let expected = plist["RosterSplashWorkerCDHash"] as? String,
+          let hash = signed[kSecCodeInfoUnique as String] as? Data, !hash.isEmpty,
+          hash.map({ String(format: "%02x", $0) }).joined() == expected else { throw invalid }
+}
+
+private let splashReservationMiB = 52 * 1024
+
+private func splashPackage(_ entry: InstalledEntry, id: String, budget: Double? = nil) throws -> URL {
+    guard entry.url.lastPathComponent == SplashPackage.first, id.hasPrefix("hub-"), entry.mlx == nil, entry.projector == nil else {
+        throw Unavailable("Splash requires the prepared text-only AtomicChat Qwen4 AD IQ4_XS model.")
+    }
+    let package: URL
+    do { package = try SplashPackage(validating: entry.url).root }
+    catch { throw Unavailable("Splash preparation is missing or no longer matches the approved model. Prepare its package again or select llama.cpp.") }
+    try checkSplashSupport(budget: budget, fullSeal: false)
+    return package
+}
+
+private func checkSplashSupport(budget: Double? = nil, fullSeal: Bool) throws {
+    try verifySplashRuntime(fullSeal: fullSeal)
+    let capacity: Double
+    if let budget { capacity = budget }
+    else {
+        let limits = try hardwareLimits()
+        capacity = ModelFootprint.budgetGiB(physical: limits.physical, metal: limits.metal)
+    }
+    guard capacity * 1024 >= Double(splashReservationMiB) else {
+        throw Unavailable("Splash needs a model memory budget of at least 52 GiB. Select llama.cpp for a smaller profile.")
+    }
 }
 
 private struct LaunchProfile {
@@ -198,19 +306,50 @@ private struct LaunchProfile {
     let draftID: String?, draftURL: URL?
     let totalTokens: Int, slots: Int, kvCache: KVCacheQuantization, reservationMiB: Int
     let yarn: (scale: String, origCtx: Int)?
-    let specHint: String?
+    let speculation: SpeculationStrategy?
+    private var package: URL?
 
-    init(_ id: String, budget: Double = 0) throws {
+    init(_ id: String, physical: Double, budget: Double) throws {
+        func size(_ context: ModelContextInfo, slots: Int) throws -> (ModelContextInfo, KVCacheQuantization, Int, Int) {
+            var info = context
+            let pref = info.allowsOverrides ? ContextPreference.read(id: id, controlRoot: controlRoot) : .auto
+            let automatic = info.estimate(for: .auto, parallel: slots)
+            info.defaultTokens = automatic.tokens
+            let estimate = pref == .auto ? automatic : info.estimate(for: pref, parallel: slots)
+            guard let reservation = Int(exactly: ceil(estimate.totalGiB * 1024)), reservation > 0 else {
+                throw Unavailable("Invalid model memory estimate.")
+            }
+            return (info, info.effectiveCache(for: pref), estimate.tokens * slots, reservation)
+        }
         let entry = try installed(id)
         self.entry = entry
         let configurable = id == "qwen" || id.hasPrefix("hub-")
+        switch SplashPreference.read(id: id, controlRoot: controlRoot) {
+        case .llama: break
+        case .splash: package = try splashPackage(entry, id: id, budget: budget)
+        case .automatic:
+            if entry.url.lastPathComponent == SplashPackage.first {
+                package = try? splashPackage(entry, id: id, budget: budget)
+            }
+        }
+        if package != nil {
+            // Peak measured for the prepared target, DFlash2 draft, scratch space
+            // and full BF16 KV at 4096. Do not extrapolate a 64K window or apply
+            // llama.cpp's sparse-residency and quantized-cache discounts.
+            totalTokens = 4096; slots = 1; reservationMiB = splashReservationMiB
+            info = ModelContextInfo(trainedContext: totalTokens, defaultTokens: totalTokens, kvBytesPerToken: 0,
+                                    baseGiB: Double(reservationMiB) / 1024, budgetGiB: budget,
+                                    draftKVBytesPerToken: 0, allowsOverrides: false, supportsQuantizedKV: false)
+            cpu = false; kvCache = .f16; draftID = nil; draftURL = nil; yarn = nil; speculation = nil
+            return
+        }
         if let mlx = entry.mlx {
             draftID = nil
             draftURL = nil
             cpu = false
             slots = 1
             yarn = nil
-            specHint = nil
+            speculation = nil
             let base: Double
             if mlx.isSparseMoE, let kvPerToken = mlx.kvBytesPerToken {
                 base = ModelFootprint.sparseMoEBaseGiB(weightBytes: entry.bytes, baseKVGiB: kvPerToken * Double(baseContext) / gib)
@@ -218,34 +357,53 @@ private struct LaunchProfile {
                 base = ModelFootprint.baseGiB(id: id, weightBytes: entry.bytes)
             }
             let trained = mlx.trainedContext ?? baseContext
-            let defaultTok = min(trained, longContext)
+            // The base reservation covers an 8K cache. Without geometry there
+            // is no price for additional tokens, even when the native limit is known.
+            let defaultTok = min(trained, baseContext)
             let kv = mlx.kvBytesPerToken ?? 0
-            info = ModelContextInfo(trainedContext: trained, defaultTokens: defaultTok, kvBytesPerToken: kv,
-                                    baseGiB: base, budgetGiB: budget, draftKVBytesPerToken: 0, allowsOverrides: kv > 0)
-            let pref = info.allowsOverrides ? ContextPreference.read(id: id, controlRoot: controlRoot) : .auto
-            switch pref {
-            case .auto: kvCache = info.allowsOverrides ? .q8 : .f16
-            case let .fixed(_, mode): kvCache = mode
-            }
-            let estimate = info.estimate(for: pref, parallel: 1)
-            totalTokens = estimate.tokens
-            guard let reservation = Int(exactly: ceil(estimate.totalGiB * 1024)), reservation > 0 else {
-                throw Unavailable("Invalid model memory estimate.")
-            }
-            reservationMiB = reservation
+            let context = ModelContextInfo(trainedContext: trained, defaultTokens: defaultTok, kvBytesPerToken: kv,
+                                           baseGiB: base, budgetGiB: budget, draftKVBytesPerToken: 0, allowsOverrides: kv > 0,
+                                           supportsQuantizedKV: kv > 0 && mlx.supportsQuantizedKV)
+            (info, kvCache, totalTokens, reservationMiB) = try size(context, slots: slots)
             return
         }
-        draftID = DraftModelPreference.read(id: id, controlRoot: controlRoot)
-        let meta = configurable ? GGUFMetadata(entry.url, device: entry.sourceDevice, allowLinkedDirectories: id == "qwen", tokenizer: draftID != nil) : nil
+        let preference = SpeculativePreference.read(id: id, controlRoot: controlRoot)
+        let internalMTP = preference == .mtpK1 || preference == .mtpK2
+        let codeDraft = preference == .dflash2Code
+        let needsDFlash2 = codeDraft || preference == .dflash2P04 || preference == .dflash2Prob
+        // A saved pairing remains available when returning to Auto. Modes that
+        // do not load it must neither validate the file nor reserve its memory.
+        draftID = preference == .off || preference == .ngramOnly || internalMTP ? nil : DraftModelPreference.read(id: id, controlRoot: controlRoot)
+        if needsDFlash2 && draftID == nil {
+            throw Unavailable("This preset needs a paired DFlash2 draft. Choose one in Model settings or switch speculative decoding to Auto.")
+        }
+        let meta = configurable || id == "deepseek" ? GGUFMetadata(entry.url, device: entry.sourceDevice, allowLinkedDirectories: id == "qwen", tokenizer: draftID != nil) : nil
+        if let type = meta?.draftSpecType, type != "draft-simple" {
+            throw Unavailable("This file is a draft helper, not a chat model. Pair it in the target model’s advanced settings.")
+        }
         var auxiliary = entry.projector.map { ModelFootprint.baseGiB(weightBytes: Double($0.bytes)) } ?? 0
         var draftKV = 0.0
-        var selectedDraftSpec: String? = nil
+        var extraReplayBytesPerSlot = 0.0
+        var draftStrategy: SpeculationStrategy?
         if let draftID {
             guard configurable, draftID == "qwen" || draftID.hasPrefix("hub-") else { throw Unavailable("Unsupported draft model.") }
             let draft = try installed(draftID, asDraft: true)
             guard draft.url != entry.url, let draftMeta = GGUFMetadata(draft.url, device: draft.sourceDevice, allowLinkedDirectories: draftID == "qwen", tokenizer: true),
                   let draftSpec = draftMeta.draftSpecType else {
                 throw Unavailable("Cannot size a speculative draft model. Choose a different draft or turn it off.")
+            }
+            guard !needsDFlash2 || draftSpec == "draft-dflash2" else {
+                throw Unavailable("This preset needs DFlash2. Choose a compatible draft in Model settings or switch speculative decoding to Auto.")
+            }
+            if codeDraft {
+                guard draftMeta.supportsCodeDraft, draftMeta.kvBytesPerToken != nil else {
+                    throw Unavailable("Qwen4 code needs a DFlash2 draft with an eight-position or larger trained block and known cache geometry. Choose a compatible draft or switch to Auto.")
+                }
+                guard let meta, meta.kvBytesPerToken != nil, meta.trainedContext != nil,
+                      let replay = meta.codeDraftExtraReplayBytesPerSlot else {
+                    throw Unavailable("Cannot size Qwen4 code on this target. Select a Qwen4 GGUF with recurrent-state metadata or switch speculative decoding to Auto.")
+                }
+                extraReplayBytesPerSlot = replay
             }
             let perToken: Double
             if draftSpec == "draft-simple" {
@@ -264,10 +422,10 @@ private struct LaunchProfile {
             }
             draftURL = draft.url
             draftKV = perToken
-            selectedDraftSpec = draftSpec
+            draftStrategy = codeDraft ? .dflash2Code : preference == .dflash2Prob ? .dflash2Prob : SpeculationStrategy(rawValue: draftSpec)
             auxiliary += ModelFootprint.baseGiB(weightBytes: draft.bytes)
         } else { draftURL = nil }
-        let compact = id.hasPrefix("hub-") && ModelFootprint.compactCandidate(bytes: entry.bytes, physicalGiB: Double(ProcessInfo.processInfo.physicalMemory) / gib)
+        let compact = id.hasPrefix("hub-") && ModelFootprint.compactCandidate(bytes: entry.bytes, physicalGiB: physical)
         let base: Double
         if id == CoderModel.id {
             base = CoderModel.requiredGiB
@@ -276,36 +434,33 @@ private struct LaunchProfile {
         } else {
             base = ModelFootprint.baseGiB(id: id, weightBytes: entry.bytes)
         }
-        (info, cpu) = contextInfo(metadata: meta, configurable: configurable, compactCandidate: compact, weightBytes: entry.bytes,
-                                  targetBase: base, auxiliaryGiB: auxiliary, draftKV: draftKV, budget: budget)
-        let pref = info.allowsOverrides ? ContextPreference.read(id: id, controlRoot: controlRoot) : .auto
-        slots = info.allowsOverrides ? ParallelSlotsPreference.read(id: id, controlRoot: controlRoot) : 1
-        let canQuantizeKV = info.allowsOverrides && !cpu && (meta?.supportsQ8KV ?? false)
-        let perSlot: Int
-        switch pref {
-        case .auto: kvCache = canQuantizeKV ? .q8 : .f16; perSlot = info.defaultTokens
-        case let .fixed(tokens, mode): kvCache = canQuantizeKV ? mode : .f16; perSlot = tokens
+        let pinned = pinnedContext(for: id, meta: meta, base: base, budget: budget)
+        let (context, onCPU) = contextInfo(metadata: meta, configurable: configurable, compactCandidate: compact, weightBytes: entry.bytes,
+                                           targetBase: base, auxiliaryGiB: auxiliary, draftKV: draftKV, budget: budget,
+                                           defaultTokens: pinned.tokens, fixedKV: pinned.kv,
+                                           extraReplayBytesPerSlot: extraReplayBytesPerSlot)
+        cpu = onCPU
+        slots = context.allowsOverrides ? ParallelSlotsPreference.read(id: id, controlRoot: controlRoot) : 1
+        (info, kvCache, totalTokens, reservationMiB) = try size(context, slots: slots)
+        yarn = info.yarnExtension(for: totalTokens / slots)
+        let useMetalSpec = !cpu && id != CoderModel.id
+        let hasMTP = useMetalSpec && meta?.hasMTP == true
+        if internalMTP && !hasMTP {
+            throw Unavailable("MTP needs a model with prediction heads on Metal. Choose Auto in Model settings.")
         }
-        let estimate = info.estimate(for: .fixed(tokens: perSlot, kv: kvCache), parallel: slots)
-        totalTokens = estimate.tokens * slots
-        yarn = info.yarnExtension(for: estimate.tokens)
-        if let selectedDraftSpec, selectedDraftSpec != "draft-simple" {
-            specHint = selectedDraftSpec
-        } else if draftID == nil && id != CoderModel.id && (meta?.hasMTP ?? false) {
-            specHint = "mtp"
-        } else {
-            specHint = nil
-        }
-        guard let reservation = Int(exactly: ceil(estimate.totalGiB * 1024)), reservation > 0 else { throw Unavailable("Invalid model memory estimate.") }
-        reservationMiB = reservation
+        if preference == .off { speculation = .off }
+        else if let draftStrategy { speculation = draftStrategy }
+        else if hasMTP && preference != .ngramOnly { speculation = preference == .mtpK1 ? .mtp1 : .mtp2 }
+        else { speculation = useMetalSpec ? .ngram : nil }
     }
 
     // All paths have been validated to contain no control characters; never emit shell syntax.
     var manifest: String {
         let yarnField = yarn.map { "\($0.scale):\($0.origCtx)" } ?? "none"
-        let mode = entry.mlx != nil ? "mlx" : (cpu ? "cpu" : "metal")
-        let specField = specHint.map { " \($0)" } ?? ""
-        return "\(reservationMiB) \(mode) \(totalTokens) \(slots) \(kvCache.rawValue) \(draftID ?? "none") \(yarnField)\(specField)\n\(entry.url.path)\n\(draftURL?.path ?? "-")\n\(entry.projector?.url.path ?? "-")"
+        let mode = package != nil ? "splash" : entry.mlx != nil ? "mlx" : (cpu ? "cpu" : "metal")
+        let specField = speculation.map { " \($0.rawValue)" } ?? ""
+        let cache = package != nil ? "bf16" : kvCache.rawValue
+        return "\(reservationMiB) \(mode) \(totalTokens) \(slots) \(cache) \(draftID ?? "none") \(yarnField)\(specField)\n\(entry.url.path)\n\(draftURL?.path ?? "-")\n\(entry.projector?.url.path ?? "-")" + (package.map { "\n\($0.path)" } ?? "")
     }
 }
 
@@ -315,11 +470,15 @@ private struct GGUFMetadata {
     private static let recurrentLayers = ".attention.recurrent_layers"
     private static let wanted = [".block_count", ".context_length", ".embedding_length", ".attention.head_count",
                                  ".attention.head_count_kv", ".attention.key_length", ".attention.value_length", ".full_attention_interval",
-                                 ".expert_count", ".expert_used_count", ".nextn_predict_layers", ".conv_kernel_size", ".selector_rank", recurrentLayers]
+                                 ".expert_count", ".expert_used_count", ".nextn_predict_layers", recurrentLayers,
+                                 ".block_size", ".conv_kernel_size", ".conv_group_size", ".selector_rank", ".selector_top_k",
+                                 ".ssm.inner_size", ".ssm.group_count", ".ssm.state_size", ".ssm.time_step_rank",
+                                 ".hyper_connection.count", ".ple.layers"]
     private var architecture = "", numbers: [String: [Int]] = [:]
     private var recurrentMasks: [String: Data] = [:]
 
     private var tokenizerFields = [String: SHA256.Digest]()
+    private(set) var kvBytesPerToken: Double?
 
     var draftSpecType: String? {
         switch architecture {
@@ -347,12 +506,25 @@ private struct GGUFMetadata {
         defer { try? file.close() }
         if let device, !ModelFolderGrant.matches(fd, device: device) { return nil }
         var info = stat()
-        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
-              let data = try? file.read(upToCount: 64 << 20) else { return nil }
-        var reader = GGUFReader(data)
-        func take(_ n: Int) -> Int? { reader.take(n) }
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
+        // Headers vary from a few KiB to MiB of tokenizer metadata. Never read
+        // a fixed 64 MiB of tensor data on every settings or admission refresh.
+        let limit = Int(min(info.st_size, 64 << 20))
+        var data = Data(), offset = 0
+        func take(_ n: Int) -> Int? {
+            guard n >= 0, n <= limit - offset else { return nil }
+            let end = offset + n
+            if end > data.count {
+                let size = min(limit - data.count, max(64 << 10, end - data.count))
+                guard let more = try? file.read(upToCount: size), more.count == size else { return nil }
+                data.append(more)
+            }
+            defer { offset = end }
+            return offset
+        }
         func le<T: FixedWidthInteger>(_ type: T.Type) -> Int? {
-            reader.raw(type).flatMap { Int(exactly: T(littleEndian: $0)) }
+            guard let at = take(MemoryLayout<T>.size) else { return nil }
+            return data.withUnsafeBytes { Int(exactly: T(littleEndian: $0.loadUnaligned(fromByteOffset: at, as: T.self))) }
         }
         func bytes() -> Range<Int>? {
             guard let n = le(UInt64.self), let at = take(n) else { return nil }
@@ -375,6 +547,17 @@ private struct GGUFMetadata {
             case 8: return bytes() != nil
             case 9:
                 guard let inner = le(UInt32.self), inner != 9, let count = le(UInt64.self), count <= 1 << 24 else { return false }
+                if out == nil && inner != 8 {
+                    let width: Int
+                    switch inner {
+                    case 0, 1, 7: width = 1
+                    case 2, 3: width = 2
+                    case 4, 5, 6: width = 4
+                    case 10, 11, 12: width = 8
+                    default: return false
+                    }
+                    return take(count * width) != nil
+                }
                 for _ in 0..<count where !read(inner, into: &out) { return false }
                 return true
             default: return false
@@ -402,19 +585,56 @@ private struct GGUFMetadata {
                 continue
             }
             var kept: [Int]? = field == nil ? nil : []
-            let start = reader.offset
+            let start = offset
             guard read(type, into: &kept) else { return nil }
             if tokenizer, ["tokenizer.ggml.model", "tokenizer.ggml.pre", "tokenizer.ggml.tokens", "tokenizer.ggml.bos_token_id",
                            "tokenizer.ggml.eos_token_id", "tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token"].contains(key) {
-                tokenizerFields[key] = SHA256.hash(data: data[start..<reader.offset])
+                tokenizerFields[key] = SHA256.hash(data: data[start..<offset])
             }
             if let kept { numbers[key] = kept }
         }
         guard !architecture.isEmpty else { return nil }
+        kvBytesPerToken = calculateKVBytesPerToken()
     }
 
     private func list(_ suffix: String) -> [Int]? { numbers[architecture + suffix] }
     private func one(_ suffix: String) -> Int? { list(suffix).flatMap { $0.count == 1 ? $0[0] : nil } }
+
+    var supportsCodeDraft: Bool {
+        draftSpecType == "draft-dflash2" && (one(".block_size") ?? 0) >= 8 &&
+            [".conv_kernel_size", ".conv_group_size", ".selector_rank", ".selector_top_k"].allSatisfy { (one($0) ?? 0) > 0 }
+    }
+
+    // b12977 llama-memory-recurrent.cpp: replay keeps ONE full state per sequence.
+    // Each extra pending token extends the F32 conv history, K, V, gate/beta and optional PLE rows.
+    // KV capacity and the hybrid verifier's 49 output rows per slot are unchanged (ngram-simple).
+    var codeDraftExtraReplayBytesPerSlot: Double? {
+        guard architecture == "qwen4exp", let blocks = one(".block_count"), blocks > 0,
+              let inner = one(".ssm.inner_size"), inner > 0, let groups = one(".ssm.group_count"), groups > 0,
+              let state = one(".ssm.state_size"), state > 0, let rank = one(".ssm.time_step_rank"), rank > 0,
+              let hc = one(".hyper_connection.count"), hc > 1, let width = one(".embedding_length"), width > 0 else { return nil }
+        let mtp = one(".nextn_predict_layers") ?? 0
+        guard mtp >= 0, mtp < blocks else { return nil }
+        let layers = blocks - mtp
+        let recurrent: Int
+        if let mask = recurrentMasks[architecture + Self.recurrentLayers] {
+            guard mask.count == blocks, mask.allSatisfy({ $0 <= 1 }) else { return nil }
+            recurrent = mask.prefix(layers).reduce(0) { $0 + Int($1) }
+        } else {
+            let interval = one(".full_attention_interval") ?? 4
+            guard interval > 0 else { return nil }
+            recurrent = layers - layers / interval
+        }
+        let ple = list(".ple.layers") ?? []
+        guard ple.count <= 1, ple.allSatisfy({ (0..<layers).contains($0) }) else { return nil }
+        let k = Double(groups) * Double(state), v = Double(inner)
+        let conv = v + 2 * k
+        // Round each growing tensor's delta up to a backend alignment (Metal: 32, CPU: 64).
+        // This bounds the change in padded sizes even with odd widths and multiple slots.
+        func extraBytes(_ row: Double) -> Double { ceil(Double(7 - 3) * 4 * row / 64) * 64 }
+        return Double(recurrent) * (extraBytes(conv) + extraBytes(k) + extraBytes(v) + extraBytes(2 * Double(rank)))
+            + Double(ple.count) * extraBytes(Double(hc) * Double(width))
+    }
 
     var isLlama: Bool { architecture == "llama" }
     var trainedContext: Int? { one(".context_length").flatMap { $0 > 0 ? $0 : nil } }
@@ -427,7 +647,7 @@ private struct GGUFMetadata {
 
     // F16 K and V per token. An explicit mask identifies full-attention layers
     // directly; older files encode their distribution with head counts or an interval.
-    var kvBytesPerToken: Double? {
+    private func calculateKVBytesPerToken() -> Double? {
         guard let blocks = one(".block_count"), blocks > 0, let heads = list(".attention.head_count")?.max(), heads > 0,
               let kv = list(".attention.head_count_kv") ?? list(".attention.head_count") else { return nil }
         let mask = recurrentMasks[architecture + Self.recurrentLayers]
@@ -472,43 +692,53 @@ struct AdmissionMain {
         if args.count == 2, args[0] == "--context" {
             let meta = GGUFMetadata(URL(fileURLWithPath: args[1]), device: nil, allowLinkedDirectories: false)
             let (info, _) = contextInfo(metadata: meta, configurable: true, compactCandidate: false, weightBytes: 0,
-                                        targetBase: 0, auxiliaryGiB: 0, draftKV: 0, budget: 0)
+                                        targetBase: 0, auxiliaryGiB: 0, draftKV: 0, budget: 96)
             let estimate = info.estimate(for: .auto)
             print(estimate.tokens, estimate.kvDeltaGiB)
             return
         }
         // Pure policy harness: physical, Metal, live, candidate footprint, registered footprint (GiB).
         let fixture = args.compactMap(Double.init)
-        guard args.count == 5, fixture.count == 5, fixture.allSatisfy({ $0.isFinite && $0 >= 0 }) else { exit(2) }
-        print(plan(physical: fixture[0], metal: fixture[1], live: fixture[2], candidate: fixture[3], active: fixture[4]))
-        #else
+        if fixture.count == args.count {
+            guard fixture.count == 5, fixture.allSatisfy({ $0.isFinite && $0 >= 0 }) else { exit(2) }
+            print(plan(physical: fixture[0], metal: fixture[1], live: fixture[2], candidate: fixture[3], active: fixture[4]))
+            return
+        }
+        #endif
         guard setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF) == 0 else { exit(1) }
         func reservationGiB(_ text: String) throws -> Double {
             guard let mib = Int(text), mib > 0 else { throw Unavailable("Cannot verify a registered memory reservation.") }
             return Double(mib) / 1024
         }
+        if args == ["--verify-splash-runtime"] || args == ["--splash-install-supported"] || (args.count == 2 && args[0] == "--splash-available") {
+            do {
+                if args == ["--splash-install-supported"] { try checkSplashSupport(fullSeal: true) }
+                else if args.count == 1 { try verifySplashRuntime(fullSeal: true) }
+                else { _ = try splashPackage(try installed(args[1]), id: args[1]) }
+                print("ok")
+            } catch let error as Unavailable { print("blocked " + error.reason); exit(1) }
+            catch { print("blocked Cannot verify installed model record and weights."); exit(1) }
+            return
+        }
         if (args.count == 2 && ["--profile", "--context-info", "--recommendation-info", "--check-files"].contains(args[0])) ||
             (args.count >= 2 && args[0] == "--preflight") {
             do {
+                let limits = try hardwareLimits(), budget = ModelFootprint.budgetGiB(physical: limits.physical, metal: limits.metal)
+                let profile = try LaunchProfile(args[1], physical: limits.physical, budget: budget)
                 if args[0] == "--context-info" || args[0] == "--recommendation-info" {
-                    let machine = try snapshot()
-                    let profile = try LaunchProfile(args[1], budget: ModelFootprint.budgetGiB(physical: machine.physical, metal: machine.metal))
                     let info = profile.info
+                    let mode = info.allowsOverrides ? (info.supportsQuantizedKV ? "adjustable" : "adjustable-f16") : "fixed"
+                    let replay = info.extraReplayBytesPerSlot == 0 ? "" : " \(info.extraReplayBytesPerSlot)"
                     print(info.trainedContext, info.defaultTokens, info.kvBytesPerToken, info.baseGiB, info.budgetGiB,
-                          info.draftKVBytesPerToken, info.allowsOverrides ? "adjustable" : "fixed")
+                          info.draftKVBytesPerToken, mode + replay)
                     if args[0] == "--recommendation-info" {
-                        guard info.allowsOverrides, profile.entry.mlx == nil || profile.entry.mlx?.trainedContext != nil else {
-                            throw Unavailable("No metadata-backed adjustable context.")
-                        }
                         print(profile.manifest)
                         // MLX Qwen4 selects MTP from the loaded checkpoint and worker environment.
                         if let mlx = profile.entry.mlx { print(["qwen4_moe", "qwen4_moe_text"].contains(mlx.modelType) ? "runtime" : "off") }
-                        else { print(profile.specHint == "mtp" && !profile.cpu ? "on" : "off") }
+                        else { print(profile.speculation == .mtp1 || profile.speculation == .mtp2 ? "on" : "off") }
                     }
                 } else {
-                    let profile = try LaunchProfile(args[1])
                     if args[0] == "--preflight" {
-                        let machine = try snapshot(), budget = ModelFootprint.budgetGiB(physical: machine.physical, metal: machine.metal)
                         let total = try args.dropFirst(2).reduce(Double(profile.reservationMiB) / 1024) { try $0 + reservationGiB($1) }
                         guard total <= budget else {
                             throw Unavailable("The proposed profile and other registered models exceed the model memory budget. Reduce the settings or stop another model first.")
@@ -520,7 +750,7 @@ struct AdmissionMain {
             catch { print("blocked Cannot verify installed model record and weights."); exit(1) }
             return
         }
-        guard args.count >= 4, args[0] == "--admit", ["cpu", "metal", "mlx"].contains(args[2]) else { exit(2) }
+        guard args.count >= 4, args[0] == "--admit", ["cpu", "metal", "mlx", "splash"].contains(args[2]) else { exit(2) }
         do {
             let machine = try snapshot(), candidate = args[1], cpu = args[2] == "cpu"
             let candidateGiB = try reservationGiB(args[3])
@@ -530,6 +760,5 @@ struct AdmissionMain {
                        allowsTrial: normal && candidate == CoderModel.id, compactHeadroom: normal && cpu))
         } catch let problem as Unavailable { print("blocked " + problem.reason) }
         catch { print("blocked Cannot inspect the machine memory budget.") }
-        #endif
     }
 }

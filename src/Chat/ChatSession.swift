@@ -47,6 +47,7 @@ struct FileReview: Identifiable {
 final class ChatSession: ObservableObject {
     enum Mode { case general, workspace }
     let mode: Mode
+    let supportsParallelDrafts: Bool
     let port: Int
     let modelID: String
     let modelName: String
@@ -123,7 +124,7 @@ final class ChatSession: ObservableObject {
     }
     private var history: [SavedTurn] = []
     private var attachmentTurn: (index: Int, content: AttachedContent)?
-    private static let generalPrompt = "You can call the fetch_url tool to retrieve the UTF-8 text of a public https page when the user asks you to fetch or open a URL. It only reaches public https addresses; private, local and metadata addresses are denied. Report tool results accurately: never claim a fetch you did not make or a page you did not reach."
+    private static let generalPrompt = "Answer directly from your own knowledge, including for code generation. Only call fetch_url when the user asks for web information or asks you to open a URL. Do not fetch unsolicited examples or documentation. The tool only reaches public https addresses; private, local and metadata addresses are denied. Report tool results accurately: never claim a fetch you did not make or a page you did not reach."
     // Research is app-driven: the model plans source URLs and later writes the
     // answer, but no tool call is offered in either pass.
     private static let researchPlanPrompt = """
@@ -141,13 +142,14 @@ final class ChatSession: ObservableObject {
     """
     private static let proposalPrompt = "When asked, propose new .txt or .md files directly in the approved folder using create_text_file. For several files, send their creation calls together so the user can review all exact destinations and contents in one batch. Report each creation only if its tool result confirms it. Respect a rejection; do not retry."
 
-    init(port: Int, modelID: String, modelName: String, mode: Mode, history: ChatHistory = .shared) {
+    init(port: Int, modelID: String, modelName: String, mode: Mode, isSplash: Bool = false, history: ChatHistory = .shared) {
         self.store = history
         self.mode = mode
+        self.supportsParallelDrafts = mode == .workspace && !isSplash
         self.port = port
         self.modelID = modelID
         self.modelName = modelName
-        self.api = LocalChatAPI(port: port)
+        self.api = LocalChatAPI(port: port, fitToolResults: isSplash)
         if mode == .workspace {
             do {
                 if let folder = try WorkspaceFolder.restore(modelID: modelID) { grant = .approved(folder) }
@@ -482,8 +484,25 @@ final class ChatSession: ObservableObject {
 
     private func submit(_ message: String, files: [ChatAttachment]) -> Bool {
         let question = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !invalidated, task == nil, browsing == nil, !question.isEmpty || !files.isEmpty, mode == .general || folder != nil else { return false }
+        guard !invalidated, task == nil, browsing == nil, !question.isEmpty || !files.isEmpty else { return false }
         guard question.utf8.count <= 8192 else { append(.error, "Shorten your question to 8 KB or less."); return false }
+        let parallel: ParallelCodeDraft?
+        if question.split(maxSplits: 1, whereSeparator: \.isWhitespace).first == "/parallel" {
+            guard mode == .workspace, folder != nil else {
+                append(.notice, "Use /parallel in Workspace with an approved folder."); return false
+            }
+            guard supportsParallelDrafts else {
+                append(.notice, "Splash serves one request at a time. Use a normal Workspace request instead of /parallel."); return false
+            }
+            guard files.isEmpty else {
+                attachmentError = "Remove attachments and paste the shared function contract after /parallel."; return false
+            }
+            do { parallel = try ParallelCodeDraft(String(question.dropFirst("/parallel".count))) }
+            catch { append(.notice, error.localizedDescription); return false }
+        } else {
+            guard mode == .general || folder != nil else { return false }
+            parallel = nil
+        }
         let display = files.isEmpty ? question : ([question] + files.map { "Attachment: \($0.name)" }).filter { !$0.isEmpty }.joined(separator: "\n")
         append(.user, display)
         status = "Contacting local model…"
@@ -499,9 +518,15 @@ final class ChatSession: ObservableObject {
                     servedModel = model
                 }
                 let parts = try await attachmentParts(question, files: files)
-                let answer = try await self.answer(display, parts: parts, model: model, folder: folder, tools: tools)
+                let answer: String
+                if let parallel {
+                    answer = try await parallelAnswer(parallel, model: model)
+                } else {
+                    answer = try await self.answer(display, parts: parts, model: model, folder: folder, tools: tools)
+                }
                 try Task.checkCancellation()
                 provisional?.finish(answer)
+                if parallel != nil, let provisional { entries.append(provisional) }
                 provisional = nil
                 ModelActivity.shared.record("Chat reply complete.", model: modelName)
                 if parts != nil {
@@ -514,7 +539,7 @@ final class ChatSession: ObservableObject {
                 guard !Task.isCancelled else { return }
                 discardProvisional()
                 servedModel = nil
-                if !files.isEmpty && draft.isEmpty { draft = message }
+                if (parallel != nil || !files.isEmpty) && draft.isEmpty { draft = message }
                 append(.error, error.localizedDescription, failure: "Chat request failed. See the conversation for details.")
             }
             status = nil
@@ -657,6 +682,51 @@ final class ChatSession: ObservableObject {
                 }
             }
         }
+    }
+
+    private func parallelAnswer(_ draft: ParallelCodeDraft, model: String) async throws -> String {
+        let entry = ChatEntry(kind: .assistant, text: "")
+        provisional = entry
+        let count = draft.functions.count
+        status = "Drafting \(count) functions…"
+        let replies = try await withThrowingTaskGroup(of: (Int, String).self) { group in
+            for (index, function) in draft.functions.enumerated() {
+                group.addTask {
+                    let text = try await self.functionDraft(function.name, contract: draft.contract, model: model, entry: entry)
+                    return (index, text)
+                }
+            }
+            var ordered = Array(repeating: "", count: count)
+            var completed = 0
+            for try await (index, text) in group {
+                try Task.checkCancellation()
+                ordered[index] = text
+                completed += 1
+                status = "Drafted \(completed) of \(count) functions…"
+            }
+            return ordered
+        }
+        try Task.checkCancellation()
+        return try draft.assemble(replies)
+    }
+
+    private func functionDraft(_ name: String, contract: String, model: String, entry: ChatEntry) async throws -> String {
+        var text = "", nextStatus = ContinuousClock.now
+        let buffer = ChatTextBuffer { [weak self] delta, timing in
+            text.append(delta)
+            if let self, self.provisional === entry, let timing, ContinuousClock.now >= nextStatus {
+                self.status = "\(name) · " + timing.label
+                nextStatus = .now.advanced(by: .milliseconds(200))
+            }
+        }
+        let instruction = "Implement only \(name) from the shared Python module contract. Return one complete function with its exact declaration, without the inline requirement comment. Use the other declarations for context. No module-level imports, other definitions, examples, Markdown or explanation."
+        _ = try await api.complete(model: model, messages: [
+            ["role": "system", "content": instruction],
+            ["role": "user", "content": contract]
+        ], tools: .none, into: buffer)
+        try Task.checkCancellation()
+        buffer.flush()
+        return text
     }
 
     @discardableResult

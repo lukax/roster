@@ -416,6 +416,7 @@ enum Hub {
     // A registry record can outlive its files (for example after a manual uninstall).
     static func installedEntry(_ path: String, sizes: [Int64]? = nil, sourceRoot: String? = nil, backend: String? = nil) -> Bool {
         let entry = URL(fileURLWithPath: path, isDirectory: backend == "mlx")
+        guard !SplashPackage.contains(entry) else { return false }
         let device: dev_t?
         if let sourceRoot {
             guard sizes?.isEmpty == false,
@@ -737,6 +738,7 @@ enum Hub {
     // Names and lengths in launch order. The first shard determines the padding
     // used by llama.cpp, even when the user picked e.g. shard 10 of an unpadded set.
     private static func localMembers(_ url: URL) throws -> [HubFile] {
+        guard !SplashPackage.contains(url) else { throw HubError("Select the original GGUF outside the prepared Splash package.") }
         let folder = try openDirectory(url.deletingLastPathComponent())
         defer { try? folder.close() }
         var attrs = stat()
@@ -779,6 +781,7 @@ enum Hub {
 
     static func localModels(at url: URL) throws -> [URL] {
         try localAccess(url) {
+            guard !SplashPackage.contains(url) else { throw HubError("Select the original GGUF outside the prepared Splash package.") }
             guard let attrs = try info(url), attrs.st_flags & UInt32(SF_DATALESS) == 0 else { throw HubError("Local item is unavailable: \(url.path)") }
             if attrs.st_mode & S_IFMT != S_IFDIR {
                 let files = try localMembers(url)
@@ -797,6 +800,7 @@ enum Hub {
     // discovery cannot turn a validated folder into a path through a link or mount.
     fileprivate static func discover(in url: URL, grant: ModelFolderGrant? = nil, excluding: Set<String> = [],
                                      visitEntry: (URL, [HubFile], HubFile?, String?) throws -> Void) throws {
+        guard !SplashPackage.contains(url) else { return }
         let fd = Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY)
         guard fd >= 0 else {
             if grant != nil, [ENOENT, ENOTDIR, ELOOP, ESTALE].contains(errno) { return }
@@ -821,6 +825,7 @@ enum Hub {
                 let isDirectory = child.st_mode & S_IFMT == S_IFDIR
                 let path = folder.appendingPathComponent(name, isDirectory: isDirectory)
                 if isDirectory {
+                    guard name.caseInsensitiveCompare(SplashPackage.directoryName) != .orderedSame else { return }
                     if grant != nil, ModelFolderIndex.managed(path) || excluding.contains(path.path) { return }
                     let next = openat(dir, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
                     guard next >= 0 else {
@@ -959,6 +964,96 @@ enum Hub {
             guard installedEntry(destination.path, sizes: sizes) else { throw HubError("Incomplete imported GGUF model.") }
             try register(destination, name: "Local · \(files[0].path)", sizes: sizes, exclusive: true)
         }
+    }
+
+    // The current Hub head may have different bytes under the same filenames.
+    // Only this model's reviewed installation is redirected to the tested revision.
+    static let splashRevision = HubRevision(repo: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+        sha: "220263cd4e7087d6f95292b1facd6445b2326a07",
+        files: [SplashPackage.first, SplashPackage.second].map {
+            HubFile(path: $0, bytes: SplashPackage.assets["target/" + $0]!.bytes)
+        })
+    static let splashTargetBytes = splashRevision.files.reduce(Int64(0)) { $0 + $1.bytes }
+    static let splashExtraBytes = SplashPackage.companions.reduce(Int64(0)) { $0 + $1.bytes }
+    static var splashTarget: URL {
+        models.appendingPathComponent("Hub/\(splashRevision.repo)/\(splashRevision.sha)/\(SplashPackage.first)")
+    }
+    static func splashCandidate(_ revision: HubRevision) -> Bool {
+        guard revision.repo == splashRevision.repo,
+              let selection = try? selection(revision, paths: [SplashPackage.first]),
+              selection.entries.count == 1, let entry = selection.entries.first else { return false }
+        return entry.projector == nil && entry.sizes == splashRevision.files.map(\.bytes)
+    }
+    static func supportsSplashInstall() -> Bool {
+        let id = "hub-" + registryKey(for: splashTarget)
+        return SplashPreference.read(id: id, controlRoot: models.appendingPathComponent("LocalModels")) != .llama
+            && control("splash-install-supported").0
+    }
+
+    /// Register the ordinary GGUF before the optional companion transfer. An interrupted
+    /// acceleration install leaves a usable model, and Resume never re-downloads the shards.
+    static func installWithSplash(_ revision: HubRevision, paths: [String], configuration: URLSessionConfiguration,
+                                  progress: @escaping @Sendable (Transfer) -> Void) async throws -> URL {
+        guard splashCandidate(revision), paths.contains(SplashPackage.first),
+              Set(paths).count == paths.count, !paths.contains(SplashPackage.second) else { throw HubError("Invalid Splash selection.") }
+        let other = paths.filter { $0 != SplashPackage.first }
+        let others = other.isEmpty ? [] : try selection(revision, paths: other).files
+        let extra = splashTargetBytes + splashExtraBytes
+        var total = extra
+        for file in others {
+            let (sum, overflow) = total.addingReportingOverflow(file.bytes)
+            guard !overflow else { throw HubError("This selection is too large.") }
+            total = sum
+        }
+        let combined = total
+        let root = try await install(splashRevision, paths: [SplashPackage.first], configuration: configuration) {
+            progress(Transfer(file: $0.file, received: $0.received, total: combined))
+        }
+        if !other.isEmpty {
+            _ = try await install(revision, paths: other, configuration: configuration) {
+                progress(Transfer(file: $0.file, received: splashTargetBytes + $0.received, total: combined))
+            }
+        }
+        let model = root.appendingPathComponent(SplashPackage.first)
+        if (try? SplashPackage(validating: model)) != nil { return root }
+        guard supportsSplashInstall() else {
+            throw HubError("Model installed for llama.cpp. Splash is no longer available for this model on this Mac.")
+        }
+        // Keep resumable assets out of the model tree and external folder scans.
+        let inputs = root.appendingPathComponent(stageName).appendingPathComponent("splash-inputs")
+        try directory(inputs)
+        let lock = try openDirectory(inputs)
+        defer { try? lock.close() }
+        guard flock(lock.fileDescriptor, LOCK_EX | LOCK_NB) == 0 else { throw HubError("Another download is preparing Splash for this model.") }
+        if (try? SplashPackage(validating: model)) != nil { return root }
+        let draft = inputs.appendingPathComponent("draft")
+        let companions = SplashPackage.companions
+        try directory(draft)
+        do {
+            let files = companions.map { HubFile(path: $0.path, bytes: $0.bytes) }
+            try await fetch(files, repo: try repoParts(companions[0].repo), sha: companions[0].revision, root: draft,
+                            configuration: configuration) {
+                progress(Transfer(file: "Splash draft · \($0.file)", received: combined - splashExtraBytes + $0.received, total: combined))
+            }
+            progress(Transfer(file: "Verifying and preparing Splash…", received: combined, total: combined))
+            do {
+                try SplashPackage.prepare(model: model, draft: draft, tokenizer: inputs.appendingPathComponent("tokenizer"))
+            } catch let mismatch as SplashPackage.DigestMismatch {
+                // Retry only the corrupt, disposable companion. Never remove a user's
+                // base weights or re-download good inputs after cancellation/disk errors.
+                if files.contains(where: { draft.appendingPathComponent($0.path).path == mismatch.file.path }) {
+                    try FileManager.default.removeItem(at: mismatch.file)
+                }
+                throw mismatch
+            }
+            // Delete only the two disposable, verified companion inputs. Never remove
+            // the lock directory while another process could acquire its inode.
+            for file in files { try? FileManager.default.removeItem(at: draft.appendingPathComponent(file.path)) }
+        } catch {
+            try Task.checkCancellation()
+            throw HubError("Model installed for llama.cpp. Splash setup did not finish: \(error.localizedDescription)")
+        }
+        return root
     }
 
     static func selectedEntryIDs(_ revision: HubRevision, paths: [String]) -> Set<String> {
@@ -1164,6 +1259,8 @@ enum Hub {
     struct ModelRemovalPlan: Equatable, Sendable {
         fileprivate let root: URL, id: String, weightsPath: String?
         fileprivate let items: [RemovalFile]
+        fileprivate let packageRoot: URL?
+        let packageFileCount: Int
         let weightCount: Int, totalBytes: Int64, location: String
     }
 
@@ -1218,6 +1315,7 @@ enum Hub {
             guard let path, ModelFolderGrant.clean(path), path.utf8.starts(with: prefix.utf8),
                   id == "hub-" + ModelFolderGrant.registryKey(for: path) else { throw HubError("Cannot verify the managed model path and installation record.") }
             let entry = URL(fileURLWithPath: path, isDirectory: false)
+            guard !SplashPackage.contains(entry) else { throw HubError("Prepared Splash assets must be removed with their original model.") }
             let receipt = root.appendingPathComponent("LocalModels/installed/\(id.dropFirst(4)).json", isDirectory: false)
             guard let record = decodedEntry(at: receipt), record.sourceRoot == nil,
                   record.path.utf8.elementsEqual(path.utf8) else { throw HubError("The installation record changed or is unavailable.") }
@@ -1275,11 +1373,33 @@ enum Hub {
         func sidecar(_ url: URL, _ name: String) throws {
             if let file = try removalFile(url, group: "Settings", name: name) { items.append(file) }
         }
+        var packageRoot: URL?, packageFileCount = 0
+        if let entry = weights.files.first, entry.lastPathComponent == SplashPackage.first,
+           try info(entry.appendingPathExtension("splash")) != nil {
+            // Never trash an unverified neighbor or arbitrary directory tree.
+            // Pin individual reviewed files just as we do the original GGUF.
+            guard let package = try? SplashPackage(validating: entry) else {
+                throw HubError("The adjacent Splash package cannot be verified. Move it aside before removing this model.")
+            }
+            packageRoot = package.root
+            for name in (Array(SplashPackage.assets.keys) + ["model.json"]).sorted() {
+                let url = package.root.appendingPathComponent(name)
+                let parent = (name as NSString).deletingLastPathComponent
+                let group = SplashPackage.directoryName + (parent.isEmpty ? "" : "/" + parent)
+                guard let file = try removalFile(url, group: group, name: url.lastPathComponent) else {
+                    throw HubError("The prepared Splash assets changed.")
+                }
+                let (sum, overflow) = total.addingReportingOverflow(file.bytes)
+                guard !overflow else { throw HubError("Invalid Splash package size.") }
+                total = sum; items.append(file); packageFileCount += 1
+            }
+            try sidecar(SplashPackage.receipt(entry), "splash-receipt.json")
+        }
         if let receipt = weights.receipt {
             try sidecar(receipt, "receipt.json")
             try sidecar(receipt.deletingLastPathComponent().appendingPathComponent("local.roster.\(id).log"), "server.log")
         } else { try sidecar(weights.folder.appendingPathComponent("server.log"), "server.log") }
-        for setting in ["ports", "caps", "ctx", "reasoning", "sampling", "parallel", "draft", "slotcache", "mmproj", "spec"] {
+        for setting in ["ports", "caps", "ctx", "reasoning", "sampling", "parallel", "draft", "slotcache", "mmproj", "spec", "backend"] {
             try sidecar(control.appendingPathComponent("\(setting)/\(id)", isDirectory: false), setting)
         }
         try sidecar(control.appendingPathComponent("benchmarks/\(id).json", isDirectory: false), "benchmark.json")
@@ -1300,7 +1420,8 @@ enum Hub {
             }
         }
         guard !items.isEmpty else { throw HubError("No managed files were found to remove.") }
-        return .init(root: root, id: id, weightsPath: weightsPath, items: items, weightCount: weightCount, totalBytes: total, location: weights.folder.path)
+        return .init(root: root, id: id, weightsPath: weightsPath, items: items, packageRoot: packageRoot,
+                     packageFileCount: packageFileCount, weightCount: weightCount, totalBytes: total, location: weights.folder.path)
     }
 
     static func trashManagedModel(_ plan: ModelRemovalPlan, drain: (FileHandle) throws -> Void,
@@ -1344,8 +1465,19 @@ enum Hub {
         let fd = openat(root.fileDescriptor, name, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw posixError() }
         defer { close(fd) }
-        var groups = [String: FileHandle](), sources = [URL: FileHandle]()
+        var groups = [String: FileHandle](), sources = [String: FileHandle]()
         defer { withExtendedLifetime((groups, sources)) {} }
+        func stageDirectory(_ path: String) throws -> Int32 {
+            if let known = groups[path] { return known.fileDescriptor }
+            let parent = (path as NSString).deletingLastPathComponent
+            let base = parent.isEmpty ? fd : try stageDirectory(parent)
+            let name = (path as NSString).lastPathComponent
+            guard mkdirat(base, name, 0o700) == 0 else { throw posixError() }
+            let child = openat(base, name, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            guard child >= 0 else { throw posixError() }
+            groups[path] = FileHandle(fileDescriptor: child, closeOnDealloc: true)
+            return child
+        }
         var moved = [(file: RemovalFile, source: Int32, stage: Int32)]()
         do {
             // The native Trash API takes a URL, not an fd. Pin the new directory's
@@ -1354,14 +1486,8 @@ enum Hub {
                   CFURLIsFileReferenceURL(ref) else { throw HubError("Cannot identify the staging directory.") }
             for file in plan.items {
                 let parent = file.url.deletingLastPathComponent()
-                if sources[parent] == nil { sources[parent] = try openDirectory(parent) }
-                if groups[file.group] == nil {
-                    guard mkdirat(fd, file.group, 0o700) == 0 else { throw posixError() }
-                    let group = openat(fd, file.group, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-                    guard group >= 0 else { throw posixError() }
-                    groups[file.group] = FileHandle(fileDescriptor: group, closeOnDealloc: true)
-                }
-                let source = sources[parent]!.fileDescriptor, stage = groups[file.group]!.fileDescriptor
+                if sources[parent.path] == nil { sources[parent.path] = try openDirectory(parent) }
+                let source = sources[parent.path]!.fileDescriptor, stage = try stageDirectory(file.group)
                 func verify(_ dir: Int32, _ name: String) throws {
                     var attrs = stat()
                     guard fstatat(dir, name, &attrs, AT_SYMLINK_NOFOLLOW) == 0,
@@ -1379,12 +1505,26 @@ enum Hub {
                   fstat(fd, &opened) == 0, lstat(resolved.path, &referenced) == 0,
                   referenced.st_dev == opened.st_dev, referenced.st_ino == opened.st_ino else { throw HubError("The staging directory changed.") }
             try moveToTrash(ref as URL)
+            if let package = plan.packageRoot {
+                // Leave newly arrived data alone. Only remove original directories
+                // that are now empty and still match our open handles.
+                for url in ["target", "draft", "tokenizer"].map({ package.appendingPathComponent($0) }) + [package] {
+                    guard let parent = sources[url.deletingLastPathComponent().path],
+                          let dir = sources[url.path] else { continue }
+                    var a = stat(), b = stat()
+                    if fstat(dir.fileDescriptor, &a) == 0,
+                       fstatat(parent.fileDescriptor, url.lastPathComponent, &b, AT_SYMLINK_NOFOLLOW) == 0,
+                       a.st_dev == b.st_dev, a.st_ino == b.st_ino {
+                        unlinkat(parent.fileDescriptor, url.lastPathComponent, AT_REMOVEDIR)
+                    }
+                }
+            }
         } catch {
             var restored = true
             for (file, source, stage) in moved.reversed() {
                 if renameatx_np(stage, file.name, source, file.url.lastPathComponent, UInt32(RENAME_EXCL)) != 0 { restored = false }
             }
-            for group in groups.keys { unlinkat(fd, group, AT_REMOVEDIR) }
+            for group in groups.keys.sorted(by: { $0.count > $1.count }) { unlinkat(fd, group, AT_REMOVEDIR) }
             unlinkat(root.fileDescriptor, name, AT_REMOVEDIR)
             guard restored else { throw HubError("Removal was interrupted. Recover remaining files from \(url.path). No replacement was overwritten.") }
             throw error
@@ -1451,7 +1591,7 @@ enum ModelFolderIndex {
 
     fileprivate static func managed(_ url: URL) -> Bool {
         let path = url.path.lowercased()
-        return reserved.contains { path == $0 || path.hasPrefix($0 + "/") }
+        return SplashPackage.contains(url) || reserved.contains { path == $0 || path.hasPrefix($0 + "/") }
     }
 
     static func folders() throws -> [URL] {
