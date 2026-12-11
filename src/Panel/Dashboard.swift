@@ -257,7 +257,7 @@ struct Dashboard: View {
                             Label("Add model", systemImage: "plus")
                         }
                     }
-                        .buttonStyle(.borderedProminent).keyboardShortcut("b", modifiers: .command)
+                        .buttonStyle(.bordered).keyboardShortcut("b", modifiers: .command)
                         .help("Add a model from Hugging Face or your Mac (⌘B)")
                         .accessibilityLabel("Add model")
                 }.panelColumn().padding(.horizontal, inset).padding(.vertical, 9)
