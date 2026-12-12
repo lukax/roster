@@ -22,10 +22,10 @@ enum RouterToolLoop {
     /// Few distinct calls across a window of rounds: bursts that each stop short of a run.
     static let nudgeWindow = 12, nudgeDistinct = 4, blockWindow = 24, blockDistinct = 6
     /// Rotations of a few variants with an occasional new call keep the distinct count up but
-    /// still revisit: at least this many of the last `blockWindow` rounds repeat a call and result
-    /// already seen in that window. Replayed over a 1,800-message omp session, 15 fired only
-    /// inside its six loops; 16 or more missed one of them.
-    static let blockRevisits = 15
+    /// still revisit: rounds in which any call repeats a call and result already seen earlier in
+    /// the window (a repeat paired with one new call in the same reply still counts). Replayed
+    /// over a 1,800-message omp session, 15 of 24 fired only inside its six loops; 16 missed one.
+    static let nudgeRevisits = 8, blockRevisits = 15
     // Labels clients and models attach for display. A loop that only renumbers
     // a title ("check v122" → "v123") still repeats the same operation.
     private static let descriptiveKeys: Set<String> = ["i", "intent", "title", "description", "label"]
@@ -50,7 +50,7 @@ enum RouterToolLoop {
 
     private struct Output: Hashable { var name: String, text: String }
     private struct Round: Hashable {
-        var calls: [Data] = [], outputs: [Output] = [], summary = ""
+        var calls: [Data] = [], outputs: [Output] = [], summaries: [String] = []
         /// Same tools, each output equal to or a continuation of `older`'s. Empty outputs
         /// (a series of silent writes) say nothing about a loop.
         func extends(_ older: Round) -> Bool {
@@ -60,10 +60,12 @@ enum RouterToolLoop {
     }
 
     static func note(_ run: Run) -> String {
-        let what = run.distinct > 0 ? "only \(run.distinct) different calls and got results you already had"
+        let what = run.revisits > 0 ? "calls whose results you already had in \(run.revisits) of them"
+            : run.distinct > 0 ? "only \(run.distinct) different calls and got results you already had"
             : run.sameOutputOnly ? "the same tools, and each output repeated or only extended the last"
             : run.period == 1 ? "the same calls and got the same results" : "the same cycle of \(run.period) calls and got the same results"
-        return "<system-reminder>\nThe last \(run.rounds) tool rounds repeated \(what). Those results are final; " +
+        let example = run.example.isEmpty ? "" : " Most repeated: \(run.example) ×\(run.times)."
+        return "<system-reminder>\nThe last \(run.rounds) tool rounds repeated \(what).\(example) Those results are final; " +
             "running the calls again cannot change them. Do not repeat them. Act on the results now: make the next change, " +
             "or run a different check that advances the task.\n</system-reminder>"
     }
@@ -81,15 +83,24 @@ enum RouterToolLoop {
     static func verdict(path: String, payload: [String: Any]) -> Verdict {
         let rounds = signatures(path: path, payload: payload, limit: max(maxPeriod * blockCycles, blockSameOutput))
         let sigs = rounds.map(\.calls)
-        /// Names the most repeated call among the run's rounds.
+        /// Names the most repeated single call among the run's rounds.
         func described(_ run: Run) -> Run {
-            var run = run, counts: [[Data]: Int] = [:]
-            for sig in sigs.prefix(run.rounds) { counts[sig, default: 0] += 1 }
-            if let top = counts.max(by: { $0.value < $1.value }), let round = rounds.first(where: { $0.calls == top.key }) {
-                run.example = round.summary; run.times = top.value
+            var run = run, counts: [Data: Int] = [:], names: [Data: String] = [:]
+            for round in rounds.prefix(run.rounds) {
+                for (call, summary) in zip(round.calls, round.summaries) { counts[call, default: 0] += 1; names[call] = summary }
             }
-            if run.sameOutputOnly { run.example = rounds[0].summary; run.times = run.rounds }
+            if let top = counts.max(by: { $0.value < $1.value }) { run.example = names[top.key] ?? ""; run.times = top.value }
+            if run.sameOutputOnly { run.example = rounds[0].summaries.first ?? ""; run.times = run.rounds }
             return run
+        }
+        /// Rounds among the newest `window` in which some call repeats one from an older round there.
+        func revisits(_ window: Int) -> Int {
+            var seen = Set<Data>(), count = 0
+            for round in rounds.prefix(window).reversed() {
+                if round.calls.contains(where: seen.contains) { count += 1 }
+                seen.formUnion(round.calls)
+            }
+            return count
         }
         var best: Run?
         for period in 1...maxPeriod where sigs.count >= period * nudgeCycles {
@@ -113,14 +124,15 @@ enum RouterToolLoop {
             let window = sigs[0..<blockWindow]
             let distinct = Set(window).count
             if distinct <= blockDistinct { return .block(described(Run(period: 1, rounds: blockWindow, distinct: distinct))) }
-            // Rounds (newest first) whose call and result already appeared earlier in the window.
-            let revisits = window.indices.filter { i in window[(i + 1)...].contains(window[i]) }.count
-            if revisits >= blockRevisits { return .block(described(Run(period: 1, rounds: blockWindow, revisits: revisits))) }
+            let repeated = revisits(blockWindow)
+            if repeated >= blockRevisits { return .block(described(Run(period: 1, rounds: blockWindow, revisits: repeated))) }
         }
         // Bursts that each stop short of a run (A A B A A C A A D …) still revisit a few calls.
         if sigs.count >= nudgeWindow {
             let distinct = Set(sigs[0..<nudgeWindow]).count
             if distinct <= nudgeDistinct { return .nudge(described(Run(period: 1, rounds: nudgeWindow, distinct: distinct))) }
+            let repeated = revisits(nudgeWindow)
+            if repeated >= nudgeRevisits { return .nudge(described(Run(period: 1, rounds: nudgeWindow, revisits: repeated))) }
         }
         return .pass
     }
@@ -157,12 +169,9 @@ enum RouterToolLoop {
                 guard let signature = try? JSONSerialization.data(withJSONObject: [name, args, output] as [Any], options: .sortedKeys) else { return false }
                 signatures.calls.append(signature)
                 signatures.outputs.append(Output(name: name, text: text(of: output)))
-                if signatures.summary.isEmpty {
-                    let json = (try? JSONSerialization.data(withJSONObject: args, options: [.sortedKeys, .withoutEscapingSlashes]))
-                        .flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                    let short = json.count > 120 ? json.prefix(119) + "…" : Substring(json)
-                    signatures.summary = "\(name) \(short)"
-                }
+                let json = (try? JSONSerialization.data(withJSONObject: args, options: [.sortedKeys, .withoutEscapingSlashes]))
+                    .flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                signatures.summaries.append("\(name) \(json.count > 120 ? String(json.prefix(119)) + "…" : json)")
                 return true
             }
             switch path {

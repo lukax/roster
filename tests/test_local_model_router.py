@@ -278,6 +278,19 @@ def check_tool_loops(port, server, model):
     submit(CHAT, rotation(23, 4))
     submit(CHAT, rotation(24, 4), 'block')
     submit(CHAT, rotation(24, 3))
+    # A repeated check paired with one new call per reply: no round repeats as a whole,
+    # but the check itself keeps returning the same result.
+    def paired(n, every):
+        mixed, out = rotation(n, every), []
+        for k in range(n):
+            cid = f'pair_{k}'
+            mixed[2 * k]['tool_calls'].append({'id': cid, 'type': 'function', 'function': {'name': 'eval', 'arguments': json.dumps({'code': f'new {k}'})}})
+            out += [mixed[2 * k], mixed[2 * k + 1], {'role': 'tool', 'tool_call_id': cid, 'content': f'new result {k}'}]
+        return out
+    submit(CHAT, paired(24, 4), 'block')
+    submit(CHAT, paired(24, 3))
+    assert 'variant' in submit(CHAT, paired(12, 100), 'nudge')
+    submit(CHAT, paired(11, 100))
 
 
 def check_http(port, first, second, loading):
