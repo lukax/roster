@@ -140,6 +140,9 @@ struct SplashProjection {
     private let schemas: [String: SplashObject]?
     private(set) var calls = [SplashObject]()
     private static let malformed = SplashHTTPError(502, "The model returned an invalid tool call")
+    // An agent batches independent reads in one reply. The bound only stops a runaway reply; it is
+    // the index range the Messages and Responses adapters accept.
+    private static let maxCalls = 128
 
     init(thinking: Bool, schemas: [String: SplashObject]?) { hidden = thinking ? 1 : 0; self.schemas = schemas }
 
@@ -152,7 +155,7 @@ struct SplashProjection {
             opening = nil
             guard held.hasPrefix(Self.callStart) else { return ("", "<tool_call>" + held) }
             // The model called a tool without closing its reasoning: the call's opening ends it.
-            guard calls.count < 8 else { throw Self.malformed }
+            guard calls.count < Self.maxCalls else { throw Self.malformed }
             hidden = 0; callBody = ""; try appendCall(held[...]); return ("", "")
         }
         if callBody != nil { try appendCall(piece[...]); return ("", "") }
@@ -196,7 +199,7 @@ struct SplashProjection {
             guard hidden == 0 && literalHidden == 0 else { break }
             guard let schemas else { return (carry + tag, stray) } // Raw text completion: never execute a call.
             if tag == "<tool_call>" {
-                guard !schemas.isEmpty, callBody == nil, calls.count < 8 else { throw Self.malformed }; callBody = ""
+                guard !schemas.isEmpty, callBody == nil, calls.count < Self.maxCalls else { throw Self.malformed }; callBody = ""
             } else {
                 guard tag == "</tool_call>", let body = callBody, !body.contains("<think>"), !body.contains("</think>") else { throw Self.malformed }
                 calls.append(try parseCall(body)); callBody = nil
