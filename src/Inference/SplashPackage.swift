@@ -49,6 +49,17 @@ struct SplashPackage {
         tokenizerConfig: (6_181, "15cc625097ff522aebc535e6ff1b530b1dadb496ef8ef4aa239f2f7f2fe827b9"),
         template: (11_373, "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78"),
         vocab: 2_969, added: 4_851_007, merges: 5_849_701, templateStart: 10_936_284, bos: nil)
+    /// SC117's abliteration of the same Unsloth quantization: the original's metadata, template
+    /// and second shard, with edited weights in the first.
+    static let abliterated = Variant(
+        model: "SC117/Qwen4-35B-A3B-abliterated-UD-IQ4_XS", repo: "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+        revision: "8e83888d9935112e126c806a859fa32c17a6cba7", folder: "UD-IQ4_XS/",
+        first: "Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf",
+        shards: ((20_516_282_464, "7cfc30e5159a67346061c2084cf4e65f068b2b0ad17c12f255903767acdf317f"),
+                 (11_520_258_240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4")),
+        tokenizerConfig: (6_181, "15cc625097ff522aebc535e6ff1b530b1dadb496ef8ef4aa239f2f7f2fe827b9"),
+        template: (11_373, "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78"),
+        vocab: 2_969, added: 4_851_007, merges: 5_849_701, templateStart: 10_936_284, bos: nil)
     static let uncensored = Variant(
         model: "AtomicChat/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS", repo: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
         revision: "220263cd4e7087d6f95292b1facd6445b2326a07", folder: "",
@@ -59,7 +70,7 @@ struct SplashPackage {
         template: (11_670, "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f"),
         vocab: 2_822, added: 4_850_860, merges: 5_849_554, templateStart: 10_936_180, bos: "<|endoftext|>")
     /// The first is what the catalog recommends.
-    static let variants = [original, uncensored]
+    static let variants = [original, uncensored, abliterated]
     static func variant(for model: URL) -> Variant? {
         variants.first { $0.first == model.lastPathComponent }
     }

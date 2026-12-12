@@ -162,5 +162,11 @@ class OriginalSplashPreparation(SplashPreparation):
     REAL = 'ROSTER_SPLASH_TEST_ORIGINAL_PACKAGE'
 
 
+class AbliteratedSplashPreparation(SplashPreparation):
+    FIRST = 'Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf'
+    SIZES = (20_516_282_464, 11_520_258_240)
+    REAL = 'ROSTER_SPLASH_TEST_ABLITERATED_PACKAGE'
+
+
 if __name__ == '__main__':
     unittest.main()

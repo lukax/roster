@@ -276,7 +276,7 @@ private func verifySplashRuntime(fullSeal: Bool) throws {
 
 private func splashPackage(_ entry: InstalledEntry, id: String, budget: Double? = nil) throws -> URL {
     guard SplashPackage.variant(for: entry.url) != nil, id.hasPrefix("hub-"), entry.mlx == nil, entry.projector == nil else {
-        throw Unavailable("Splash requires a prepared text-only Qwen4 IQ4_XS model: Unsloth UD or AtomicChat AD.")
+        throw Unavailable("Splash requires a prepared text-only Qwen4 IQ4_XS model: Unsloth UD, SC117 abliterated UD or AtomicChat AD.")
     }
     let package: URL
     do { package = try SplashPackage(validating: entry.url).root }

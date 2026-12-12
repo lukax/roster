@@ -303,7 +303,8 @@ import Vision
 
         let other = HubFile(path: "ordinary-Q4_K_M.gguf", bytes: 1024)
         for (variant, mmproj) in [(SplashPackage.uncensored, "mmproj-Qwen4-35B-A3B-Uncensored-AD-F16.gguf"),
-                                  (SplashPackage.original, "UD-IQ4_XS/mmproj-Qwen4-35B-A3B-F16.gguf")] {
+                                  (SplashPackage.original, "UD-IQ4_XS/mmproj-Qwen4-35B-A3B-F16.gguf"),
+                                  (SplashPackage.abliterated, "UD-IQ4_XS/mmproj-Qwen4-35B-A3B-abliterated-F16.gguf")] {
             let target = Hub.splashRevision(variant), projector = HubFile(path: mmproj, bytes: 1024)
             precondition(Hub.splashVariant(target)?.first == variant.first)
             for invalid in [HubRevision(repo: "fork/same", sha: target.sha, files: target.files),

@@ -204,5 +204,10 @@ class OriginalSplashAdmission(SplashAdmission):
     TOKENIZER_CONFIG, TEMPLATE = 6181, 11_373
 
 
+class AbliteratedSplashAdmission(OriginalSplashAdmission):
+    FIRST = 'Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf'
+    DESCRIBED = b'SC117/Qwen4-35B-A3B-abliterated-UD-IQ4_XS'
+
+
 if __name__ == '__main__':
     unittest.main()
