@@ -267,7 +267,7 @@ def check_tool_loops(port, server, model):
     assert 'only 4 different calls' in submit(CHAT, bursts(12), 'nudge')
     submit(CHAT, bursts(24), 'block')
     # Rotating a few variants with an occasional new call: distinct stays above 6 in 24
-    # rounds, but 15 of them revisit a call and result already seen.
+    # rounds, but 10 or more of them revisit a call and result already seen.
     def rotation(n, every):
         h = history(CHAT, n)
         for k, item in enumerate(h[::2]):
@@ -275,9 +275,10 @@ def check_tool_loops(port, server, model):
             item['tool_calls'][0]['function']['arguments'] = json.dumps({'code': code})
             h[2 * k + 1]['content'] = f'result {code}'
         return h
-    submit(CHAT, rotation(23, 4))
+    submit(CHAT, rotation(23, 4), 'nudge')
     submit(CHAT, rotation(24, 4), 'block')
-    submit(CHAT, rotation(24, 3))
+    submit(CHAT, rotation(24, 3), 'block')
+    submit(CHAT, rotation(24, 2))
     # A repeated check paired with one new call per reply: no round repeats as a whole,
     # but the check itself keeps returning the same result.
     def paired(n, every):
@@ -288,7 +289,7 @@ def check_tool_loops(port, server, model):
             out += [mixed[2 * k], mixed[2 * k + 1], {'role': 'tool', 'tool_call_id': cid, 'content': f'new result {k}'}]
         return out
     submit(CHAT, paired(24, 4), 'block')
-    submit(CHAT, paired(24, 3))
+    submit(CHAT, paired(24, 2))
     assert 'variant' in submit(CHAT, paired(12, 100), 'nudge')
     submit(CHAT, paired(11, 100))
     # A short identical run at the end must not hide a refusal the window already earned.
@@ -298,15 +299,17 @@ def check_tool_loops(port, server, model):
         tail[2 * k + 1]['content'] = 'result variant 0'
     submit(CHAT, tail, 'block')
     # Healthy: after each edit, rerun the same check, lint and test with identical output.
-    def edit_and_retest(edits):
+    def edit_and_retest(edits, applied='ok'):
         h = []
         for k in range(edits):
-            for name, code, out in [('edit', f'change {k}', 'ok'), ('eval', 'check', 'same'), ('eval', 'lint', 'clean'), ('eval', 'test', 'pass')]:
+            for name, code, out in [('edit', f'change {k}', applied), ('eval', 'check', 'same'), ('eval', 'lint', 'clean'), ('eval', 'test', 'pass')]:
                 cid = f'e{k}-{code}'
                 h += [{'role': 'assistant', 'tool_calls': [{'id': cid, 'type': 'function', 'function': {'name': name, 'arguments': json.dumps({'code': code})}}]},
                       {'role': 'tool', 'tool_call_id': cid, 'content': out}]
         return h
     submit(CHAT, edit_and_retest(10))
+    # A rejected edit changed nothing, so the same checks still count as repeats.
+    submit(CHAT, edit_and_retest(10, 'Edit rejected: stale tag'), 'block')
 
 
 def check_http(port, first, second, loading):

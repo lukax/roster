@@ -23,9 +23,11 @@ enum RouterToolLoop {
     static let nudgeWindow = 12, nudgeDistinct = 4, blockWindow = 24, blockDistinct = 6
     /// Rotations of a few variants with an occasional new call keep the distinct count up but
     /// still revisit: rounds in which any call repeats a call and result already seen earlier in
-    /// the window (a repeat paired with one new call in the same reply still counts). Replayed
-    /// over a 1,800-message omp session, 15 of 24 fired only inside its six loops; 16 missed one.
-    static let nudgeRevisits = 8, blockRevisits = 15
+    /// the window (a repeat paired with one new call in the same reply still counts). Healthy work
+    /// never exceeded 5 of 24 (1,889 rounds of an omp session plus 17 healthy and edit-and-retest
+    /// histories), while 26 recorded loops sat at 11–14 for dozens of rounds; 10 of 24 refused
+    /// 22 of those 26, half of them by round 16.
+    static let nudgeRevisits = 6, blockRevisits = 10
     /// Tools that change files, by the names agent harnesses use. Shell and eval stay ambiguous.
     static func mutates(_ tool: String) -> Bool {
         let name = tool.lowercased()
@@ -181,7 +183,10 @@ enum RouterToolLoop {
                 for key in descriptiveKeys { args.removeValue(forKey: key) }
                 guard let signature = try? JSONSerialization.data(withJSONObject: [name, args, output] as [Any], options: .sortedKeys) else { return false }
                 signatures.calls.append(signature)
-                if mutates(name) { signatures.mutates = true }
+                // A rejected edit (stale anchor, no match) changed nothing; it must not reset the count.
+                if mutates(name), text(of: output).prefix(200).range(of: #"rejected|error|failed|not found|stale"#, options: [.regularExpression, .caseInsensitive]) == nil {
+                    signatures.mutates = true
+                }
                 signatures.outputs.append(Output(name: name, text: text(of: output)))
                 let json = (try? JSONSerialization.data(withJSONObject: args, options: [.sortedKeys, .withoutEscapingSlashes]))
                     .flatMap { String(data: $0, encoding: .utf8) } ?? ""
