@@ -228,7 +228,9 @@ struct SplashProjection {
             s = s[s.index(after: end)...]; return n
         }
         skipSpace(); let fn = try name("<function=")
-        guard let schema = schemas?[fn] else { throw Self.malformed }
+        // A call to a tool that was not offered is the client's to refuse: it answers the model with
+        // its own error and the turn goes on, where failing the whole reply ends the turn.
+        let schema = schemas?[fn] ?? [:]
         let properties = schema["properties"] as? [String: SplashObject] ?? [:]
         var args = SplashObject()
         skipSpace()
