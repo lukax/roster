@@ -5,35 +5,82 @@ import Foundation
 // Trust only receipts written outside the supplied model directory. A receipt pins the
 // identities *after* preparation hashed the exact bytes; no multi-GB poll/startup reads.
 struct SplashPackage {
-    static let first = "Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf"
-    static let second = "Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00002-of-00002.gguf"
-    static let directoryName = first + ".splash"
-
-    // Components inside the private preparation are not standalone library entries.
-    static func contains(_ url: URL) -> Bool {
-        url.standardizedFileURL.pathComponents.contains { $0.caseInsensitiveCompare(directoryName) == .orderedSame }
-    }
     typealias Asset = (bytes: Int64, sha256: String)
     typealias Companion = (repo: String, revision: String, path: String, destination: String, bytes: Int64)
+    /// One reviewed GGUF build at a pinned Hub revision. The offsets index the string
+    /// tables in its first shard's metadata; every other pin is a length and SHA-256.
+    struct Variant {
+        let model, repo, revision, folder, first, second: String
+        let assets: [String: Asset]
+        let vocab, added, merges, templateStart: Int
+        let bos: String?
+        var path: String { folder + first }
+        var directoryName: String { first + ".splash" }
+        var descriptor: Data {
+            Data("{\"version\":1,\"model\":\"\(model)\",\"target_format\":\"gguf\",\"vision_format\":\"none\"}\n".utf8)
+        }
+        init(model: String, repo: String, revision: String, folder: String, first: String, shards: (Asset, Asset),
+             tokenizerConfig: Asset, template: Asset, vocab: Int, added: Int, merges: Int, templateStart: Int, bos: String?) {
+            self.model = model; self.repo = repo; self.revision = revision; self.folder = folder; self.first = first
+            second = first.replacingOccurrences(of: "-00001-of-", with: "-00002-of-")
+            self.vocab = vocab; self.added = added; self.merges = merges; self.templateStart = templateStart; self.bos = bos
+            assets = SplashPackage.shared.merging([
+                "target/" + first: shards.0, "target/" + second: shards.1,
+                "tokenizer/tokenizer_config.json": tokenizerConfig, "tokenizer/chat_template.jinja": template
+            ]) { $1 }
+        }
+    }
     private static let textConfig: Asset = (317, "941881caf66e530923ac061ec6e6a52f2c7283a0e8ffaf1d3fb8f65f695c1494")
-    static let assets: [String: Asset] = [
-        "target/" + first: (22_629_933_344, "e7b03195f657e6e226fc2357efa631821794abc744bbbef049685f58c892cf47"),
-        "target/" + second: (12_800_286_912, "e9fc67c0527a3c4f3e38f58da39378a276bd32f9b4583968964c75e45ac0b1f4"),
+    // The draft, the text profile and the vocabulary are the same for every build of this model.
+    private static let shared: [String: Asset] = [
         "draft/model.safetensors": (790_326_352, "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d"),
         "draft/config.json": (2_072, "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f"),
         "config.json": textConfig,
         "tokenizer/config.json": textConfig,
-        "tokenizer/tokenizer.json": (10_085_554, "aaa11f4df413fe6adfc94feb135ba1cfecf0f9df04183057d1f2ef5096c32304"),
-        "tokenizer/tokenizer_config.json": (6_192, "7d5402263cf6b49f2242f4685c9a57b0577b8edce76e2a31d7155e994bcdb482"),
-        "tokenizer/chat_template.jinja": (11_670, "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f")
+        "tokenizer/tokenizer.json": (10_085_554, "aaa11f4df413fe6adfc94feb135ba1cfecf0f9df04183057d1f2ef5096c32304")
     ]
+    /// Qwen's own weights as quantized by Unsloth; its GGUF names no BOS token.
+    static let original = Variant(
+        model: "unsloth/Qwen4-35B-A3B-UD-IQ4_XS", repo: "unsloth/Qwen4-35B-A3B-GGUF",
+        revision: "3260a77d6f04ad2a5b227b1915b6a1d148140fad", folder: "UD-IQ4_XS/",
+        first: "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+        shards: ((20_516_282_464, "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"),
+                 (11_520_258_240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4")),
+        tokenizerConfig: (6_181, "15cc625097ff522aebc535e6ff1b530b1dadb496ef8ef4aa239f2f7f2fe827b9"),
+        template: (11_373, "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78"),
+        vocab: 2_969, added: 4_851_007, merges: 5_849_701, templateStart: 10_936_284, bos: nil)
+    static let uncensored = Variant(
+        model: "AtomicChat/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS", repo: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+        revision: "220263cd4e7087d6f95292b1facd6445b2326a07", folder: "",
+        first: "Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf",
+        shards: ((22_629_933_344, "e7b03195f657e6e226fc2357efa631821794abc744bbbef049685f58c892cf47"),
+                 (12_800_286_912, "e9fc67c0527a3c4f3e38f58da39378a276bd32f9b4583968964c75e45ac0b1f4")),
+        tokenizerConfig: (6_192, "7d5402263cf6b49f2242f4685c9a57b0577b8edce76e2a31d7155e994bcdb482"),
+        template: (11_670, "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f"),
+        vocab: 2_822, added: 4_850_860, merges: 5_849_554, templateStart: 10_936_180, bos: "<|endoftext|>")
+    /// The first is what the catalog recommends.
+    static let variants = [original, uncensored]
+    static func variant(for model: URL) -> Variant? {
+        variants.first { $0.first == model.lastPathComponent }
+    }
+    private static func variant(of model: URL) throws -> Variant {
+        guard let variant = variant(for: model) else { throw Failure("select the first shard of a supported IQ4_XS build") }
+        return variant
+    }
+
+    // Components inside the private preparation are not standalone library entries.
+    static func isPackageDirectory(_ name: String) -> Bool {
+        variants.contains { name.caseInsensitiveCompare($0.directoryName) == .orderedSame }
+    }
+    static func contains(_ url: URL) -> Bool {
+        url.standardizedFileURL.pathComponents.contains(where: isPackageDirectory)
+    }
     // Everything else comes from the two verified GGUF shards, including the tokenizer.
     static let companions: [Companion] = ["config.json", "model.safetensors"].map { name in
         let destination = "draft/" + name
         return ("RadixArk/Qwen4-35B-A3B-Dflash2", "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
-                name, destination, assets[destination]!.bytes)
+                name, destination, shared[destination]!.bytes)
     }
-    static let descriptor = Data("{\"version\":1,\"model\":\"AtomicChat/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS\",\"target_format\":\"gguf\",\"vision_format\":\"none\"}\n".utf8)
     let root: URL
     let target: URL
     let draft: URL
@@ -74,7 +121,8 @@ struct SplashPackage {
         }
     }
     static func inventory(root: URL, model: URL) throws -> [String: String] {
-        guard model.lastPathComponent == first else { throw Failure("select the exact IQ4_XS first shard") }
+        let variant = try variant(of: model)
+        let first = variant.first, second = variant.second, assets = variant.assets, descriptor = variant.descriptor
         let names = Array(assets.keys) + ["model.json"]
         for prefix in ["", "target/", "draft/", "tokenizer/"] {
             let dir = prefix.isEmpty ? root : root.appendingPathComponent(String(prefix.dropLast()))
@@ -107,7 +155,7 @@ struct SplashPackage {
     }
     init(validating model: URL) throws {
         root = model.standardizedFileURL.appendingPathExtension("splash")
-        target = root.appendingPathComponent("target/" + Self.first)
+        target = root.appendingPathComponent("target/" + model.lastPathComponent)
         draft = root.appendingPathComponent("draft", isDirectory: true)
         let receipt = Self.receipt(model)
         try Self.privateDirectory(receipt.deletingLastPathComponent())
@@ -206,7 +254,8 @@ struct SplashPackage {
     static func prepare(model: URL, draft: URL, tokenizer: URL) throws {
         try Task.checkCancellation()
         let model = model.standardizedFileURL
-        guard model.lastPathComponent == first else { throw Failure("expected " + first) }
+        let variant = try variant(of: model)
+        let first = variant.first, second = variant.second, assets = variant.assets
         let root = model.appendingPathExtension("splash")
         if try alreadyPrepared(model: model, root: root) { return }
         let fm = FileManager.default
@@ -238,9 +287,9 @@ struct SplashPackage {
             let path = "target/" + name
             selected["selected/" + name] = try persist(parent.appendingPathComponent(name), to: stage.appendingPathComponent(path), asset: assets[path]!)
         }
-        if !supplied { try deriveTokenizer(in: stage) }
+        if !supplied { try deriveTokenizer(in: stage, variant) }
         try writeNew(Data(contentsOf: stage.appendingPathComponent("tokenizer/config.json")), to: stage.appendingPathComponent("config.json"))
-        try writeNew(descriptor, to: stage.appendingPathComponent("model.json"))
+        try writeNew(variant.descriptor, to: stage.appendingPathComponent("model.json"))
         let inventory = try inventory(root: stage, model: model)
         guard selected.allSatisfy({ inventory[$0.key] == $0.value }) else { throw Failure("selected shards changed") }
 
@@ -264,13 +313,14 @@ struct SplashPackage {
 
     // Splash 1.7.8's install/gguf.py: gpt2/qwen4, ByteLevel BPE with ignore_merges.
     // No upstream tokenizer.json is byte-equivalent. Read just the indexed metadata
-    // from the already SHA-verified first shard; these offsets and the text profile
-    // belong to that single immutable GGUF, not to a general-purpose GGUF parser.
-    private static func deriveTokenizer(in stage: URL) throws {
-        let target = try FileHandle(forReadingFrom: stage.appendingPathComponent("target/" + first))
+    // from the already SHA-verified first shard; the offsets and the text profile
+    // belong to each variant's immutable GGUF, not to a general-purpose GGUF parser.
+    private static func deriveTokenizer(in stage: URL, _ variant: Variant) throws {
+        let assets = variant.assets
+        let target = try FileHandle(forReadingFrom: stage.appendingPathComponent("target/" + variant.first))
         defer { try? target.close() }
         let templatePath = "tokenizer/chat_template.jinja"
-        let templateStart = 10_936_180, end = templateStart + Int(assets[templatePath]!.bytes)
+        let templateStart = variant.templateStart, end = templateStart + Int(assets[templatePath]!.bytes)
         guard let header = try target.read(upToCount: end), header.count == end else { throw Failure("truncated tokenizer metadata") }
         func store<D: DataProtocol>(_ bytes: D, _ path: String) throws {
             let asset = assets[path]!
@@ -323,10 +373,11 @@ struct SplashPackage {
                 }
                 json.append(34)
             }
+            let bos = variant.bos.map { "\"\($0)\"" } ?? "null"
             var decoder = "{\n  \"added_tokens_decoder\": {"
             emit(#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":["#)
             // The control-token suffix starts here, before the unused [PAD…] tokens.
-            var added = 4_850_860
+            var added = variant.added
             for id in 248_044...248_076 {
                 let content = String(decoding: try string(at: &added), as: UTF8.self)
                 if id != 248_044 { emit(","); decoder += "," }
@@ -346,7 +397,7 @@ struct SplashPackage {
             decoder += """
 
               },
-              "bos_token": "<|endoftext|>",
+              "bos_token": \(bos),
               "clean_up_tokenization_spaces": false,
               "eos_token": "<|im_end|>",
               "model_max_length": 1048576,
@@ -359,7 +410,7 @@ struct SplashPackage {
             let byteLevel = #"{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}"#
             let split = #"{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false}"#
             emit(#"],"normalizer":null,"pre_tokenizer":{"type":"Sequence","pretokenizers":[\#(split),\#(byteLevel)]},"post_processor":\#(byteLevel),"decoder":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true},"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":true,"vocab":{"#)
-            var vocab = 2_822 // tokenizer.ggml.tokens, in token ID order
+            var vocab = variant.vocab // tokenizer.ggml.tokens, in token ID order
             for id in 0..<248_320 {
                 if id & 4095 == 0 { try Task.checkCancellation() }
                 if id > 0 { json.append(44) }
@@ -368,7 +419,7 @@ struct SplashPackage {
                 emit(String(id))
             }
             emit(#"},"merges":["#)
-            var merges = 5_849_554 // tokenizer.ggml.merges, in rank order
+            var merges = variant.merges // tokenizer.ggml.merges, in rank order
             for rank in 0..<247_587 {
                 if rank & 4095 == 0 { try Task.checkCancellation() }
                 let pair = try string(at: &merges)

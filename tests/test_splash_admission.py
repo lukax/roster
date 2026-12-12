@@ -15,6 +15,11 @@ from test_lifecycle import SPLASH_RESERVATION_MIB, compile_admission
 
 
 class SplashAdmission(unittest.TestCase):
+    FIRST = 'Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf'
+    SIZES = [22_629_933_344, 12_800_286_912]
+    DESCRIBED = b'AtomicChat/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS'
+    TOKENIZER_CONFIG, TEMPLATE = 6192, 11_670
+
     def test_sealed_runtime_and_prepared_profile(self):
         chip = subprocess.check_output(['/usr/sbin/sysctl', '-n', 'machdep.cpu.brand_string'], text=True).strip()
         supported = chip == 'Apple M5 Max' and tuple(map(int, platform.mac_ver()[0].split('.')[:2])) >= (26, 4)
@@ -59,14 +64,14 @@ class SplashAdmission(unittest.TestCase):
                 self.assertIn('blocked ', call('--verify-splash-runtime', ok=False))
                 self.assertIn('blocked ', call('--splash-install-supported', ok=False))
                 shader.write_bytes(b'sealed resource fixture')
-            model = home / 'Models/Hub/org/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf'
+            model = home / 'Models/Hub/org' / self.FIRST
             model.parent.mkdir(parents=True)
             token = hashlib.sha256(os.fsencode(model)).hexdigest()
             model_id = 'hub-' + token
             control = home / 'Models/LocalModels'
             (control / 'installed').mkdir(parents=True)
             first, second = model.name, model.name.replace('00001-of-', '00002-of-')
-            sizes = [22_629_933_344, 12_800_286_912]
+            sizes = self.SIZES
             (control / 'installed' / (token + '.json')).write_text(json.dumps(dict(path=str(model), sizes=sizes)))
             bundle = model.with_suffix('.gguf.splash')
             bundle.mkdir(mode=0o700)
@@ -88,10 +93,10 @@ class SplashAdmission(unittest.TestCase):
             for name, length in zip((first, second), sizes):
                 sparse(model.parent, name, length, 'selected/' + name)
                 sparse(bundle, 'target/' + name, length, 'target/' + name)
-            descriptor = b'{"version":1,"model":"AtomicChat/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS","target_format":"gguf","vision_format":"none"}\n'
+            descriptor = b'{"version":1,"model":"' + self.DESCRIBED + b'","target_format":"gguf","vision_format":"none"}\n'
             for name, length in {'draft/model.safetensors': 790_326_352, 'draft/config.json': 2072, 'config.json': 317,
-                                 'tokenizer/config.json': 317, 'tokenizer/tokenizer.json': 10_085_554, 'tokenizer/tokenizer_config.json': 6192,
-                                 'tokenizer/chat_template.jinja': 11_670, 'model.json': len(descriptor)}.items():
+                                 'tokenizer/config.json': 317, 'tokenizer/tokenizer.json': 10_085_554, 'tokenizer/tokenizer_config.json': self.TOKENIZER_CONFIG,
+                                 'tokenizer/chat_template.jinja': self.TEMPLATE, 'model.json': len(descriptor)}.items():
                 sparse(bundle, name, length, name, descriptor if name == 'model.json' else b'')
             choice = control / 'backend' / model_id
             choice.parent.mkdir()
@@ -190,6 +195,13 @@ class SplashAdmission(unittest.TestCase):
             (control / 'spec' / model_id).unlink()  # llama.cpp would otherwise require a paired draft.
             (bundle / 'draft/config.json').write_bytes(b'changed')
             unavailable()
+
+
+class OriginalSplashAdmission(SplashAdmission):
+    FIRST = 'Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf'
+    SIZES = [20_516_282_464, 11_520_258_240]
+    DESCRIBED = b'unsloth/Qwen4-35B-A3B-UD-IQ4_XS'
+    TOKENIZER_CONFIG, TEMPLATE = 6181, 11_373
 
 
 if __name__ == '__main__':

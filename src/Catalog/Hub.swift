@@ -825,7 +825,7 @@ enum Hub {
                 let isDirectory = child.st_mode & S_IFMT == S_IFDIR
                 let path = folder.appendingPathComponent(name, isDirectory: isDirectory)
                 if isDirectory {
-                    guard name.caseInsensitiveCompare(SplashPackage.directoryName) != .orderedSame else { return }
+                    guard !SplashPackage.isPackageDirectory(name) else { return }
                     if grant != nil, ModelFolderIndex.managed(path) || excluding.contains(path.path) { return }
                     let next = openat(dir, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
                     guard next >= 0 else {
@@ -967,25 +967,30 @@ enum Hub {
     }
 
     // The current Hub head may have different bytes under the same filenames.
-    // Only this model's reviewed installation is redirected to the tested revision.
-    static let splashRevision = HubRevision(repo: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
-        sha: "220263cd4e7087d6f95292b1facd6445b2326a07",
-        files: [SplashPackage.first, SplashPackage.second].map {
-            HubFile(path: $0, bytes: SplashPackage.assets["target/" + $0]!.bytes)
+    // Only a reviewed build's installation is redirected to its tested revision.
+    static func splashRevision(_ variant: SplashPackage.Variant) -> HubRevision {
+        HubRevision(repo: variant.repo, sha: variant.revision, files: [variant.first, variant.second].map {
+            HubFile(path: variant.folder + $0, bytes: variant.assets["target/" + $0]!.bytes)
         })
-    static let splashTargetBytes = splashRevision.files.reduce(Int64(0)) { $0 + $1.bytes }
+    }
+    static func splashTargetBytes(_ variant: SplashPackage.Variant) -> Int64 {
+        splashRevision(variant).files.reduce(0) { $0 + $1.bytes }
+    }
     static let splashExtraBytes = SplashPackage.companions.reduce(Int64(0)) { $0 + $1.bytes }
-    static var splashTarget: URL {
-        models.appendingPathComponent("Hub/\(splashRevision.repo)/\(splashRevision.sha)/\(SplashPackage.first)")
+    static func splashTarget(_ variant: SplashPackage.Variant) -> URL {
+        models.appendingPathComponent("Hub/\(variant.repo)/\(variant.revision)/\(variant.path)")
     }
-    static func splashCandidate(_ revision: HubRevision) -> Bool {
-        guard revision.repo == splashRevision.repo,
-              let selection = try? selection(revision, paths: [SplashPackage.first]),
-              selection.entries.count == 1, let entry = selection.entries.first else { return false }
-        return entry.projector == nil && entry.sizes == splashRevision.files.map(\.bytes)
+    /// The reviewed build this listing offers, whatever revision is being browsed.
+    static func splashVariant(_ revision: HubRevision) -> SplashPackage.Variant? {
+        SplashPackage.variants.first { variant in
+            guard revision.repo == variant.repo,
+                  let selection = try? selection(revision, paths: [variant.path]),
+                  selection.entries.count == 1, let entry = selection.entries.first else { return false }
+            return entry.projector == nil && entry.sizes == splashRevision(variant).files.map(\.bytes)
+        }
     }
-    static func supportsSplashInstall() -> Bool {
-        let id = "hub-" + registryKey(for: splashTarget)
+    static func supportsSplashInstall(_ variant: SplashPackage.Variant) -> Bool {
+        let id = "hub-" + registryKey(for: splashTarget(variant))
         return SplashPreference.read(id: id, controlRoot: models.appendingPathComponent("LocalModels")) != .llama
             && control("splash-install-supported").0
     }
@@ -994,11 +999,12 @@ enum Hub {
     /// acceleration install leaves a usable model, and Resume never re-downloads the shards.
     static func installWithSplash(_ revision: HubRevision, paths: [String], configuration: URLSessionConfiguration,
                                   progress: @escaping @Sendable (Transfer) -> Void) async throws -> URL {
-        guard splashCandidate(revision), paths.contains(SplashPackage.first),
-              Set(paths).count == paths.count, !paths.contains(SplashPackage.second) else { throw HubError("Invalid Splash selection.") }
-        let other = paths.filter { $0 != SplashPackage.first }
+        guard let variant = splashVariant(revision), paths.contains(variant.path),
+              Set(paths).count == paths.count, !paths.contains(variant.folder + variant.second) else { throw HubError("Invalid Splash selection.") }
+        let first = variant.path, targetBytes = splashTargetBytes(variant)
+        let other = paths.filter { $0 != first }
         let others = other.isEmpty ? [] : try selection(revision, paths: other).files
-        let extra = splashTargetBytes + splashExtraBytes
+        let extra = targetBytes + splashExtraBytes
         var total = extra
         for file in others {
             let (sum, overflow) = total.addingReportingOverflow(file.bytes)
@@ -1006,17 +1012,17 @@ enum Hub {
             total = sum
         }
         let combined = total
-        let root = try await install(splashRevision, paths: [SplashPackage.first], configuration: configuration) {
+        let root = try await install(splashRevision(variant), paths: [first], configuration: configuration) {
             progress(Transfer(file: $0.file, received: $0.received, total: combined))
         }
         if !other.isEmpty {
             _ = try await install(revision, paths: other, configuration: configuration) {
-                progress(Transfer(file: $0.file, received: splashTargetBytes + $0.received, total: combined))
+                progress(Transfer(file: $0.file, received: targetBytes + $0.received, total: combined))
             }
         }
-        let model = root.appendingPathComponent(SplashPackage.first)
+        let model = root.appendingPathComponent(first)
         if (try? SplashPackage(validating: model)) != nil { return root }
-        guard supportsSplashInstall() else {
+        guard supportsSplashInstall(variant) else {
             throw HubError("Model installed for llama.cpp. Splash is no longer available for this model on this Mac.")
         }
         // Keep resumable assets out of the model tree and external folder scans.
@@ -1374,7 +1380,7 @@ enum Hub {
             if let file = try removalFile(url, group: "Settings", name: name) { items.append(file) }
         }
         var packageRoot: URL?, packageFileCount = 0
-        if let entry = weights.files.first, entry.lastPathComponent == SplashPackage.first,
+        if let entry = weights.files.first, let variant = SplashPackage.variant(for: entry),
            try info(entry.appendingPathExtension("splash")) != nil {
             // Never trash an unverified neighbor or arbitrary directory tree.
             // Pin individual reviewed files just as we do the original GGUF.
@@ -1382,10 +1388,10 @@ enum Hub {
                 throw HubError("The adjacent Splash package cannot be verified. Move it aside before removing this model.")
             }
             packageRoot = package.root
-            for name in (Array(SplashPackage.assets.keys) + ["model.json"]).sorted() {
+            for name in (Array(variant.assets.keys) + ["model.json"]).sorted() {
                 let url = package.root.appendingPathComponent(name)
                 let parent = (name as NSString).deletingLastPathComponent
-                let group = SplashPackage.directoryName + (parent.isEmpty ? "" : "/" + parent)
+                let group = variant.directoryName + (parent.isEmpty ? "" : "/" + parent)
                 guard let file = try removalFile(url, group: group, name: url.lastPathComponent) else {
                     throw HubError("The prepared Splash assets changed.")
                 }

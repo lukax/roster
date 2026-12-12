@@ -86,7 +86,7 @@ struct TestModelDelete {
     // No real weights are read, copied, downloaded or sent to the user's Trash.
     private static func checkPreparedRemoval(root: URL, control: URL, home: URL) throws {
         let fm = FileManager.default, folder = root.appendingPathComponent("Hub/org/prepared")
-        let shard = folder.appendingPathComponent(SplashPackage.first)
+        let variant = SplashPackage.original, shard = folder.appendingPathComponent(variant.first)
         let bundle = shard.appendingPathExtension("splash")
         let privateMode: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
         for path in ["target", "tokenizer", "draft"] {
@@ -99,11 +99,11 @@ struct TestModelDelete {
             defer { try? file.close() }
             try file.truncate(atOffset: UInt64(bytes))
         }
-        for (path, asset) in SplashPackage.assets {
+        for (path, asset) in variant.assets {
             try sparse(bundle.appendingPathComponent(path), bytes: asset.bytes)
             if path.hasPrefix("target/") { try sparse(folder.appendingPathComponent(String(path.dropFirst(7))), bytes: asset.bytes) }
         }
-        try SplashPackage.descriptor.write(to: bundle.appendingPathComponent("model.json"))
+        try variant.descriptor.write(to: bundle.appendingPathComponent("model.json"))
         let key = ModelFolderGrant.registryKey(for: shard.path), id = "hub-" + key
         try JSONEncoder().encode(Hub.RegistryEntry(name: "fixture", path: shard.path, sizes: nil))
             .write(to: control.appendingPathComponent("installed/\(key).json"))
@@ -116,7 +116,7 @@ struct TestModelDelete {
         try JSONEncoder().encode(SplashPackage.inventory(root: bundle, model: shard)).write(to: receipt)
         try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: receipt.path)
         let plan = try review()
-        expect(plan.packageFileCount == SplashPackage.assets.count + 1, "missing prepared assets in removal review")
+        expect(plan.packageFileCount == variant.assets.count + 1, "missing prepared assets in removal review")
         let extra = bundle.appendingPathComponent("unrelated-note")
         refused("a new unreviewed file must invalidate prepared removal") {
             try Hub.trashManagedModel(plan, drain: { _ in try Data([1]).write(to: extra) },
@@ -127,7 +127,7 @@ struct TestModelDelete {
         let trashed = home.appendingPathComponent("Prepared removal")
         try Hub.trashManagedModel(try review(), drain: { _ in }, moveToTrash: { try fm.moveItem(at: $0, to: trashed) })
         expect(!fm.fileExists(atPath: bundle.path) && !fm.fileExists(atPath: receipt.path) &&
-               fm.fileExists(atPath: trashed.appendingPathComponent(SplashPackage.directoryName + "/draft/model.safetensors").path),
+               fm.fileExists(atPath: trashed.appendingPathComponent(variant.directoryName + "/draft/model.safetensors").path),
                "verified prepared bundle must be recoverable in Trash without leaving a duplicate library entry")
     }
 
@@ -565,7 +565,7 @@ struct TestModelDelete {
         let discovered = try Hub.localModels(at: control)
         expect(discovered.contains(where: { $0.path == mlxDir.path }), "Hub.localModels must discover MLX directories")
         let scanRoot = home.appendingPathComponent("Scan prepared")
-        let bundle = scanRoot.appendingPathComponent(SplashPackage.directoryName)
+        let bundle = scanRoot.appendingPathComponent(SplashPackage.original.directoryName)
         try fm.createDirectory(at: bundle, withIntermediateDirectories: true)
         let preparedDraft = bundle.appendingPathComponent("draft")
         try fm.copyItem(at: mlxDir, to: preparedDraft)

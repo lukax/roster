@@ -17,9 +17,9 @@ import Combine
         // browsed revision. Track the actual installed model IDs, not just the listing.
         var installations: [(HubRevision, [String])] {
             guard let (revision, paths) = catalogSelection else { return [] }
-            guard case .splash = self else { return [(revision, paths)] }
-            let others = paths.filter { $0 != SplashPackage.first }
-            return [(Hub.splashRevision, [SplashPackage.first])] + (others.isEmpty ? [] : [(revision, others)])
+            guard case .splash = self, let variant = Hub.splashVariant(revision) else { return [(revision, paths)] }
+            let others = paths.filter { $0 != variant.path }
+            return [(Hub.splashRevision(variant), [variant.path])] + (others.isEmpty ? [] : [(revision, others)])
         }
         var name: String {
             switch self {
@@ -39,8 +39,9 @@ import Combine
             switch self {
             case .starter(let id): return StarterModel.defaults.first { $0.id == id }?.installed(in: Hub.models) == true
             case .catalog(let revision, let paths): return Hub.alreadyInstalled(revision, paths: paths)
-            case .splash:
-                return (try? SplashPackage(validating: Hub.splashTarget)) != nil
+            case .splash(let revision, _):
+                guard let variant = Hub.splashVariant(revision) else { return false }
+                return (try? SplashPackage(validating: Hub.splashTarget(variant))) != nil
                     && installations.allSatisfy { Hub.alreadyInstalled($0.0, paths: $0.1) }
             }
         }

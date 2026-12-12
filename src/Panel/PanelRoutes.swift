@@ -1353,7 +1353,7 @@ private struct ModelBackendSettings<Content: View>: View {
     @StateObject private var form = SplashBackendForm()
 
     var body: some View {
-        let candidate = model.id.hasPrefix("hub-") && !model.isMLX && model.weightsPath.map { URL(fileURLWithPath: $0).lastPathComponent } == SplashPackage.first
+        let candidate = model.id.hasPrefix("hub-") && !model.isMLX && model.weightsPath.flatMap { SplashPackage.variant(for: URL(fileURLWithPath: $0)) } != nil
         let editor = candidate || preview.backend != .automatic
             ? SplashBackendEditor(model: model, controlRoot: controlRoot, preference: preview.backend, form: form, restartModel: restartModel) {
                 preview.refresh(); changed()

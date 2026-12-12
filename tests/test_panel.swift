@@ -1223,7 +1223,7 @@ import WebKit
             settings: { .init(login: "Off", wiredMB: nil) }, externalServers: "", busy: false,
             restart: { _ in preconditionFailure() }, changed: {}, openModel: { _ in }, repair: {})
         let catalog = CatalogModel(onInstall: {}, requestScanFolder: {})
-        try (root.appendingPathComponent(SplashPackage.first).path + "\n").write(to: root.appendingPathComponent("splash-path"), atomically: true, encoding: .utf8)
+        try (root.appendingPathComponent(SplashPackage.original.first).path + "\n").write(to: root.appendingPathComponent("splash-path"), atomically: true, encoding: .utf8)
         var settingsRestarts: [String] = []
         var actions: [PanelAction] = []
         func panel(_ id: String, state: String = "sleeping", mlx: Bool = false, launchPending: Bool = false, source: URL? = nil) -> some View {
@@ -1231,7 +1231,7 @@ import WebKit
             model.isMLX = mlx
             model.launchPending = launchPending
             model.plan = "start fits"
-            model.weightsPath = root.appendingPathComponent(id == "hub-splash" ? SplashPackage.first : id).path
+            model.weightsPath = root.appendingPathComponent(id == "hub-splash" ? SplashPackage.original.first : id).path
             model.source = source.map { ("Fixture-Q4_K_M.gguf", $0) }
             if source != nil { model.weightsPath = root.appendingPathComponent("Fixture-Q4_K_M.gguf").path }
             return ModelPanel(route: .modelSettings(id), dashboard: Dashboard(models: [model], busy: false) { actions.append($0) },

@@ -182,16 +182,22 @@ final class CatalogModel: ObservableObject {
         didSet { updateVisibleFiles() }
     }
     @Published var confirming = false
-    @Published private(set) var splashSupported = false
+    /// The reviewed build this listing offers, once this Mac is known to support it.
+    @Published private(set) var splashVariant: SplashPackage.Variant?
     @Published var includeSplash = true
-    var offersSplash: Bool { splashSupported && chosen.contains(SplashPackage.first) }
+    var offersSplash: Bool { splashVariant.map { chosen.contains($0.path) } == true }
     var installingSplash: Bool { offersSplash && includeSplash }
-    func reviewRevisions(_ revision: HubRevision) -> [String] {
-        guard installingSplash else { return [revision.sha] }
-        if chosen.count == 1 || revision.sha == Hub.splashRevision.sha { return [Hub.splashRevision.sha] }
-        return [Hub.splashRevision.sha, revision.sha]
+    /// The pinned download that replaces this listed file when Splash is included.
+    func splashBytes(_ file: HubFile) -> Int64? {
+        guard installingSplash, let splashVariant, file.path == splashVariant.path else { return nil }
+        return Hub.splashTargetBytes(splashVariant)
     }
-    private let splashSupport: @Sendable () -> Bool
+    func reviewRevisions(_ revision: HubRevision) -> [String] {
+        guard installingSplash, let pinned = splashVariant?.revision else { return [revision.sha] }
+        if chosen.count == 1 || revision.sha == pinned { return [pinned] }
+        return [pinned, revision.sha]
+    }
+    private let splashSupport: @Sendable (SplashPackage.Variant) -> Bool
     @Published var inspectedDownload: UUID?
     @Published private(set) var submitted = ""
     @Published private(set) var repos: [String] = []
@@ -225,7 +231,7 @@ final class CatalogModel: ObservableObject {
     let requestScanFolder: () -> Void
     init(searchRepositories: @escaping (String) async throws -> [String] = Hub.search,
          loadRevision: @escaping (String) async throws -> HubRevision = Hub.files,
-         splashSupport: @escaping @Sendable () -> Bool = { Hub.supportsSplashInstall() },
+         splashSupport: @escaping @Sendable (SplashPackage.Variant) -> Bool = { Hub.supportsSplashInstall($0) },
          onInstall: @escaping () -> Void, requestScanFolder: @escaping () -> Void) {
         self.searchRepositories = searchRepositories
         self.loadRevision = loadRevision
@@ -389,7 +395,7 @@ final class CatalogModel: ObservableObject {
         fileError = nil
         destination = nil
         confirming = false
-        splashSupported = false
+        splashVariant = nil
         includeSplash = true
         inspectedDownload = nil
         filter = ""
@@ -400,11 +406,11 @@ final class CatalogModel: ObservableObject {
             guard !Task.isCancelled else { return }
             do {
                 let result = try await loadRevision(id)
-                if Hub.splashCandidate(result) {
+                if let variant = Hub.splashVariant(result) {
                     let probe = splashSupport
-                    let supported = await Task.detached(priority: .utility) { probe() }.value
+                    let supported = await Task.detached(priority: .utility) { probe(variant) }.value
                     guard !Task.isCancelled else { return }
-                    splashSupported = supported
+                    splashVariant = supported ? variant : nil
                 }
                 guard !Task.isCancelled else { return }
                 revision = result
@@ -523,8 +529,8 @@ final class CatalogModel: ObservableObject {
     var summary: String {
         let count = chosen.count
         let bytes: Int64
-        if confirming && installingSplash, let file = modelFiles.first(where: { $0.path == SplashPackage.first }) {
-            bytes = totalBytes - file.bytes + Hub.splashTargetBytes + Hub.splashExtraBytes
+        if confirming, let file = modelFiles.first(where: { splashBytes($0) != nil }), let pinned = splashBytes(file) {
+            bytes = totalBytes - file.bytes + pinned + Hub.splashExtraBytes
         } else { bytes = totalBytes }
         return "\(count) \(count == 1 ? "file" : "files") · \(SizeText.bytes(bytes))"
     }
@@ -947,7 +953,7 @@ struct CatalogBrowser: View {
                                                badges: model.badges(for: file.path, budget: budget),
                                                projector: model.revision.flatMap { Hub.pairedProjector(for: file.path, in: $0) },
                                                quality: model.qualityCaptions[file.path],
-                                               splash: model.splashSupported && file.path == SplashPackage.first,
+                                               splash: file.path == model.splashVariant?.path,
                                                selected: model.chosen.contains(file.path)) {
                                     model.set(file, selected: $0)
                                 }
@@ -1009,10 +1015,10 @@ struct CatalogBrowser: View {
                     Text("Files download to your Mac. Nothing is run. Download sizes include all required shards and paired vision projectors.")
                         .font(.callout).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    if model.offersSplash {
+                    if model.offersSplash, let variant = model.splashVariant {
                         VStack(alignment: .leading, spacing: 4) {
                             Toggle("Include Splash acceleration", isOn: $model.includeSplash)
-                            Text("Uses the verified IQ4_XS revision \(Hub.splashRevision.sha.prefix(8)) and a \(SizeText.bytes(Hub.splashExtraBytes)) draft. Text only · one slot. Automatic context picks the largest window up to 64K that fits the model memory budget; you can select up to 512K in Model settings. Turn off to install the listed revision for llama.cpp.")
+                            Text("Uses the verified IQ4_XS revision \(variant.revision.prefix(8)) and a \(SizeText.bytes(Hub.splashExtraBytes)) draft. Text only · one slot. Automatic context picks the largest window up to 64K that fits the model memory budget; you can select up to 512K in Model settings. Turn off to install the listed revision for llama.cpp.")
                                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }.padding(9).rowSurface()
                     }
@@ -1033,10 +1039,10 @@ struct CatalogBrowser: View {
                                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                                     Text(verbatim: file.path).font(.callout).textSelection(.enabled)
                                     Spacer(minLength: 0)
-                                    Text(SizeText.bytes(model.installingSplash && file.path == SplashPackage.first ? Hub.splashTargetBytes : file.bytes)).font(.caption.monospacedDigit())
+                                    Text(SizeText.bytes(model.splashBytes(file) ?? file.bytes)).font(.caption.monospacedDigit())
                                         .foregroundStyle(.secondary).fixedSize()
                                 }
-                                if model.installingSplash && file.path == SplashPackage.first {
+                                if model.splashBytes(file) != nil {
                                     Text("Splash reserves 52 GiB at the default 4K context.")
                                         .font(.caption).foregroundStyle(.secondary)
                                 } else {

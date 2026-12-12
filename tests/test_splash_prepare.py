@@ -1,5 +1,6 @@
 """Exercise the real preparation CLI in a disposable home. Set ROSTER_SPLASH_TEST_PACKAGE
- to a prepared .gguf.splash directory for the opt-in full-shard derivation comparison.
+ (AtomicChat AD) or ROSTER_SPLASH_TEST_ORIGINAL_PACKAGE (Unsloth UD) to a prepared
+ .gguf.splash directory for the opt-in full-shard derivation comparison.
 """
 from contextlib import closing
 import filecmp
@@ -14,9 +15,6 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-FIRST = 'Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf'
-SECOND = FIRST.replace('00001-of', '00002-of')
-REAL = os.environ.get('ROSTER_SPLASH_TEST_PACKAGE')
 
 
 def sparse(file, size):
@@ -43,6 +41,10 @@ def await_entry(parent, pattern):
 
 
 class SplashPreparation(unittest.TestCase):
+    FIRST = 'Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf'
+    SIZES = (22_629_933_344, 12_800_286_912)
+    REAL = 'ROSTER_SPLASH_TEST_PACKAGE'
+
     @classmethod
     def setUpClass(cls):
         build = tempfile.TemporaryDirectory()
@@ -57,16 +59,17 @@ class SplashPreparation(unittest.TestCase):
         self.home = Path(temp.name).resolve()
         self.models = self.home / 'Model files'
         self.models.mkdir()
-        self.model = self.models / FIRST
-        self.root = self.models / (FIRST + '.splash')
+        self.second = self.FIRST.replace('00001-of', '00002-of')
+        self.model = self.models / self.FIRST
+        self.root = self.models / (self.FIRST + '.splash')
         self.draft = self.home / 'draft'
         self.draft.mkdir()
         self.tokenizer = self.home / 'tokenizer'
         self.env = dict(os.environ, HOME=str(self.home), CFFIXED_USER_HOME=str(self.home))
         self.receipts = self.home / 'Library/Application Support/Roster/SplashReceipts'
         self.command = [self.tool, self.model, self.draft, self.tokenizer]
-        sparse(self.model, 22_629_933_344)
-        sparse(self.models / SECOND, 12_800_286_912)
+        sparse(self.model, self.SIZES[0])
+        sparse(self.models / self.second, self.SIZES[1])
 
     def prepare(self, ok=False):
         result = subprocess.run(self.command, env=self.env, capture_output=True, text=True, timeout=120)
@@ -120,10 +123,12 @@ class SplashPreparation(unittest.TestCase):
                 self.assert_unpublished()
                 self.assertEqual(weights.stat().st_size, 790_326_352)
 
-    @unittest.skipUnless(REAL, 'set ROSTER_SPLASH_TEST_PACKAGE to compare against the real pinned extraction')
     def test_real_generation_idempotence_and_same_size_tampering(self):
-        source = Path(REAL).resolve()
-        for name in (FIRST, SECOND):
+        real = os.environ.get(self.REAL)
+        if not real:
+            self.skipTest(f'set {self.REAL} to compare against the real pinned extraction')
+        source = Path(real).resolve()
+        for name in (self.FIRST, self.second):
             (self.models / name).unlink()
             (self.models / name).symlink_to(source / 'target' / name)
         self.draft.rmdir()
@@ -139,16 +144,22 @@ class SplashPreparation(unittest.TestCase):
         self.prepare(ok=True)  # No companions available on this call.
         self.assertEqual(receipt.stat().st_ctime_ns, before.st_ctime_ns)
         # The verified private copy must not mask substitution of the selected sibling.
-        sibling = self.models / SECOND
+        sibling = self.models / self.second
         sibling.unlink()
-        sparse(sibling, (source / 'target' / SECOND).stat().st_size)
+        sparse(sibling, (source / 'target' / self.second).stat().st_size)
         self.assertIn('assets changed', self.prepare())
         sibling.unlink()
-        sibling.symlink_to(source / 'target' / SECOND)
+        sibling.symlink_to(source / 'target' / self.second)
         with (self.root / 'tokenizer/chat_template.jinja').open('r+b') as stream:
             stream.write(b'!')
         self.assertIn('assets changed', self.prepare())
         self.assertEqual(receipt.stat().st_ctime_ns, before.st_ctime_ns)
+
+
+class OriginalSplashPreparation(SplashPreparation):
+    FIRST = 'Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf'
+    SIZES = (20_516_282_464, 11_520_258_240)
+    REAL = 'ROSTER_SPLASH_TEST_ORIGINAL_PACKAGE'
 
 
 if __name__ == '__main__':

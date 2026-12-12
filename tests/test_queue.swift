@@ -57,11 +57,11 @@ private final class QueueTransport: URLProtocol {
     // Optional real-package exercise. Run inside a signed Roster.app test copy,
     // with a fresh isolated home. Reuse only the two large GGUFs via APFS clones.
     @MainActor static func splashInstall(from folder: URL, home: URL) async throws {
-        let fm = FileManager.default, rev = Hub.splashRevision, first = SplashPackage.first
-        guard Hub.supportsSplashInstall() else { throw Failure(message: "Requires the signed runtime on a supported Mac") }
+        let fm = FileManager.default, variant = SplashPackage.uncensored, rev = Hub.splashRevision(variant), first = variant.path
+        guard Hub.supportsSplashInstall(variant) else { throw Failure(message: "Requires the signed runtime on a supported Mac") }
         let listing = HubRevision(repo: rev.repo, sha: String(repeating: "a", count: 40), files: rev.files)
         let source = Downloads.Source.splash(listing, [first])
-        let destination = Hub.splashTarget.deletingLastPathComponent()
+        let destination = Hub.splashTarget(variant).deletingLastPathComponent()
         try fm.createDirectory(at: destination, withIntermediateDirectories: true)
         for file in rev.files {
             guard clonefile(folder.appendingPathComponent(file.path).path, destination.appendingPathComponent(file.path).path, 0) == 0

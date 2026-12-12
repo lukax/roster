@@ -207,8 +207,8 @@ struct RecommendedModels: View {
         bytes: 23_396_782_368, nativeContext: 1_048_576, layers: 10, kvHeads: 2, width: 256,
         sparse: true, subtitle: "Compact Qwen4 MoE · 1M ctx · UD-IQ2_XXS")
     private static let qwen4Splash = DownloadPick(
-        name: "Qwen4-35B-A3B (Splash)", id: Hub.splashRevision.repo,
-        file: SplashPackage.first, bytes: Hub.splashTargetBytes,
+        name: "Qwen4-35B-A3B (Splash)", id: SplashPackage.variants[0].repo,
+        file: SplashPackage.variants[0].path, bytes: Hub.splashTargetBytes(SplashPackage.variants[0]),
         nativeContext: 4096, layers: 10, kvHeads: 2, width: 256,
         sparse: true, subtitle: "Splash Metal + DFlash2 · up to 64K auto · fastest decode", fixedNeedGiB: 52.0)
     private static let gemma4MoE = DownloadPick(
@@ -284,7 +284,7 @@ struct RecommendedModels: View {
 
     static func categoryPicks(budget: Double, workload: ModelWorkload, physical: Double = physicalGiB,
                               hasMLX: Bool = StarterSetup.hasMLXWorker,
-                              supportsSplash: Bool = Hub.supportsSplashInstall()) -> [(category: Category, pick: DownloadPick, need: Double)] {
+                              supportsSplash: Bool = Hub.supportsSplashInstall(SplashPackage.variants[0])) -> [(category: Category, pick: DownloadPick, need: Double)] {
         guard budget > 0 else { return [] }
         var seen = Set<String>()
         var result: [(category: Category, pick: DownloadPick, need: Double)] = []

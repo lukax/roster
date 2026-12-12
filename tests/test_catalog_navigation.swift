@@ -214,8 +214,8 @@ import Vision
         let catalog = CatalogModel(searchRepositories: { _ in preconditionFailure("Unexpected search") },
                                    loadRevision: { id in
                                        HubRevision(repo: id, sha: String(repeating: "a", count: 40),
-                                                   files: id == Hub.splashRevision.repo ? Hub.splashRevision.files : [])
-                                   }, splashSupport: { true },
+                                                   files: id == SplashPackage.uncensored.repo ? Hub.splashRevision(SplashPackage.uncensored).files : [])
+                                   }, splashSupport: { _ in true },
                                    onInstall: { preconditionFailure("Unexpected install") }, requestScanFolder: {})
         var opened: String?
         func browser(_ rows: [PanelModel], wiredMB: UInt64) -> some View {
@@ -287,12 +287,12 @@ import Vision
         }
 
         // Opening or opting out of a pinned accelerator review must not transfer bytes.
-        catalog.select(Hub.splashRevision.repo)
+        catalog.select(SplashPackage.uncensored.repo)
         await until("Missing Splash catalog selection") { !catalog.loading }
-        let selected = catalog.modelFiles.first { $0.path == SplashPackage.first }!
+        let selected = catalog.modelFiles.first { $0.path == SplashPackage.uncensored.path }!
         catalog.set(selected, selected: true)
         catalog.confirming = true
-        precondition(catalog.installingSplash && catalog.reviewRevisions(catalog.revision!) == [Hub.splashRevision.sha])
+        precondition(catalog.installingSplash && catalog.reviewRevisions(catalog.revision!) == [SplashPackage.uncensored.revision])
         let review = await snapshot("splash-install")
         let text = review.map(\.string).joined(separator: " ")
         precondition(text.contains("Include Splash acceleration") && text.contains("220263cd") && text.contains("52 GiB"), text)
@@ -301,19 +301,24 @@ import Vision
         precondition(catalog.reviewRevisions(catalog.revision!) == [catalog.revision!.sha])
         precondition(Downloads.shared.items.map(\.id) == queued, "Opening or editing a review must never start a transfer")
 
-        let target = Hub.splashRevision
         let other = HubFile(path: "ordinary-Q4_K_M.gguf", bytes: 1024)
-        let projector = HubFile(path: "mmproj-Qwen4-35B-A3B-Uncensored-AD-F16.gguf", bytes: 1024)
-        for invalid in [HubRevision(repo: "fork/same", sha: target.sha, files: target.files),
-                        HubRevision(repo: target.repo, sha: target.sha, files: [target.files[0]]),
-                        HubRevision(repo: target.repo, sha: target.sha, files: target.files + [projector]),
-                        HubRevision(repo: target.repo, sha: target.sha, files: [other])] {
-            precondition(!Hub.splashCandidate(invalid))
+        for (variant, mmproj) in [(SplashPackage.uncensored, "mmproj-Qwen4-35B-A3B-Uncensored-AD-F16.gguf"),
+                                  (SplashPackage.original, "UD-IQ4_XS/mmproj-Qwen4-35B-A3B-F16.gguf")] {
+            let target = Hub.splashRevision(variant), projector = HubFile(path: mmproj, bytes: 1024)
+            precondition(Hub.splashVariant(target)?.first == variant.first)
+            for invalid in [HubRevision(repo: "fork/same", sha: target.sha, files: target.files),
+                            HubRevision(repo: target.repo, sha: target.sha, files: [target.files[0]]),
+                            HubRevision(repo: target.repo, sha: target.sha, files: target.files + [projector]),
+                            HubRevision(repo: target.repo, sha: target.sha, files: [other])] {
+                precondition(Hub.splashVariant(invalid) == nil)
+            }
+            let head = HubRevision(repo: target.repo, sha: String(repeating: "a", count: 40), files: target.files + [other])
+            let multi = Downloads.Source.splash(head, [variant.path, other.path]).installations
+            precondition(multi.map { $0.0.sha } == [target.sha, head.sha] && multi.map { $0.1 } == [[variant.path], [other.path]])
         }
+        let target = Hub.splashRevision(SplashPackage.uncensored)
         let head = HubRevision(repo: target.repo, sha: String(repeating: "a", count: 40), files: target.files + [other])
-        let multi = Downloads.Source.splash(head, [SplashPackage.first, other.path]).installations
-        precondition(multi.map { $0.0.sha } == [target.sha, head.sha] && multi.map { $0.1 } == [[SplashPackage.first], [other.path]])
-        let unsupported = CatalogModel(loadRevision: { _ in head }, splashSupport: { false }, onInstall: {}, requestScanFolder: {})
+        let unsupported = CatalogModel(loadRevision: { _ in head }, splashSupport: { _ in false }, onInstall: {}, requestScanFolder: {})
         unsupported.select(head.repo)
         await until("Missing ordinary Qwen4 review") { !unsupported.loading }
         unsupported.set(selected, selected: true)
