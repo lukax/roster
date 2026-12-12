@@ -19,11 +19,13 @@ enum RouterToolLoop {
     /// check) while each output repeats or only extends the previous one: a looser
     /// signal, so it takes longer runs.
     static let nudgeSameOutput = 4, blockSameOutput = 16
+    /// Few distinct calls across a window of rounds: bursts that each stop short of a run.
+    static let nudgeWindow = 12, nudgeDistinct = 4, blockWindow = 24, blockDistinct = 6
     // Labels clients and models attach for display. A loop that only renumbers
     // a title ("check v122" → "v123") still repeats the same operation.
     private static let descriptiveKeys: Set<String> = ["i", "intent", "title", "description", "label"]
 
-    struct Run: Equatable { var period: Int, rounds: Int, sameOutputOnly = false }
+    struct Run: Equatable { var period: Int, rounds: Int, sameOutputOnly = false, distinct = 0 }
     enum Verdict: Equatable { case pass, nudge(Run), block(Run) }
 
     private struct Output: Hashable { var name: String, text: String }
@@ -38,7 +40,8 @@ enum RouterToolLoop {
     }
 
     static func note(_ run: Run) -> String {
-        let what = run.sameOutputOnly ? "the same tools, and each output repeated or only extended the last"
+        let what = run.distinct > 0 ? "only \(run.distinct) different calls and got results you already had"
+            : run.sameOutputOnly ? "the same tools, and each output repeated or only extended the last"
             : run.period == 1 ? "the same calls and got the same results" : "the same cycle of \(run.period) calls and got the same results"
         return "<system-reminder>\nThe last \(run.rounds) tool rounds repeated \(what). Those results are final; " +
             "running the calls again cannot change them. Do not repeat them. Act on the results now: make the next change, " +
@@ -72,9 +75,18 @@ enum RouterToolLoop {
         }
         var same = 1
         while same < rounds.count, rounds[same - 1].extends(rounds[same]) { same += 1 }
-        guard !rounds.isEmpty, same >= nudgeSameOutput else { return .pass }
-        let run = Run(period: 1, rounds: same, sameOutputOnly: true)
-        return same >= blockSameOutput ? .block(run) : .nudge(run)
+        if !rounds.isEmpty, same >= nudgeSameOutput {
+            let run = Run(period: 1, rounds: same, sameOutputOnly: true)
+            return same >= blockSameOutput ? .block(run) : .nudge(run)
+        }
+        // Bursts that each stop short of a run (A A B A A C A A D …) still revisit a few calls.
+        for (window, limit, block) in [(blockWindow, blockDistinct, true), (nudgeWindow, nudgeDistinct, false)] where sigs.count >= window {
+            let distinct = Set(sigs[0..<window]).count
+            guard distinct <= limit else { continue }
+            let run = Run(period: 1, rounds: window, distinct: distinct)
+            return block ? .block(run) : .nudge(run)
+        }
+        return .pass
     }
 
     /// One signature per trailing completed round, newest first, up to `limit`.

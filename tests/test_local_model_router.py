@@ -226,7 +226,8 @@ def check_tool_loops(port, server, model):
         parallel.extend([call, {'role': 'tool', 'tool_call_id': cid, 'content': 'other result'}, output])
     submit(CHAT, parallel, 'block')
     parallel[-2]['content'] = 'changed'
-    submit(CHAT, parallel)
+    # One changed result breaks the run but leaves only two distinct calls in the window.
+    submit(CHAT, parallel, 'nudge')
     relabeled = history(CHAT, 12)
     for n, item in enumerate(relabeled[::2]):
         args = json.loads(item['tool_calls'][0]['function']['arguments'])
@@ -253,6 +254,17 @@ def check_tool_loops(port, server, model):
     for item in silent[1::2]:
         item['content'] = ''
     submit(CHAT, silent)
+    # Bursts that each stop short of a run (A A B A A C …) still revisit the same few calls.
+    def bursts(n):
+        h = history(CHAT, n)
+        for k, item in enumerate(h[::2]):
+            code = 'inspect' if k % 3 else f'other {(k // 3) % 3}'
+            item['tool_calls'][0]['function']['arguments'] = json.dumps({'code': code, 'offset': 0})
+            h[2 * k + 1]['content'] = f'result {code}'
+        return h
+    submit(CHAT, bursts(11))
+    assert 'only 4 different calls' in submit(CHAT, bursts(12), 'nudge')
+    submit(CHAT, bursts(24), 'block')
 
 
 def check_http(port, first, second, loading):
