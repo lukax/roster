@@ -26,6 +26,12 @@ enum RouterToolLoop {
     /// the window (a repeat paired with one new call in the same reply still counts). Replayed
     /// over a 1,800-message omp session, 15 of 24 fired only inside its six loops; 16 missed one.
     static let nudgeRevisits = 8, blockRevisits = 15
+    /// Tools that change files, by the names agent harnesses use. Shell and eval stay ambiguous.
+    static func mutates(_ tool: String) -> Bool {
+        let name = tool.lowercased()
+        return ["edit", "write", "multi_edit", "multiedit", "apply_patch", "ast_edit", "notebook_edit"].contains(name) ||
+            ["str_replace", "create", "write_", "edit_"].contains { name.hasPrefix($0) } || name.hasSuffix("_edit")
+    }
     // Labels clients and models attach for display. A loop that only renumbers
     // a title ("check v122" → "v123") still repeats the same operation.
     private static let descriptiveKeys: Set<String> = ["i", "intent", "title", "description", "label"]
@@ -50,7 +56,7 @@ enum RouterToolLoop {
 
     private struct Output: Hashable { var name: String, text: String }
     private struct Round: Hashable {
-        var calls: [Data] = [], outputs: [Output] = [], summaries: [String] = []
+        var calls: [Data] = [], outputs: [Output] = [], summaries: [String] = [], mutates = false
         /// Same tools, each output equal to or a continuation of `older`'s. Empty outputs
         /// (a series of silent writes) say nothing about a loop.
         func extends(_ older: Round) -> Bool {
@@ -94,14 +100,19 @@ enum RouterToolLoop {
             return run
         }
         /// Rounds among the newest `window` in which some call repeats one from an older round there.
+        /// A round that changes files (an edit or write tool) starts over: rerunning the same check,
+        /// lint and test after each edit is how healthy work looks.
         func revisits(_ window: Int) -> Int {
             var seen = Set<Data>(), count = 0
             for round in rounds.prefix(window).reversed() {
+                if round.mutates { seen.removeAll(); continue }
                 if round.calls.contains(where: seen.contains) { count += 1 }
                 seen.formUnion(round.calls)
             }
             return count
         }
+        // Every refusal rule is checked before any nudge: a short run in front must not hide a long loop.
+        var nudge: Run?
         var best: Run?
         for period in 1...maxPeriod where sigs.count >= period * nudgeCycles {
             // A cycle visits distinct rounds; a period-2 run of one repeated call is a period-1 run.
@@ -112,21 +123,23 @@ enum RouterToolLoop {
             if best.map({ length > $0.rounds }) ?? true { best = Run(period: period, rounds: length) }
         }
         if let best {
-            return best.rounds >= max(blockRounds, best.period * blockCycles) ? .block(described(best)) : .nudge(described(best))
+            if best.rounds >= max(blockRounds, best.period * blockCycles) { return .block(described(best)) }
+            nudge = best
         }
         var same = 1
         while same < rounds.count, rounds[same - 1].extends(rounds[same]) { same += 1 }
         if !rounds.isEmpty, same >= nudgeSameOutput {
-            let run = described(Run(period: 1, rounds: same, sameOutputOnly: true))
-            return same >= blockSameOutput ? .block(run) : .nudge(run)
+            let run = Run(period: 1, rounds: same, sameOutputOnly: true)
+            if same >= blockSameOutput { return .block(described(run)) }
+            nudge = nudge ?? run
         }
         if sigs.count >= blockWindow {
-            let window = sigs[0..<blockWindow]
-            let distinct = Set(window).count
+            let distinct = Set(sigs[0..<blockWindow]).count
             if distinct <= blockDistinct { return .block(described(Run(period: 1, rounds: blockWindow, distinct: distinct))) }
             let repeated = revisits(blockWindow)
             if repeated >= blockRevisits { return .block(described(Run(period: 1, rounds: blockWindow, revisits: repeated))) }
         }
+        if let nudge { return .nudge(described(nudge)) }
         // Bursts that each stop short of a run (A A B A A C A A D …) still revisit a few calls.
         if sigs.count >= nudgeWindow {
             let distinct = Set(sigs[0..<nudgeWindow]).count
@@ -168,6 +181,7 @@ enum RouterToolLoop {
                 for key in descriptiveKeys { args.removeValue(forKey: key) }
                 guard let signature = try? JSONSerialization.data(withJSONObject: [name, args, output] as [Any], options: .sortedKeys) else { return false }
                 signatures.calls.append(signature)
+                if mutates(name) { signatures.mutates = true }
                 signatures.outputs.append(Output(name: name, text: text(of: output)))
                 let json = (try? JSONSerialization.data(withJSONObject: args, options: [.sortedKeys, .withoutEscapingSlashes]))
                     .flatMap { String(data: $0, encoding: .utf8) } ?? ""

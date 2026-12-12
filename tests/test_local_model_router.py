@@ -291,6 +291,22 @@ def check_tool_loops(port, server, model):
     submit(CHAT, paired(24, 3))
     assert 'variant' in submit(CHAT, paired(12, 100), 'nudge')
     submit(CHAT, paired(11, 100))
+    # A short identical run at the end must not hide a refusal the window already earned.
+    tail = rotation(24, 4)
+    for k in (21, 22, 23):
+        tail[2 * k]['tool_calls'][0]['function']['arguments'] = json.dumps({'code': 'variant 0'})
+        tail[2 * k + 1]['content'] = 'result variant 0'
+    submit(CHAT, tail, 'block')
+    # Healthy: after each edit, rerun the same check, lint and test with identical output.
+    def edit_and_retest(edits):
+        h = []
+        for k in range(edits):
+            for name, code, out in [('edit', f'change {k}', 'ok'), ('eval', 'check', 'same'), ('eval', 'lint', 'clean'), ('eval', 'test', 'pass')]:
+                cid = f'e{k}-{code}'
+                h += [{'role': 'assistant', 'tool_calls': [{'id': cid, 'type': 'function', 'function': {'name': name, 'arguments': json.dumps({'code': code})}}]},
+                      {'role': 'tool', 'tool_call_id': cid, 'content': out}]
+        return h
+    submit(CHAT, edit_and_retest(10))
 
 
 def check_http(port, first, second, loading):
