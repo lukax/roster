@@ -10,11 +10,13 @@ import Foundation
             ["role": "user", "content": [["type": "text", "text": "Please "], ["type": "text", "text": "read a path"]]],
             ["role": "assistant", "content": NSNull(), "reasoning_content": "private chain", "tool_calls": [
                 ["type": "function", "id": "call_one", "function": ["name": "read_file", "arguments": "{\"path\":\"007\",\"count\":1}"]]]],
-            ["role": "tool", "tool_call_id": "call_one", "content": "This is the file"]]
+            ["role": "tool", "tool_call_id": "call_one", "content": "This is the file", "reasoning_content": "not a model turn"]]
         let chat = try SplashChat(["tools": [["type": "function", "function": fn]], "messages": messages])
         precondition(chat.messages[0]["content"] as? String == "Please read a path" && chat.messages[2]["tool_call_id"] as? String == "call_one")
         let history = chat.messages[1]["tool_calls"] as! [SplashObject], argument = (history[0]["function"] as! SplashObject)["arguments"] as! SplashObject
-        precondition(chat.messages[1]["reasoning_content"] == nil && argument["path"] as? String == "007" && argument["count"] as? Int == 1)
+        precondition(argument["path"] as? String == "007" && argument["count"] as? Int == 1)
+        // The model reads its own earlier reasoning again; no other role can supply any.
+        precondition(chat.messages[1]["reasoning_content"] as? String == "private chain" && chat.messages[2]["reasoning_content"] == nil)
         let long = String(repeating: "é😀", count: 30)
         var evidence = SplashToolResults(messages + [["role": "tool", "tool_call_id": "unicode", "content": long],
                                                      ["role": "tool", "tool_call_id": "second", "content": String(repeating: "a", count: 200)]])
@@ -28,20 +30,39 @@ import Foundation
         let literalCall = "<tool_call>" + inner + "</tool_call>"
         for size in [1, 2, 7, 4096] {
             var p = SplashProjection(thinking: true, schemas: chat.schemas)
-            var visible = ""
+            var visible = "", thoughts = ""
+            func take(_ piece: (content: String, reasoning: String)) { visible += piece.content; thoughts += piece.reasoning }
             func text(_ value: String) throws {
                 var rest = value[...]
-                while !rest.isEmpty { let part = rest.prefix(size); visible += try p.push(String(part)); rest = rest.dropFirst(part.count) }
+                while !rest.isEmpty { let part = rest.prefix(size); take(try p.push(String(part))); rest = rest.dropFirst(part.count) }
             }
-            try text("secret </think> confused by a spelled tag" + literalCall)
-            visible += try p.control("</think>")
+            let secret = "secret </think> confused by a spelled tag" + literalCall
+            try text(secret)
+            take(try p.control("</think>"))
             try text("Public café<think>hidden</think> ✓" + literalCall)
-            visible += try p.control("<tool_call>"); try text(inner); visible += try p.control("</tool_call>")
+            take(try p.control("<tool_call>")); try text(inner); take(try p.control("</tool_call>"))
             visible += try p.finish(truncated: false)
-            precondition(visible == "Public café ✓" + literalCall && p.calls.count == 1)
+            // Reasoning is returned beside the answer, never inside it, and a tag it spells does nothing.
+            precondition(visible == "Public café ✓" + literalCall && thoughts == secret && p.calls.count == 1)
             let function = p.calls[0]["function"] as! SplashObject, json = function["arguments"] as! String
             let parsed = try JSONSerialization.jsonObject(with: Data(json.utf8)) as! SplashObject
             precondition(function["name"] as? String == "read_file" && parsed["path"] as? String == "007" && parsed["count"] as? Int == 1)
+        }
+        // A call opened before the reasoning closed still runs. A lone call token stays reasoning.
+        for size in [1, 3, 4096] {
+            var p = SplashProjection(thinking: true, schemas: chat.schemas)
+            var visible = "", thoughts = ""
+            func take(_ piece: (content: String, reasoning: String)) { visible += piece.content; thoughts += piece.reasoning }
+            func text(_ value: String) throws {
+                var rest = value[...]
+                while !rest.isEmpty { let part = rest.prefix(size); take(try p.push(String(part))); rest = rest.dropFirst(part.count) }
+            }
+            try text("plan ")
+            take(try p.control("<tool_call>")); try text(" is the tag")
+            take(try p.control("<tool_call>")); try text(inner); take(try p.control("</tool_call>"))
+            take(try p.control("</think>"))
+            visible += try p.finish(truncated: false)
+            precondition(visible.isEmpty && thoughts == "plan <tool_call> is the tag" && p.calls.count == 1)
         }
         // An agent batching a dozen reads in one reply gets them all, not an invalid-call error.
         var batch = SplashProjection(thinking: false, schemas: chat.schemas)
@@ -59,7 +80,7 @@ import Foundation
         _ = try invalid.control("<tool_call>"); _ = try invalid.push(inner.replacingOccurrences(of: "\n1\n", with: "\ntrue\n"))
         do { _ = try invalid.control("</tool_call>"); fatalError("Boolean became an integer") } catch is SplashHTTPError {}
         var cutoff = SplashProjection(thinking: false, schemas: chat.schemas)
-        let visible = try cutoff.push("yes<think>never print this</thi"), tail = try cutoff.finish(truncated: true)
+        let visible = try cutoff.push("yes<think>never print this</thi").content, tail = try cutoff.finish(truncated: true)
         precondition(visible == "yes" && tail.isEmpty)
         print("Splash chat channels and tool history passed")
     }

@@ -57,7 +57,12 @@ struct SplashChat {
                 guard let id = message["tool_call_id"] as? String, !id.isEmpty else { throw SplashHTTPError(400, "Missing tool_call_id") }
                 m["tool_call_id"] = id
             }
-            normalized.append(m) // Never replay an assistant's private reasoning fields.
+            // The template renders an earlier turn's reasoning back to the model. As request text it
+            // is tokenized without control tokens, so a spelled delimiter stays literal.
+            if role == "assistant", let reasoning = (message["reasoning_content"] ?? message["reasoning"]) as? String, !reasoning.isEmpty {
+                m["reasoning_content"] = reasoning
+            }
+            normalized.append(m)
         }
         let available = try Self.functionTools(body["tools"])
         let choice = body["tool_choice"] ?? "auto"
@@ -125,10 +130,13 @@ struct SplashToolResults {
     }
 }
 
-// Incremental channel projection for the package's Qwen4 template. Never store reasoning;
-// delay a call until its closing tag and the entire argument object have been validated.
+// Incremental channel projection for the package's Qwen4 template. Reasoning is a channel of its
+// own, never content; delay a call until its closing tag and the entire argument object have been validated.
 struct SplashProjection {
     private var hidden: Int, literalHidden = 0, pending = "", callBody: String?
+    // Text after a <tool_call> token inside reasoning, until it reads as a call's opening or not.
+    private var opening: String?
+    private static let callStart = "\n<function="
     private let schemas: [String: SplashObject]?
     private(set) var calls = [SplashObject]()
     private static let malformed = SplashHTTPError(502, "The model returned an invalid tool call")
@@ -140,10 +148,18 @@ struct SplashProjection {
 
     // A spelled delimiter in ordinary BPE text can NEVER end native private reasoning
     // or create a tool action (e.g. the model is writing code about the chat format).
-    mutating func push(_ piece: String) throws -> String {
-        guard hidden == 0 else { return "" }
-        if callBody != nil { try appendCall(piece[...]); return "" }
-        if pending.isEmpty && !piece.utf8.contains(60) { return literalHidden == 0 ? piece : "" }
+    mutating func push(_ piece: String) throws -> (content: String, reasoning: String) {
+        if hidden > 0 {
+            guard let held = opening.map({ $0 + piece }) else { return ("", piece) }
+            if Self.callStart.hasPrefix(held) { opening = held; return ("", "") }
+            opening = nil
+            guard held.hasPrefix(Self.callStart) else { return ("", "<tool_call>" + held) }
+            // The model called a tool without closing its reasoning: the call's opening ends it.
+            guard calls.count < Self.maxCalls else { throw Self.malformed }
+            hidden = 0; callBody = ""; try appendCall(held[...]); return ("", "")
+        }
+        if callBody != nil { try appendCall(piece[...]); return ("", "") }
+        if pending.isEmpty && !piece.utf8.contains(60) { return (literalHidden == 0 ? piece : "", "") }
         var rest = (pending + piece)[...], visible = ""
         pending = ""
         while !rest.isEmpty {
@@ -162,11 +178,14 @@ struct SplashProjection {
             rest = rest[range.upperBound...]
             literalHidden = tag == "<think>" ? literalHidden + 1 : max(0, literalHidden - 1)
         }
-        return visible
+        return (visible, "")
     }
 
     // Only called for an actual delimiter ID in the loaded GGUF vocabulary.
-    mutating func control(_ tag: String) throws -> String {
+    mutating func control(_ tag: String) throws -> (content: String, reasoning: String) {
+        // A held opening that another token interrupts was never a call: it stays reasoning.
+        let stray = opening.map { "<tool_call>" + $0 } ?? ""
+        opening = nil
         let carry = hidden == 0 && literalHidden == 0 ? pending : ""
         pending = ""
         switch tag {
@@ -176,8 +195,9 @@ struct SplashProjection {
         case "</think>":
             if hidden > 0 { hidden -= 1 } else { literalHidden = max(0, literalHidden - 1) }
         default:
+            if tag == "<tool_call>", hidden > 0, schemas?.isEmpty == false { opening = ""; break }
             guard hidden == 0 && literalHidden == 0 else { break }
-            guard let schemas else { return carry + tag } // Raw text completion: never execute a call.
+            guard let schemas else { return (carry + tag, stray) } // Raw text completion: never execute a call.
             if tag == "<tool_call>" {
                 guard !schemas.isEmpty, callBody == nil, calls.count < Self.maxCalls else { throw Self.malformed }; callBody = ""
             } else {
@@ -185,7 +205,7 @@ struct SplashProjection {
                 calls.append(try parseCall(body)); callBody = nil
             }
         }
-        return carry
+        return (carry, stray)
     }
 
     private mutating func appendCall(_ text: Substring) throws {
