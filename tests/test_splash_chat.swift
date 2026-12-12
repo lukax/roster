@@ -48,6 +48,11 @@ import Foundation
         for _ in 0..<12 { _ = try batch.control("<tool_call>"); _ = try batch.push(inner); _ = try batch.control("</tool_call>") }
         let afterBatch = try batch.finish(truncated: false)
         precondition(afterBatch.isEmpty && batch.calls.count == 12)
+        // A call to a tool that was not offered reaches the client, which refuses it by name.
+        var unknown = SplashProjection(thinking: false, schemas: chat.schemas)
+        _ = try unknown.control("<tool_call>"); _ = try unknown.push(inner.replacingOccurrences(of: "read_file", with: "exec")); _ = try unknown.control("</tool_call>")
+        let refused = unknown.calls[0]["function"] as! SplashObject
+        precondition(refused["name"] as? String == "exec" && refused["arguments"] as? String == "{\"count\":\"1\",\"path\":\"007\"}")
         var noTools = SplashProjection(thinking: false, schemas: [:])
         do { _ = try noTools.control("<tool_call>"); fatalError("Undeclared tool was accepted") } catch is SplashHTTPError {}
         var invalid = SplashProjection(thinking: false, schemas: chat.schemas)
