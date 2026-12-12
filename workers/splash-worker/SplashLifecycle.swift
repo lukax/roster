@@ -55,8 +55,10 @@ final class SplashSlot: @unchecked Sendable {
 
     func perform<T>(_ work: (SplashEngine) throws -> T) throws -> T {
         condition.lock()
-        if stopping || unloading { condition.unlock(); throw SplashHTTPError(503, "Worker is stopping or unloading") }
-        if busy { condition.unlock(); throw SplashHTTPError(429, "Splash's single slot is busy") }
+        // Like llama.cpp with every slot taken, wait for the slot instead of refusing: agents send
+        // side requests (titles, compaction) while a turn is generating and must not fail on them.
+        while (busy || unloading) && !stopping { condition.wait() }
+        if stopping { condition.unlock(); throw SplashHTTPError(503, "Worker is stopping") }
         busy = true
         let previous = engine
         let ready = previous?.isRunning == true

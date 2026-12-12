@@ -695,9 +695,9 @@ submit_job() {
       set -- "$helpers/mlx-worker" --model "$weights" --alias "$alias" --host 127.0.0.1 --port "$port" --ctx-size "$ctx" --kv-bits "$kv_bits"
     else
       if [ "$id" = deepseek41-coder ]; then
-        # A 64K window fits coding agents; the sparse indexer keeps decode flat.
+        # Admission prices the pool from llama.cpp's own projection for these settings.
         # Batch/ubatch 1024 measured ~55% faster prefill than 512/128 on M5 Max.
-        set -- --ctx-size "$ctx" --parallel 1 --batch-size 1024 --ubatch-size 1024 --load-mode mmap --lazy-mode on --gpu-layers all
+        set -- --ctx-size "$ctx" --parallel "$slots" --batch-size 1024 --ubatch-size 1024 --load-mode mmap --lazy-mode on --gpu-layers all
       else
         # The helper has already admitted this exact total pool, not a per-slot window.
         case "$mode_kind" in

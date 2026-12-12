@@ -144,15 +144,18 @@ def chat(model, text, **options):
 
 
 def check_tool_loops(port, server, model):
-    def history(path, n=6, name='eval', notice=False):
+    def history(path, n=6, name='eval', notice=False, period=1, drift=False):
         messages = []
         for i in range(n):
             cid = f'call_{i}'
-            args = '{"code":"inspect","offset":0}' if i % 2 else '{ "offset": 0, "code": "inspect" }'
+            code = f'inspect {i % period}' if period > 1 else 'inspect'
+            offset = i if drift else 0
+            args = json.dumps({'code': code, 'offset': offset}) if i % 2 else json.dumps({'offset': offset, 'code': code}, indent=1)
+            output = f'data-watch: {i % period}' if period > 1 else 'data-watch: null'
             if path == CHAT:
                 messages += [{'role': 'assistant', 'tool_calls': [{'id': cid, 'type': 'function',
                               'function': {'name': name, 'arguments': args}}]},
-                             {'role': 'tool', 'tool_call_id': cid, 'content': 'data-watch: null'}]
+                             {'role': 'tool', 'tool_call_id': cid, 'content': output}]
             elif path == MESSAGES:
                 messages += [{'role': 'assistant', 'content': [{'type': 'tool_use', 'id': cid, 'name': name, 'input': json.loads(args)}]},
                              {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': cid, 'content': 'data-watch: null'}]}]
@@ -164,25 +167,47 @@ def check_tool_loops(port, server, model):
                                  f'<system-interrupt reason="tool_call_loop_detected">\nRepeated {i+1} times.\n</system-interrupt>'}]})
         return messages
 
-    def submit(path, messages, blocked=False):
+    def submit(path, messages, mode='pass'):
         key = 'input' if path in (RESPONSES, RESPONSES_INPUT) else 'messages'
         before = len(server.calls)
-        response = fetch(port, path, {'model': model, key: messages}, 400 if blocked else 200)
-        if blocked:
+        with request(port, path, {'model': model, key: messages}) as raw:
+            data = raw.read()
+            assert raw.status == (400 if mode == 'block' else 200), (path, raw.status, data)
+            loop = raw.getheader('X-Roster-Loop')
+        response = json.loads(data)
+        if mode == 'block':
             assert response['error']['code'] == 'repeated_tool_loop' and len(server.calls) == before
+            return
+        assert len(server.calls) == before + 1
+        body = server.calls[-1][1]
+        sent = body[key]
+        if mode == 'pass':
+            assert sent == messages and loop is None, (sent[-1], loop)
+            return
+        assert loop and loop.startswith('nudge; rounds='), loop
+        # The forwarded request ends with a corrective note the client never stores.
+        if path == MESSAGES:
+            assert sent[:-1] == messages[:-1] and sent[-1]['content'][:-1] == messages[-1]['content'], sent[-1]
+            note = sent[-1]['content'][-1]['text']
         else:
-            assert len(server.calls) == before + 1
+            assert sent[:-1] == messages and sent[-1]['role'] == 'user', sent[-1]
+            note = sent[-1]['content']
+        assert 'enable_thinking' not in body and 'thinking' not in body, body
+        assert note.startswith('<system-reminder>') and 'Do not repeat them' in note, note
+        return note
 
     for path in (CHAT, MESSAGES, RESPONSES):
-        submit(path, history(path, 5))
-        submit(path, history(path), blocked=True)
-        submit(path, history(path) + [{'role': 'user', 'content': 'Try once more.'}])
-        submit(path, history(path, name='wait'))
-        submit(path, history(path, name='poll'))
-    submit(COUNT_TOKENS, history(MESSAGES))
-    submit(RESPONSES_INPUT, history(RESPONSES))
-    redirected = history(CHAT, notice=True)
-    submit(CHAT, redirected, blocked=True)
+        submit(path, history(path, 2))
+        submit(path, history(path, 3), 'nudge')
+        submit(path, history(path, 11), 'nudge')
+        submit(path, history(path, 12), 'block')
+        submit(path, history(path, 12) + [{'role': 'user', 'content': 'Try once more.'}])
+        submit(path, history(path, 12, name='wait'))
+        submit(path, history(path, 12, name='poll'))
+    submit(COUNT_TOKENS, history(MESSAGES, 12))
+    submit(RESPONSES_INPUT, history(RESPONSES, 12))
+    redirected = history(CHAT, 12, notice=True)
+    submit(CHAT, redirected, 'block')
     redirected[-1]['content'].append({'type': 'text', 'text': 'New instruction'})
     submit(CHAT, redirected)
     for change in ('output', 'offset', 'missing', 'name', 'user'):
@@ -192,20 +217,42 @@ def check_tool_loops(port, server, model):
         if change == 'missing': h[-1]['tool_call_id'] = 'unmatched'
         if change == 'name': h[-2]['tool_calls'][0]['function']['name'] = 'different'
         if change == 'user': h.insert(-2, {'role': 'user', 'content': 'Try again'})
-        submit(CHAT, h)
+        # A drifting argument breaks the identical-call run but keeps one output: nudged, not refused.
+        submit(CHAT, h, 'nudge' if change == 'offset' else 'pass')
     parallel = []
-    for call, output in zip(history(CHAT)[::2], history(CHAT)[1::2]):
+    for call, output in zip(history(CHAT, 12)[::2], history(CHAT, 12)[1::2]):
         cid = output['tool_call_id'] + '-second'
         call['tool_calls'].append({'type': 'function', 'id': cid, 'function': {'name': 'read', 'arguments': '{}'}})
         parallel.extend([call, {'role': 'tool', 'tool_call_id': cid, 'content': 'other result'}, output])
-    submit(CHAT, parallel, blocked=True)
+    submit(CHAT, parallel, 'block')
     parallel[-2]['content'] = 'changed'
     submit(CHAT, parallel)
-    relabeled = history(CHAT)
+    relabeled = history(CHAT, 12)
     for n, item in enumerate(relabeled[::2]):
         args = json.loads(item['tool_calls'][0]['function']['arguments'])
         item['tool_calls'][0]['function']['arguments'] = json.dumps({**args, 'title': f'Check keys v{n}', 'i': f'try {n}'})
-    submit(CHAT, relabeled, blocked=True)
+    submit(CHAT, relabeled, 'block')
+    # Cycles: read A, read B, read C, read A, … nudge after three cycles and refuse after six.
+    assert 'cycle of 3 calls' in submit(CHAT, history(CHAT, 9, period=3), 'nudge')
+    submit(CHAT, history(CHAT, 8, period=3))
+    submit(CHAT, history(CHAT, 17, period=3), 'nudge')
+    submit(CHAT, history(CHAT, 18, period=3), 'block')
+    submit(CHAT, history(CHAT, 24, period=4), 'block')
+    # Drifting arguments (a growing range, a counter) with one unchanging output.
+    submit(CHAT, history(CHAT, 3, drift=True))
+    assert 'repeated or only extended' in submit(CHAT, history(CHAT, 4, drift=True), 'nudge')
+    submit(CHAT, history(CHAT, 15, drift=True), 'nudge')
+    submit(CHAT, history(CHAT, 16, drift=True), 'block')
+    # One more appended check per call: each output only extends the last.
+    grown = history(CHAT, 4, drift=True)
+    for n, item in enumerate(grown[1::2]):
+        item['content'] = '\n'.join(['68'] * (n + 1))
+    submit(CHAT, grown, 'nudge')
+    # A series of silent writes is not a loop.
+    silent = history(CHAT, 16, drift=True)
+    for item in silent[1::2]:
+        item['content'] = ''
+    submit(CHAT, silent)
 
 
 def check_http(port, first, second, loading):

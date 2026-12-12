@@ -1,28 +1,98 @@
 import Foundation
 
-// Look only at the trailing six completed rounds in the incoming request. No session keys,
+// Look only at the trailing completed rounds in the incoming request. No session keys,
 // model state, or tool output survive the check. Unknown or incomplete histories pass through.
+//
+// A long run of repeated rounds locks a small model into repeating them; measured on a
+// 150K-token omp history, it repeated 8/8 times. A corrective note appended to the forwarded
+// request (never stored by the client) let it move on in about half of attempts, so the
+// router nudges every request in a run and refuses only once the run keeps growing.
+// Runs may cycle (read A, read B, read C, read A, …), not just repeat one call.
 enum RouterToolLoop {
     private typealias Object = [String: Any]
-    private static let threshold = 6
+    static let maxPeriod = 4
+    /// Full cycles before the note is added, and before the request is refused.
+    static let nudgeCycles = 3, blockCycles = 6
+    /// Never refuse fewer rounds than this, whatever the period.
+    static let blockRounds = 12
+    /// Calls whose arguments drift (a growing line range, a counter, one more appended
+    /// check) while each output repeats or only extends the previous one: a looser
+    /// signal, so it takes longer runs.
+    static let nudgeSameOutput = 4, blockSameOutput = 16
     // Labels clients and models attach for display. A loop that only renumbers
     // a title ("check v122" → "v123") still repeats the same operation.
     private static let descriptiveKeys: Set<String> = ["i", "intent", "title", "description", "label"]
 
-    static func detected(path: String, payload: [String: Any]) -> Bool {
+    struct Run: Equatable { var period: Int, rounds: Int, sameOutputOnly = false }
+    enum Verdict: Equatable { case pass, nudge(Run), block(Run) }
+
+    private struct Output: Hashable { var name: String, text: String }
+    private struct Round: Hashable {
+        var calls: [Data] = [], outputs: [Output] = []
+        /// Same tools, each output equal to or a continuation of `older`'s. Empty outputs
+        /// (a series of silent writes) say nothing about a loop.
+        func extends(_ older: Round) -> Bool {
+            outputs.count == older.outputs.count &&
+                zip(outputs, older.outputs).allSatisfy { $0.name == $1.name && !$1.text.isEmpty && $0.text.hasPrefix($1.text) }
+        }
+    }
+
+    static func note(_ run: Run) -> String {
+        let what = run.sameOutputOnly ? "the same tools, and each output repeated or only extended the last"
+            : run.period == 1 ? "the same calls and got the same results" : "the same cycle of \(run.period) calls and got the same results"
+        return "<system-reminder>\nThe last \(run.rounds) tool rounds repeated \(what). Those results are final; " +
+            "running the calls again cannot change them. Do not repeat them. Act on the results now: make the next change, " +
+            "or run a different check that advances the task.\n</system-reminder>"
+    }
+
+    /// A tool result's visible text: plain strings, text parts, and nested lists of them.
+    private static func text(of value: Any) -> String {
+        switch value {
+        case let string as String: return string
+        case let list as [Any]: return list.map(text(of:)).joined(separator: "\n")
+        case let object as Object: return (object["text"] as? String) ?? object["content"].map(text(of:)) ?? ""
+        default: return String(describing: value)
+        }
+    }
+
+    static func verdict(path: String, payload: [String: Any]) -> Verdict {
+        let rounds = signatures(path: path, payload: payload, limit: max(maxPeriod * blockCycles, blockSameOutput))
+        let sigs = rounds.map(\.calls)
+        var best: Run?
+        for period in 1...maxPeriod where sigs.count >= period * nudgeCycles {
+            // A cycle visits distinct rounds; a period-2 run of one repeated call is a period-1 run.
+            guard period == 1 || Set(sigs[0..<period]).count == period else { continue }
+            var length = period
+            while length < sigs.count, sigs[length] == sigs[length - period] { length += 1 }
+            guard length >= period * nudgeCycles else { continue }
+            if best.map({ length > $0.rounds }) ?? true { best = Run(period: period, rounds: length) }
+        }
+        if let best {
+            return best.rounds >= max(blockRounds, best.period * blockCycles) ? .block(best) : .nudge(best)
+        }
+        var same = 1
+        while same < rounds.count, rounds[same - 1].extends(rounds[same]) { same += 1 }
+        guard !rounds.isEmpty, same >= nudgeSameOutput else { return .pass }
+        let run = Run(period: 1, rounds: same, sameOutputOnly: true)
+        return same >= blockSameOutput ? .block(run) : .nudge(run)
+    }
+
+    /// One signature per trailing completed round, newest first, up to `limit`.
+    /// Stops at the first round it can't read (a user turn, an unmatched result, `wait`/`poll`).
+    private static func signatures(path: String, payload: [String: Any], limit: Int) -> [Round] {
         let key: String
         switch path {
         case "/v1/chat/completions", "/v1/messages": key = "messages"
         case "/v1/responses": key = "input"
-        default: return false
+        default: return []
         }
-        guard let history = payload[key] as? [Any], history.count >= threshold * 2 else { return false }
+        guard let history = payload[key] as? [Any], history.count >= nudgeCycles * 2 else { return [] }
         var cursor = history.count
         func last() -> Object? { cursor > 0 ? history[cursor - 1] as? Object : nil }
-        var baseline: [Data]?
-        for _ in 0..<threshold {
+        var rounds: [Round] = []
+        for _ in 0..<limit {
             if let tail = last(), isLoopNotice(tail) { cursor -= 1 }
-            var results: [String: Any] = [:], signatures: [Data] = []
+            var results: [String: Any] = [:], signatures = Round()
             func result(_ id: Any?, _ value: Any?) -> Bool {
                 guard let id = id as? String, !id.isEmpty, let value, results[id] == nil else { return false }
                 results[id] = value
@@ -37,46 +107,71 @@ enum RouterToolLoop {
                 else { return false }
                 for key in descriptiveKeys { args.removeValue(forKey: key) }
                 guard let signature = try? JSONSerialization.data(withJSONObject: [name, args, output] as [Any], options: .sortedKeys) else { return false }
-                signatures.append(signature)
+                signatures.calls.append(signature)
+                signatures.outputs.append(Output(name: name, text: text(of: output)))
                 return true
             }
             switch path {
             case "/v1/chat/completions":
                 while let item = last(), item["role"] as? String == "tool" {
-                    guard result(item["tool_call_id"], item["content"]) else { return false }; cursor -= 1
+                    guard result(item["tool_call_id"], item["content"]) else { return rounds }; cursor -= 1
                 }
-                guard let item = last(), item["role"] as? String == "assistant", let calls = item["tool_calls"] as? [Object] else { return false }
+                guard let item = last(), item["role"] as? String == "assistant", let calls = item["tool_calls"] as? [Object] else { return rounds }
                 for c in calls {
                     guard c["type"] as? String == "function", let fn = c["function"] as? Object,
-                          call(c["id"], fn["name"], fn["arguments"]) else { return false }
+                          call(c["id"], fn["name"], fn["arguments"]) else { return rounds }
                 }
                 cursor -= 1
             case "/v1/messages":
-                guard let user = last(), user["role"] as? String == "user", let blocks = user["content"] as? [Object] else { return false }
+                guard let user = last(), user["role"] as? String == "user", let blocks = user["content"] as? [Object] else { return rounds }
                 for b in blocks {
                     guard b["type"] as? String == "tool_result", let content = b["content"],
-                          result(b["tool_use_id"], [b["is_error"] ?? false, content]) else { return false }
+                          result(b["tool_use_id"], [b["is_error"] ?? false, content]) else { return rounds }
                 }
                 cursor -= 1
-                guard let item = last(), item["role"] as? String == "assistant", let uses = item["content"] as? [Object] else { return false }
+                guard let item = last(), item["role"] as? String == "assistant", let uses = item["content"] as? [Object] else { return rounds }
                 for use in uses where use["type"] as? String == "tool_use" {
-                    guard call(use["id"], use["name"], use["input"]) else { return false }
+                    guard call(use["id"], use["name"], use["input"]) else { return rounds }
                 }
                 cursor -= 1
             default: // Responses API: a batch of function calls followed by their outputs.
                 while let item = last(), item["type"] as? String == "function_call_output" {
-                    guard result(item["call_id"], item["output"]) else { return false }; cursor -= 1
+                    guard result(item["call_id"], item["output"]) else { return rounds }; cursor -= 1
                 }
                 while let item = last(), item["type"] as? String == "function_call" {
-                    guard call(item["call_id"], item["name"], item["arguments"]) else { return false }; cursor -= 1
+                    guard call(item["call_id"], item["name"], item["arguments"]) else { return rounds }; cursor -= 1
                 }
                 while let item = last(), item["type"] as? String == "reasoning" || item["role"] as? String == "assistant" { cursor -= 1 }
             }
-            guard !signatures.isEmpty, results.isEmpty else { return false }
-            if let baseline { guard signatures == baseline else { return false } }
-            else { baseline = signatures }
+            guard !signatures.calls.isEmpty, results.isEmpty else { return rounds }
+            rounds.append(signatures)
         }
-        return true
+        return rounds
+    }
+
+    /// The request with `note` after the last tool results, in the request's own shape. Measured
+    /// at a captured 150K-token loop (n=10 per arm): without the note 8–10/10 replies repeated;
+    /// with it 1–2/10. Thinking on top saved at most one more in ten at ~37× the time, so the
+    /// request's own thinking settings are left as they are.
+    static func nudged(path: String, payload: [String: Any], run: Run) -> [String: Any] {
+        var payload = payload
+        let text = note(run)
+        switch path {
+        case "/v1/messages":
+            // Keep user/assistant alternation: extend the user turn that carries the results.
+            guard var history = payload["messages"] as? [Any], var user = history.last as? Object,
+                  let blocks = user["content"] as? [Any] else { return payload }
+            user["content"] = blocks + [["type": "text", "text": text]]
+            history[history.count - 1] = user
+            payload["messages"] = history
+        case "/v1/responses":
+            guard let input = payload["input"] as? [Any] else { return payload }
+            payload["input"] = input + [["role": "user", "content": text]]
+        default:
+            guard let messages = payload["messages"] as? [Any] else { return payload }
+            payload["messages"] = messages + [["role": "user", "content": text]]
+        }
+        return payload
     }
 
     // omp serializes its own corrective notice as a user message. Never skip a mixed
