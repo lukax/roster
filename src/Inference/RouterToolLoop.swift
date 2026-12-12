@@ -21,16 +21,36 @@ enum RouterToolLoop {
     static let nudgeSameOutput = 4, blockSameOutput = 16
     /// Few distinct calls across a window of rounds: bursts that each stop short of a run.
     static let nudgeWindow = 12, nudgeDistinct = 4, blockWindow = 24, blockDistinct = 6
+    /// Rotations of a few variants with an occasional new call keep the distinct count up but
+    /// still revisit: at least this many of the last `blockWindow` rounds repeat a call and result
+    /// already seen in that window. Replayed over a 1,800-message omp session, 15 fired only
+    /// inside its six loops; 16 or more missed one of them.
+    static let blockRevisits = 15
     // Labels clients and models attach for display. A loop that only renumbers
     // a title ("check v122" → "v123") still repeats the same operation.
     private static let descriptiveKeys: Set<String> = ["i", "intent", "title", "description", "label"]
 
-    struct Run: Equatable { var period: Int, rounds: Int, sameOutputOnly = false, distinct = 0 }
+    struct Run: Equatable {
+        var period: Int, rounds: Int, sameOutputOnly = false, distinct = 0, revisits = 0
+        /// The most repeated call in the run (tool and arguments, shortened) and how often it ran.
+        var example = "", times = 0
+        /// Which check fired, for logs and the `X-Roster-Loop` header.
+        var header: String {
+            let kind = revisits > 0 ? "revisit" : distinct > 0 ? "window" : sameOutputOnly ? "output" : period > 1 ? "cycle" : "run"
+            return "kind=\(kind); rounds=\(rounds); period=\(period)" + (distinct > 0 ? "; distinct=\(distinct)" : "") +
+                (revisits > 0 ? "; revisits=\(revisits)" : "")
+        }
+        /// The refusal: the model does not end a looping turn by itself, so say what repeated and how to go on.
+        var refusal: String {
+            "Stopped after \(rounds) tool rounds that kept repeating calls whose results could not change (\(header)). " +
+                "Most repeated: \(example) ×\(times). Send a new message to continue the session."
+        }
+    }
     enum Verdict: Equatable { case pass, nudge(Run), block(Run) }
 
     private struct Output: Hashable { var name: String, text: String }
     private struct Round: Hashable {
-        var calls: [Data] = [], outputs: [Output] = []
+        var calls: [Data] = [], outputs: [Output] = [], summary = ""
         /// Same tools, each output equal to or a continuation of `older`'s. Empty outputs
         /// (a series of silent writes) say nothing about a loop.
         func extends(_ older: Round) -> Bool {
@@ -61,6 +81,16 @@ enum RouterToolLoop {
     static func verdict(path: String, payload: [String: Any]) -> Verdict {
         let rounds = signatures(path: path, payload: payload, limit: max(maxPeriod * blockCycles, blockSameOutput))
         let sigs = rounds.map(\.calls)
+        /// Names the most repeated call among the run's rounds.
+        func described(_ run: Run) -> Run {
+            var run = run, counts: [[Data]: Int] = [:]
+            for sig in sigs.prefix(run.rounds) { counts[sig, default: 0] += 1 }
+            if let top = counts.max(by: { $0.value < $1.value }), let round = rounds.first(where: { $0.calls == top.key }) {
+                run.example = round.summary; run.times = top.value
+            }
+            if run.sameOutputOnly { run.example = rounds[0].summary; run.times = run.rounds }
+            return run
+        }
         var best: Run?
         for period in 1...maxPeriod where sigs.count >= period * nudgeCycles {
             // A cycle visits distinct rounds; a period-2 run of one repeated call is a period-1 run.
@@ -71,20 +101,26 @@ enum RouterToolLoop {
             if best.map({ length > $0.rounds }) ?? true { best = Run(period: period, rounds: length) }
         }
         if let best {
-            return best.rounds >= max(blockRounds, best.period * blockCycles) ? .block(best) : .nudge(best)
+            return best.rounds >= max(blockRounds, best.period * blockCycles) ? .block(described(best)) : .nudge(described(best))
         }
         var same = 1
         while same < rounds.count, rounds[same - 1].extends(rounds[same]) { same += 1 }
         if !rounds.isEmpty, same >= nudgeSameOutput {
-            let run = Run(period: 1, rounds: same, sameOutputOnly: true)
+            let run = described(Run(period: 1, rounds: same, sameOutputOnly: true))
             return same >= blockSameOutput ? .block(run) : .nudge(run)
         }
+        if sigs.count >= blockWindow {
+            let window = sigs[0..<blockWindow]
+            let distinct = Set(window).count
+            if distinct <= blockDistinct { return .block(described(Run(period: 1, rounds: blockWindow, distinct: distinct))) }
+            // Rounds (newest first) whose call and result already appeared earlier in the window.
+            let revisits = window.indices.filter { i in window[(i + 1)...].contains(window[i]) }.count
+            if revisits >= blockRevisits { return .block(described(Run(period: 1, rounds: blockWindow, revisits: revisits))) }
+        }
         // Bursts that each stop short of a run (A A B A A C A A D …) still revisit a few calls.
-        for (window, limit, block) in [(blockWindow, blockDistinct, true), (nudgeWindow, nudgeDistinct, false)] where sigs.count >= window {
-            let distinct = Set(sigs[0..<window]).count
-            guard distinct <= limit else { continue }
-            let run = Run(period: 1, rounds: window, distinct: distinct)
-            return block ? .block(run) : .nudge(run)
+        if sigs.count >= nudgeWindow {
+            let distinct = Set(sigs[0..<nudgeWindow]).count
+            if distinct <= nudgeDistinct { return .nudge(described(Run(period: 1, rounds: nudgeWindow, distinct: distinct))) }
         }
         return .pass
     }
@@ -121,6 +157,12 @@ enum RouterToolLoop {
                 guard let signature = try? JSONSerialization.data(withJSONObject: [name, args, output] as [Any], options: .sortedKeys) else { return false }
                 signatures.calls.append(signature)
                 signatures.outputs.append(Output(name: name, text: text(of: output)))
+                if signatures.summary.isEmpty {
+                    let json = (try? JSONSerialization.data(withJSONObject: args, options: [.sortedKeys, .withoutEscapingSlashes]))
+                        .flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                    let short = json.count > 120 ? json.prefix(119) + "…" : Substring(json)
+                    signatures.summary = "\(name) \(short)"
+                }
                 return true
             }
             switch path {

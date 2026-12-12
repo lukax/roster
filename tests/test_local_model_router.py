@@ -177,6 +177,7 @@ def check_tool_loops(port, server, model):
         response = json.loads(data)
         if mode == 'block':
             assert response['error']['code'] == 'repeated_tool_loop' and len(server.calls) == before
+            assert 'Most repeated: ' in response['error']['message'] and 'Send a new message' in response['error']['message'], response
             return
         assert len(server.calls) == before + 1
         body = server.calls[-1][1]
@@ -184,7 +185,7 @@ def check_tool_loops(port, server, model):
         if mode == 'pass':
             assert sent == messages and loop is None, (sent[-1], loop)
             return
-        assert loop and loop.startswith('nudge; rounds='), loop
+        assert loop and loop.startswith('nudge; kind='), loop
         # The forwarded request ends with a corrective note the client never stores.
         if path == MESSAGES:
             assert sent[:-1] == messages[:-1] and sent[-1]['content'][:-1] == messages[-1]['content'], sent[-1]
@@ -265,6 +266,18 @@ def check_tool_loops(port, server, model):
     submit(CHAT, bursts(11))
     assert 'only 4 different calls' in submit(CHAT, bursts(12), 'nudge')
     submit(CHAT, bursts(24), 'block')
+    # Rotating a few variants with an occasional new call: distinct stays above 6 in 24
+    # rounds, but 15 of them revisit a call and result already seen.
+    def rotation(n, every):
+        h = history(CHAT, n)
+        for k, item in enumerate(h[::2]):
+            code = f'variant {k % 3}' if k % every else f'search {k}'
+            item['tool_calls'][0]['function']['arguments'] = json.dumps({'code': code})
+            h[2 * k + 1]['content'] = f'result {code}'
+        return h
+    submit(CHAT, rotation(23, 4))
+    submit(CHAT, rotation(24, 4), 'block')
+    submit(CHAT, rotation(24, 3))
 
 
 def check_http(port, first, second, loading):

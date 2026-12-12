@@ -550,11 +550,11 @@ final class LocalModelRouter: ObservableObject {
             case .pass: break
             case let .nudge(run):
                 payload = RouterToolLoop.nudged(path: head.path, payload: payload, run: run)
-                client.responseHeaders = "X-Roster-Loop: nudge; rounds=\(run.rounds); period=\(run.period)\r\n"
+                client.responseHeaders = "X-Roster-Loop: nudge; \(run.header)\r\n"
             case let .block(run):
                 sendJSON(to: client, status: 400, object: ["error": [
                     "code": "repeated_tool_loop",
-                    "message": "\(run.rounds) consecutive tool rounds repeated the same calls and results. Change the operation or send a new user message before retrying."
+                    "message": run.refusal
                 ]])
                 return
             }
