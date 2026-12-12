@@ -43,6 +43,11 @@ import Foundation
             let parsed = try JSONSerialization.jsonObject(with: Data(json.utf8)) as! SplashObject
             precondition(function["name"] as? String == "read_file" && parsed["path"] as? String == "007" && parsed["count"] as? Int == 1)
         }
+        // An agent batching a dozen reads in one reply gets them all, not an invalid-call error.
+        var batch = SplashProjection(thinking: false, schemas: chat.schemas)
+        for _ in 0..<12 { _ = try batch.control("<tool_call>"); _ = try batch.push(inner); _ = try batch.control("</tool_call>") }
+        let afterBatch = try batch.finish(truncated: false)
+        precondition(afterBatch.isEmpty && batch.calls.count == 12)
         var noTools = SplashProjection(thinking: false, schemas: [:])
         do { _ = try noTools.control("<tool_call>"); fatalError("Undeclared tool was accepted") } catch is SplashHTTPError {}
         var invalid = SplashProjection(thinking: false, schemas: chat.schemas)
