@@ -10,7 +10,7 @@ Format completed assistant replies from one Markdown representation on both surf
 
 While generating, show llama.cpp’s cumulative output tokens and decode rate on both chat surfaces. Never infer token counts from text or stream events, or expose reasoning text.
 
-Open on chat when a verified model is ready, otherwise show the model library. The chat header selects the model and copies its OpenAI-compatible base URL. Model selection must respect the same memory checks and switch confirmation as the library.
+Open on chat when a verified model is ready, otherwise show the model library. The chat header names the model; its status chip is the chat’s one menu (conversation actions, Web chat, Workspace, copying the OpenAI-compatible base URL, Model settings, Stop). Switch models from the library, which applies the memory checks and switch confirmation.
 
 The library shows Chat on each serving model and identifies its read-only Workspace folder separately. Key saved grants by stable model ID, never by display name or port. A legacy bookmark without a model owner must not restore access.
 

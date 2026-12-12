@@ -196,6 +196,8 @@ struct NativeChatView: View {
     @ObservedObject var chat: ChatSession
     let presentFilePanel: PresentFilePanel
     var model: PanelModel? = nil
+    // The serving model's context window as a menu; changing it restarts the model.
+    var contextChip: AnyView? = nil
     @FocusState private var composing: Bool
     @StateObject private var dropTarget = DropTarget()
     private var importing: Bool { dropTarget.receiving || chat.importingAttachments }
@@ -297,24 +299,18 @@ struct NativeChatView: View {
                     }
                     if let model, model.contextTokens != nil || model.isMLX || model.hasVision {
                         HStack(spacing: 6) {
-                            if let tokens = model.contextTokens {
+                            if let contextChip { contextChip }
+                            else if let tokens = model.contextTokens {
                                 metaChip("memorychip", "\(ContextPreference.formatTokens(tokens)) context")
                             }
                             if model.isMLX { metaChip("bolt.horizontal", "MLX") }
                             if model.hasVision { metaChip("eye", "Vision") }
                         }.padding(.top, 2)
                     }
-                    if chat.draft.isEmpty && chat.attachments.isEmpty {
-                        if workspace && !needsFolder {
-                            HStack(spacing: 8) {
-                                starter("Folder overview", draft: "Give me an overview of this folder.")
-                                starter("Find a file", draft: "Help me find the file that ")
-                            }
-                        } else if !workspace {
-                            HStack(spacing: 8) {
-                                starter("Summarize text", draft: "Summarize this:\n\n")
-                                starter("Explain code", draft: "Explain what this code does:\n\n")
-                            }
+                    if workspace && !needsFolder && chat.draft.isEmpty && chat.attachments.isEmpty {
+                        HStack(spacing: 8) {
+                            starter("Folder overview", draft: "Give me an overview of this folder.")
+                            starter("Find a file", draft: "Help me find the file that ")
                         }
                     }
                 }
