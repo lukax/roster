@@ -153,51 +153,43 @@ struct ModelPanel: View {
                             .font(.caption).monospacedDigit().foregroundStyle(.secondary)
                     }.padding(.horizontal, 8).padding(.vertical, 2.5).pillSurface()
                 }
-                else if notice == nil, case .chat(let id, let name, _) = route {
-                    Menu {
-                        ForEach(dashboard.models) { model in
-                            Button {
-                                dashboard.act(.selectChat(model.id))
-                            } label: {
-                                if model.id == id { Label(model.name, systemImage: "checkmark") }
-                                else { Text("\(model.name) · \(model.endpointVerified ? model.chatReadiness : model.rowCaption)") }
-                            }.disabled(dashboard.busy || (!model.endpointVerified && !model.stopped))
-                        }
-                    } label: {
-                        Text(verbatim: chatModel?.name ?? name).font(.headline).lineLimit(1).truncationMode(.middle)
-                    }
-                    .menuStyle(.borderlessButton).help("Switch model · \(name)")
-                    .accessibilityLabel("Active model: \(name)")
+                else if notice == nil, case .chat(_, let name, _) = route {
+                    // Switching models is the library's job, one Back away.
+                    Text(verbatim: chatModel?.name ?? name).font(.headline).lineLimit(1).truncationMode(.middle)
+                        .help(name).accessibilityLabel("Active model: \(name)")
                 }
                 else { Text(notice == nil ? route.title : notice?.logURL != nil ? "Report" : "Confirm").font(.headline).lineLimit(1).truncationMode(.middle) }
-                if notice == nil, !compactHeader, let model = chatModel {
-                    HStack(spacing: 4) {
+                if notice == nil, let model = chatModel {
+                    let status = HStack(spacing: 4) {
                         StatusDot(color: model.tint, size: 6)
-                        Text(verbatim: model.chatReadiness).font(.caption.weight(.medium)).fixedSize()
+                        if !compactHeader { Text(verbatim: model.chatReadiness).font(.caption.weight(.medium)).fixedSize() }
                     }
-                    .foregroundStyle(model.tint)
-                    .padding(.horizontal, 7).padding(.vertical, 2)
-                    .tintedPill(model.tint)
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel("Chat status: \(model.chatReadiness)")
-                    .help(model.caption)
+                    // With an open chat the status chip is its one action menu; otherwise it only reports.
+                    if let chat = headerChat {
+                        Menu { chatActions(chat) } label: {
+                            HStack(spacing: 4) {
+                                status
+                                Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+                            }
+                            .foregroundStyle(model.tint)
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .tintedPill(model.tint)
+                            .contentShape(Capsule())
+                        }
+                        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                        .help("\(model.caption) · Chat and model actions")
+                        .accessibilityLabel("Chat status: \(model.chatReadiness). Chat and model actions")
+                    } else if !compactHeader {
+                        status
+                            .foregroundStyle(model.tint)
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .tintedPill(model.tint)
+                            .accessibilityElement(children: .combine)
+                            .accessibilityLabel("Chat status: \(model.chatReadiness)")
+                            .help(model.caption)
+                    }
                 }
                 Spacer()
-                if notice == nil, let chat = headerChat {
-                    Menu {
-                        ConversationHistoryActions(chat: chat, review: review, presentFilePanel: presentFilePanel, openHistory: openHistory)
-                        if case .chat(_, _, let port) = route { conversationActions(chat, port: port) }
-                        chatModelActions(chat)
-                        Divider()
-                        Button(role: .destructive) { dashboard.act(.stop(chat.modelID)) } label: {
-                            Label("Stop model…", systemImage: "stop.fill")
-                        }.disabled(dashboard.busy)
-                    } label: { Image(systemName: "ellipsis") }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden)
-                    .frame(width: 26, height: 24).contentShape(Rectangle())
-                    .hoverSurface(cornerRadius: 6)
-                    .help("More chat actions").accessibilityLabel("More chat actions")
-                }
                 if notice == nil, route != .settings {
                     Button { dashboard.act(.settings) } label: { Image(systemName: "gearshape") }
                         .keyboardShortcut(",", modifiers: .command)
@@ -291,7 +283,7 @@ struct ModelPanel: View {
                         Text("Chat history is unavailable.").foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                case .workspace: if let workspace { NativeChatView(chat: workspace, presentFilePanel: presentFilePanel, model: chatModel) }
+                case .workspace: if let workspace { NativeChatView(chat: workspace, presentFilePanel: presentFilePanel, model: chatModel, contextChip: chatContextChip(chatModel)) }
                 case .catalog:
                     let recommendations = RecommendedModels(setup: guide.setup, catalog: catalog, installed: dashboard.models,
                         settings: guide.settings, review: { dashboard.act(.modelSettings($0)) },
@@ -301,7 +293,7 @@ struct ModelPanel: View {
                     CatalogBrowser(model: catalog, budget: { recommendations.budgetGiB }, recommendations: recommendations)
                         .disabled(!ToolInventory.shared.healthy || ToolInventory.shared.checking)
                 case .chat(let id, _, _):
-                    if let localChat { NativeChatView(chat: localChat, presentFilePanel: presentFilePanel, model: chatModel) }
+                    if let localChat { NativeChatView(chat: localChat, presentFilePanel: presentFilePanel, model: chatModel, contextChip: chatContextChip(chatModel)) }
                     else {
                         let stopped = chatModel?.stopped == true
                         let loading = chatModel.map { (dashboard.busy && $0.state == "Unavailable") || $0.state == "checking" || $0.state.hasPrefix("queued/loading") } ?? false
@@ -472,25 +464,7 @@ struct ModelPanel: View {
                                 .contentShape(Capsule()).fixedSize()
                                 .help("Speculative draft helper — cannot run chat alone. Pair it under a target model’s settings → Draft model to speed up generation.")
                         }
-                        if let ctx = model.contextTokens ?? preview.profile?.context {
-                            if let profile = preview.profile, profile.backend == .splash {
-                                SplashContextEditor(model: model, controlRoot: controlRoot, tokens: profile.context,
-                                    applySettingsRestart: applySettingsRestart, saved: preview.refresh,
-                                    feedback: Binding(get: { preview.splashFeedback }, set: { preview.splashFeedback = $0 }),
-                                    chip: ContextPreference.formatTokens(ctx))
-                                    .disabled(dashboard.busy)
-                            } else if preview.profile != nil, let info = preview.contextInfo, info.allowsOverrides {
-                                ModelContextEditor(model: model, controlRoot: controlRoot, applyContextRestart: applySettingsRestart,
-                                    info: info, parallel: preview.profile?.slots ?? 1, saved: preview.refresh,
-                                    chip: ContextPreference.formatTokens(ctx)).disabled(dashboard.busy)
-                            } else {
-                                Text(ContextPreference.formatTokens(ctx))
-                                .font(.caption2.weight(.medium)).monospacedDigit().foregroundStyle(.secondary)
-                                .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface()
-                                .contentShape(Capsule()).fixedSize()
-                                .help("Context window (\(ContextPreference.formatTokens(ctx)) tokens) — how much conversation history and code fits in one session.")
-                            }
-                        }
+                        contextChip(model, preview: preview)
                         if let backendEditor {
                             backendEditor.chip(title: preview.profile?.backend.title ?? (model.isSplash ? "Splash" : "Backend"))
                                 .disabled(dashboard.busy)
@@ -779,8 +753,52 @@ struct ModelPanel: View {
         Divider()
     }
 
-    // The title menu only switches models: everything else an open chat can do
-    // with its model sits in the ellipsis, for general chat and Workspace alike.
+    // Everything an open chat can do sits in its status chip's menu, for general
+    // chat and Workspace alike.
+    @ViewBuilder private func chatActions(_ chat: ChatSession) -> some View {
+        ConversationHistoryActions(chat: chat, review: review, presentFilePanel: presentFilePanel, openHistory: openHistory)
+        if case .chat(_, _, let port) = route { conversationActions(chat, port: port) }
+        chatModelActions(chat)
+        Divider()
+        Button(role: .destructive) { dashboard.act(.stop(chat.modelID)) } label: {
+            Label("Stop model…", systemImage: "stop.fill")
+        }.disabled(dashboard.busy)
+    }
+
+    // One context chip for Model settings and the chat welcome: a menu when the window can
+    // change (a running model restarts onto the choice), plain text otherwise.
+    @ViewBuilder private func contextChip(_ model: PanelModel, preview: ModelLaunchPreview, suffix: String = "") -> some View {
+        let controlRoot = capsDirectory.deletingLastPathComponent()
+        if let ctx = model.contextTokens ?? preview.profile?.context {
+            let title = ContextPreference.formatTokens(ctx) + suffix
+            if let profile = preview.profile, profile.backend == .splash {
+                SplashContextEditor(model: model, controlRoot: controlRoot, tokens: profile.context,
+                    applySettingsRestart: applySettingsRestart, saved: preview.refresh,
+                    feedback: Binding(get: { preview.splashFeedback }, set: { preview.splashFeedback = $0 }),
+                    chip: title)
+                    .disabled(dashboard.busy)
+            } else if preview.profile != nil, let info = preview.contextInfo, info.allowsOverrides {
+                ModelContextEditor(model: model, controlRoot: controlRoot, applyContextRestart: applySettingsRestart,
+                    info: info, parallel: preview.profile?.slots ?? 1, saved: preview.refresh,
+                    chip: title).disabled(dashboard.busy)
+            } else {
+                Text(title)
+                    .font(.caption2.weight(.medium)).monospacedDigit().foregroundStyle(.secondary)
+                    .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface()
+                    .contentShape(Capsule()).fixedSize()
+                    .help("Context window (\(ContextPreference.formatTokens(ctx)) tokens) — how much conversation history and code fits in one session.")
+            }
+        }
+    }
+
+    private func chatContextChip(_ model: PanelModel?) -> AnyView? {
+        guard let model, model.contextTokens != nil else { return nil }
+        return AnyView(ModelBackendSettings(model: model, controlRoot: capsDirectory.deletingLastPathComponent(),
+                                            restartModel: applySettingsRestart, changed: changed) { preview, _ in
+            contextChip(model, preview: preview, suffix: " context")
+        }.id(ModelProfileIdentity(model)))
+    }
+
     @ViewBuilder private func chatModelActions(_ chat: ChatSession) -> some View {
         if let i = dashboard.models.firstIndex(where: { $0.id == chat.modelID && $0.endpointVerified }) {
             if case .chat = route {

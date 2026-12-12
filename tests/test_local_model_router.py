@@ -144,15 +144,18 @@ def chat(model, text, **options):
 
 
 def check_tool_loops(port, server, model):
-    def history(path, n=6, name='eval', notice=False):
+    def history(path, n=6, name='eval', notice=False, period=1, drift=False):
         messages = []
         for i in range(n):
             cid = f'call_{i}'
-            args = '{"code":"inspect","offset":0}' if i % 2 else '{ "offset": 0, "code": "inspect" }'
+            code = f'inspect {i % period}' if period > 1 else 'inspect'
+            offset = i if drift else 0
+            args = json.dumps({'code': code, 'offset': offset}) if i % 2 else json.dumps({'offset': offset, 'code': code}, indent=1)
+            output = f'data-watch: {i % period}' if period > 1 else 'data-watch: null'
             if path == CHAT:
                 messages += [{'role': 'assistant', 'tool_calls': [{'id': cid, 'type': 'function',
                               'function': {'name': name, 'arguments': args}}]},
-                             {'role': 'tool', 'tool_call_id': cid, 'content': 'data-watch: null'}]
+                             {'role': 'tool', 'tool_call_id': cid, 'content': output}]
             elif path == MESSAGES:
                 messages += [{'role': 'assistant', 'content': [{'type': 'tool_use', 'id': cid, 'name': name, 'input': json.loads(args)}]},
                              {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': cid, 'content': 'data-watch: null'}]}]
@@ -164,25 +167,48 @@ def check_tool_loops(port, server, model):
                                  f'<system-interrupt reason="tool_call_loop_detected">\nRepeated {i+1} times.\n</system-interrupt>'}]})
         return messages
 
-    def submit(path, messages, blocked=False):
+    def submit(path, messages, mode='pass'):
         key = 'input' if path in (RESPONSES, RESPONSES_INPUT) else 'messages'
         before = len(server.calls)
-        response = fetch(port, path, {'model': model, key: messages}, 400 if blocked else 200)
-        if blocked:
+        with request(port, path, {'model': model, key: messages}) as raw:
+            data = raw.read()
+            assert raw.status == (400 if mode == 'block' else 200), (path, raw.status, data)
+            loop = raw.getheader('X-Roster-Loop')
+        response = json.loads(data)
+        if mode == 'block':
             assert response['error']['code'] == 'repeated_tool_loop' and len(server.calls) == before
+            assert 'Most repeated: ' in response['error']['message'] and 'Send a new message' in response['error']['message'], response
+            return
+        assert len(server.calls) == before + 1
+        body = server.calls[-1][1]
+        sent = body[key]
+        if mode == 'pass':
+            assert sent == messages and loop is None, (sent[-1], loop)
+            return
+        assert loop and loop.startswith('nudge; kind='), loop
+        # The forwarded request ends with a corrective note the client never stores.
+        if path == MESSAGES:
+            assert sent[:-1] == messages[:-1] and sent[-1]['content'][:-1] == messages[-1]['content'], sent[-1]
+            note = sent[-1]['content'][-1]['text']
         else:
-            assert len(server.calls) == before + 1
+            assert sent[:-1] == messages and sent[-1]['role'] == 'user', sent[-1]
+            note = sent[-1]['content']
+        assert 'enable_thinking' not in body and 'thinking' not in body, body
+        assert note.startswith('<system-reminder>') and 'Do not repeat them' in note, note
+        return note
 
     for path in (CHAT, MESSAGES, RESPONSES):
-        submit(path, history(path, 5))
-        submit(path, history(path), blocked=True)
-        submit(path, history(path) + [{'role': 'user', 'content': 'Try once more.'}])
-        submit(path, history(path, name='wait'))
-        submit(path, history(path, name='poll'))
-    submit(COUNT_TOKENS, history(MESSAGES))
-    submit(RESPONSES_INPUT, history(RESPONSES))
-    redirected = history(CHAT, notice=True)
-    submit(CHAT, redirected, blocked=True)
+        submit(path, history(path, 2))
+        submit(path, history(path, 3), 'nudge')
+        submit(path, history(path, 11), 'nudge')
+        submit(path, history(path, 12), 'block')
+        submit(path, history(path, 12) + [{'role': 'user', 'content': 'Try once more.'}])
+        submit(path, history(path, 12, name='wait'))
+        submit(path, history(path, 12, name='poll'))
+    submit(COUNT_TOKENS, history(MESSAGES, 12))
+    submit(RESPONSES_INPUT, history(RESPONSES, 12))
+    redirected = history(CHAT, 12, notice=True)
+    submit(CHAT, redirected, 'block')
     redirected[-1]['content'].append({'type': 'text', 'text': 'New instruction'})
     submit(CHAT, redirected)
     for change in ('output', 'offset', 'missing', 'name', 'user'):
@@ -192,20 +218,98 @@ def check_tool_loops(port, server, model):
         if change == 'missing': h[-1]['tool_call_id'] = 'unmatched'
         if change == 'name': h[-2]['tool_calls'][0]['function']['name'] = 'different'
         if change == 'user': h.insert(-2, {'role': 'user', 'content': 'Try again'})
-        submit(CHAT, h)
+        # A drifting argument breaks the identical-call run but keeps one output: nudged, not refused.
+        submit(CHAT, h, 'nudge' if change == 'offset' else 'pass')
     parallel = []
-    for call, output in zip(history(CHAT)[::2], history(CHAT)[1::2]):
+    for call, output in zip(history(CHAT, 12)[::2], history(CHAT, 12)[1::2]):
         cid = output['tool_call_id'] + '-second'
         call['tool_calls'].append({'type': 'function', 'id': cid, 'function': {'name': 'read', 'arguments': '{}'}})
         parallel.extend([call, {'role': 'tool', 'tool_call_id': cid, 'content': 'other result'}, output])
-    submit(CHAT, parallel, blocked=True)
+    submit(CHAT, parallel, 'block')
     parallel[-2]['content'] = 'changed'
-    submit(CHAT, parallel)
-    relabeled = history(CHAT)
+    # One changed result breaks the run but leaves only two distinct calls in the window.
+    submit(CHAT, parallel, 'nudge')
+    relabeled = history(CHAT, 12)
     for n, item in enumerate(relabeled[::2]):
         args = json.loads(item['tool_calls'][0]['function']['arguments'])
         item['tool_calls'][0]['function']['arguments'] = json.dumps({**args, 'title': f'Check keys v{n}', 'i': f'try {n}'})
-    submit(CHAT, relabeled, blocked=True)
+    submit(CHAT, relabeled, 'block')
+    # Cycles: read A, read B, read C, read A, … nudge after three cycles and refuse after six.
+    assert 'cycle of 3 calls' in submit(CHAT, history(CHAT, 9, period=3), 'nudge')
+    submit(CHAT, history(CHAT, 8, period=3))
+    submit(CHAT, history(CHAT, 17, period=3), 'nudge')
+    submit(CHAT, history(CHAT, 18, period=3), 'block')
+    submit(CHAT, history(CHAT, 24, period=4), 'block')
+    # Drifting arguments (a growing range, a counter) with one unchanging output.
+    submit(CHAT, history(CHAT, 3, drift=True))
+    assert 'repeated or only extended' in submit(CHAT, history(CHAT, 4, drift=True), 'nudge')
+    submit(CHAT, history(CHAT, 15, drift=True), 'nudge')
+    submit(CHAT, history(CHAT, 16, drift=True), 'block')
+    # One more appended check per call: each output only extends the last.
+    grown = history(CHAT, 4, drift=True)
+    for n, item in enumerate(grown[1::2]):
+        item['content'] = '\n'.join(['68'] * (n + 1))
+    submit(CHAT, grown, 'nudge')
+    # A series of silent writes is not a loop.
+    silent = history(CHAT, 16, drift=True)
+    for item in silent[1::2]:
+        item['content'] = ''
+    submit(CHAT, silent)
+    # Bursts that each stop short of a run (A A B A A C …) still revisit the same few calls.
+    def bursts(n):
+        h = history(CHAT, n)
+        for k, item in enumerate(h[::2]):
+            code = 'inspect' if k % 3 else f'other {(k // 3) % 3}'
+            item['tool_calls'][0]['function']['arguments'] = json.dumps({'code': code, 'offset': 0})
+            h[2 * k + 1]['content'] = f'result {code}'
+        return h
+    submit(CHAT, bursts(11))
+    assert 'only 4 different calls' in submit(CHAT, bursts(12), 'nudge')
+    submit(CHAT, bursts(24), 'block')
+    # Rotating a few variants with an occasional new call: distinct stays above 6 in 24
+    # rounds, but 10 or more of them revisit a call and result already seen.
+    def rotation(n, every):
+        h = history(CHAT, n)
+        for k, item in enumerate(h[::2]):
+            code = f'variant {k % 3}' if k % every else f'search {k}'
+            item['tool_calls'][0]['function']['arguments'] = json.dumps({'code': code})
+            h[2 * k + 1]['content'] = f'result {code}'
+        return h
+    submit(CHAT, rotation(23, 4), 'nudge')
+    submit(CHAT, rotation(24, 4), 'block')
+    submit(CHAT, rotation(24, 3), 'block')
+    submit(CHAT, rotation(24, 2))
+    # A repeated check paired with one new call per reply: no round repeats as a whole,
+    # but the check itself keeps returning the same result.
+    def paired(n, every):
+        mixed, out = rotation(n, every), []
+        for k in range(n):
+            cid = f'pair_{k}'
+            mixed[2 * k]['tool_calls'].append({'id': cid, 'type': 'function', 'function': {'name': 'eval', 'arguments': json.dumps({'code': f'new {k}'})}})
+            out += [mixed[2 * k], mixed[2 * k + 1], {'role': 'tool', 'tool_call_id': cid, 'content': f'new result {k}'}]
+        return out
+    submit(CHAT, paired(24, 4), 'block')
+    submit(CHAT, paired(24, 2))
+    assert 'variant' in submit(CHAT, paired(12, 100), 'nudge')
+    submit(CHAT, paired(11, 100))
+    # A short identical run at the end must not hide a refusal the window already earned.
+    tail = rotation(24, 4)
+    for k in (21, 22, 23):
+        tail[2 * k]['tool_calls'][0]['function']['arguments'] = json.dumps({'code': 'variant 0'})
+        tail[2 * k + 1]['content'] = 'result variant 0'
+    submit(CHAT, tail, 'block')
+    # Healthy: after each edit, rerun the same check, lint and test with identical output.
+    def edit_and_retest(edits, applied='ok'):
+        h = []
+        for k in range(edits):
+            for name, code, out in [('edit', f'change {k}', applied), ('eval', 'check', 'same'), ('eval', 'lint', 'clean'), ('eval', 'test', 'pass')]:
+                cid = f'e{k}-{code}'
+                h += [{'role': 'assistant', 'tool_calls': [{'id': cid, 'type': 'function', 'function': {'name': name, 'arguments': json.dumps({'code': code})}}]},
+                      {'role': 'tool', 'tool_call_id': cid, 'content': out}]
+        return h
+    submit(CHAT, edit_and_retest(10))
+    # A rejected edit changed nothing, so the same checks still count as repeats.
+    submit(CHAT, edit_and_retest(10, 'Edit rejected: stale tag'), 'block')
 
 
 def check_http(port, first, second, loading):

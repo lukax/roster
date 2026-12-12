@@ -376,7 +376,8 @@ private struct LaunchProfile {
         if needsDFlash2 && draftID == nil {
             throw Unavailable("This preset needs a paired DFlash2 draft. Choose one in Model settings or switch speculative decoding to Auto.")
         }
-        let meta = configurable || id == "deepseek" ? GGUFMetadata(entry.url, device: entry.sourceDevice, allowLinkedDirectories: id == "qwen", tokenizer: draftID != nil) : nil
+        let meta = configurable || id == "deepseek" || id == CoderModel.id
+            ? GGUFMetadata(entry.url, device: entry.sourceDevice, allowLinkedDirectories: id == "qwen" || id == CoderModel.id, tokenizer: draftID != nil) : nil
         if let type = meta?.draftSpecType, type != "draft-simple" {
             throw Unavailable("This file is a draft helper, not a chat model. Pair it in the target model’s advanced settings.")
         }
@@ -434,11 +435,21 @@ private struct LaunchProfile {
             base = ModelFootprint.baseGiB(id: id, weightBytes: entry.bytes)
         }
         let pinned = pinnedContext(for: id, meta: meta, base: base, budget: budget)
-        let (context, onCPU) = contextInfo(metadata: meta, configurable: configurable, compactCandidate: compact, weightBytes: entry.bytes,
-                                           targetBase: base, auxiliaryGiB: auxiliary, draftKV: draftKV, budget: budget,
-                                           defaultTokens: pinned.tokens, fixedKV: pinned.kv,
-                                           extraReplayBytesPerSlot: extraReplayBytesPerSlot)
-        cpu = onCPU
+        let context: ModelContextInfo
+        if id == CoderModel.id, let trained = meta?.trainedContext {
+            // Adjustable up to the trained window, priced by the engine-measured cost per token.
+            context = ModelContextInfo(trainedContext: trained, defaultTokens: CoderModel.contextTokens,
+                                       kvBytesPerToken: CoderModel.contextBytesPerToken, baseGiB: CoderModel.baseGiB + auxiliary,
+                                       budgetGiB: budget, draftKVBytesPerToken: 0, allowsOverrides: true, supportsQuantizedKV: false)
+            cpu = false
+        } else {
+            let (info, onCPU) = contextInfo(metadata: meta, configurable: configurable, compactCandidate: compact, weightBytes: entry.bytes,
+                                            targetBase: base, auxiliaryGiB: auxiliary, draftKV: draftKV, budget: budget,
+                                            defaultTokens: pinned.tokens, fixedKV: pinned.kv,
+                                            extraReplayBytesPerSlot: extraReplayBytesPerSlot)
+            context = info
+            cpu = onCPU
+        }
         slots = context.allowsOverrides ? ParallelSlotsPreference.read(id: id, controlRoot: controlRoot) : 1
         (info, kvCache, totalTokens, reservationMiB) = try size(context, slots: slots)
         yarn = info.yarnExtension(for: totalTokens / slots)

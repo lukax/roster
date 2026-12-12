@@ -138,8 +138,7 @@ import WebKit
         center.addObserver(observer, selector: #selector(MenuSelection.began(_:)),
                            name: NSMenu.didBeginTrackingNotification, object: nil)
         defer { center.removeObserver(observer) }
-        // The ellipsis sits before the cog and Expand: 14pt trailing inset, two
-        // 26pt buttons, two 8pt gaps and half the 26pt menu target.
+        // The chat menu opens from the status chip in the header, wherever the model name leaves it.
         if let libraryRow {
             guard let line = lines().first(where: { $0.string.contains(libraryRow) }),
                   let range = line.string.range(of: libraryRow),
@@ -149,8 +148,16 @@ import WebKit
             click(at: NSPoint(x: view.bounds.width * box.midX,
                               y: view.bounds.height * (view.isFlipped ? 1 - box.midY : box.midY)), right: true)
         } else {
-            click(at: NSPoint(x: view.bounds.maxX - 95,
-                              y: view.isFlipped ? view.bounds.minY + 20 : view.bounds.maxY - 20))
+            let header = 1 - 44 / view.bounds.height
+            guard let chip = lines().lazy.compactMap({ line -> CGRect? in
+                for status in ["Ready", "Sleeping", "Starting", "Checking"] {
+                    if let range = line.string.range(of: status), let box = try? line.boundingBox(for: range)?.boundingBox,
+                       box.midY > header { return box }
+                }
+                return nil
+            }).first else { print("Missing chat status menu in the header"); exit(1) }
+            click(at: NSPoint(x: view.bounds.width * chip.midX,
+                              y: view.bounds.height * (view.isFlipped ? 1 - chip.midY : chip.midY)))
         }
         await expect("model settings opened from the chat menu") { $0.contains { $0.contains("Chat tool access") } }
     }

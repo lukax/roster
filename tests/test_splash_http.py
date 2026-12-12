@@ -2,6 +2,7 @@
 
 Only starts a private, foreground worker; no registration, agents, defaults, or downloads.
 """
+import concurrent.futures
 import contextlib
 import http.client
 import json
@@ -161,20 +162,16 @@ def main(worker, model, package):
             assert any(f.get('timings', {}).get('predicted_per_second', 0) > 0 and not f['choices'] for f in chunks)
 
         conn, resp = client(chat_path, dict(hidden, stream=True, max_tokens=3800))
-        with contextlib.closing(conn), resp:
+        with contextlib.closing(conn), resp, concurrent.futures.ThreadPoolExecutor(1) as pool:
             assert resp.status == 200 and resp.readline().startswith(b'data: ')
-            fetch('/v1/completions', raw, 429)
-        # Cancellation can race the final native frame; retry only a busy slot, and ensure
-        # cancellation did not kill the entire worker or orphan a child and spawn another.
-        def reclaimed():
-            c, r = client('/v1/completions', dict(raw, max_tokens=1))
-            with contextlib.closing(c), r:
-                content = r.read()
-                if r.status == 429:
-                    return False
-                assert r.status == 200 and json.loads(content)['usage']['completion_tokens'] == 1
-                return True
-        until(reclaimed, 15)
+            # A second request waits for the single slot instead of failing.
+            queued = pool.submit(fetch, '/v1/completions', dict(raw, max_tokens=1))
+            time.sleep(1)
+            assert not queued.done()
+            # Disconnecting cancels the stream and releases the slot to the waiting request,
+            # without killing the worker or orphaning a child and spawning another.
+            conn.close()
+            assert queued.result(timeout=30)['usage']['completion_tokens'] == 1
         assert children() == first
         until(lambda: fetch('/props')['is_sleeping'], 15)
         assert not children() and fetch('/health')['status'] == 'ok' and fetch('/v1/models')['data'][0]['id'] == alias

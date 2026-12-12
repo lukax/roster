@@ -108,6 +108,9 @@ final class LocalModelRouter: ObservableObject {
     @Published private var installed: [String: Installed] = [:]
     @Published private var roleAliases: [String: String] = [:]
     private var startInstalled: (@MainActor (String) async throws -> Void)?
+    /// Requests that arrived while no model was reported yet (an app relaunch while clients keep
+    /// sending; the library loads a moment later). They resume once it is, or fail after a short wait.
+    private var awaitingLibrary: [UUID: () -> Void] = [:]
     private let startupTimeout: Duration
     private var startups: [String: Startup] = [:]
     @Published private var metadata: [Worker: ModelInfo] = [:]
@@ -129,6 +132,13 @@ final class LocalModelRouter: ObservableObject {
 
     func updateInstalled(_ models: [Installed], start: @escaping @MainActor (String) async throws -> Void) {
         startInstalled = start
+        defer {
+            if !installed.isEmpty, !awaitingLibrary.isEmpty {
+                let waiting = Array(awaitingLibrary.values)
+                awaitingLibrary = [:]
+                waiting.forEach { $0() }
+            }
+        }
         guard installed.count != models.count || models.contains(where: { installed[$0.id] != $0 }) else { return }
         installed = Dictionary(models.lazy.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for id in startups.keys where installed[id] == nil {
@@ -318,6 +328,8 @@ final class LocalModelRouter: ObservableObject {
         var deadline: Task<Void, Never>?
         var worker: Worker?
         var pendingID: String?
+        /// Extra response header lines ("Name: value\r\n") for this request, e.g. a loop nudge.
+        var responseHeaders = ""
 
         init(_ connection: NWConnection) { self.connection = connection }
         deinit { deadline?.cancel(); task?.cancel(); connection.cancel() }
@@ -512,7 +524,7 @@ final class LocalModelRouter: ObservableObject {
             return
         }
         if head.method == "POST" && Self.routedPaths.contains(head.path) {
-            guard let payload = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+            guard var payload = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
                 sendJSON(to: client, status: 400, object: ["error": ["message": "Request body must be a JSON object"]])
                 return
             }
@@ -521,13 +533,28 @@ final class LocalModelRouter: ObservableObject {
                 return
             }
             guard let id = modelID(for: requested) else {
+                if installed.isEmpty && routes.isEmpty {
+                    let key = UUID()
+                    awaitingLibrary[key] = { [weak self] in self?.handle(head, body: body, client: client) }
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .seconds(15))
+                        guard let self, self.awaitingLibrary.removeValue(forKey: key) != nil else { return }
+                        self.sendJSON(to: client, status: 404, object: ["error": ["message": "Unknown or ambiguous model. Use an ID from /v1/models."]])
+                    }
+                    return
+                }
                 sendJSON(to: client, status: 404, object: ["error": ["message": "Unknown or ambiguous model. Use an ID from /v1/models."]])
                 return
             }
-            if RouterToolLoop.detected(path: head.path, payload: payload) {
+            switch RouterToolLoop.verdict(path: head.path, payload: payload) {
+            case .pass: break
+            case let .nudge(run):
+                payload = RouterToolLoop.nudged(path: head.path, payload: payload, run: run)
+                client.responseHeaders = "X-Roster-Loop: nudge; \(run.header)\r\n"
+            case let .block(run):
                 sendJSON(to: client, status: 400, object: ["error": [
                     "code": "repeated_tool_loop",
-                    "message": "Six consecutive tool rounds repeated the same calls and results. Change the operation or send a new user message before retrying."
+                    "message": run.refusal
                 ]])
                 return
             }
@@ -648,7 +675,8 @@ final class LocalModelRouter: ObservableObject {
         setDeadline(client, seconds: 600)
         client.task = Task { [weak self, weak client] in
             let metrics = await Self.proxy(path: path, body: body, extraHeaders: extraHeaders, to: route.worker.port,
-                                           hadTools: hadTools, repairEnabled: repairEnabled, connection: client?.connection)
+                                           hadTools: hadTools, repairEnabled: repairEnabled, connection: client?.connection,
+                                           responseHeaders: client?.responseHeaders ?? "")
             guard let self, let client else { return }
             if let metrics {
                 self.recordStats(worker: route.worker, isSplash: route.isSplash, promptTokens: metrics.promptTokens,
@@ -820,7 +848,8 @@ final class LocalModelRouter: ObservableObject {
     }
 
     private nonisolated static func proxy(path: String, body: Data, extraHeaders: [(String, String)], to targetPort: Int,
-                                          hadTools: Bool, repairEnabled: Bool, connection: NWConnection?) async -> (promptTokens: Int, cachedTokens: Int, toolRepairs: Int, decodeTokPerSec: Double?)? {
+                                          hadTools: Bool, repairEnabled: Bool, connection: NWConnection?,
+                                          responseHeaders: String = "") async -> (promptTokens: Int, cachedTokens: Int, toolRepairs: Int, decodeTokPerSec: Double?)? {
         guard !Task.isCancelled, let connection, let url = URL(string: "http://127.0.0.1:\(targetPort)\(path)") else { return nil }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -849,12 +878,12 @@ final class LocalModelRouter: ObservableObject {
                     }
                 } onCancel: { bytes.task.cancel() }
                 let result = repairChatResponse(buffered, hadTools: hadTools, repairEnabled: repairEnabled)
-                let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(result.data.count)\r\nConnection: close\r\n\r\n"
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(result.data.count)\r\n\(responseHeaders)Connection: close\r\n\r\n"
                 sentHeaders = true
                 try await sendRaw(Data(header.utf8) + result.data, on: connection)
                 return (result.promptTokens, result.cachedTokens, result.repaired, result.decodeTokPerSec)
             }
-            let header = "HTTP/1.1 \(http.statusCode) Response\r\nContent-Type: \(contentType)\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            let header = "HTTP/1.1 \(http.statusCode) Response\r\nContent-Type: \(contentType)\r\nTransfer-Encoding: chunked\r\n\(responseHeaders)Connection: close\r\n\r\n"
             sentHeaders = true
             try await sendRaw(Data(header.utf8), on: connection)
             var ssePrompt = 0, sseCached = 0

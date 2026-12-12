@@ -17,6 +17,13 @@ enum CoderModel {
     static let contextTokens = 65_536
     static let kvGiB = Double(contextTokens * 1 * (512 + 512) * 2) / ModelFootprint.gib
     static let requiredGiB = Double(sizes.dropLast().reduce(0, +)) / ModelFootprint.gib + 8 + kvGiB
+    // The generic per-layer KV formula doesn't fit this sparse, compressed attention.
+    // llama.cpp b12977's own fit projection for this launch (batch/ubatch 1024, mmap,
+    // lazy table) grew KV plus Metal and host compute by 19–21 KiB per token from 8K
+    // to 1M (1.1 GiB at 8K, 20 GiB at 1M); a pool split across slots cost less.
+    static let contextBytesPerToken = 20.0 * 1024
+    /// `requiredGiB` at `contextTokens`, less what the estimator adds above its 8K baseline.
+    static let baseGiB = requiredGiB - contextBytesPerToken * Double(contextTokens - 8192) / ModelFootprint.gib
 
     static func installed(in root: URL) -> Bool {
         let folder = root.appendingPathComponent(directory)
