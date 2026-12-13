@@ -1,6 +1,7 @@
 """Opt-in integration: python3 tests/test_splash_http.py WORKER FIRST_GGUF PACKAGE [PORT].
 
-Only starts a private, foreground worker; no registration, agents, defaults, or downloads.
+Only starts private, foreground workers, one lane on PORT and then two on PORT + 1 (any free ports
+without one); no registration, agents, defaults, or downloads.
 """
 import concurrent.futures
 import contextlib
@@ -13,22 +14,28 @@ import secrets
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 
-def main(worker, model, package, port=0):
-    worker, model, package = map(lambda p: str(Path(p).absolute()), (worker, model, package))
-    alias, token = 'splash-test-' + secrets.token_hex(8), secrets.token_hex(32)
-    with socket.socket() as bound:
-        bound.bind(('127.0.0.1', int(port)))
-        port = bound.getsockname()[1]
-    env = dict(os.environ, ROSTER_IDLE_SWITCH_TOKEN=token)
-    proc = subprocess.Popen([worker, '--model', model, '--package', package, '--alias', alias,
-                             '--host', '127.0.0.1', '--port', str(port), '--ctx-size', '4096',
-                             '--sleep-idle-seconds', '3'], env=env, stdin=subprocess.DEVNULL)
+class Worker:
+    """A private foreground worker and the requests the checks send it."""
 
-    def client(path, body=None, headers=None):
-        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=90)
+    def __init__(self, worker, model, package, port=0, lanes=1):
+        worker, model, package = map(lambda p: str(Path(p).absolute()), (worker, model, package))
+        self.alias, self.token = 'splash-test-' + secrets.token_hex(8), secrets.token_hex(32)
+        with socket.socket() as bound:
+            bound.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # a port this test has just used
+            bound.bind(('127.0.0.1', int(port)))
+            self.port = bound.getsockname()[1]
+        env = dict(os.environ, ROSTER_IDLE_SWITCH_TOKEN=self.token)
+        self.proc = subprocess.Popen([worker, '--model', model, '--package', package, '--alias', self.alias,
+                                      '--host', '127.0.0.1', '--port', str(self.port), '--ctx-size', '4096',
+                                      '--sleep-idle-seconds', '3'] + (['--parallel', str(lanes)] if lanes > 1 else []),
+                                     env=env, stdin=subprocess.DEVNULL)
+
+    def client(self, path, body=None, headers=None):
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=90)
         try:
             conn.request('GET' if body is None else 'POST', path, None if body is None else json.dumps(body),
                          {'Content-Type': 'application/json', **(headers or {})})
@@ -37,36 +44,48 @@ def main(worker, model, package, port=0):
             conn.close()
             raise
 
-    def fetch(path, body=None, status=200, headers=None):
-        conn, response = client(path, body, headers)
+    def fetch(self, path, body=None, status=200, headers=None):
+        conn, response = self.client(path, body, headers)
         with contextlib.closing(conn), response:
             content = response.read()
             assert response.status == status, (path, response.status, content[:500])
             return json.loads(content)
 
-    def children():
-        result = subprocess.run(['/usr/bin/pgrep', '-P', str(proc.pid)], capture_output=True, text=True)
+    def children(self):
+        result = subprocess.run(['/usr/bin/pgrep', '-P', str(self.proc.pid)], capture_output=True, text=True)
         assert result.returncode in (0, 1), result.stderr
         return set(result.stdout.split())
 
-    def until(predicate, timeout):
+    def until(self, predicate, timeout):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            assert proc.poll() is None, ('worker exited', proc.returncode)
+            assert self.proc.poll() is None, ('worker exited', self.proc.returncode)
             if predicate():
                 return
             time.sleep(.08)
         raise AssertionError('Timed out awaiting worker state')
 
-    def started():
+    def started(self):
         try:
             # Never act on an unrelated listener that raced us for the ephemeral port.
-            rows = fetch('/v1/models')['data']
-            assert [r['id'] for r in rows] == [alias]
+            rows = self.fetch('/v1/models')['data']
+            assert [r['id'] for r in rows] == [self.alias]
             return True
         except ConnectionRefusedError:
             return False
 
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+
+
+def single(w):
+    client, fetch, children, until, started, alias, token, proc = w.client, w.fetch, w.children, w.until, w.started, w.alias, w.token, w.proc
     auth = {'x-roster-idle-token': token}
     shutdown = '/roster/shutdown-if-sleeping'
     raw = {'model': alias, 'prompt': 'def fibonacci(n):\n    ', 'temperature': 0, 'max_tokens': 16}
@@ -199,13 +218,118 @@ def main(worker, model, package, port=0):
         assert proc.wait(timeout=10) == 0
         print('Splash HTTP streaming, tool history, cancellation and unload/wake/shutdown passed')
     finally:
-        if proc.poll() is None:
-            proc.terminate()
+        w.close()
+
+
+def parallel(w):
+    """Two lanes: requests run side by side, each with its own stream, usage, queue place and cancellation."""
+    fetch, children, until, alias = w.fetch, w.children, w.until, w.alias
+    chat_path = '/v1/chat/completions'
+    # Prose the draft cannot run ahead of, so a stream lasts long enough to work beside.
+    prose = {'model': alias, 'temperature': 0, 'max_tokens': 3600, 'stream': True, 'stream_options': {'include_usage': True},
+             'cache_prompt': False, 'prompt': 'The history of the steam engine begins with'}
+
+    class Stream:
+        """A streaming request on a socket of its own, read on a thread until it ends or is cut."""
+
+        def __init__(self, path, body):
+            self.frames, self.text, self.done = [], 0, threading.Event()
+            payload = json.dumps(body).encode()
+            self.sock = socket.create_connection(('127.0.0.1', w.port), timeout=90)
+            self.sock.sendall(b'POST %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n'
+                              % (path.encode(), w.port, len(payload)) + payload)
+            self.lines = self.sock.makefile('rb')
+            assert self.lines.readline().split()[1] == b'200'
+            self.thread = threading.Thread(target=self.read)
+            self.thread.start()
+
+        def read(self):
             try:
-                proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+                for line in self.lines:
+                    if line.startswith(b'data: ') and line.strip() != b'data: [DONE]':
+                        frame = json.loads(line[6:])
+                        self.frames.append(frame)
+                        self.text += any(c.get('text') or c.get('delta', {}).get('content') for c in frame.get('choices', []))
+            except OSError:
+                pass  # cut by disconnect
+            finally:
+                self.done.set()
+
+        def finish(self):
+            return next((c['finish_reason'] for f in self.frames for c in f.get('choices', []) if c.get('finish_reason')), None)
+
+        def disconnect(self):
+            self.sock.shutdown(socket.SHUT_RDWR)
+            self.thread.join(30)
+            self.sock.close()
+
+    def short(word, **options):
+        return dict({'model': alias, 'temperature': 0, 'max_tokens': 24, 'cache_prompt': False,
+                     'messages': [{'role': 'user', 'content': 'Reply with exactly this one word and nothing else: ' + word}]}, **options)
+
+    try:
+        until(w.started, 180)
+        engine = children()
+        assert len(engine) == 1 and fetch('/props')['total_slots'] == 2
+        # A long decoder, and once it has produced 100 output events a short cold request beside it:
+        # the short one finishes while the decoder is still going.
+        decoder = Stream('/v1/completions', prose)
+        until(lambda: decoder.text >= 100, 60)
+        beside = fetch(chat_path, short('PINEAPPLE'))
+        assert beside['choices'][0]['finish_reason'] == 'stop' and 'PINEAPPLE' in beside['choices'][0]['message']['content']
+        assert not decoder.done.is_set(), 'the side request waited for the decoder'
+        # With both lanes taken a third request waits its turn instead of failing.
+        second = Stream('/v1/completions', prose)
+        until(lambda: second.text >= 50, 60)
+        with concurrent.futures.ThreadPoolExecutor(3) as pool:
+            queued = pool.submit(fetch, chat_path, short('BANANA'))
+            time.sleep(1)
+            assert not queued.done() and not decoder.done.is_set()
+            # One client goes away: its lane goes to the waiting request; the other stream is untouched.
+            before = decoder.text
+            second.disconnect()
+            assert 'BANANA' in queued.result(timeout=30)['choices'][0]['message']['content']
+            assert not decoder.done.is_set() and children() == engine
+        # The decoder ran through all of it at its own pace and ended on its own terms.
+        assert decoder.done.wait(60) and decoder.text > before and decoder.finish() == 'length'
+        usage = decoder.frames[-1]['usage']
+        assert usage['completion_tokens'] == prose['max_tokens'] and children() == engine
+        # Each request keeps its own channels and counts beside another: reasoning stays with the
+        # request that thinks, a tool call with the request that was offered the tool.
+        thinks = short('CHERRY', enable_thinking=True, max_tokens=300)
+        tool = {'type': 'function', 'function': {'name': 'lookup_path', 'description': 'Looks a path up.', 'parameters': {
+            'type': 'object', 'properties': {'path': {'type': 'string'}}, 'required': ['path']}}}
+        calls = dict(short('unused'), tools=[tool], max_tokens=120, messages=[
+            {'role': 'user', 'content': 'Call lookup_path with path /tmp/quince. Do not answer in words.'}])
+        alone = [fetch(chat_path, body) for body in (thinks, calls)]
+        for _ in range(3):
+            with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                thought, called = [f.result(timeout=60) for f in [pool.submit(fetch, chat_path, body) for body in (thinks, calls)]]
+            for got, solo in ((thought, alone[0]), (called, alone[1])):
+                assert got['usage']['prompt_tokens'] == got['timings']['prompt_n'] == solo['usage']['prompt_tokens']
+                assert got['usage']['completion_tokens'] == got['timings']['predicted_n'] > 0
+            message = thought['choices'][0]['message']
+            assert message.get('reasoning_content') and 'CHERRY' in message['content'] and 'tool_calls' not in message
+            assert 'quince' not in json.dumps(message)
+            message = called['choices'][0]['message']
+            assert 'reasoning_content' not in message and 'CHERRY' not in json.dumps(message)
+            assert [c['function']['name'] for c in message['tool_calls']] == ['lookup_path'] and called['choices'][0]['finish_reason'] == 'tool_calls'
+            assert json.loads(message['tool_calls'][0]['function']['arguments']) == {'path': '/tmp/quince'}
+        # Two requests wake a sleeping worker together: one engine serves both.
+        until(lambda: fetch('/props')['is_sleeping'], 15)
+        assert not children()
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            woke = [f.result(timeout=120) for f in [pool.submit(fetch, chat_path, short(word)) for word in ('DAMSON', 'ELDERBERRY')]]
+        assert ['DAMSON' in woke[0]['choices'][0]['message']['content'], 'ELDERBERRY' in woke[1]['choices'][0]['message']['content']] == [True, True]
+        assert len(children()) == 1 and not fetch('/props')['is_sleeping']
+        print('Splash HTTP two lanes: side request, queue, slot-local cancellation, per-request channels and wake passed')
+    finally:
+        w.close()
+
+
+def main(worker, model, package, port=0):
+    single(Worker(worker, model, package, port))
+    parallel(Worker(worker, model, package, int(port) and int(port) + 1, lanes=2))
 
 
 if __name__ == '__main__':

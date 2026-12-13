@@ -2,12 +2,11 @@ import Darwin
 import Foundation
 
 enum SplashEngineError: LocalizedError {
-    case invalid(String), transport(String), rejected, cancelled
+    case invalid(String), transport(String), cancelled
 
     var errorDescription: String? {
         switch self {
         case let .invalid(message), let .transport(message): return message
-        case .rejected: return "Splash could not admit this request."
         case .cancelled: return "Splash request cancelled."
         }
     }
@@ -128,7 +127,7 @@ enum SplashWire {
 final class SplashInbox: @unchecked Sendable {
     typealias Frame = (kind: UInt16, body: Data)
     private let condition = NSCondition()
-    private var pending = [UInt64: [Frame]](), failure: Error?, heard = SplashLink.now
+    private var pending = [UInt64: [Frame]](), nextID: UInt64 = 1, failure: Error?, heard = SplashLink.now
     private let link: SplashLink
 
     /// `onFailure` runs once on the reader thread, after every waiting request has been told.
@@ -165,10 +164,13 @@ final class SplashInbox: @unchecked Sendable {
     /// Seconds since the engine last sent any request a frame.
     var silence: Double { condition.withLock { SplashLink.now - heard } }
 
-    func open(_ id: UInt64) throws {
+    /// A new request's id, whose frames are kept from now until `close`.
+    func open() throws -> UInt64 {
         try condition.withLock {
             if let failure { throw failure }
-            pending[id] = []; heard = SplashLink.now
+            defer { nextID += 1 }
+            pending[nextID] = []; heard = SplashLink.now
+            return nextID
         }
     }
     func close(_ id: UInt64) { condition.withLock { pending[id] = nil } }

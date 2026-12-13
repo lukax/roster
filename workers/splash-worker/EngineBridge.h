@@ -10,7 +10,7 @@ extern "C" {
 // Spawn a sealed executable under a network-denying sandbox. Only `input` as stdin,
 // `output` as stdout and /dev/null on stderr survive exec; the caller keeps both open.
 int splash_spawn(const char * executable, const char * package, const char * home,
-                 const char * context, const char * budget, int input, int output, int * pid);
+                 const char * context, const char * budget, const char * lanes, int input, int output, int * pid);
 
 typedef struct SplashVocab SplashVocab;
 typedef struct SplashTokens SplashTokens;

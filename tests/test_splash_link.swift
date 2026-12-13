@@ -74,7 +74,7 @@ import Foundation
         // A request whose client has stalled (nobody takes its frames) while the engine decodes far
         // more than any socket buffer holds: every engine write succeeds and another request is served.
         let failed = Flag(), inbox = SplashInbox(link) { failed.raise() }
-        try inbox.open(1); try inbox.open(2)
+        expect(try inbox.open() == 1 && inbox.open() == 2)
         let flood = 50_000
         let wrote = Flag()
         let engine = background {
@@ -117,17 +117,17 @@ import Foundation
         expect(fails { try link.write(request, until: SplashLink.now + 0.3) } == "Splash engine timed out.")
 
         // A frame no request owns means the stream cannot be trusted: every request fails, once.
-        try inbox.open(3)
+        expect(try inbox.open() == 3)
         expect(engineWrite(stdout, tokens(9, offset: 0)))
         expect(fails { _ = try collect(inbox, 3, 1) } == SplashEngineError.frame.localizedDescription)
-        expect(fails { _ = try inbox.take(1, wait: 1) } != nil && fails { try inbox.open(4) } != nil)
+        expect(fails { _ = try inbox.take(1, wait: 1) } != nil && fails { _ = try inbox.open() } != nil)
         usleep(50_000); expect(failed.raised == 1)
         close(stdin); close(stdout)
 
         // An engine that reports itself unhealthy, one that exits, and a stop from this side.
         for end in 0..<3 {
             let ends = try SplashLink.open(), failed = Flag(), inbox = SplashInbox(ends.link) { failed.raise() }
-            try inbox.open(1)
+            expect(try inbox.open() == 1)
             expect(try inbox.take(1, wait: 0.05).isEmpty)
             switch end {
             case 0: expect(engineWrite(ends.engineOutput, failure(2, 1)))
@@ -139,6 +139,6 @@ import Foundation
             usleep(50_000); expect(failed.raised == 1)
             if end != 1 { close(ends.engineInput); close(ends.engineOutput) }
         }
-        print("test_splash_link: ok")
+        print("Splash engine link: stalled reader, routing, whole frames and failures passed")
     }
 }

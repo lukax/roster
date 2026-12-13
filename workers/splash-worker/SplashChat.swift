@@ -7,6 +7,25 @@ struct SplashHTTPError: LocalizedError {
     var errorDescription: String? { detail }
 }
 
+/// The engine's own end of one request, by its error code, as a client can act on it.
+struct SplashRefusal: Error {
+    let code: String, retryable: Bool, promptTokens: Int
+    /// The prompt tokens memory holds now, for a request that does not fit even alone; 0 otherwise.
+    let fitsTokens: Int
+
+    var response: SplashHTTPError {
+        switch code {
+        // A prompt over what memory holds is a prompt over the context: an agent compacts its
+        // history on a 400, where a 503 makes it send the same prompt again.
+        case "capacity_exhausted":
+            let counts = (1..<promptTokens).contains(fitsTokens) ? ": \(promptTokens) tokens, \(fitsTokens) fit now" : ""
+            return SplashHTTPError(400, "Prompt does not fit the memory available to this model" + counts)
+        case "deadline_exceeded": return SplashHTTPError(504, "Splash request timed out")
+        default: return retryable ? SplashHTTPError(503, "Splash is short of memory for this request; retry it") : SplashHTTPError(500, "Splash inference failed")
+        }
+    }
+}
+
 typealias SplashObject = [String: Any]
 
 struct SplashPrompt {

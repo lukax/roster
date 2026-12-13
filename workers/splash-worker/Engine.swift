@@ -129,14 +129,13 @@ final class SplashEngine: @unchecked Sendable {
     let contextSize: Int
     var samplingDefaults: SplashSampling { tokenizer.samplingDefaults }
     private var stops = Set<Int32>()
-    private let lane = NSLock()
-    private var nextID: UInt64 = 1
+    private let lanes: Int
 
-    init(package: SplashPackage, contextSize: Int) throws {
+    init(package: SplashPackage, contextSize: Int, lanes: Int) throws {
         guard (1...1_048_576).contains(contextSize) else { throw SplashEngineError.invalid("Invalid Splash context size.") }
-        self.contextSize = contextSize
+        self.contextSize = contextSize; self.lanes = lanes
         tokenizer = try SplashTokenizer(package.target)
-        let child = try SplashChild(root: package.root, context: contextSize)
+        let child = try SplashChild(root: package.root, context: contextSize, lanes: lanes)
         self.child = child
         let deadline = SplashLink.now + 300
         while true {
@@ -149,10 +148,10 @@ final class SplashEngine: @unchecked Sendable {
                 guard data.count == 26 + data.u32(22) else { throw SplashEngineError.frame }
                 throw SplashEngineError.transport("Splash could not start (kind \(data[0]), required bytes \(data.u64(2)), budget bytes \(data.u64(10))).")
             }
-            guard kind == 0x100, data.u32(0) == 1, data.u32(4) == contextSize,
+            guard kind == 0x100, data.u32(0) == lanes, data.u32(4) == contextSize,
                   data[8] == 0, data.u32(9) == tokenizer.count, data.u32(13) > 0,
                   data.u32(17) > 0, data.count == 21 + 4 * data.u32(17) else {
-                throw SplashEngineError.transport("Splash READY did not confirm the exact text-only model, context and single slot.")
+                throw SplashEngineError.transport("Splash READY did not confirm the exact text-only model, context and lanes.")
             }
             for i in 0..<data.u32(17) {
                 let stop = data.u32(21 + 4 * i)
@@ -195,8 +194,6 @@ final class SplashEngine: @unchecked Sendable {
                   cancelled: () -> Bool, onProgress: ((Int, UInt64) throws -> Void)? = nil,
                   onControl: ((String) throws -> Void)? = nil,
                   onText: (String) throws -> Void) throws -> SplashMetrics {
-        guard lane.try() else { throw SplashEngineError.rejected }
-        defer { lane.unlock() }
         let tokens = prompt.tokens
         guard child.isRunning else { throw SplashEngineError.transport("Splash engine is not running.") }
         guard !tokens.isEmpty, maxTokens > 0, maxTokens <= contextSize - tokens.count,
@@ -210,7 +207,10 @@ final class SplashEngine: @unchecked Sendable {
             throw SplashEngineError.invalid("Invalid native Splash sampling parameters.")
         }
         guard !cancelled() else { throw SplashEngineError.cancelled }
-        let id = nextID; nextID += 1
+        let id = try inbox.open()
+        var terminal = false
+        // A request the engine has not ended leaves its lane and the stream in an unknown state.
+        defer { inbox.close(id); if !terminal { child.stop() } }
         let timeout: UInt64 = 3_600_000_000
         let deadline = SplashLink.now + Double(timeout) / 1e6
         var frame = SplashWire.header(1, 118 + 4 * (tokens.count + (thinking == nil ? 0 : 1)))
@@ -230,10 +230,6 @@ final class SplashEngine: @unchecked Sendable {
         tokens.withUnsafeBytes { frame.append(contentsOf: $0) } // arm64 macOS is little-endian
         if thinking != nil { frame.integer(UInt32(tokenizer.endThink)) }
 
-        try inbox.open(id)
-        var terminal = false
-        // A request the engine has not ended leaves its lane and the stream in an unknown state.
-        defer { inbox.close(id); if !terminal { child.stop() } }
         try send(frame, within: 120)
         var cancelDeadline: Double?, callbackError: Error?
         func checkCancel() throws {
@@ -256,10 +252,12 @@ final class SplashEngine: @unchecked Sendable {
             }
             for (kind, b) in frames {
                 switch kind {
-                case 0x105: // the engine refused or failed this request alone
-                    terminal = true; throw callbackError ?? SplashEngineError.rejected
+                case 0x105: // the engine ended this request alone, and says why
+                    terminal = true
+                    throw callbackError ?? SplashRefusal(code: String(decoding: b[27..<(27 + b.u32(19))], as: UTF8.self), retryable: b[1] == 1,
+                                                         promptTokens: tokens.count, fitsTokens: b[14] == 0 ? 0 : b.u32(15))
                 case 0x101:
-                    guard cached == nil, b.u32(8) == 0, b.u32(12) <= b.u32(16), b.u32(16) <= tokens.count,
+                    guard cached == nil, b.u32(8) < lanes, b.u32(12) <= b.u32(16), b.u32(16) <= tokens.count,
                           b[20] <= 2, b[21] <= 1, b[22] <= 3 else { throw SplashEngineError.frame }
                     cached = b.u32(12); matched = b.u32(16)
                 case 0x108:

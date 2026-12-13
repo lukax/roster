@@ -25,6 +25,13 @@ import Foundation
         // A vocabulary without the tokens, or a prompt without a reply opening, offers no boundary.
         precondition(bounds(rendered, system: -1) == [0, 4] && bounds(rendered, turn: -1) == [0, 0])
         precondition(bounds([9, 9, 9]) == [0, 0] && bounds([T, 4, 9]) == [0, 0] && bounds([9, T]) == [0, 0])
+        // The engine's own refusals: memory that cannot hold the prompt reads as a context overflow, never as a retry.
+        func refusal(_ code: String, retryable: Bool = false, fits: Int = 0) -> SplashHTTPError {
+            SplashRefusal(code: code, retryable: retryable, promptTokens: 9000, fitsTokens: fits).response
+        }
+        precondition(refusal("capacity_exhausted", fits: 5000).status == 400 && refusal("capacity_exhausted", fits: 5000).detail.hasSuffix(": 9000 tokens, 5000 fit now"))
+        precondition(refusal("capacity_exhausted", fits: 9000).detail == refusal("capacity_exhausted").detail && refusal("capacity_exhausted").status == 400)
+        precondition(refusal("resource_timeout", retryable: true).status == 503 && refusal("deadline_exceeded").status == 504 && refusal("model_result_invalid").status == 500)
         let raw = SplashPrompt(tokens: rendered, startsThinking: true)
         precondition(raw.head == 0 && raw.opening == 0 && raw.startsThinking)
         precondition(chat.messages[0]["content"] as? String == "Please read a path" && chat.messages[2]["tool_call_id"] as? String == "call_one")

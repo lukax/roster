@@ -2,21 +2,29 @@ import Foundation
 
 struct SplashConfig {
     let model: URL, package: URL, alias: String, port: UInt16, context: Int, idleSeconds: Int
+    // Requests the engine serves at once; the rest wait their turn.
+    let lanes: Int
+    static let maxLanes = 4
     // Roster's sampling preset, if any. Otherwise the model's GGUF defaults apply.
     let sampling: (temperature: Float, topP: Float, minP: Float, repetitionPenalty: Float)?
     let idleToken = ProcessInfo.processInfo.environment["ROSTER_IDLE_SWITCH_TOKEN"]
-    static let usage = "splash-worker --model FIRST_GGUF --package PREPARED_DIR --alias ID --host 127.0.0.1 --port N --ctx-size N --sleep-idle-seconds N [--temp T --top-p P --min-p M --repeat-penalty R]"
+    static let usage = "splash-worker --model FIRST_GGUF --package PREPARED_DIR --alias ID --host 127.0.0.1 --port N --ctx-size N --sleep-idle-seconds N [--parallel 1-\(maxLanes)] [--temp T --top-p P --min-p M --repeat-penalty R]"
 
     init(_ args: [String]) throws {
         let expected = Set(["--model", "--package", "--alias", "--host", "--port", "--ctx-size", "--sleep-idle-seconds"])
         let samplers = Set(["--temp", "--top-p", "--min-p", "--repeat-penalty"])
         var options = [String: String]()
-        guard args.count == 2 * expected.count || args.count == 2 * (expected.count + samplers.count) else { throw SplashHTTPError(400, Self.usage) }
+        guard args.count % 2 == 0 else { throw SplashHTTPError(400, Self.usage) }
         for i in stride(from: 0, to: args.count, by: 2) {
-            guard expected.contains(args[i]) || samplers.contains(args[i]),
+            guard expected.contains(args[i]) || samplers.contains(args[i]) || args[i] == "--parallel",
                   options.updateValue(args[i+1], forKey: args[i]) == nil else { throw SplashHTTPError(400, Self.usage) }
         }
-        guard expected.isSubset(of: options.keys) else { throw SplashHTTPError(400, Self.usage) }
+        // The sampling preset comes whole or not at all.
+        guard expected.isSubset(of: options.keys), samplers.isSubset(of: options.keys) || samplers.isDisjoint(with: options.keys) else {
+            throw SplashHTTPError(400, Self.usage)
+        }
+        guard let lanes = Int(options["--parallel"] ?? "1"), (1...Self.maxLanes).contains(lanes) else { throw SplashHTTPError(400, Self.usage) }
+        self.lanes = lanes
         func value(_ key: String, _ range: ClosedRange<Float>) throws -> Float {
             guard let text = options[key], let v = Float(text), v.isFinite, range.contains(v) else { throw SplashHTTPError(400, Self.usage) }
             return v
@@ -39,11 +47,12 @@ struct SplashConfig {
     }
 }
 
-// Exactly one reservation for a request (including wake and tokenization). Metadata reads do not
-// reset idle time; sleeping is published only AFTER stop has reaped the resident Metal process.
-final class SplashSlot: @unchecked Sendable {
+// At most `lanes` requests hold the engine at once, each from its wake and tokenization to its
+// last token. Metadata reads do not reset idle time; sleeping is published only AFTER stop has
+// reaped the resident Metal process.
+final class SplashLanes: @unchecked Sendable {
     private let condition = NSCondition()
-    private var engine: SplashEngine?, busy = false, opening = false, unloading = false, sleeping = false, stopping = false
+    private var engine: SplashEngine?, active = 0, opening = false, unloading = false, sleeping = false, stopping = false
     private var activity = ContinuousClock.now
     private let config: SplashConfig
     init(_ config: SplashConfig) { self.config = config }
@@ -55,26 +64,30 @@ final class SplashSlot: @unchecked Sendable {
 
     func perform<T>(_ work: (SplashEngine) throws -> T) throws -> T {
         condition.lock()
-        // Like llama.cpp with every slot taken, wait for the slot instead of refusing: agents send
+        // Like llama.cpp with every slot taken, wait for a lane instead of refusing: agents send
         // side requests (titles, compaction) while a turn is generating and must not fail on them.
-        while (busy || unloading) && !stopping { condition.wait() }
+        // One request starts a stopped engine; the others wait for that engine, not start their own.
+        while (active >= config.lanes || unloading || opening) && !stopping { condition.wait() }
         if stopping { condition.unlock(); throw SplashHTTPError(503, "Worker is stopping") }
-        busy = true
+        active += 1
         let previous = engine
         let ready = previous?.isRunning == true
         if !ready { engine = nil; sleeping = false; opening = true }
         condition.unlock()
         defer {
-            condition.lock(); opening = false; busy = false; activity = .now; condition.broadcast(); condition.unlock()
+            condition.lock()
+            if !ready { opening = false }
+            active -= 1; activity = .now; condition.broadcast(); condition.unlock()
         }
         if ready, let previous { return try work(previous) }
+        // Requests still on an engine that died end with it; stopping it again is harmless.
         previous?.stop()
         // On wake validate again: the user may have changed a package while its weights were unloaded.
         let package = try SplashPackage(validating: config.model)
         guard package.root.standardizedFileURL.path == config.package.standardizedFileURL.path else {
             throw SplashHTTPError(400, "Prepared package path does not match the registered shard")
         }
-        let loaded = try SplashEngine(package: package, contextSize: config.context)
+        let loaded = try SplashEngine(package: package, contextSize: config.context, lanes: config.lanes)
         condition.lock()
         if stopping {
             condition.unlock(); loaded.stop(); throw SplashHTTPError(503, "Worker is shutting down")
@@ -86,23 +99,23 @@ final class SplashSlot: @unchecked Sendable {
     func checkIdle() {
         condition.lock()
         let idle = config.idleSeconds
-        guard idle > 0, !busy, !stopping, !unloading, !sleeping, let active = engine, active.isRunning,
+        guard idle > 0, active == 0, !stopping, !unloading, !sleeping, let resident = engine, resident.isRunning,
               ContinuousClock.now - activity >= .seconds(idle) else { condition.unlock(); return }
         unloading = true; engine = nil; condition.unlock()
-        active.stop()
+        resident.stop()
         condition.lock(); sleeping = true; unloading = false; condition.broadcast(); condition.unlock()
     }
 
     func shutdownIfSleeping() -> Bool {
         condition.lock(); defer { condition.unlock() }
-        guard sleeping, !busy, !unloading, !stopping, engine == nil else { return false }
+        guard sleeping, active == 0, !unloading, !stopping, engine == nil else { return false }
         stopping = true; return true
     }
 
     func stop() {
-        condition.lock(); stopping = true
+        condition.lock(); stopping = true; condition.broadcast() // refuse whoever waits for a lane
         while opening || unloading { condition.wait() }
-        let active = engine; engine = nil; condition.unlock()
-        active?.stop()
+        let resident = engine; engine = nil; condition.unlock()
+        resident?.stop()
     }
 }

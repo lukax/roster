@@ -10,7 +10,7 @@ final class SplashChild: @unchecked Sendable {
     private var pid: pid_t
     private let home: URL
 
-    init(root: URL, context: Int) throws {
+    init(root: URL, context: Int, lanes: Int) throws {
         let executable = try Self.sealedEngine()
         let budget: String
         if let reservation = ProcessInfo.processInfo.environment["ROSTER_RESERVATION_MIB"] {
@@ -25,7 +25,7 @@ final class SplashChild: @unchecked Sendable {
         let ends: (link: SplashLink, engineInput: Int32, engineOutput: Int32)
         do { ends = try SplashLink.open() } catch { try? fm.removeItem(at: home); throw error }
         var child: pid_t = -1
-        let error = splash_spawn(executable.path, root.path, home.path, String(context), budget, ends.engineInput, ends.engineOutput, &child)
+        let error = splash_spawn(executable.path, root.path, home.path, String(context), budget, String(lanes), ends.engineInput, ends.engineOutput, &child)
         close(ends.engineInput); close(ends.engineOutput)
         guard error == 0 else {
             try? fm.removeItem(at: home)

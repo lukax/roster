@@ -124,18 +124,18 @@ private final class SplashPeer: @unchecked Sendable {
 }
 
 final class SplashHTTPServer: @unchecked Sendable {
-    private let config: SplashConfig, slot: SplashSlot, listener: NWListener, sampling: SplashSampling
+    private let config: SplashConfig, lanes: SplashLanes, listener: NWListener, sampling: SplashSampling
     private let queue = DispatchQueue(label: "local.roster.splash.http")
     private var connections = 0 // receive queue only
-    init(config: SplashConfig, slot: SplashSlot, sampling: SplashSampling) throws {
-        self.config = config; self.slot = slot; self.sampling = sampling
+    init(config: SplashConfig, lanes: SplashLanes, sampling: SplashSampling) throws {
+        self.config = config; self.lanes = lanes; self.sampling = sampling
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: config.port)!)
         listener = try NWListener(using: params)
     }
     func start() {
         listener.stateUpdateHandler = { state in
-            if case .failed = state { fputs("splash-worker: loopback listener failed\n", stderr); self.slot.stop(); exit(1) }
+            if case .failed = state { fputs("splash-worker: loopback listener failed\n", stderr); self.lanes.stop(); exit(1) }
         }
         listener.newConnectionHandler = { conn in
             guard self.connections < 32 else { conn.cancel(); return }; self.connections += 1
@@ -180,28 +180,28 @@ final class SplashHTTPServer: @unchecked Sendable {
             guard head.headers["origin"] == nil else { throw SplashHTTPError(403, "Browser origins are not supported") }
             switch (head.method, head.path) {
             case ("GET", "/health"):
-                let ok = slot.status.healthy; try peer.json(ok ? 200 : 503, ["status": ok ? "ok" : "unavailable"])
+                let ok = lanes.status.healthy; try peer.json(ok ? 200 : 503, ["status": ok ? "ok" : "unavailable"])
             case ("GET", "/props"):
-                try peer.json(200, ["is_sleeping": slot.status.sleeping, "modalities": ["vision": false], "total_slots": 1,
+                try peer.json(200, ["is_sleeping": lanes.status.sleeping, "modalities": ["vision": false], "total_slots": config.lanes,
                                     "default_generation_settings": ["n_ctx": config.context]])
             case ("GET", "/v1/models"):
                 let row: SplashObject = ["id": config.alias, "object": "model", "owned_by": "roster", "capabilities": ["completion", "chat", "tools"], "meta": ["n_ctx": config.context]]
                 try peer.json(200, ["object": "list", "data": [row], "models": [row]])
             case ("POST", "/roster/shutdown-if-sleeping"):
                 guard let token = config.idleToken, !token.isEmpty, head.headers["x-roster-idle-token"] == token else { throw SplashHTTPError(403, "Invalid idle token") }
-                guard slot.shutdownIfSleeping() else { throw SplashHTTPError(409, "Worker is not sleeping") }
+                guard lanes.shutdownIfSleeping() else { throw SplashHTTPError(409, "Worker is not sleeping") }
                 defer { exit(0) }; try peer.json(200, ["status": "shutting_down"])
             case ("POST", _):
                 let adapter = SplashAgentAPI(path: head.path)
                 guard adapter != nil || head.path == "/v1/chat/completions" || head.path == "/v1/completions" else { throw SplashHTTPError(404, "Unsupported endpoint") }
                 guard let obj = try? JSONSerialization.jsonObject(with: body) as? SplashObject else { throw SplashHTTPError(400, "Expected a JSON object") }
                 let req = try SplashRequest(adapter?.normalize(obj) ?? obj, path: head.path, alias: config.alias, defaults: sampling)
-                try slot.perform { try generate($0, req, peer, adapter) }
+                try lanes.perform { try generate($0, req, peer, adapter) }
             default: throw SplashHTTPError(404, "Unsupported endpoint")
             }
         } catch {
             guard !peer.cancelled else { return }
-            let err = error as? SplashHTTPError ?? SplashHTTPError(503, "Splash inference failed")
+            let err = error as? SplashHTTPError ?? (error as? SplashRefusal)?.response ?? SplashHTTPError(503, "Splash inference failed")
             let detail: SplashObject = ["error": ["message": err.detail, "code": err.status]]
             if peer.streaming { try? peer.event(detail) } else { try? peer.json(err.status, detail) }
         }
@@ -336,21 +336,21 @@ final class SplashHTTPServer: @unchecked Sendable {
         if args == ["--version"] { print("splash-worker 1.7.8 (Roster)"); return }
         if args == ["--help"] { print(SplashConfig.usage); return }
         do {
-            let config = try SplashConfig(args), slot = SplashSlot(config)
+            let config = try SplashConfig(args), lanes = SplashLanes(config)
             signal(SIGPIPE, SIG_IGN)
             let signals = [SIGTERM, SIGINT].map { sig -> DispatchSourceSignal in
                 signal(sig, SIG_IGN); let src = DispatchSource.makeSignalSource(signal: sig, queue: .global())
-                src.setEventHandler { slot.stop(); exit(0) }; src.resume(); return src
+                src.setEventHandler { lanes.stop(); exit(0) }; src.resume(); return src
             }
             // Never advertise ready until native READY and vocab load.
-            var sampling = try slot.perform { $0.samplingDefaults }
+            var sampling = try lanes.perform { $0.samplingDefaults }
             if let preset = config.sampling {
                 sampling.temperature = preset.temperature; sampling.topP = preset.topP
                 sampling.minP = preset.minP; sampling.repetitionPenalty = preset.repetitionPenalty
             }
-            let server = try SplashHTTPServer(config: config, slot: slot, sampling: sampling); server.start()
+            let server = try SplashHTTPServer(config: config, lanes: lanes, sampling: sampling); server.start()
             let timer = DispatchSource.makeTimerSource(queue: .global())
-            timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1)); timer.setEventHandler { slot.checkIdle() }; timer.resume()
+            timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1)); timer.setEventHandler { lanes.checkIdle() }; timer.resume()
             withExtendedLifetime((server, signals, timer)) { dispatchMain() }
         } catch { fputs("splash-worker: \(error.localizedDescription)\n", stderr); exit(1) }
     }
