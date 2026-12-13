@@ -1,6 +1,5 @@
 import Foundation
 
-struct SplashPrompt { let tokens: [Int32]; let startsThinking: Bool }
 struct SplashSampling {
     var temperature: Float = 0
     var topP: Float = 1
@@ -17,7 +16,9 @@ struct SplashSampling {
 /// opening closes the block too.
 struct SplashThinking { let budget: Int; let mayCallTools: Bool }
 struct SplashMetrics {
-    let promptTokens, cachedTokens, generatedTokens, firstBatchTokens: Int
+    // `cachedTokens` is where the request resumed; `matchedTokens` the prompt's cached KV, which
+    // reaches further when the state to resume there had been evicted.
+    let promptTokens, cachedTokens, matchedTokens, generatedTokens, firstBatchTokens: Int
     let promptMS, decodeMS, wallMS: Double
     let draftedTokens, acceptedDraftTokens, draftCycles, deduplicatedTokens: Int
     let finishReason: String
@@ -28,6 +29,8 @@ private final class SplashTokenizer {
     let count: Int
     private(set) var channels = [Int32: String]()
     private(set) var endThink: Int32 = -1, toolCall: Int32 = -1
+    // The template opens every message with this token and its role; -1 where the vocabulary differs.
+    private let turn: Int32, systemRole: Int32
     // The GGUF's published sampling, else llama.cpp's own defaults: the same values
     // the llama.cpp backend applies to this file when Roster passes no sampler flags.
     let samplingDefaults: SplashSampling
@@ -43,6 +46,12 @@ private final class SplashTokenizer {
                 throw SplashEngineError.invalid("Missing or ambiguous channel token in the GGUF vocabulary.")
             }
             if name == "</think>" { endThink = id } else if name == "<tool_call>" { toolCall = id }
+        }
+        turn = splash_single_special(handle, "<|im_start|>")
+        systemRole = "system".withCString { text in
+            guard let role = splash_tokenize(handle, text, 6) else { return -1 }
+            defer { splash_tokens_free(role) }
+            return splash_tokens_count(role) == 1 ? splash_tokens_data(role)[0] : -1
         }
         func meta(_ key: String) -> Double? {
             var value = 0.0
@@ -67,6 +76,10 @@ private final class SplashTokenizer {
         defer { splash_tokens_free(pointer) }
         let ids = UnsafeBufferPointer(start: splash_tokens_data(pointer), count: splash_tokens_count(pointer))
         return SplashPrompt(tokens: Array(ids), startsThinking: splash_tokens_thinking(pointer))
+    }
+    func chat(_ pointer: OpaquePointer?) throws -> SplashPrompt {
+        let rendered = try result(pointer)
+        return SplashPrompt(chat: rendered.tokens, startsThinking: rendered.startsThinking, turn: turn, systemRole: systemRole)
     }
 }
 
@@ -169,7 +182,7 @@ final class SplashEngine: @unchecked Sendable {
         inputs["preserve_thinking"] = preserveThinking
         let json = try JSONSerialization.data(withJSONObject: inputs, options: [.sortedKeys])
         return try json.withUnsafeBytes { raw in
-            try tokenizer.result(splash_prepare(tokenizer.handle, raw.bindMemory(to: UInt8.self).baseAddress, raw.count, thinking))
+            try tokenizer.chat(splash_prepare(tokenizer.handle, raw.bindMemory(to: UInt8.self).baseAddress, raw.count, thinking))
         }
     }
 
@@ -178,12 +191,13 @@ final class SplashEngine: @unchecked Sendable {
         return try text.withUTF8 { try tokenizer.result(splash_tokenize(tokenizer.handle, $0.baseAddress, $0.count)).tokens }
     }
 
-    func generate(tokens: [Int32], maxTokens: Int, sampling s: SplashSampling, thinking: SplashThinking? = nil, cachePrompt: Bool = true,
+    func generate(_ prompt: SplashPrompt, maxTokens: Int, sampling s: SplashSampling, thinking: SplashThinking? = nil, cachePrompt: Bool = true,
                   cancelled: () -> Bool, onProgress: ((Int, UInt64) throws -> Void)? = nil,
                   onControl: ((String) throws -> Void)? = nil,
                   onText: (String) throws -> Void) throws -> SplashMetrics {
         guard lane.try() else { throw SplashEngineError.rejected }
         defer { lane.unlock() }
+        let tokens = prompt.tokens
         guard child.isRunning else { throw SplashEngineError.transport("Splash engine is not running.") }
         guard !tokens.isEmpty, maxTokens > 0, maxTokens <= contextSize - tokens.count,
               thinking.map({ (1...maxTokens).contains($0.budget) }) ?? true,
@@ -206,13 +220,13 @@ final class SplashEngine: @unchecked Sendable {
         frame.integer(s.temperature.bitPattern); frame.integer(s.topP.bitPattern); frame.integer(UInt32(s.topK))
         for value in [s.presencePenalty, s.frequencyPenalty, s.repetitionPenalty, s.minP] { frame.integer(value.bitPattern) }
         // Flags: return prefill progress, and strict thinking for a reply that starts in reasoning.
-        frame.integer(s.seed); frame.integer(UInt32(0)); frame.integer(UInt32(0)); frame.integer(UInt32(thinking == nil ? 2 : 6))
+        frame.integer(s.seed); frame.integer(UInt32(0)); frame.integer(UInt32(prompt.opening)); frame.integer(UInt32(thinking == nil ? 2 : 6))
         frame.integer(cachePrompt ? 0 : UInt64.random(in: 1 ... .max)); frame.integer(cachePrompt ? 0 : UInt64.random(in: 1 ... .max))
         if let thinking { // budget, one end token, and the other token that ends thinking
             frame.integer(UInt32(thinking.budget)); frame.integer(UInt32(1))
             frame.integer(UInt32(thinking.mayCallTools ? tokenizer.toolCall : tokenizer.endThink))
         } else { frame.integer(UInt32.max); frame.integer(UInt32(0)); frame.integer(UInt32(0)) }
-        frame.integer(UInt32(0)) // no shared prompt head
+        frame.integer(UInt32(prompt.head))
         tokens.withUnsafeBytes { frame.append(contentsOf: $0) } // arm64 macOS is little-endian
         if thinking != nil { frame.integer(UInt32(tokenizer.endThink)) }
 
@@ -231,7 +245,7 @@ final class SplashEngine: @unchecked Sendable {
                 try send(cancel, within: 5)
             }
         }
-        var cached: Int?, emitted = 0, firstBatch = 0, lastDecodeUS: UInt64 = 0
+        var cached: Int?, matched = 0, emitted = 0, firstBatch = 0, lastDecodeUS: UInt64 = 0
         var progress = -1, progressUS: UInt64 = 0, decoder = PieceDecoder()
         while true {
             try checkCancel()
@@ -247,7 +261,7 @@ final class SplashEngine: @unchecked Sendable {
                 case 0x101:
                     guard cached == nil, b.u32(8) == 0, b.u32(12) <= b.u32(16), b.u32(16) <= tokens.count,
                           b[20] <= 2, b[21] <= 1, b[22] <= 3 else { throw SplashEngineError.frame }
-                    cached = b.u32(12)
+                    cached = b.u32(12); matched = b.u32(16)
                 case 0x108:
                     guard let cached, emitted == 0, (cached...tokens.count).contains(b.u32(8)), b.u32(8) > progress,
                           b.u64(12) >= progressUS else { throw SplashEngineError.frame }
@@ -289,7 +303,7 @@ final class SplashEngine: @unchecked Sendable {
                     if let callbackError { throw callbackError }
                     guard reason != 2, cancelDeadline == nil else { throw SplashEngineError.cancelled }
                     try decoder.emit(final: true, onText)
-                    return SplashMetrics(promptTokens: tokens.count, cachedTokens: cached ?? 0, generatedTokens: emitted, firstBatchTokens: firstBatch,
+                    return SplashMetrics(promptTokens: tokens.count, cachedTokens: cached ?? 0, matchedTokens: matched, generatedTokens: emitted, firstBatchTokens: firstBatch,
                                          promptMS: Double(b.u64(18)) / 1000, decodeMS: Double(b.u64(26)) / 1000, wallMS: Double(b.u64(34)) / 1000,
                                          draftedTokens: b.u32(46), acceptedDraftTokens: b.u32(50), draftCycles: b.u32(54), deduplicatedTokens: b.u32(42),
                                          finishReason: reason == 0 ? "stop" : "length")

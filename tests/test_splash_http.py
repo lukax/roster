@@ -102,6 +102,20 @@ def main(worker, model, package, port=0):
         n = fetch(chat_path, with_history())['usage']['prompt_tokens']
         assert fetch(chat_path, with_history(description='a longer description ' * 40))['usage']['prompt_tokens'] > n + 20
         assert fetch(chat_path, with_history(prior='a prior file path ' * 40))['usage']['prompt_tokens'] > n + 20
+        # The system message and tools are cached apart from the conversation: another conversation
+        # that shares them computes only its own turns, and a next turn only what follows the last.
+        def session(question):
+            body = with_history(description='Looks a path up in the index. ' * 40)
+            body['messages'] = [{'role': 'system', 'content': 'You answer in one word. ' * 40}, {'role': 'user', 'content': question}]
+            return dict(body, max_tokens=8)
+
+        turn = session('Name a colour.')
+        said = fetch(chat_path, turn)
+        other = fetch(chat_path, session('Name an animal.'))['timings']
+        assert said['timings']['prompt_n'] - said['timings']['cache_n'] > 256 > 64 >= other['prompt_n'] - other['cache_n'] > 0
+        assert other['cache_n'] % 32 == 0 and other['cache_kv_n'] >= other['cache_n']
+        turn['messages'] += [said['choices'][0]['message'], {'role': 'user', 'content': 'Another.'}]
+        assert fetch(chat_path, turn)['timings']['cache_n'] >= said['usage']['prompt_tokens'] - 40
         # External callers keep the exact prompt. Only the native opt-in bounds tool-result text;
         # independently re-rendering the marked prefix must reproduce the reported prompt size.
         evidence = with_history()

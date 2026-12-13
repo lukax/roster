@@ -209,7 +209,7 @@ final class SplashHTTPServer: @unchecked Sendable {
 
     private func generate(_ engine: SplashEngine, _ request: SplashRequest, _ peer: SplashPeer, _ adapter: SplashAgentAPI?) throws {
         guard !peer.cancelled else { throw CancellationError() }
-        let tokens: [Int32], startsThinking: Bool
+        let prompt: SplashPrompt
         var toolResultByteCap: Int?
         if let chat = request.chat {
             func render(_ messages: [SplashObject]) throws -> SplashPrompt {
@@ -217,34 +217,34 @@ final class SplashHTTPServer: @unchecked Sendable {
                 do { return try engine.prepare(messages: messages, tools: chat.tools, thinking: request.thinking, preserveThinking: request.preserveThinking) }
                 catch { throw SplashHTTPError(400, "Chat history is incompatible with the model template") }
             }
-            var prompt = try render(chat.messages)
+            var fitted = try render(chat.messages)
             let budget = config.context - min(request.limit, config.context / 2)
-            if request.fitToolResults, prompt.tokens.count > budget {
+            if request.fitToolResults, fitted.tokens.count > budget {
                 var evidence = SplashToolResults(chat.messages)
                 if !evidence.isEmpty {
                     var low = SplashToolResults.marker.utf8.count, high = evidence.maxBytes - 1
                     guard low <= high else { throw SplashHTTPError(400, "Tool history cannot fit the requested context budget") }
-                    evidence.apply(byteCap: low); prompt = try render(evidence.messages)
-                    guard prompt.tokens.count <= budget else { throw SplashHTTPError(400, "Tool history cannot fit the requested context budget") }
+                    evidence.apply(byteCap: low); fitted = try render(evidence.messages)
+                    guard fitted.tokens.count <= budget else { throw SplashHTTPError(400, "Tool history cannot fit the requested context budget") }
                     // Only keep actual tokenized prompts that fit, including all template and marker tokens.
                     while low < high {
                         let cap = low + (high - low + 1) / 2
                         evidence.apply(byteCap: cap)
                         let candidate = try render(evidence.messages)
-                        if candidate.tokens.count <= budget { prompt = candidate; low = cap }
+                        if candidate.tokens.count <= budget { fitted = candidate; low = cap }
                         else { high = cap - 1 }
                     }
                     toolResultByteCap = low
                 }
             }
-            tokens = prompt.tokens; startsThinking = prompt.startsThinking
+            prompt = fitted
         } else {
             let text = request.prompt!
-            tokens = try engine.tokenize(text)
             // Raw completions sometimes prefill the model's generation prompt themselves.
             let open = text.range(of: "<think>", options: .backwards), close = text.range(of: "</think>", options: .backwards)
-            startsThinking = open.map { o in close.map { $0.lowerBound < o.lowerBound } ?? true } ?? false
+            prompt = SplashPrompt(tokens: try engine.tokenize(text), startsThinking: open.map { o in close.map { $0.lowerBound < o.lowerBound } ?? true } ?? false)
         }
+        let tokens = prompt.tokens, startsThinking = prompt.startsThinking
         if let adapter, adapter.countOnly { try peer.json(200, adapter.count(tokens.count)); return }
         guard !tokens.isEmpty, tokens.count < config.context else { throw SplashHTTPError(400, "Prompt does not fit the configured context") }
         let maxTokens = min(request.limit, config.context - tokens.count)
@@ -280,7 +280,7 @@ final class SplashHTTPServer: @unchecked Sendable {
             if request.stream { try emit(envelope([choice(piece, reasoning: reasoning)])) }
             else if reasoning { thoughts += piece } else { content += piece }
         }
-        let stats = try engine.generate(tokens: tokens, maxTokens: maxTokens, sampling: request.sampling, thinking: thinking, cachePrompt: request.cachePrompt, cancelled: { peer.cancelled }, onProgress: { n, micros in
+        let stats = try engine.generate(prompt, maxTokens: maxTokens, sampling: request.sampling, thinking: thinking, cachePrompt: request.cachePrompt, cancelled: { peer.cancelled }, onProgress: { n, micros in
             if firstBatch == nil { firstBatch = n }
             let decoded = n - firstBatch!
             guard request.stream, request.liveTimings, decoded > 0, micros > 0, lastProgress.map({ micros >= $0 && micros - $0 >= 100_000 }) ?? true else { return }
@@ -300,7 +300,7 @@ final class SplashHTTPServer: @unchecked Sendable {
         let calls = truncated ? [] : projection.calls
         let reason = calls.isEmpty ? stats.finishReason : "tool_calls"
         let usage = ["prompt_tokens": stats.promptTokens, "completion_tokens": stats.generatedTokens, "total_tokens": stats.promptTokens + stats.generatedTokens]
-        var timings: SplashObject = ["prompt_n": stats.promptTokens, "cache_n": stats.cachedTokens, "predicted_n": stats.generatedTokens,
+        var timings: SplashObject = ["prompt_n": stats.promptTokens, "cache_n": stats.cachedTokens, "cache_kv_n": stats.matchedTokens, "predicted_n": stats.generatedTokens,
                                     "prompt_ms": stats.promptMS, "predicted_ms": stats.decodeMS, "draft_n": stats.draftedTokens,
                                     "draft_n_accepted": stats.acceptedDraftTokens, "draft_cycles": stats.draftCycles,
                                     "deduplicated_n": stats.deduplicatedTokens, "wall_ms": stats.wallMS]

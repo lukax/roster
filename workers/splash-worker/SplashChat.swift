@@ -9,6 +9,28 @@ struct SplashHTTPError: LocalizedError {
 
 typealias SplashObject = [String: Any]
 
+struct SplashPrompt {
+    let tokens: [Int32]; let startsThinking: Bool
+    // What the engine may cache apart from the conversation, as token counts: `head`, the system
+    // prompt and tools before the first other message, which other conversations share, and
+    // `opening`, the template's reply opening at the end, which the next turn may render otherwise.
+    let head: Int, opening: Int
+
+    /// Raw text: no template, so nothing but the whole prompt to cache.
+    init(tokens: [Int32], startsThinking: Bool) {
+        self.tokens = tokens; self.startsThinking = startsThinking; head = 0; opening = 0
+    }
+    /// A rendered chat prompt. The template opens every message with the `turn` token and its role,
+    /// and request text never tokenizes to `turn`: the last one opens the reply, and the first not
+    /// followed by the system role ends the head. Either id is -1 where the vocabulary has none.
+    init(chat tokens: [Int32], startsThinking: Bool, turn: Int32, systemRole: Int32) {
+        self.tokens = tokens; self.startsThinking = startsThinking
+        guard turn >= 0, let last = tokens.lastIndex(of: turn), last > 0, last < tokens.count - 1 else { head = 0; opening = 0; return }
+        opening = tokens.count - last
+        head = systemRole < 0 ? 0 : (0...last).first { tokens[$0] == turn && tokens[$0 + 1] != systemRole } ?? 0
+    }
+}
+
 struct SplashChat {
     let messages: [SplashObject]
     let tools: [SplashObject]

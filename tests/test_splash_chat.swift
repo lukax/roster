@@ -12,6 +12,21 @@ import Foundation
                 ["type": "function", "id": "call_one", "function": ["name": "read_file", "arguments": "{\"path\":\"007\",\"count\":1}"]]]],
             ["role": "tool", "tool_call_id": "call_one", "content": "This is the file", "reasoning_content": "not a model turn"]]
         let chat = try SplashChat(["tools": [["type": "function", "function": fn]], "messages": messages])
+        // Cache boundaries of a rendered prompt: T opens a message, S is the system role, 9 any other token.
+        let T: Int32 = 1, S: Int32 = 2
+        func bounds(_ tokens: [Int32], turn: Int32 = T, system: Int32 = S) -> [Int] {
+            let prompt = SplashPrompt(chat: tokens, startsThinking: false, turn: turn, systemRole: system)
+            return [prompt.head, prompt.opening]
+        }
+        let rendered: [Int32] = [T, S, 9, 9, T, S, 9, T, 3, 9, S, 9, T, S, 9, T, 4, 9, 9]
+        // The head is every leading system message; a later one and a role id inside text are conversation.
+        precondition(bounds(rendered) == [7, 4])
+        precondition(bounds([T, 3, 9, T, 4, 9]) == [0, 3] && bounds([T, S, 9, T, 4, 9]) == [3, 3])
+        // A vocabulary without the tokens, or a prompt without a reply opening, offers no boundary.
+        precondition(bounds(rendered, system: -1) == [0, 4] && bounds(rendered, turn: -1) == [0, 0])
+        precondition(bounds([9, 9, 9]) == [0, 0] && bounds([T, 4, 9]) == [0, 0] && bounds([9, T]) == [0, 0])
+        let raw = SplashPrompt(tokens: rendered, startsThinking: true)
+        precondition(raw.head == 0 && raw.opening == 0 && raw.startsThinking)
         precondition(chat.messages[0]["content"] as? String == "Please read a path" && chat.messages[2]["tool_call_id"] as? String == "call_one")
         let history = chat.messages[1]["tool_calls"] as! [SplashObject], argument = (history[0]["function"] as! SplashObject)["arguments"] as! SplashObject
         precondition(argument["path"] as? String == "007" && argument["count"] as? Int == 1)
