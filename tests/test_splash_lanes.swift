@@ -9,14 +9,21 @@ struct SplashPackage {
 
 final class SplashEngine: @unchecked Sendable {
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var engines = [SplashEngine]()
+    nonisolated(unsafe) private static var engines = [SplashEngine](), loading = 0, mostLoading = 0, mostAlive = 0
+    nonisolated(unsafe) static var loadMicroseconds: UInt32 = 100_000
     static var all: [SplashEngine] { lock.withLock { engines } }
+    /// The most loads in flight at once and the most engines alive at once, so far.
+    static var peaks: (loading: Int, alive: Int) { lock.withLock { (mostLoading, mostAlive) } }
     private var running = true
     let lanes: Int
     init(package: SplashPackage, contextSize: Int, lanes: Int) throws {
         self.lanes = lanes
-        usleep(100_000) // a load long enough for every racing request to arrive during it
-        Self.lock.withLock { Self.engines.append(self) }
+        Self.lock.withLock { Self.loading += 1; Self.mostLoading = max(Self.mostLoading, Self.loading) }
+        usleep(Self.loadMicroseconds) // a load long enough for every racing request to arrive during it
+        Self.lock.withLock {
+            Self.loading -= 1; Self.engines.append(self)
+            Self.mostAlive = max(Self.mostAlive, Self.engines.filter { $0.running }.count)
+        }
     }
     var isRunning: Bool { Self.lock.withLock { running } }
     func stop() { Self.lock.withLock { running = false } }
@@ -103,6 +110,25 @@ final class SplashEngine: @unchecked Sendable {
         expect(!SplashEngine.all[2].isRunning && !lanes.status.healthy)
         requests.finish(2)
         expect(requests.finished.wait(timeout: .now() + 10) == .success && requests.errors == ["Worker is stopping"], "\(requests.errors)")
-        print("Splash lanes: admission, queue, wake, idle sleep and stop passed")
+
+        // An engine dies under two requests. The one that had started it ends while a third request is
+        // loading the replacement: that load stays the only one, and a fourth request waits for its engine.
+        let again = SplashLanes(try SplashConfig(base + ["--parallel", "2"])), starter = Requests(), beside = Requests(), later = Requests()
+        let born = SplashEngine.all.count
+        starter.send(1, to: again); starter.enter(1)
+        beside.send(1, to: again); beside.enter(1)
+        expect(SplashEngine.all.count == born + 1)
+        SplashEngine.all[born].stop()
+        SplashEngine.loadMicroseconds = 600_000
+        beside.finish(1)
+        later.send(1, to: again); usleep(150_000) // the replacement is loading
+        starter.finish(1)
+        later.send(1, to: again)
+        later.enter(2)
+        expect(SplashEngine.all.count == born + 2, "A request started a second replacement engine")
+        expect(SplashEngine.peaks == (1, 1), "Loads in flight and engines alive at once: \(SplashEngine.peaks)")
+        later.finish(2); again.stop()
+        expect(!SplashEngine.all[born + 1].isRunning && later.errors.isEmpty)
+        print("Splash lanes: admission, queue, wake, idle sleep, engine replacement and stop passed")
     }
 }

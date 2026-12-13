@@ -70,29 +70,33 @@ final class SplashLanes: @unchecked Sendable {
         while (active >= config.lanes || unloading || opening) && !stopping { condition.wait() }
         if stopping { condition.unlock(); throw SplashHTTPError(503, "Worker is stopping") }
         active += 1
+        defer { condition.lock(); active -= 1; activity = .now; condition.broadcast(); condition.unlock() }
         let previous = engine
-        let ready = previous?.isRunning == true
-        if !ready { engine = nil; sleeping = false; opening = true }
+        if let previous, previous.isRunning { condition.unlock(); return try work(previous) }
+        // This request is the one load in flight. `opening` is that load's alone: it ends when the
+        // load publishes its engine or fails, never when some request that once loaded finishes.
+        engine = nil; sleeping = false; opening = true
         condition.unlock()
-        defer {
-            condition.lock()
-            if !ready { opening = false }
-            active -= 1; activity = .now; condition.broadcast(); condition.unlock()
+        let loaded: SplashEngine
+        do {
+            // Requests still on an engine that died end with it; stopping it again is harmless.
+            previous?.stop()
+            // On wake validate again: the user may have changed a package while its weights were unloaded.
+            let package = try SplashPackage(validating: config.model)
+            guard package.root.standardizedFileURL.path == config.package.standardizedFileURL.path else {
+                throw SplashHTTPError(400, "Prepared package path does not match the registered shard")
+            }
+            loaded = try SplashEngine(package: package, contextSize: config.context, lanes: config.lanes)
+        } catch {
+            condition.lock(); opening = false; condition.broadcast(); condition.unlock()
+            throw error
         }
-        if ready, let previous { return try work(previous) }
-        // Requests still on an engine that died end with it; stopping it again is harmless.
-        previous?.stop()
-        // On wake validate again: the user may have changed a package while its weights were unloaded.
-        let package = try SplashPackage(validating: config.model)
-        guard package.root.standardizedFileURL.path == config.package.standardizedFileURL.path else {
-            throw SplashHTTPError(400, "Prepared package path does not match the registered shard")
-        }
-        let loaded = try SplashEngine(package: package, contextSize: config.context, lanes: config.lanes)
         condition.lock()
+        opening = false; condition.broadcast()
         if stopping {
             condition.unlock(); loaded.stop(); throw SplashHTTPError(503, "Worker is shutting down")
         }
-        engine = loaded; opening = false; condition.broadcast(); condition.unlock()
+        engine = loaded; condition.unlock()
         return try work(loaded)
     }
 
