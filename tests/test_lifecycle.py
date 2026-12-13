@@ -176,8 +176,8 @@ case "$1" in
  list)
    if [ "$#" = 2 ]; then
      [ -z "$BAD_PORT" ] || exit 1
-     [ -f "$HOME/jobs/$2" ] || exit 1
-     pid=$(cat "$HOME/jobs/$2")
+     # Like launchd, answer for a registration from one read: it is either there or gone.
+     pid=$(cat "$HOME/jobs/$2" 2>/dev/null) || exit 1
      case "$pid" in ''|*[!0-9]*) ;; *) printf '\\t"PID" = %s;\\n' "$pid";; esac
      printf '"ProgramArguments" = (\\n'
      if [ -f "$HOME/job-argv/$2" ]; then
@@ -198,8 +198,8 @@ case "$1" in
      [ -z "$BAD_LIST" ] || exit 0
      printf 'PID\\tStatus\\tLabel\\n'
      for job in "$HOME"/jobs/*; do
-       [ -f "$job" ] || continue
-       printf '%s\\t0\\t%s\\n' "$(cat "$job")" "${job##*/}"
+       pid=$(cat "$job" 2>/dev/null) || continue
+       printf '%s\\t0\\t%s\\n' "$pid" "${job##*/}"
      done
    fi;;
  submit)
@@ -491,7 +491,8 @@ esac''')
             worker.join(2)
             self.assertEqual(worker.exitcode, 0)
             self.job(B).unlink()  # launchd already discarded this one-shot registration.
-            self.assertTrue(result.result().startswith(warning))
+            output = result.result()
+            self.assertTrue(output.startswith(warning), output)
             self.assertFalse(self.job(A).exists())
             self.assertNotIn('remove ', self.events.read_text())
 
