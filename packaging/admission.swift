@@ -8,9 +8,21 @@ import Security
 private let gib = 1_073_741_824.0
 private struct Unavailable: Error { let reason: String; init(_ reason: String) { self.reason = reason } }
 
-// Inputs and results are in GiB. Active jobs may be queued, only partly loaded, or
-// fully resident. Without evidence of residency never credit them against live demand.
-private func plan(physical: Double, metal: Double, live: Double, candidate: Double, active: Double, allowsTrial: Bool = false, compactHeadroom: Bool = false, normalSplash: Bool = false) -> String {
+// Another registered job: its whole reservation, and the memory its processes hold wired.
+private struct Claim {
+    let reservation: Double
+    var wired = 0.0
+}
+
+// Inputs and results are in GiB. Other jobs may be queued, only partly loaded, asleep or
+// fully resident. Every reservation counts against the budget. Against live memory (free
+// plus inactive pages) a job is credited only what it demonstrably holds outside those
+// counts, its wired pages, so just the rest of that reservation is still to be taken.
+// The rest of a footprint may be inactive, and so already counted as live, or compressed.
+// Without that evidence, or outside normal memory pressure, a job is charged in full.
+private func plan(physical: Double, metal: Double, live: Double, candidate: Double, claims: [Claim], creditWired: Bool, allowsTrial: Bool = false, compactHeadroom: Bool = false, normalSplash: Bool = false) -> String {
+    let active = claims.reduce(0) { $0 + $1.reservation }
+    let wired = creditWired ? claims.reduce(0) { $0 + min($1.reservation, $1.wired) } : 0
     let reserve = ModelFootprint.reserveGiB(physical: physical)
     let budget = ModelFootprint.budgetGiB(physical: physical, metal: metal)
     // Splash is charged its full pool cap. For a lone launch at normal pressure,
@@ -20,10 +32,12 @@ private func plan(physical: Double, metal: Double, live: Double, candidate: Doub
     let available = min(physical, live) - margin
     // The library shows the first clause before launch; the remaining clauses are the full estimate.
     let need = String(format: "needs about %.1f GiB", candidate)
-    let facts = String(format: "; registered %.1f GiB; model budget %.1f GiB (Metal %.1f GiB); live %.1f GiB before %.1f GiB headroom.", active, max(0, budget), metal, live, margin)
+    let registered = String(format: "; registered %.1f GiB", active) + (wired >= 0.05 ? String(format: " (%.1f GiB wired)", wired) : "")
+    let facts = registered + String(format: "; model budget %.1f GiB (Metal %.1f GiB); live %.1f GiB before %.1f GiB headroom.", max(0, budget), metal, live, margin)
     if candidate > budget { return "blocked " + need + String(format: ", budget is %.1f GiB", max(0, budget)) + facts }
-    if candidate + active <= min(budget, available) { return "start " + need + facts }
-    // Release is only a best case. The launcher must check again after stopping.
+    if candidate + active <= budget, candidate + active - wired <= available { return "start " + need + facts }
+    // Release is only a best case, so it stays the whole reservation: a stop also returns
+    // memory that was never wired. The launcher must check again after stopping.
     if active > 0, candidate <= available + active { return "switch stopping other models may make room; " + need + facts }
     if allowsTrial && active == 0 && available > 0 {
         return String(format: "trial %.1f GiB available after OS reserve; starting may cause swapping; ", available) + need + facts
@@ -37,6 +51,64 @@ private func normalMemoryPressure() -> Bool {
     var level: Int32 = 0, size = MemoryLayout<Int32>.size
     return sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0) == 0
         && size == MemoryLayout<Int32>.size && level == 1
+}
+
+private func processUsage(_ pid: pid_t) -> rusage_info_v4? {
+    var usage = rusage_info_v4()
+    let status = withUnsafeMutablePointer(to: &usage) {
+        $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
+    }
+    return status == 0 ? usage : nil
+}
+
+private func processOwner(_ pid: pid_t) -> (parent: pid_t, user: uid_t)? {
+    var info = proc_bsdinfo()
+    let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+    guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+    return (pid_t(info.pbi_ppid), info.pbi_uid)
+}
+
+// KERN_PROCARGS2: argc, the executable path and its padding, argc arguments, then the
+// environment the process was launched with, up to an empty string.
+private func launchEnvironment(_ pid: pid_t, contains entry: String) -> Bool {
+    var name = [CTL_KERN, KERN_PROCARGS2, pid], size = 0
+    let header = MemoryLayout<Int32>.size
+    guard sysctl(&name, 3, nil, &size, nil, 0) == 0, size > header else { return false }
+    var block = [UInt8](repeating: 0, count: size)
+    guard sysctl(&name, 3, &block, &size, nil, 0) == 0, size > header, size <= block.count else { return false }
+    var arguments = block.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
+    var index = block[header..<size].firstIndex(of: 0) ?? size
+    while index < size, block[index] == 0 { index += 1 }
+    while arguments > 0, let end = block[index..<size].firstIndex(of: 0) { index = end + 1; arguments -= 1 }
+    guard arguments == 0 else { return false }
+    return block[index..<size].split(separator: 0, omittingEmptySubsequences: false).prefix { !$0.isEmpty }
+        .contains { $0.elementsEqual(entry.utf8) }
+}
+
+// The processes of one registered job: the one launchd reported for it and its descendants
+// (a Splash engine is the worker's child and holds nearly all of the job's memory).
+// A PID alone is not the job. Trust it only while it is a launchd child of this user that
+// was launched with the registration's own reservation, and is still the same process
+// after being read. Empty when any of that cannot be shown; nothing here signals a process.
+private func jobProcesses(_ root: pid_t, launchedWith entry: String) -> [(pid: pid_t, footprint: UInt64, wired: UInt64)] {
+    let user = getuid()
+    guard root > 1, let before = processUsage(root), let owner = processOwner(root), owner.parent == 1, owner.user == user,
+          launchEnvironment(root, contains: entry), let usage = processUsage(root),
+          usage.ri_proc_start_abstime == before.ri_proc_start_abstime else { return [] }
+    var found = [(pid: root, footprint: usage.ri_phys_footprint, wired: usage.ri_wired_size)], next = 0
+    var children = [pid_t](repeating: 0, count: 1024)
+    while next < found.count {
+        let parent = found[next].pid
+        next += 1
+        let count = Int(proc_listchildpids(parent, &children, Int32(children.count * MemoryLayout<pid_t>.size)))
+        for child in children.prefix(max(0, count)) where !found.contains(where: { $0.pid == child }) {
+            // Read first, then confirm the parent: a recycled PID is not this job's memory.
+            guard let usage = processUsage(child), let owner = processOwner(child),
+                  owner.parent == parent, owner.user == user else { continue }
+            found.append((pid: child, footprint: usage.ri_phys_footprint, wired: usage.ri_wired_size))
+        }
+    }
+    return found
 }
 
 private func hardwareLimits() throws -> (physical: Double, metal: Double) {
@@ -718,13 +790,33 @@ struct AdmissionMain {
             print(estimate.tokens, estimate.kvDeltaGiB)
             return
         }
-        // Pure policy harness: physical, Metal, live, candidate footprint, registered footprint (GiB).
-        let normalSplash = args.last == "normal-splash"
-        let values = args.prefix(args.count - (normalSplash ? 1 : 0))
-        let fixture = values.compactMap(Double.init)
-        if fixture.count == values.count {
-            guard fixture.count == 5, fixture.allSatisfy({ $0.isFinite && $0 >= 0 }) else { exit(2) }
-            print(plan(physical: fixture[0], metal: fixture[1], live: fixture[2], candidate: fixture[3], active: fixture[4], normalSplash: normalSplash))
+        // Reader diagnostic for one "<MiB>:<PID>" claim: PID, footprint and wired bytes of each process.
+        if args.count == 2, args[0] == "--job-memory" {
+            let fields = args[1].split(separator: ":", omittingEmptySubsequences: false)
+            guard fields.count == 2, let pid = pid_t(fields[1]) else { exit(2) }
+            for process in jobProcesses(pid, launchedWith: "ROSTER_RESERVATION_MIB=" + fields[0]) {
+                print(process.pid, process.footprint, process.wired)
+            }
+            return
+        }
+        // Pure policy harness, in GiB: physical, Metal, live, candidate, then each registered job
+        // as "reservation" or "reservation:wired". A trailing "pressure" withholds the wired credit.
+        var words = args[...]
+        let abnormal = words.last == "pressure"
+        if abnormal { words.removeLast() }
+        let normalSplash = words.last == "normal-splash"
+        if normalSplash { words.removeLast() }
+        let fixture = words.prefix(4).compactMap(Double.init)
+        let claims = words.dropFirst(4).compactMap { word -> Claim? in
+            let parts = word.split(separator: ":", omittingEmptySubsequences: false).map { Double($0) }
+            guard (1...2).contains(parts.count), let reservation = parts[0], let wired = parts.count == 2 ? parts[1] : 0 else { return nil }
+            return Claim(reservation: reservation, wired: wired)
+        }
+        if fixture.count + claims.count == words.count {
+            guard fixture.count == 4, !claims.isEmpty,
+                  (fixture + claims.flatMap { [$0.reservation, $0.wired] }).allSatisfy({ $0.isFinite && $0 >= 0 }) else { exit(2) }
+            print(plan(physical: fixture[0], metal: fixture[1], live: fixture[2], candidate: fixture[3], claims: claims,
+                       creditWired: !abnormal, normalSplash: normalSplash))
             return
         }
         #endif
@@ -775,13 +867,29 @@ struct AdmissionMain {
         }
         guard args.count >= 4, args[0] == "--admit", ["cpu", "metal", "mlx", "splash"].contains(args[2]) else { exit(2) }
         do {
-            let machine = try snapshot(), candidate = args[1], cpu = args[2] == "cpu"
+            let candidate = args[1], cpu = args[2] == "cpu", splash = args[2] == "splash"
             let candidateGiB = try reservationGiB(args[3])
-            let active = try args.dropFirst(4).reduce(0.0) { try $0 + reservationGiB($1) }
-            let splash = args[2] == "splash"
-            let normal = active == 0 && (cpu || splash || candidate == CoderModel.id) && normalMemoryPressure()
-            print(plan(physical: machine.physical, metal: machine.metal, live: machine.live, candidate: candidateGiB, active: active,
-                       allowsTrial: normal && candidate == CoderModel.id, compactHeadroom: normal && cpu,
+            // Each other job arrives as "<MiB>", or "<MiB>:<PID>" when launchd reported its process.
+            // Under memory pressure the kernel is reclaiming and may unwire idle GPU memory right
+            // after this read: credit wired memory at normal pressure only, else charge in full.
+            let pressure = normalMemoryPressure()
+            var claims: [Claim] = [], counted = Set<pid_t>()
+            for text in args.dropFirst(4) {
+                let fields = text.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+                var claim = Claim(reservation: try reservationGiB(String(fields[0])))
+                if pressure, fields.count == 2, let pid = pid_t(fields[1]) {
+                    let wired = jobProcesses(pid, launchedWith: "ROSTER_RESERVATION_MIB=" + fields[0])
+                        .reduce(0.0) { counted.insert($1.pid).inserted ? $0 + Double($1.wired) : $0 }
+                    // More than the machine has is not evidence.
+                    if wired <= Double(ProcessInfo.processInfo.physicalMemory) { claim.wired = wired / gib }
+                }
+                claims.append(claim)
+            }
+            // Live memory is read last: what a job wires in between counts as taken, never twice as held.
+            let machine = try snapshot()
+            let normal = claims.isEmpty && (cpu || splash || candidate == CoderModel.id) && pressure
+            print(plan(physical: machine.physical, metal: machine.metal, live: machine.live, candidate: candidateGiB, claims: claims,
+                       creditWired: pressure, allowsTrial: normal && candidate == CoderModel.id, compactHeadroom: normal && cpu,
                        normalSplash: normal && splash))
         } catch let problem as Unavailable { print("blocked " + problem.reason) }
         catch { print("blocked Cannot inspect the machine memory budget.") }

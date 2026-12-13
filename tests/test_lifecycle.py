@@ -16,6 +16,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 
@@ -139,6 +140,7 @@ case "$1" in
  --profile|--preflight)
    if [ "$1" = --preflight ]; then
      echo "check $2" >> "$HOME/events"
+     printf '%s\\n' "$@" > "$HOME/last-preflight"
      if [ -n "$REQUIRED_MEMBER" ] && [ ! -s "$REQUIRED_MEMBER" ]; then echo 'blocked missing shard'; exit 1; fi
    fi
    weights="$HOME/Models/$2.gguf"
@@ -175,6 +177,8 @@ case "$1" in
    if [ "$#" = 2 ]; then
      [ -z "$BAD_PORT" ] || exit 1
      [ -f "$HOME/jobs/$2" ] || exit 1
+     pid=$(cat "$HOME/jobs/$2")
+     case "$pid" in ''|*[!0-9]*) ;; *) printf '\\t"PID" = %s;\\n' "$pid";; esac
      printf '"ProgramArguments" = (\\n'
      if [ -f "$HOME/job-argv/$2" ]; then
        while IFS= read -r arg; do printf '"%s";\\n' "$arg"; done < "$HOME/job-argv/$2"
@@ -498,6 +502,22 @@ esac''')
             self.assertTrue(self.job(A).exists())
             self.assertEqual(self.job(B).read_text(), str(worker.pid))
             self.assertNotIn('remove ', self.events.read_text())
+
+    def test_admission_gets_each_peer_reservation_with_the_process_launchd_reports(self):
+        self.job(B).write_text(str(os.getpid()))
+        self.assert_command('plan', A)
+        admitted = self.home / 'last-admission'
+        self.assertEqual(admitted.read_text().splitlines(), ['--admit', A, 'metal', '5120', f'5120:{os.getpid()}'])
+        # The budget-only restart preflight never names a process.
+        self.job(A).write_text('-')
+        self.assertIn('submitted', self.assert_command('restart', A, DECISION='start fits together'))
+        self.assertEqual((self.home / 'last-preflight').read_text().splitlines(), ['--preflight', A, '5120'])
+        self.assertEqual(admitted.read_text().splitlines()[-1], f'5120:{os.getpid()}')
+        # A registration without a process has nothing to credit.
+        self.job(A).unlink()
+        self.job(B).write_text('-')
+        self.assert_command('plan', A)
+        self.assertEqual(admitted.read_text().splitlines(), ['--admit', A, 'metal', '5120', '5120'])
 
     def test_start_anyway_consent_is_one_launch_only(self):
         self.job(B).write_text(str(os.getpid()))
@@ -1483,6 +1503,82 @@ class AdmissionContext(unittest.TestCase):
                 verdict = subprocess.check_output([self.helper, '128', '96', str(live), str(need),
                                                    str(active), *pressure], text=True, timeout=3)
                 self.assertEqual(verdict.split()[0], expected)
+
+    def test_registered_jobs_are_credited_only_the_memory_they_hold_wired(self):
+        def plan(live, candidate, *jobs):
+            return subprocess.check_output([self.helper, '128', '96', str(live), str(candidate), *jobs],
+                                           text=True, timeout=3).strip()
+
+        facts = '; model budget 96.0 GiB (Metal 96.0 GiB); live 76.4 GiB before 10.2 GiB headroom.'
+        # Observed: a 36 GiB Splash job holding 22 GiB, 76.4 GiB live (66.2 after the reserve).
+        self.assertEqual(plan(76.4, 36, '36:22'), 'start needs about 36.0 GiB; registered 36.0 GiB (22.0 GiB wired)' + facts)
+        unknown = 'switch stopping other models may make room; needs about 36.0 GiB; registered 36.0 GiB' + facts
+        self.assertEqual(plan(76.4, 36, '36'), unknown)
+        self.assertEqual(plan(76.4, 36, '36:22', 'pressure'), unknown)
+        for live, candidate, jobs, verdict in [
+            (76.4, 36, ['36:0'], 'switch'),  # Admitted a moment ago: nothing allocated yet.
+            (76.4, 36, ['36:0.3'], 'switch'),  # Asleep: it takes the reservation back on wake.
+            (60.3, 36, ['36:22'], 'start'),  # 36 + 14 outstanding against 50.06 GiB.
+            (60.2, 36, ['36:22'], 'switch'),
+            (46.3, 36, ['36:99'], 'start'),  # Holding more than it reserved credits the reservation.
+            (40, 36, ['36:99'], 'switch'),
+            (72.1, 20, ['20:18', '20:0.2', '20'], 'start'),  # 20 + 2 + 19.8 + 20 against 61.86 GiB.
+            (72, 20, ['20:18', '20:0.2', '20'], 'switch'),
+            (72.1, 20, ['20:18', '20:0.2', '20', 'pressure'], 'switch'),
+            (72.1, 20, ['20', '20', '20'], 'switch'),
+            (90.3, 20, ['20', '20', '20'], 'start'),
+            (120, 36, ['36:36', '36:36'], 'switch'),  # 108 GiB of reservations exceed the budget.
+            (10, 80, ['36:36'], 'blocked'),
+            (58.84, 80, ['16:16'], 'start-anyway'),  # Within the budget, but the candidate alone is short.
+            (88, 88, ['1:1', 'normal-splash'], 'start-anyway'),  # A peer still ends the lone-Splash margin.
+        ]:
+            with self.subTest(live=live, candidate=candidate, jobs=jobs):
+                self.assertEqual(plan(live, candidate, *jobs).split()[0], verdict)
+
+    def test_job_reader_trusts_only_a_launchd_child_launched_with_the_reservation(self):
+        # A stand-in job, not a model: an orphan adopted by launchd whose environment carries a
+        # reservation, holding 32 MiB wired, with a child holding 16 MiB (as a Splash engine does).
+        holder = '''
+import ctypes, mmap, os, time
+def hold(mib):
+    size = mib << 20
+    area = (ctypes.c_char * size).from_buffer(mmap.mmap(-1, size))
+    if ctypes.CDLL(None).mlock(ctypes.byref(area), ctypes.c_size_t(size)): os._exit(1)
+    return area
+if os.fork(): os._exit(0)
+reader, writer = os.pipe()
+child = os.fork()
+if not child:
+    kept = hold(16); os.write(writer, b'x'); time.sleep(60); os._exit(0)
+kept = hold(32); os.read(reader, 1)
+while os.getppid() != 1: time.sleep(0.01)
+print(os.getpid(), child, flush=True)
+time.sleep(60)
+'''
+        launcher = subprocess.Popen([sys.executable, '-c', holder], stdout=subprocess.PIPE, text=True,
+                                    env=dict(os.environ, ROSTER_RESERVATION_MIB='64'))
+        self.addCleanup(launcher.stdout.close)
+        job, child = map(int, launcher.stdout.readline().split())
+        for pid in (job, child):
+            self.addCleanup(lambda pid=pid: subprocess.run(['/bin/kill', '-9', str(pid)], capture_output=True))
+        launcher.wait(5)
+
+        def read(claim):
+            rows = subprocess.check_output([self.helper, '--job-memory', claim], text=True, timeout=3).splitlines()
+            return {int(pid): int(wired) for pid, footprint, wired in map(str.split, rows)}
+
+        wired = read(f'64:{job}')
+        self.assertEqual(list(wired), [job, child])
+        for pid, mib in ((job, 32), (child, 16)):
+            self.assertTrue(mib << 20 <= wired[pid] < mib + 8 << 20, wired)
+        self.assertEqual(read(f'65:{job}'), {})  # Another registration's reservation.
+        self.assertEqual(read(f'64:{child}'), {})  # Not the process launchd started.
+        self.assertEqual(read(f'64:{os.getpid()}'), {})
+        subprocess.run(['/bin/kill', '-9', str(job), str(child)], check=True)
+        deadline = time.monotonic() + 5
+        while read(f'64:{job}') and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(read(f'64:{job}'), {})  # The process is gone.
 
     def test_recurrent_mask_charges_only_full_attention_heads(self):
         mask = (7, bytes([1, 1, 1, 0] * 10 + [1]))

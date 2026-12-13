@@ -48,20 +48,23 @@ lookup_pid() {
 submitted_value() {
   # A registration (even one without a PID) reserves its submitted argv, never
   # a prediction from a preference or from today's automatic selection rules.
+  # A claim is that reservation plus, as MiB:PID, the process launchd reports in
+  # the same reply. Admission verifies that process itself; nothing here signals it.
   args=$(launchctl list "$1") || return 1
   printf '%s\n' "$args" | LC_ALL=C awk -v field="$2" -v service="$1" -v deepseek="${prefix}deepseek-flash" \
     -v server="$helpers/llama-server" -v mlx="$helpers/mlx-worker" -v splash="$helpers/splash-worker" -v wrapper="$scripts/deepseek/run.sh" '
     /^[[:space:]]*"ProgramArguments" = \($/ {if (opened++) bad=1; args=1; next}
     args && /^[[:space:]]*\);$/ {args=0; next}
+    !args && /^\t"PID" = [1-9][0-9]*;$/ {pid=(pids++ ? "" : $3); sub(/;$/,"",pid); next}
     args {
       if ($0 !~ /^[[:space:]]*".*";$/) {bad=1; next}
       sub(/^[[:space:]]*"/,""); sub(/";$/,""); argv[++n]=$0
     }
     END {
       if (bad || args || !opened) exit 1
-      if (field=="reservation") {
+      if (field=="reservation" || field=="claim") {
         if (argv[1]!="/usr/bin/env" || argv[2] !~ /^ROSTER_RESERVATION_MIB=[1-9][0-9]*$/) exit 1
-        sub(/^ROSTER_RESERVATION_MIB=/,"",argv[2]); print argv[2]; exit
+        sub(/^ROSTER_RESERVATION_MIB=/,"",argv[2]); print argv[2] (field=="claim" && pid!="" ? ":" pid : ""); exit
       }
       if (field=="idle-generation") {
         if (argv[1]!="/usr/bin/env" || argv[2] !~ /^ROSTER_RESERVATION_MIB=[1-9][0-9]*$/ ||
@@ -388,11 +391,14 @@ EOF
 
 # Only the candidate comes from current settings. Keep the peer reservations
 # from launchd even if the workers are sleeping, queued or no longer on disk.
+# Admission credits what a peer's process already holds, so it gets claims;
+# a preflight checks the budget only.
 memory_request() {
   first_active=; active_count=0; idle_generation=
+  if [ "$1" = --admit ]; then peer_field=claim; else peer_field=reservation; fi
   while read -r pid service last_status; do
     [ -n "$service" ] && [ "$service" != "$label" ] || continue
-    active=$(submitted_value "$service" reservation) || {
+    active=$(submitted_value "$service" "$peer_field") || {
       verdict="blocked Cannot verify the memory reserved by $service. Stop that model before starting another."; return 1;
     }
     set -- "$@" "$active"
