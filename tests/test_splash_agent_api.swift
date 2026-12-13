@@ -34,6 +34,16 @@ import Foundation
             var unsupported = body; unsupported["tools"] = [["type": "web_search"]]
             do { _ = try api.normalize(unsupported); fatalError("accepted a server-owned tool") } catch let error as SplashHTTPError { precondition(error.status == 400) }
         }
-        print("Splash agent history, tools, streaming and usage passed")
+        // A failure after the stream has begun is each dialect's own error event.
+        let refused = SplashAgentAPI(path: "/v1/messages")!.failure(status: 400, message: "too long")
+        precondition(refused.0 == "error" && refused.1["type"] as? String == "error")
+        precondition((refused.1["error"] as? Object)?["type"] as? String == "invalid_request_error" && (refused.1["error"] as? Object)?["message"] as? String == "too long")
+        precondition((SplashAgentAPI(path: "/v1/messages")!.failure(status: 503, message: "busy").1["error"] as? Object)?["type"] as? String == "overloaded_error")
+        let responses = SplashAgentAPI(path: "/v1/responses")!
+        _ = responses.start(id: "r", model: "m", promptTokens: 1)
+        let stopped = responses.failure(status: 500, message: "engine stopped")
+        precondition(stopped.0 == "error" && stopped.1["type"] as? String == "error" && stopped.1["code"] as? String == "server_error")
+        precondition(stopped.1["message"] as? String == "engine stopped" && stopped.1["sequence_number"] as? Int == 2)
+        print("Splash agent history, tools, streaming, usage and error events passed")
     }
 }

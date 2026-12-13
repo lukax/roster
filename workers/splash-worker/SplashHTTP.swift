@@ -173,6 +173,7 @@ final class SplashHTTPServer: @unchecked Sendable {
     }
     private func handle(_ head: WorkerHTTPFramer.Head, _ body: Data, _ peer: SplashPeer) {
         defer { peer.close() }
+        var adapter: SplashAgentAPI?
         do {
             if let host = head.headers["host"], !["127.0.0.1:\(config.port)", "localhost:\(config.port)"].contains(host.lowercased()) {
                 throw SplashHTTPError(403, "Non-loopback Host header")
@@ -192,7 +193,7 @@ final class SplashHTTPServer: @unchecked Sendable {
                 guard lanes.shutdownIfSleeping() else { throw SplashHTTPError(409, "Worker is not sleeping") }
                 defer { exit(0) }; try peer.json(200, ["status": "shutting_down"])
             case ("POST", _):
-                let adapter = SplashAgentAPI(path: head.path)
+                adapter = SplashAgentAPI(path: head.path)
                 guard adapter != nil || head.path == "/v1/chat/completions" || head.path == "/v1/completions" else { throw SplashHTTPError(404, "Unsupported endpoint") }
                 guard let obj = try? JSONSerialization.jsonObject(with: body) as? SplashObject else { throw SplashHTTPError(400, "Expected a JSON object") }
                 let req = try SplashRequest(adapter?.normalize(obj) ?? obj, path: head.path, alias: config.alias, defaults: sampling)
@@ -202,8 +203,12 @@ final class SplashHTTPServer: @unchecked Sendable {
         } catch {
             guard !peer.cancelled else { return }
             let err = error as? SplashHTTPError ?? (error as? SplashRefusal)?.response ?? SplashHTTPError(503, "Splash inference failed")
-            let detail: SplashObject = ["error": ["message": err.detail, "code": err.status]]
-            if peer.streaming { try? peer.event(detail) } else { try? peer.json(err.status, detail) }
+            guard peer.streaming else {
+                try? peer.json(err.status, ["error": ["message": err.detail, "code": err.status]]); return
+            }
+            // The reply had begun, so the failure travels in it, as the endpoint's own error event.
+            if let failure = adapter?.failure(status: err.status, message: err.detail) { try? peer.event(failure.1, name: failure.0) }
+            else { try? peer.event(["error": ["message": err.detail, "type": err.status < 500 ? "invalid_request_error" : "server_error", "code": err.status]]) }
         }
     }
 
@@ -268,7 +273,11 @@ final class SplashHTTPServer: @unchecked Sendable {
         }
         var projection = SplashProjection(thinking: startsThinking, schemas: request.chat?.schemas), content = "", thoughts = ""
         var lastProgress: UInt64?, firstBatch: Int?
-        if request.stream {
+        // A streaming reply is committed, with 200 and its opening events, only once the engine has
+        // taken the request or has held it a second without a verdict. A request the engine refuses
+        // at once, as one its memory cannot hold, is answered with an ordinary HTTP error instead.
+        func begin() throws {
+            guard request.stream else { return }
             try peer.startStream()
             if let adapter { for (name, event) in adapter.start(id: id, model: config.alias, promptTokens: tokens.count) { try peer.event(event, name: name) } }
             try emit(envelope([choice(nil, role: true)]))
@@ -280,7 +289,7 @@ final class SplashHTTPServer: @unchecked Sendable {
             if request.stream { try emit(envelope([choice(piece, reasoning: reasoning)])) }
             else if reasoning { thoughts += piece } else { content += piece }
         }
-        let stats = try engine.generate(prompt, maxTokens: maxTokens, sampling: request.sampling, thinking: thinking, cachePrompt: request.cachePrompt, cancelled: { peer.cancelled }, onProgress: { n, micros in
+        let stats = try engine.generate(prompt, maxTokens: maxTokens, sampling: request.sampling, thinking: thinking, cachePrompt: request.cachePrompt, cancelled: { peer.cancelled }, onAccepted: begin, onProgress: { n, micros in
             if firstBatch == nil { firstBatch = n }
             let decoded = n - firstBatch!
             guard request.stream, request.liveTimings, decoded > 0, micros > 0, lastProgress.map({ micros >= $0 && micros - $0 >= 100_000 }) ?? true else { return }

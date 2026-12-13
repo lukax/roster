@@ -139,6 +139,12 @@ final class SplashAgentAPI {
         if !messagesAPI { obj["sequence_number"] = sequence; sequence += 1 }
         return (type, obj)
     }
+    /// A failure once the stream has begun, as the dialect's own error event.
+    func failure(status: Int, message: String) -> Event {
+        let kind = status == 503 ? "overloaded_error" : status < 500 ? "invalid_request_error" : "api_error"
+        if messagesAPI { return ("error", ["type": "error", "error": ["type": kind, "message": message]]) }
+        return event("error", ["code": status < 500 ? "invalid_request_error" : "server_error", "message": message, "param": NSNull()])
+    }
     func start(id: String, model: String, promptTokens: Int) -> [Event] {
         self.id = id; self.model = model
         let response = envelope([], usage: ["prompt_tokens": promptTokens], status: "in_progress")
