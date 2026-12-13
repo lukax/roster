@@ -332,10 +332,11 @@ private struct LaunchProfile {
             }
         }
         if package != nil {
+            // Every lane may hold the whole window, so the window is not divided among them.
+            slots = ParallelSlotsPreference.read(id: id, controlRoot: controlRoot, splash: true)
             totalTokens = SplashContextPreference.read(id: id, controlRoot: controlRoot)
-                ?? SplashContextPreference.automatic(budgetGiB: budget)
-            slots = 1
-            reservationMiB = SplashContextPreference.reservationMiB(for: totalTokens)
+                ?? SplashContextPreference.automatic(budgetGiB: budget, lanes: slots)
+            reservationMiB = SplashContextPreference.reservationMiB(for: totalTokens, lanes: slots)
             info = ModelContextInfo(trainedContext: totalTokens, defaultTokens: totalTokens, kvBytesPerToken: 0,
                                     baseGiB: Double(reservationMiB) / 1024, budgetGiB: budget,
                                     draftKVBytesPerToken: 0, allowsOverrides: false, supportsQuantizedKV: false)

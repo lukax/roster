@@ -149,8 +149,10 @@ enum ModelBenchmark {
                 backend = "mlx"; slots = 1; mtp = nil
                 switch value("--kv-bits") { case "4": kv = "q4"; case "8": kv = "q8"; case "16": kv = "f16"; default: return nil }
             case "splash-worker":
-                guard SplashContextPreference.options.contains(pool), value("--package") == path + ".splash" else { return nil }
-                backend = "splash"; slots = 1; kv = "bf16"; mtp = false
+                // A worker registered before lanes existed has no --parallel and serves one request.
+                guard SplashContextPreference.options.contains(pool), value("--package") == path + ".splash",
+                      let n = Int(value("--parallel") ?? "1"), ParallelSlotsPreference.options.contains(n) else { return nil }
+                backend = "splash"; slots = n; kv = "bf16"; mtp = false
             case "llama-server":
                 switch value("--gpu-layers") { case "0": backend = "cpu"; case "all": backend = "metal"; default: return nil }
                 guard let n = value("--parallel").flatMap(Int.init), ParallelSlotsPreference.options.contains(n),
@@ -184,7 +186,8 @@ enum ModelBenchmark {
             let started = Double(info.pbi_start_tvsec) + Double(info.pbi_start_tvusec) / 1e6
             guard pool % slots == 0, let artifact = Hub.benchmarkIdentity(path: path, mlx: backend == "mlx",
                     draft: value("--model-draft"), projector: value("--mmproj"), unchangedSince: started) else { return nil }
-            return Self(config: .init(modelID: id, artifact: artifact, backend: backend, contextTokens: pool / slots,
+            // llama.cpp divides its pool among the slots; every Splash lane may hold the whole window.
+            return Self(config: .init(modelID: id, artifact: artifact, backend: backend, contextTokens: backend == "splash" ? pool : pool / slots,
                                       kvCache: kv, parallelSlots: slots, draftPath: value(backend == "splash" ? "--package" : "--model-draft"), mtp: mtp,
                                       generation: "\(pid):\(info.pbi_start_tvsec):\(info.pbi_start_tvusec)",
                                       speculation: speculation?.rawValue), port: port, pid: pid)

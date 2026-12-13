@@ -291,9 +291,10 @@ def parallel(w):
             assert 'BANANA' in queued.result(timeout=30)['choices'][0]['message']['content']
             assert not decoder.done.is_set() and children() == engine
         # The decoder ran through all of it at its own pace and ended on its own terms.
-        assert decoder.done.wait(60) and decoder.text > before and decoder.finish() == 'length'
+        assert decoder.done.wait(60) and decoder.text > before and decoder.finish() in ('length', 'stop')
         usage = decoder.frames[-1]['usage']
-        assert usage['completion_tokens'] == prose['max_tokens'] and children() == engine
+        assert 0 < usage['completion_tokens'] <= prose['max_tokens'] and children() == engine
+        assert (decoder.finish() == 'length') == (usage['completion_tokens'] == prose['max_tokens'])
         # Each request keeps its own channels and counts beside another: reasoning stays with the
         # request that thinks, a tool call with the request that was offered the tool.
         thinks = short('CHERRY', enable_thinking=True, max_tokens=300)

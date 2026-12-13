@@ -1018,7 +1018,7 @@ struct CatalogBrowser: View {
                     if model.offersSplash, let variant = model.splashVariant {
                         VStack(alignment: .leading, spacing: 4) {
                             Toggle("Include Splash acceleration", isOn: $model.includeSplash)
-                            Text("Uses the verified IQ4_XS revision \(variant.revision.prefix(8)) and a \(SizeText.bytes(Hub.splashExtraBytes)) draft. Text only · one slot. Automatic context picks the largest window up to 64K that fits the model memory budget; you can select up to 512K in Model settings. Turn off to install the listed revision for llama.cpp.")
+                            Text("Uses the verified IQ4_XS revision \(variant.revision.prefix(8)) and a \(SizeText.bytes(Hub.splashExtraBytes)) draft. Text only · \(ParallelSlotsPreference.splashDefault) slots. Automatic context picks the largest window up to 64K that fits the model memory budget; you can select up to 512K in Model settings. Turn off to install the listed revision for llama.cpp.")
                                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }.padding(9).rowSurface()
                     }
@@ -1043,7 +1043,7 @@ struct CatalogBrowser: View {
                                         .foregroundStyle(.secondary).fixedSize()
                                 }
                                 if model.splashBytes(file) != nil {
-                                    Text("Splash reserves \(SplashContextPreference.reservationMiB(for: SplashContextPreference.options.first!) / 1024) to \(SplashContextPreference.reservationMiB(for: SplashContextPreference.options.last!) / 1024) GiB, by context window.")
+                                    Text("Splash reserves \(SplashContextPreference.reservationMiB(for: SplashContextPreference.options.first!, lanes: ParallelSlotsPreference.splashDefault) / 1024) to \(SplashContextPreference.reservationMiB(for: SplashContextPreference.options.last!, lanes: ParallelSlotsPreference.splashDefault) / 1024) GiB, by context window.")
                                         .font(.caption).foregroundStyle(.secondary)
                                 } else {
                                     let fit = CatalogFit(bytes: file.bytes, budget: budget, workload: model.workload)

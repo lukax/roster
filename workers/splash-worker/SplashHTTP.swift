@@ -185,7 +185,7 @@ final class SplashHTTPServer: @unchecked Sendable {
                 try peer.json(200, ["is_sleeping": lanes.status.sleeping, "modalities": ["vision": false], "total_slots": config.lanes,
                                     "default_generation_settings": ["n_ctx": config.context]])
             case ("GET", "/v1/models"):
-                let row: SplashObject = ["id": config.alias, "object": "model", "owned_by": "roster", "capabilities": ["completion", "chat", "tools"], "meta": ["n_ctx": config.context]]
+                let row: SplashObject = ["id": config.alias, "object": "model", "owned_by": "roster", "capabilities": ["completion", "chat", "tools"], "meta": ["n_ctx": config.context, "total_slots": config.lanes]]
                 try peer.json(200, ["object": "list", "data": [row], "models": [row]])
             case ("POST", "/roster/shutdown-if-sleeping"):
                 guard let token = config.idleToken, !token.isEmpty, head.headers["x-roster-idle-token"] == token else { throw SplashHTTPError(403, "Invalid idle token") }

@@ -28,12 +28,13 @@ case "$1" in
             hub-metal) echo '8192 metal 32768 2 q8 none none mtp-k1';;
             hub-blocked|hub-draft) echo '7168 metal 8192 1 q8 none none';;
             hub-splash)
-                budget=$(cat "$INFERENCE_FIXTURE_ROOT/splash-budget"); tokens=4096
-                charge() { echo $(((23234 + ($1 * 165 + 8191) / 8192 + 825 + 512 + 1023) / 1024 * 1024)); }
+                budget=$(cat "$INFERENCE_FIXTURE_ROOT/splash-budget"); tokens=4096; lanes=2
+                if [ -f "$INFERENCE_FIXTURE_ROOT/parallel/$2" ]; then lanes=$(cat "$INFERENCE_FIXTURE_ROOT/parallel/$2"); fi
+                charge() { echo $(((23234 + ($1 * 165 + 8191) / 8192 + 825 + 512 + (lanes - 1) * 320 + 512 + 1023) / 1024 * 1024)); }
                 for t in 8192 16384 32768 65536; do [ "$(charge $t)" -le $((budget * 1024)) ] && tokens=$t; done
                 if [ -f "$INFERENCE_FIXTURE_ROOT/splash-ctx/$2" ]; then tokens=$(cat "$INFERENCE_FIXTURE_ROOT/splash-ctx/$2"); fi
                 charge=$(charge "$tokens")
-                echo "$charge splash $tokens 1 bf16 none none";;
+                echo "$charge splash $tokens $lanes bf16 none none";;
             hub-mlx) echo '6144 mlx 8192 1 q4 none none';;
             *) exit 2;;
         esac

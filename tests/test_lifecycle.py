@@ -23,8 +23,18 @@ import uuid
 PREFIX = 'local.roster.'
 A, B = 'hub-abcd1', 'hub-bcde2'
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/models.sh'
-SPLASH_RESERVATION_MIB = {4096: 25600, 8192: 25600, 16384: 25600, 32768: 25600, 65536: 26624,
-                          131072: 27648, 262144: 30720, 524288: 35840}
+
+
+def splash_reservation_mib(ctx, lanes):
+    # Resident base, the window's KV, side-prefix room, runtime margin, 320 MiB a lane past the first
+    # and 512 MiB outside the engine's cap, in whole GiB (SplashContextPreference.reservationMiB).
+    return (23234 + (ctx * 165 + 8191) // 8192 + 825 + 512 + (lanes - 1) * 320 + 512 + 1023) // 1024 * 1024
+
+
+# With the two lanes Splash serves by default.
+SPLASH_RESERVATION_MIB = {4096: 25600, 8192: 25600, 16384: 26624, 32768: 26624, 65536: 27648,
+                          131072: 28672, 262144: 30720, 524288: 36864}
+assert all(splash_reservation_mib(ctx, 2) == charge for ctx, charge in SPLASH_RESERVATION_MIB.items())
 
 
 def executable(path, program):
@@ -712,7 +722,7 @@ esac''')
         executable(self.helpers / 'model-admission', '''
 case "$1" in
   --profile|--preflight)
-    printf '%s splash %s %s\\n%s\\n%s\\n%s\\n%s\\n' "${CHARGE:-25600}" "${CTX:-4096}" "${FIELDS:-1 bf16 none none}" \
+    printf '%s splash %s %s\\n%s\\n%s\\n%s\\n%s\\n' "${CHARGE:-25600}" "${CTX:-4096}" "${FIELDS:-2 bf16 none none}" \
         "$WEIGHTS" "${DRAFT:--}" "${PROJECTOR:--}" "${PACKAGE:-$WEIGHTS.splash}";;
   --verify-splash-runtime) [ -z "$DAMAGED" ] || { echo 'blocked untrusted helper'; exit 1; }; echo ok;;
   --admit) printf '%s\\n' "$@" > "$HOME/last-admission"; echo 'start fits';;
@@ -729,10 +739,16 @@ esac''')
                 self.assertEqual(self.assert_command('plan-library', A, **profile), f'{ctx} splash start fits')
                 self.assertEqual((self.home / 'last-admission').read_text().splitlines(), ['--admit', A, 'splash', str(charge)])
                 self.assertEqual(self.assert_command('next-profile', A, **profile).splitlines(),
-                                 [f'{charge} splash {ctx} 1 bf16 none none', str(weights), '-', '-', str(weights) + '.splash'])
+                                 [f'{charge} splash {ctx} 2 bf16 none none', str(weights), '-', '-', str(weights) + '.splash'])
                 self.assertIn('Invalid response', self.assert_command('start', A, code=1, CTX=str(ctx), CHARGE=str(charge - 1)))
+                # Each lane is charged: one lane may reserve less, four must reserve more.
+                for lanes in (1, 4):
+                    fields = dict(CTX=str(ctx), FIELDS=f'{lanes} bf16 none none')
+                    exact = splash_reservation_mib(ctx, lanes)
+                    self.assertEqual(self.assert_command('plan-library', A, CHARGE=str(exact), **fields), f'{ctx} splash start fits')
+                    self.assertIn('Invalid response', self.assert_command('start', A, code=1, CHARGE=str(exact - 1), **fields))
         unsafe_profiles = [dict(CTX=ctx, CHARGE='100000') for ctx in ('2048', '08192', '12288', '1048576')]
-        unsafe_profiles += [dict(PACKAGE=str(self.home / 'foreign')), dict(FIELDS='2 bf16 none none'),
+        unsafe_profiles += [dict(PACKAGE=str(self.home / 'foreign')), dict(FIELDS='3 bf16 none none'),
                             dict(FIELDS='1 q8 none none'), dict(FIELDS='1 bf16 none none mtp'),
                             dict(FIELDS='1 bf16 none 2:4096'), dict(PROJECTOR=str(weights)),
                             dict(FIELDS=f'1 bf16 {B} none draft-simple', DRAFT=str(weights)), dict(DAMAGED='1')]
@@ -740,16 +756,20 @@ esac''')
             with self.subTest(profile=unsafe):
                 self.assert_command('start', A, code=1, **unsafe)
         self.assertFalse(self.job(A).exists())
-        self.assert_command('start', A, CTX='524288', CHARGE='35840')
-        argv = (self.home / 'job-argv' / (PREFIX + A)).read_text().splitlines()
-        self.assertEqual(argv[:3], ['/usr/bin/env', 'ROSTER_RESERVATION_MIB=35840', 'ROSTER_DRAFT_ID=none'])
+        self.assert_command('start', A, CTX='524288', CHARGE='36864')
+        submitted = self.home / 'job-argv' / (PREFIX + A)
+        argv = submitted.read_text().splitlines()
+        self.assertEqual(argv[:3], ['/usr/bin/env', 'ROSTER_RESERVATION_MIB=36864', 'ROSTER_DRAFT_ID=none'])
         self.assertEqual(argv[4:], [str(worker), '--model', str(weights), '--package', str(weights) + '.splash',
                                     '--alias', 'Qwen4-35B-A3B-Uncensored-AD', '--host', '127.0.0.1',
-                                    '--port', '8091', '--ctx-size', '524288', '--sleep-idle-seconds', '300',
+                                    '--port', '8091', '--ctx-size', '524288', '--parallel', '2', '--sleep-idle-seconds', '300',
                                     '--temp', '0.6', '--top-p', '0.9', '--min-p', '0.0', '--repeat-penalty', '1.0'])
         # The next profile is back to 4K, but discovery must report the submitted profile until restart.
         self.assertEqual(self.assert_command('inspect-library', A).split(maxsplit=6)[3:6], ['524288', 'splash', '-'])
-        self.assertIn('Invalid response', self.assert_command('restart', A, code=1, CTX='524288', CHARGE='35839'))
+        self.assertIn('Invalid response', self.assert_command('restart', A, code=1, CTX='524288', CHARGE='36863'))
+        # A job registered before lanes existed has no --parallel; it keeps reading as its whole window.
+        submitted.write_text(submitted.read_text().replace('--parallel\n2\n', ''))
+        self.assertEqual(self.assert_command('inspect-library', A).split(maxsplit=6)[3:6], ['524288', 'splash', '-'])
         self.assertIn('untrusted helper', self.assert_command('restart', A, code=1, DAMAGED='1'))
         self.assertTrue(self.job(A).exists())
         self.assertNotIn('remove ', self.events.read_text())

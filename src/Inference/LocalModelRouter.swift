@@ -490,7 +490,8 @@ final class LocalModelRouter: ObservableObject {
                 if installed[id]?.isMLX == true { row["roster_backend"] = "mlx" }
                 if installed[id]?.isSplash == true {
                     row["roster_backend"] = "splash"
-                    row["roster_parallel_slots"] = 1
+                    // A running worker's own row says how many requests it serves at once.
+                    row["roster_parallel_slots"] = ((info?.advertised["meta"] as? [String: Any])?["total_slots"] as? Int) ?? 1
                 }
                 if let tps = installed[id]?.decodeTokPerSec ?? stats(for: id, isSplash: installed[id]?.isSplash == true)?.lastDecodeTokPerSec { row["roster_decode_tps"] = tps }
                 if let context, info?.context == nil {
@@ -516,7 +517,7 @@ final class LocalModelRouter: ObservableObject {
                 if let meta = target["meta"] { roleRow["meta"] = meta }
                 if target["roster_backend"] as? String == "splash" {
                     roleRow["roster_backend"] = "splash"
-                    roleRow["roster_parallel_slots"] = 1
+                    roleRow["roster_parallel_slots"] = target["roster_parallel_slots"] ?? 1
                 }
                 rows.append(roleRow)
             }

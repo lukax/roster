@@ -435,6 +435,7 @@ def check_lazy_start(port, proc, home, second):
         command('release-b')
         assert second.loading_probe.wait(timeout=2)
         assert len(second.calls) == before, 'Never forward using a planned context or guessed wire ID'
+        model['meta']['total_slots'] = 2  # what a Splash worker started with two lanes reports
         second.model = model
         assert a.result()['choices'][0]['message']['content'] == 'Réponse.'
         with other.getresponse() as response:
@@ -444,7 +445,10 @@ def check_lazy_start(port, proc, home, second):
                                                        COMPLETION: dict(other_body, model='wire-b')}
     assert fetch(port, CHAT, chat('fixture-b', 'now ready'))['model'] == 'wire-b'
     assert events().count('start fixture-b') == 1
-    assert next(r for r in fetch(port, '/v1/models')['data'] if r['id'] == 'fixture-b')['meta']['n_ctx'] == 8192
+    running = {r['id']: r for r in fetch(port, '/v1/models')['data']}
+    assert running['fixture-b']['meta']['n_ctx'] == 8192
+    # A running Splash model reports its own lane count, and so does a role that points at it.
+    assert running['fixture-b']['roster_parallel_slots'] == running['roster/fast']['roster_parallel_slots'] == 2
 
     abandoned = HTTPConnection(HOST, port, timeout=3)
     try:

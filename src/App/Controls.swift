@@ -1319,14 +1319,16 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     } else { m.plan = "blocked Could not verify the launch profile." }
                 }
                 if !m.needsSetup, let path = m.weightsPath {
-                    let records = ModelBenchmarkResult.load(id: m.id, controlRoot: root.appendingPathComponent("LocalModels"))
+                    let controlRoot = root.appendingPathComponent("LocalModels")
+                    let records = ModelBenchmarkResult.load(id: m.id, controlRoot: controlRoot)
                     if !records.isEmpty {
                         if PanelModel.verifiedEndpointState(state), let worker = ModelBenchmark.Worker.inspect(id: m.id, path: path, port: port, pid: m.workerPID) {
                             m.benchmark = records.first { $0.matches(worker.config) }
                         } else if m.isSplash {
                             if state == "stopped", let artifact = Hub.benchmarkIdentity(path: path, mlx: false) {
                                 let config = ModelBenchmarkResult.Config(modelID: m.id, artifact: artifact, backend: "splash",
-                                    contextTokens: m.slotContext, kvCache: "bf16", parallelSlots: 1,
+                                    contextTokens: m.slotContext, kvCache: "bf16",
+                                    parallelSlots: ParallelSlotsPreference.read(id: m.id, controlRoot: controlRoot, splash: true),
                                     draftPath: path + ".splash", mtp: false, generation: nil)
                                 m.benchmark = records.first { $0.matches(config) }
                             }

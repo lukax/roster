@@ -538,7 +538,7 @@ final class ChatSession: ObservableObject {
                 append(.notice, "Use /parallel in Workspace with an approved folder."); return false
             }
             guard supportsParallelDrafts else {
-                append(.notice, "Splash serves one request at a time. Use a normal Workspace request instead of /parallel."); return false
+                append(.notice, "/parallel is not available with Splash. Use a normal Workspace request instead."); return false
             }
             guard files.isEmpty else {
                 attachmentError = "Remove attachments and paste the shared function contract after /parallel."; return false

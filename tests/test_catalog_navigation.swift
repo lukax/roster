@@ -295,7 +295,7 @@ import Vision
         precondition(catalog.installingSplash && catalog.reviewRevisions(catalog.revision!) == [SplashPackage.uncensored.revision])
         let review = await snapshot("splash-install")
         let text = review.map(\.string).joined(separator: " ")
-        precondition(text.contains("Include Splash acceleration") && text.contains("220263cd") && text.contains("25 to 35 GiB"), text)
+        precondition(text.contains("Include Splash acceleration") && text.contains("220263cd") && text.contains("25 to 36 GiB"), text)
         press("Include Splash acceleration", in: review)
         await until("Splash opt-out didn't change the reviewed revision") { !catalog.installingSplash }
         precondition(catalog.reviewRevisions(catalog.revision!) == [catalog.revision!.sha])

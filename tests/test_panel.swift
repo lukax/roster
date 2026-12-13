@@ -1362,16 +1362,17 @@ import WebKit
         settingsRestarts.removeAll()
         for (id, caption) in [("hub-splash", "BF16 KV"), ("hub-mlx", "MLX manages")] {
             host.rootView = panel(id, mlx: id == "hub-mlx")
-            await ui.expect("single-slot backend", scrolling: true) { rows in
+            // Splash serves two lanes unless another count is saved; the saved 2 is its default, not an override.
+            await ui.expect("backend slot count", scrolling: true) { rows in
                 let text = rows.joined(separator: " ")
-                return text.contains(caption) && text.contains("1 slot") && (id != "hub-splash" || text.contains("Automatic settings"))
+                return text.contains(caption) && text.contains(id == "hub-splash" ? "2 slots" : "1 slot") && (id != "hub-splash" || text.contains("Automatic settings"))
             }
             if id == "hub-splash" {
                 await ui.expect("Splash header chips", scrolling: true) { $0.joined().contains("Splash") }
                 await ui.selectPopup("64K", excluding: "context per chat", item: "8K · 25 GiB")
                 await ui.expect("Splash chip applies") { _ in SplashContextPreference.read(id: id, controlRoot: root) == 8192 }
                 precondition(settingsRestarts == [id])
-                await ui.selectPopup("8K", excluding: "context per chat", item: "Auto (64K) · 26 GiB")
+                await ui.selectPopup("8K", excluding: "context per chat", item: "Auto (64K) · 27 GiB")
                 await ui.expect("Splash chip restores Automatic", scrolling: true) { rows in
                     SplashContextPreference.read(id: id, controlRoot: root) == nil && rows.joined().contains("64K context per chat")
                 }
@@ -1382,30 +1383,41 @@ import WebKit
             await ui.expect("backend-appropriate advanced controls", scrolling: true) { rows in
                 let text = rows.joined(separator: " ")
                 return text.contains(id == "hub-splash" ? "Splash context window" : "Sampling preset") &&
-                    !text.contains("Parallel slots") && !text.contains("Thinking budget") && !text.contains("Speculative decoding")
+                    text.contains("Parallel slots") == (id == "hub-splash") && !text.contains("Thinking budget") && !text.contains("Speculative decoding")
             }
             await ui.expect("sampling applies to every backend", scrolling: true) { $0.joined().contains("Sampling preset") }
             if id == "hub-splash" {
                 await ui.expect("current Splash reservation and budget", scrolling: true) { $0.joined().contains("88 GiB model memory budget") }
+                // Slots are a Splash setting too: each choice shows its reservation, and a saved one restarts the model.
+                await ui.selectPopup("2 slots", excluding: "KV", item: "4 slots · 27 GiB")
+                await ui.expect("saved Splash slots", scrolling: true) { rows in
+                    ParallelSlotsPreference.read(id: id, controlRoot: root, splash: true) == 4 && rows.joined(separator: " ").contains("Saved overrides: slots")
+                }
+                await ui.selectPopup("4 slots", excluding: "KV", item: "2 slots · 27 GiB")
+                await ui.expect("default Splash slots", scrolling: true) { rows in
+                    ParallelSlotsPreference.read(id: id, controlRoot: root, splash: true) == 2 && rows.joined(separator: " ").contains("Automatic settings")
+                }
+                precondition(settingsRestarts == [id, id])
+                settingsRestarts.removeAll()
                 // The selected 512K fits until the next budget refresh.
                 try "25\n".write(to: budgetFile, atomically: true, encoding: .utf8)
-                await ui.selectPopup("Auto (", item: "512K · 35 GiB")
+                await ui.selectPopup("Auto (", item: "512K · 36 GiB")
                 await ui.expect("saved Splash profile with its full charge", scrolling: true) { rows in
                     let text = rows.joined(separator: " ")
-                    return text.contains("512K context per chat") && text.contains("reserves 35 GiB") && text.contains("Saved overrides: Splash context")
+                    return text.contains("512K context per chat") && text.contains("reserves 36 GiB") && text.contains("Saved overrides: Splash context")
                 }
                 precondition(settingsRestarts == [id] && SplashContextPreference.read(id: id, controlRoot: root) == 524_288)
                 await ui.expect("over-budget Splash context recovery", scrolling: true) { $0.joined().contains("Saved context exceeds") }
                 await ui.selectPopup("512K", excluding: "context per chat", item: "256K · 30 GiB · over budget")
                 precondition(settingsRestarts == [id] && SplashContextPreference.read(id: id, controlRoot: root) == 262_144)
-                await ui.selectPopup("256K", excluding: "context per chat", item: "Auto (32K) · 25 GiB")
+                await ui.selectPopup("256K", excluding: "context per chat", item: "Auto (8K) · 25 GiB")
                 await ui.expect("restored automatic Splash profile", scrolling: true) { rows in
                     let text = rows.joined(separator: " ")
-                    return text.contains("32K context per chat") && text.contains("reserves 25 GiB") && text.contains("Automatic settings")
+                    return text.contains("8K context per chat") && text.contains("reserves 25 GiB") && text.contains("Automatic settings")
                 }
                 precondition(settingsRestarts == [id, id] && SplashContextPreference.read(id: id, controlRoot: root) == nil)
                 precondition(ContextPreference.read(id: id, controlRoot: root) == llamaContext)
-                precondition(ParallelSlotsPreference.read(id: id, controlRoot: root) == 2)
+                precondition(ParallelSlotsPreference.read(id: id, controlRoot: root, splash: true) == 2)
             }
         }
     }

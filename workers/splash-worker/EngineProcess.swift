@@ -14,10 +14,11 @@ final class SplashChild: @unchecked Sendable {
         let executable = try Self.sealedEngine()
         let budget: String
         if let reservation = ProcessInfo.processInfo.environment["ROSTER_RESERVATION_MIB"] {
-            guard let mib = UInt64(reservation), mib > 0, mib <= UInt64.max >> 20 else {
+            // The reservation covers this process too; the engine's cap is what remains.
+            guard let mib = UInt64(reservation), mib > UInt64(SplashPackage.outsideEngineMiB), mib <= UInt64.max >> 20 else {
                 throw SplashEngineError.invalid("Invalid Roster memory reservation.")
             }
-            budget = String(mib << 20)
+            budget = String((mib - UInt64(SplashPackage.outsideEngineMiB)) << 20)
         } else { budget = "auto" }
         let fm = FileManager.default
         home = fm.temporaryDirectory.appendingPathComponent("roster-splash-\(UUID().uuidString)", isDirectory: true)

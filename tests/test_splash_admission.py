@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import unittest
 
-from test_lifecycle import SPLASH_RESERVATION_MIB, compile_admission
+from test_lifecycle import SPLASH_RESERVATION_MIB, compile_admission, splash_reservation_mib
 
 
 class SplashAdmission(unittest.TestCase):
@@ -136,10 +136,21 @@ class SplashAdmission(unittest.TestCase):
             self.assertEqual(call('--splash-install-supported'), 'ok')
 
             def splash(ctx):
-                return [f'{SPLASH_RESERVATION_MIB[ctx]} splash {ctx} 1 bf16 none none', str(model), '-', '-', str(bundle)]
+                return [f'{SPLASH_RESERVATION_MIB[ctx]} splash {ctx} 2 bf16 none none', str(model), '-', '-', str(bundle)]
 
             auto = max(ctx for ctx, charge in SPLASH_RESERVATION_MIB.items() if ctx <= 65536 and charge <= budget * 1024)
             self.assertEqual(call('--profile', model_id).splitlines(), splash(auto))
+            # Two lanes without a saved count; a saved 1, 2 or 4 is charged as saved; anything else is the default.
+            lanes = control / 'parallel' / model_id
+            lanes.parent.mkdir()
+            for saved, served in (('1', 1), ('4', 4), ('2', 2), ('3', 2), ('0', 2), ('two', 2)):
+                with self.subTest(lanes=saved):
+                    lanes.write_text(saved + '\n')
+                    fits = max(ctx for ctx in SPLASH_RESERVATION_MIB if ctx <= 65536 and splash_reservation_mib(ctx, served) <= budget * 1024)
+                    self.assertEqual(call('--profile', model_id).splitlines()[0],
+                                     f'{splash_reservation_mib(fits, served)} splash {fits} {served} bf16 none none')
+            lanes.unlink()
+            lanes.parent.rmdir()
             self.assertEqual(call('--splash-available', model_id), 'ok')
             self.assertFalse(choice.exists(), 'automatic selection must not persist an override')
             window = control / 'splash-ctx' / model_id
@@ -183,14 +194,19 @@ class SplashAdmission(unittest.TestCase):
             original.replace(worker)
 
             choice.write_text('splash\n')
+            # llama.cpp's context and speculation choices do not reach Splash; the saved slot count does.
             for name, setting in [('ctx', '65536 q4'), ('parallel', '4'), ('spec', 'dflash2-code')]:
                 (control / name).mkdir()
                 (control / name / model_id).write_text(setting + '\n')
-            self.assertEqual(call('--profile', model_id).splitlines(), splash(auto))
+
+            def four(ctx):
+                return [f'{splash_reservation_mib(ctx, 4)} splash {ctx} 4 bf16 none none'] + splash(ctx)[1:]
+            fits = max(ctx for ctx in SPLASH_RESERVATION_MIB if ctx <= 65536 and splash_reservation_mib(ctx, 4) <= budget * 1024)
+            self.assertEqual(call('--profile', model_id).splitlines(), four(fits))
             window.write_text('8192\n')
-            self.assertEqual(call('--profile', model_id).splitlines(), splash(8192))
+            self.assertEqual(call('--profile', model_id).splitlines(), four(8192))
             choice.unlink()
-            self.assertEqual(call('--profile', model_id).splitlines(), splash(8192))
+            self.assertEqual(call('--profile', model_id).splitlines(), four(8192))
             self.assertEqual((control / 'ctx' / model_id).read_text(), '65536 q4\n')
             (control / 'spec' / model_id).unlink()  # llama.cpp would otherwise require a paired draft.
             (bundle / 'draft/config.json').write_bytes(b'changed')

@@ -77,10 +77,10 @@ enum SplashContextPreference {
     static let options = [minimumTokens, 8192, 16384, 32768, 65536, 131072, 262144, 524288]
     static let automaticCeiling = 65_536
 
-    // The reservation is the Metal memory cap the worker passes to the engine, measured for the
-    // prepared BF16 package on a 128 GiB M5 Max (governance/PROGRESS.md, "Splash context"). The
-    // engine allocates KV as prompts arrive and fills what the window leaves with cached prefixes,
-    // so its footprint grows toward this cap and stops below it.
+    // The reservation is the engine's Metal memory cap plus what the job holds outside it, measured
+    // for the prepared BF16 package on a 128 GiB M5 Max (governance/PROGRESS.md, "Splash context"
+    // and "Splash lanes"). The engine allocates KV as prompts arrive and fills what the window
+    // leaves with cached prefixes, so its footprint grows toward its cap and stops below it.
 
     /// Hardware qualification, not a memory need: Splash has only run on Macs with this budget.
     static let qualifiedBudgetMiB = 52 * 1024
@@ -95,22 +95,25 @@ enum SplashContextPreference {
     static let sidePrefixMiB = kvMiB(tokens: 32_768) * 5 / 4
     /// Cached states of the window's own request (up to 0.3 GiB observed) and extent rounding.
     static let runtimeMarginMiB = 512
-    /// One more lane's recurrent state in the engine's plan. Not measured under concurrent
-    /// requests; nothing depends on it while Splash serves one lane.
-    static let additionalLaneMiB = 136
+    /// One more lane once it has served a request: its recurrent state (135 MiB in the engine's
+    /// plan), wider decode buffers and its draft state. The engine's footprint with two lanes in
+    /// use was 151, 303 and 201 MiB above one lane's at 4K, 128K and 512K; an unused lane costs
+    /// nothing measurable.
+    static let additionalLaneMiB = 320
 
     /// BF16 KV takes 675,840 bytes per 32-token page: 165 MiB per 8,192 tokens.
     static func kvMiB(tokens: Int) -> Int { (tokens * 165 + 8191) / 8192 }
 
-    static func reservationMiB(for tokens: Int, lanes: Int = 1) -> Int {
+    static func reservationMiB(for tokens: Int, lanes: Int) -> Int {
         let mib = residentBaseMiB + kvMiB(tokens: tokens) + sidePrefixMiB + runtimeMarginMiB + (lanes - 1) * additionalLaneMiB
+            + SplashPackage.outsideEngineMiB
         return (mib + 1023) / 1024 * 1024
     }
 
     /// Automatic: the largest window up to 64K whose reservation fits the model
     /// budget, so coding agents fit by default. 4K is the smallest window offered.
-    static func automatic(budgetGiB: Double) -> Int {
-        options.last { $0 <= automaticCeiling && Double(reservationMiB(for: $0)) <= budgetGiB * 1024 } ?? minimumTokens
+    static func automatic(budgetGiB: Double, lanes: Int) -> Int {
+        options.last { $0 <= automaticCeiling && Double(reservationMiB(for: $0, lanes: lanes)) <= budgetGiB * 1024 } ?? minimumTokens
     }
 
     /// An explicit window, or nil for Automatic.
@@ -287,8 +290,8 @@ struct NextStartProfile {
               let slots = Int(parts[3]), ParallelSlotsPreference.options.contains(slots), pool.isMultiple(of: slots) else { return nil }
         switch backend {
         case .splash:
-            guard SplashContextPreference.options.contains(pool), mib >= SplashContextPreference.reservationMiB(for: pool),
-                  slots == 1, parts[4] == "bf16", files.last == target + ".splash" else { return nil }
+            guard SplashContextPreference.options.contains(pool), mib >= SplashContextPreference.reservationMiB(for: pool, lanes: slots),
+                  parts[4] == "bf16", files.last == target + ".splash" else { return nil }
         case .cpu: guard slots == 1, parts[4] == "f16" else { return nil }
         case .metal, .mlx:
             guard backend != .mlx || slots == 1, KVCacheQuantization(rawValue: String(parts[4])) != nil else { return nil }
@@ -296,7 +299,8 @@ struct NextStartProfile {
         let strategy = parts.count == 8 ? SpeculationStrategy(rawValue: String(parts[7])) : nil
         guard parts.count == 7 || strategy != nil else { return nil }
         self.backend = backend; reservedMiB = mib; self.slots = slots
-        context = pool / slots; kv = parts[4].uppercased(); speculation = strategy
+        // llama.cpp divides its pool among the slots; every Splash lane may hold the whole window.
+        context = backend == .splash ? pool : pool / slots; kv = parts[4].uppercased(); speculation = strategy
         let draft = files[files.startIndex + 1], projector = files[files.startIndex + 2]
         draftPath = draft == "-" ? nil : String(draft)
         projectorPath = projector == "-" ? nil : String(projector)
@@ -405,16 +409,23 @@ struct ModelContextInfo: Equatable, Sendable {
 
 enum ParallelSlotsPreference: Equatable, Sendable {
     static let options: [Int] = [1, 2, 4]
+    /// Splash serves two lanes unless another count was saved: a side request (a title, a
+    /// subagent) then runs beside a session's reply instead of waiting for it to end
+    /// (governance/PROGRESS.md, "Splash lanes").
+    static let splashDefault = 2
 
-    static func read(id: String, controlRoot: URL) -> Int {
+    static func fallback(splash: Bool) -> Int { splash ? splashDefault : 1 }
+
+    /// The saved count; without one, or with one that is not offered, the backend's default.
+    static func read(id: String, controlRoot: URL, splash: Bool = false) -> Int {
         guard let line = SafeProfileFile.readLine(subdirectory: "parallel", id: id, controlRoot: controlRoot),
-              let value = Int(line), options.contains(value) else { return 1 }
+              let value = Int(line), options.contains(value) else { return fallback(splash: splash) }
         return value
     }
 
-    static func write(_ slots: Int, id: String, controlRoot: URL) throws {
+    static func write(_ slots: Int, id: String, controlRoot: URL, splash: Bool = false) throws {
         guard options.contains(slots) else { throw ModelRuntimeProfileError.invalidIdentifier }
-        try SafeProfileFile.writeLine(slots == 1 ? nil : "\(slots)", subdirectory: "parallel", id: id, controlRoot: controlRoot)
+        try SafeProfileFile.writeLine(slots == fallback(splash: splash) ? nil : "\(slots)", subdirectory: "parallel", id: id, controlRoot: controlRoot)
     }
 }
 

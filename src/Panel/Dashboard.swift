@@ -453,7 +453,7 @@ struct Dashboard: View {
                             .contentShape(Capsule())
                             .fixedSize()
                             .help(m.isSplash
-                                  ? "Splash accelerated backend — runs a prepared high-speed Metal package for this model (single slot)."
+                                  ? "Splash accelerated backend — runs a prepared high-speed Metal package for this model."
                                   : "Native Apple Silicon MLX backend — runs directly on unified memory with Apple’s MLX framework.")
                     }
                     if m.hasVision {

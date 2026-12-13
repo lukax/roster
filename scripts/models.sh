@@ -83,13 +83,15 @@ submitted_value() {
         budget=(backend=="default" ? "default" : "-")
         for (i=1; i<n; i++) {
           if (argv[i]=="--ctx-size") ctx=argv[i+1]
-          if (backend=="default" && argv[i]=="--parallel") slots=argv[i+1]
+          if (backend!="mlx" && argv[i]=="--parallel") slots=argv[i+1]
           if (backend=="default" && argv[i]=="--reasoning-budget" && argv[i+1] ~ /^(-1|0|[1-9][0-9]*)$/ &&
               argv[i+1]+0<=2147483647) budget=argv[i+1]
           if (service==deepseek && argv[i] ~ /\/deepseek\/run\.sh$/ && argv[i+1]=="--worker") {if (ctx==0) ctx=4096; slots=1}
         }
-        if (backend!="default") slots=1
-        window=(ctx ~ /^[1-9][0-9]*$/ && ctx+0<=2147483647 && slots ~ /^[124]$/) ? int(ctx/slots) : 0
+        # MLX serves one request; a Splash job registered before lanes existed has no --parallel.
+        if (backend=="mlx" || (backend=="splash" && slots==0)) slots=1
+        # llama.cpp divides its pool among the slots; every Splash lane may hold the whole window.
+        window=(ctx ~ /^[1-9][0-9]*$/ && ctx+0<=2147483647 && slots ~ /^[124]$/) ? (backend=="splash" ? ctx+0 : int(ctx/slots)) : 0
       }
       for (i=1; i<=n; i++) if (argv[i]=="--port") {
         value=argv[i+1]
@@ -326,7 +328,7 @@ capture_profile() {
 $profile
 EOF
   case "$reservation:$ctx" in *[!0-9:]*|0*|*:0*|:*|*:) return 1;; esac
-  case "$mode_kind:$slots:$cache_type" in metal:[124]:q4|metal:[124]:q8|metal:[124]:f16|cpu:1:f16|mlx:1:q4|mlx:1:q8|mlx:1:f16|splash:1:bf16) ;; *) return 1;; esac
+  case "$mode_kind:$slots:$cache_type" in metal:[124]:q4|metal:[124]:q8|metal:[124]:f16|cpu:1:f16|mlx:1:q4|mlx:1:q8|mlx:1:f16|splash:[124]:bf16) ;; *) return 1;; esac
   case "$spec_hint" in ""|off|ngram-simple|mtp|mtp-k1|draft-simple|draft-dflash|draft-dflash2|draft-dflash2-prob|draft-dflash2-code|draft-eagle3|draft-dspark) ;; *) return 1;; esac
   case "$spec_hint:$draft_id" in
     draft-*:none) return 1;;
@@ -356,12 +358,13 @@ EOF
       [ -f "$helpers/splash-worker" ] && [ ! -L "$helpers/splash-worker" ] && [ -x "$helpers/splash-worker" ] || {
       verdict='blocked Cannot verify the bundled Splash helper location.'; return 1
     }
-    # Independently enforce the prepared package's BF16 engine cap, as SplashContextPreference
-    # computes it: resident base, the window's KV at 165 MiB per 8,192 tokens, side-prefix room
-    # and the runtime margin, in whole GiB.
+    # Independently enforce the prepared package's BF16 reservation, as SplashContextPreference
+    # computes it: resident base, the window's KV at 165 MiB per 8,192 tokens, side-prefix room,
+    # the runtime margin, 320 MiB for each lane past the first and 512 MiB outside the engine's
+    # cap, in whole GiB.
     case "$ctx" in
       4096|8192|16384|32768|65536|131072|262144|524288)
-        splash_min_mib=$(((23234 + (ctx * 165 + 8191) / 8192 + 825 + 512 + 1023) / 1024 * 1024));;
+        splash_min_mib=$(((23234 + (ctx * 165 + 8191) / 8192 + 825 + 512 + (slots - 1) * 320 + 512 + 1023) / 1024 * 1024));;
       *) return 1;;
     esac
     [ "$reservation" -ge "$splash_min_mib" ] &&
@@ -378,7 +381,8 @@ EOF
       }
     fi
   fi
-  profile_slot=$((ctx / slots))
+  # llama.cpp divides its pool among the slots; every Splash lane may hold the whole window.
+  if [ "$mode_kind" = splash ]; then profile_slot=$ctx; else profile_slot=$((ctx / slots)); fi
   return 0
 }
 
@@ -687,7 +691,7 @@ submit_job() {
       fi;;
     esac
     if [ "$mode_kind" = splash ]; then
-      set -- "$helpers/splash-worker" --model "$weights" --package "$splash_package" --alias "$alias" --host 127.0.0.1 --port "$port" --ctx-size "$ctx"
+      set -- "$helpers/splash-worker" --model "$weights" --package "$splash_package" --alias "$alias" --host 127.0.0.1 --port "$port" --ctx-size "$ctx" --parallel "$slots"
     elif [ "$mode_kind" = mlx ]; then
       case "$cache_type" in
         q4) kv_bits=4;;

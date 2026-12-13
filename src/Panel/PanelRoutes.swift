@@ -475,7 +475,7 @@ struct ModelPanel: View {
                                 .background(Color.teal.opacity(0.12), in: Capsule())
                                 .contentShape(Capsule()).fixedSize()
                                 .help(model.isSplash
-                                      ? "Splash accelerated backend — runs a prepared high-speed Metal package for this model (single slot)."
+                                      ? "Splash accelerated backend — runs a prepared high-speed Metal package for this model."
                                       : "Native Apple Silicon MLX backend — runs directly on unified memory with Apple’s MLX framework.")
                         }
                         if model.hasVision {
@@ -772,7 +772,7 @@ struct ModelPanel: View {
         if let ctx = model.contextTokens ?? preview.profile?.context {
             let title = ContextPreference.formatTokens(ctx) + suffix
             if let profile = preview.profile, profile.backend == .splash {
-                SplashContextEditor(model: model, controlRoot: controlRoot, tokens: profile.context,
+                SplashContextEditor(model: model, controlRoot: controlRoot, tokens: profile.context, slots: profile.slots,
                     applySettingsRestart: applySettingsRestart, saved: preview.refresh,
                     feedback: Binding(get: { preview.splashFeedback }, set: { preview.splashFeedback = $0 }),
                     chip: title)
@@ -1323,6 +1323,7 @@ private final class ModelLaunchPreview: ObservableObject {
             if choice != .automatic { names.append("backend") }
             if let profile, profile.backend == .splash {
                 if SplashContextPreference.read(id: id, controlRoot: controlRoot) != nil { names.append("Splash context") }
+                if ParallelSlotsPreference.read(id: id, controlRoot: controlRoot, splash: true) != ParallelSlotsPreference.splashDefault { names.append("slots") }
                 if SamplingPreset.override(id: id, controlRoot: controlRoot) != nil { names.append("sampling") }
             } else if choice != .splash {
                 if ContextPreference.read(id: id, controlRoot: controlRoot) != .auto { names.append("context") }
@@ -1389,7 +1390,7 @@ private struct ModelInferenceSettings: View {
                         .font(.callout)
                     Text(verbatim: "\(profile.slots) \(profile.slots == 1 ? "slot" : "slots") · \(profile.kv) KV · reserves \(SizeText.gib(Double(profile.reservedMiB) / 1024)) on start")
                     if profile.backend == .splash {
-                        Text("Splash uses the prepared DFlash2 draft. Only context and sampling settings apply.")
+                        Text("Splash uses the prepared DFlash2 draft. Only context, slots and sampling settings apply.")
                     } else if profile.backend == .mlx {
                         Text("MLX manages decoding and serves one request at a time.")
                     } else if let strategy = profile.speculation {
@@ -1414,8 +1415,12 @@ private struct ModelInferenceSettings: View {
                     if preview.loading {
                         Text("Checking next start…")
                     } else if let profile = preview.profile, profile.backend == .splash {
-                        SplashContextEditor(model: model, controlRoot: controlRoot, tokens: profile.context,
+                        SplashContextEditor(model: model, controlRoot: controlRoot, tokens: profile.context, slots: profile.slots,
                                             applySettingsRestart: applySettingsRestart, saved: preview.refresh, feedback: $preview.splashFeedback)
+                        Divider()
+                        SplashSlotsEditor(model: model, controlRoot: controlRoot, tokens: profile.context, slots: profile.slots,
+                                          budgetGiB: preview.contextInfo?.budgetGiB,
+                                          applySettingsRestart: applySettingsRestart, saved: preview.refresh, feedback: $preview.splashFeedback)
                         Divider()
                         ModelSamplingEditor(model: model, controlRoot: controlRoot, applySettingsRestart: applySettingsRestart, saved: preview.refresh)
                     } else if preview.backend != .splash {
@@ -1546,7 +1551,7 @@ private final class SplashContextForm: ObservableObject {
 }
 
 private struct SplashContextEditor: View {
-    let model: PanelModel, controlRoot: URL, tokens: Int
+    let model: PanelModel, controlRoot: URL, tokens: Int, slots: Int
     let applySettingsRestart: (String) -> Void, saved: () -> Void
     @Binding var feedback: String
     @StateObject private var form = SplashContextForm()
@@ -1558,10 +1563,10 @@ private struct SplashContextEditor: View {
         do {
             try SplashContextPreference.write(choice, id: model.id, controlRoot: controlRoot)
             // Restart only if the next start differs from what is serving and fits the budget.
-            let target = form.budgetGiB.map { choice ?? SplashContextPreference.automatic(budgetGiB: $0) }
+            let target = form.budgetGiB.map { choice ?? SplashContextPreference.automatic(budgetGiB: $0, lanes: slots) }
             let registered = PanelModel.registered(model.state) && target.map { target in
                 target != model.contextTokens &&
-                    Double(SplashContextPreference.reservationMiB(for: target)) <= form.budgetGiB! * 1024
+                    Double(SplashContextPreference.reservationMiB(for: target, lanes: slots)) <= form.budgetGiB! * 1024
             } == true
             feedback = registered ? "Applying and restarting…" : "Saved for next start."
             ModelActivity.shared.record("Saved Splash context window.", model: model.name)
@@ -1574,16 +1579,16 @@ private struct SplashContextEditor: View {
     }
 
     private func label(_ choice: Int?) -> String {
-        guard let tokens = choice ?? form.budgetGiB.map(SplashContextPreference.automatic) else { return "Auto" }
+        guard let tokens = choice ?? form.budgetGiB.map({ SplashContextPreference.automatic(budgetGiB: $0, lanes: slots) }) else { return "Auto" }
         let size = ContextPreference.formatTokens(tokens)
-        let gib = Double(SplashContextPreference.reservationMiB(for: tokens)) / 1024
+        let gib = Double(SplashContextPreference.reservationMiB(for: tokens, lanes: slots)) / 1024
         return "\(choice == nil ? "Auto (\(size))" : size) · \(SizeText.gib(gib))"
     }
 
     @ViewBuilder private var choices: some View {
         Button(label(nil)) { apply(nil) }
         ForEach(SplashContextPreference.options, id: \.self) { choice in
-            let over = form.budgetGiB.map { Double(SplashContextPreference.reservationMiB(for: choice)) > $0 * 1024 } == true
+            let over = form.budgetGiB.map { Double(SplashContextPreference.reservationMiB(for: choice, lanes: slots)) > $0 * 1024 } == true
             Button(label(choice) + (over ? " · over budget" : "")) { apply(choice) }
         }
     }
@@ -1606,7 +1611,7 @@ private struct SplashContextEditor: View {
                     .disabled(form.budgetGiB == nil)
             }
             if let budgetGiB = form.budgetGiB {
-                if Double(SplashContextPreference.reservationMiB(for: tokens)) / 1024 > budgetGiB {
+                if Double(SplashContextPreference.reservationMiB(for: tokens, lanes: slots)) / 1024 > budgetGiB {
                     Text("Saved context exceeds the \(SizeText.gib(budgetGiB)) budget. Choose a smaller window before starting.")
                         .foregroundStyle(.orange)
                 } else {
@@ -1627,6 +1632,54 @@ private struct SplashContextEditor: View {
                 form.budgetGiB = ok ? ModelContextInfo.parse(text)?.budgetGiB : nil
                 form.message = form.budgetGiB != nil ? "" : text.hasPrefix("blocked ") ? String(text.dropFirst(8)) : "Model memory budget unavailable."
             }
+    }
+}
+
+/// How many requests Splash serves at once. Each choice shows what the next start reserves with it.
+private struct SplashSlotsEditor: View {
+    let model: PanelModel, controlRoot: URL, tokens: Int, slots: Int
+    let budgetGiB: Double?
+    let applySettingsRestart: (String) -> Void, saved: () -> Void
+    @Binding var feedback: String
+
+    private func apply(_ choice: Int) {
+        guard choice != ParallelSlotsPreference.read(id: model.id, controlRoot: controlRoot, splash: true) else { return }
+        do {
+            try ParallelSlotsPreference.write(choice, id: model.id, controlRoot: controlRoot, splash: true)
+            // Restart only onto a profile that still fits the budget.
+            let registered = PanelModel.registered(model.state) && budgetGiB.map {
+                Double(SplashContextPreference.reservationMiB(for: tokens, lanes: choice)) <= $0 * 1024
+            } == true
+            feedback = registered ? "Applying and restarting…" : "Saved for next start."
+            ModelActivity.shared.record("Saved Splash parallel slots.", model: model.name)
+            saved()
+            if registered { applySettingsRestart(model.id) }
+        } catch {
+            feedback = error.localizedDescription
+            ModelActivity.shared.record("Could not save Splash parallel slots.", model: model.name, error: true)
+        }
+    }
+
+    private func label(_ choice: Int) -> String {
+        let mib = SplashContextPreference.reservationMiB(for: tokens, lanes: choice)
+        let over = budgetGiB.map { Double(mib) > $0 * 1024 } == true
+        return "\(choice) \(choice == 1 ? "slot" : "slots") · \(SizeText.gib(Double(mib) / 1024))" + (over ? " · over budget" : "")
+    }
+
+    var body: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Parallel slots").font(.callout)
+                Text("Requests served at once, each with the whole window").font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Menu {
+                ForEach(ParallelSlotsPreference.options, id: \.self) { choice in Button(label(choice)) { apply(choice) } }
+            } label: { Text(verbatim: label(slots)) }
+                .accessibilityLabel("Splash parallel slots")
+                .frame(maxWidth: 190, alignment: .trailing)
+        }.controlSize(.small).padding(.vertical, 9)
+            .help("With 2 slots a side request (a title, a subagent) runs beside a reply instead of waiting for it; further requests wait their turn. The costs: two new long prompts read together finish about 6% later than one after the other, a new long prompt halves a running reply’s speed while it is read, and replies generated side by side are not token-identical to ones generated alone (nor are repeats of one). Each slot past the first reserves 320 MiB.")
     }
 }
 
