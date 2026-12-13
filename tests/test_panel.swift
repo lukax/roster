@@ -1040,8 +1040,9 @@ import WebKit
         }
         @MainActor func checkReadyRows() async throws {
             // Exercise two native ready rows without starting another memory-intensive server.
-            let models = [PanelModel(id: "a", name: "Model A", state: "ready", port: 8001),
-                          PanelModel(id: "b", name: "Model B", state: "ready", port: 8002)]
+            // Whole words: text recognition reads a lone capital "A" as its Cyrillic look-alike.
+            let models = [PanelModel(id: "a", name: "Alpha", state: "ready", port: 8001),
+                          PanelModel(id: "b", name: "Bravo", state: "ready", port: 8002)]
             var selected: [String] = []
             let view = NSHostingView(rootView: Dashboard(models: models, busy: false) { action in
                 switch action {
@@ -1061,12 +1062,12 @@ import WebKit
             try VNImageRequestHandler(cgImage: image.cgImage!).perform([request])
             let hits = try (request.results ?? []).compactMap { observation -> CGPoint? in
                 guard let line = observation.topCandidates(1).first,
-                      let word = line.string.range(of: #"Model [AB]\b"#, options: .regularExpression),
+                      let word = line.string.range(of: #"\b(Alpha|Bravo)\b"#, options: .regularExpression),
                       let box = try line.boundingBox(for: word)?.boundingBox else { return nil }
                 let y = view.isFlipped ? 1 - box.midY : box.midY
                 return view.convert(NSPoint(x: box.midX * view.bounds.width, y: y * view.bounds.height), to: nil)
             }.sorted { $0.y > $1.y }
-            require(hits.count == models.count, "Expected two visible model names")
+            require(hits.count == models.count, "Expected two visible model names, read \((request.results ?? []).compactMap { $0.topCandidates(1).first?.string })")
             for (index, point) in hits.enumerated() {
                 for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
                     let click = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
