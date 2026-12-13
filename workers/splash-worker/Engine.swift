@@ -190,8 +190,11 @@ final class SplashEngine: @unchecked Sendable {
         return try text.withUTF8 { try tokenizer.result(splash_tokenize(tokenizer.handle, $0.baseAddress, $0.count)).tokens }
     }
 
+    /// `onAccepted` runs once, before any text: when the engine starts the request, or has held it
+    /// `verdictSeconds` without refusing it. A request the engine refuses sooner never reaches it.
+    static let verdictSeconds = 1.0
     func generate(_ prompt: SplashPrompt, maxTokens: Int, sampling s: SplashSampling, thinking: SplashThinking? = nil, cachePrompt: Bool = true,
-                  cancelled: () -> Bool, onProgress: ((Int, UInt64) throws -> Void)? = nil,
+                  cancelled: () -> Bool, onAccepted: (() throws -> Void)? = nil, onProgress: ((Int, UInt64) throws -> Void)? = nil,
                   onControl: ((String) throws -> Void)? = nil,
                   onText: (String) throws -> Void) throws -> SplashMetrics {
         let tokens = prompt.tokens
@@ -231,24 +234,33 @@ final class SplashEngine: @unchecked Sendable {
         if thinking != nil { frame.integer(UInt32(tokenizer.endThink)) }
 
         try send(frame, within: 120)
-        var cancelDeadline: Double?, callbackError: Error?
-        func checkCancel() throws {
-            if let cancelDeadline {
-                if SplashLink.now >= cancelDeadline { throw SplashEngineError.transport("Splash did not acknowledge cancellation.") }
-            } else if callbackError != nil || cancelled() {
-                var cancel = SplashWire.header(2, 8); cancel.integer(id)
-                cancelDeadline = SplashLink.now + 5
-                try send(cancel, within: 5)
+        let sentAt = SplashLink.now
+        var cancel = SplashCancel(), callbackError: Error?, accepted = false
+        func cancelIfAsked() throws {
+            guard callbackError != nil || cancelled() else { return }
+            try cancel.send {
+                var frame = SplashWire.header(2, 8); frame.integer(id)
+                try send(frame, within: 5)
             }
+        }
+        func accept() throws {
+            guard !accepted, cancel.sent == nil else { return }
+            accepted = true
+            do { try onAccepted?() } catch { callbackError = error; try cancelIfAsked() }
         }
         var cached: Int?, matched = 0, emitted = 0, firstBatch = 0, lastDecodeUS: UInt64 = 0
         var progress = -1, progressUS: UInt64 = 0, decoder = PieceDecoder()
         while true {
-            try checkCancel()
+            try cancelIfAsked()
             let frames = try inbox.take(id, wait: 0.1)
-            // The engine reports prefill progress and tokens as it works: none for any request is a stall.
-            guard !frames.isEmpty || (SplashLink.now < deadline && inbox.silence < 120) else {
-                throw SplashEngineError.transport("Splash engine timed out.")
+            if frames.isEmpty {
+                // Only a request with nothing queued can be out of time: an acknowledgement that
+                // arrived while CANCEL waited to be written is read before any clock.
+                if cancel.unanswered(silence: inbox.silence) { throw SplashEngineError.transport("Splash did not acknowledge cancellation.") }
+                // The engine reports prefill progress and tokens as it works: none for any request is a stall.
+                guard SplashLink.now < deadline && inbox.silence < 120 else { throw SplashEngineError.transport("Splash engine timed out.") }
+                // Held without a verdict, as when it waits for another request's memory: the request stands.
+                if SplashLink.now - sentAt >= Self.verdictSeconds { try accept() }
             }
             for (kind, b) in frames {
                 switch kind {
@@ -260,6 +272,7 @@ final class SplashEngine: @unchecked Sendable {
                     guard cached == nil, b.u32(8) < lanes, b.u32(12) <= b.u32(16), b.u32(16) <= tokens.count,
                           b[20] <= 2, b[21] <= 1, b[22] <= 3 else { throw SplashEngineError.frame }
                     cached = b.u32(12); matched = b.u32(16)
+                    try accept()
                 case 0x108:
                     guard let cached, emitted == 0, (cached...tokens.count).contains(b.u32(8)), b.u32(8) > progress,
                           b.u64(12) >= progressUS else { throw SplashEngineError.frame }
@@ -277,29 +290,29 @@ final class SplashEngine: @unchecked Sendable {
                         let token = b.u32(16 + i * 4)
                         guard token < tokenizer.count else { throw SplashEngineError.frame }
                         let id = Int32(token)
-                        guard cancelDeadline == nil, !stops.contains(id) else { continue }
+                        guard cancel.sent == nil, !stops.contains(id) else { continue }
                         if let onControl, let marker = tokenizer.channels[id] {
                             // Only a real control ID changes channels. A sequence of ordinary
                             // tokens spelling e.g. "<tool_call>" remains literal text.
                             do { try decoder.emit(final: true, onText); try onControl(marker) }
-                            catch { callbackError = error; try checkCancel() }
+                            catch { callbackError = error; try cancelIfAsked() }
                         } else {
                             try decoder.append(id, using: tokenizer.handle)
                         }
                     }
-                    if cancelDeadline == nil {
+                    if cancel.sent == nil {
                         do { try decoder.emit(onText); try onProgress?(emitted, elapsed) }
-                        catch { callbackError = error; try checkCancel() }
+                        catch { callbackError = error; try cancelIfAsked() }
                     }
                 case 0x104:
                     let reason = b[8], bounded = b[9]
                     guard b.u32(10) == tokens.count, b.u32(14) == emitted, reason <= 2, bounded <= 1,
                           bounded == 0 || reason == 1, reason != 1 || (bounded == 1 ? emitted < maxTokens : emitted == maxTokens),
-                          cached != nil || (cancelDeadline != nil && reason == 2 && emitted == 0),
+                          cached != nil || (cancel.sent != nil && reason == 2 && emitted == 0),
                           b.u32(50) <= b.u32(46), b.u32(54) <= b.u32(46), b.u32(58) == 0 else { throw SplashEngineError.frame }
                     terminal = true
                     if let callbackError { throw callbackError }
-                    guard reason != 2, cancelDeadline == nil else { throw SplashEngineError.cancelled }
+                    guard reason != 2, cancel.sent == nil else { throw SplashEngineError.cancelled }
                     try decoder.emit(final: true, onText)
                     return SplashMetrics(promptTokens: tokens.count, cachedTokens: cached ?? 0, matchedTokens: matched, generatedTokens: emitted, firstBatchTokens: firstBatch,
                                          promptMS: Double(b.u64(18)) / 1000, decodeMS: Double(b.u64(26)) / 1000, wallMS: Double(b.u64(34)) / 1000,

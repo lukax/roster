@@ -71,8 +71,11 @@ final class SplashLink: @unchecked Sendable {
             guard count < 0, errno == EAGAIN || errno == EWOULDBLOCK else {
                 throw SplashEngineError.transport("Lost the bundled Splash engine connection.")
             }
+            // Sleep until the socket is ready or the deadline; a reader with no deadline sleeps until
+            // there is something to read. `shutdown` and the engine's exit both wake it.
+            let wait = until.isInfinite ? -1 : Int32(min(max((until - Self.now) * 1000, 1), 60_000))
             var event = pollfd(fd: fd, events: Int16(writing ? POLLOUT : POLLIN), revents: 0)
-            if poll(&event, 1, 100) < 0, errno != EINTR { throw SplashEngineError.transport("Splash socket wait failed.") }
+            if poll(&event, 1, wait) < 0, errno != EINTR { throw SplashEngineError.transport("Splash socket wait failed.") }
         }
     }
 
@@ -184,5 +187,24 @@ final class SplashInbox: @unchecked Sendable {
             if let failure { throw failure }
             guard condition.wait(until: end) else { return [] }
         }
+    }
+}
+
+/// One request's cancellation. CANCEL goes to the engine once, and the wait for its acknowledgement
+/// starts when CANCEL has been written, not while that write waited behind another request's frame.
+/// It is unanswered only once the engine has also been silent on every lane for as long: an engine
+/// still serving another request is not stopped for this one.
+struct SplashCancel {
+    static let patience = 5.0
+    private(set) var sent: Double?
+
+    mutating func send(_ write: () throws -> Void) rethrows {
+        guard sent == nil else { return }
+        try write(); sent = SplashLink.now
+    }
+    /// `silence`: seconds since the engine last sent any request a frame.
+    func unanswered(silence: Double, patience: Double = SplashCancel.patience) -> Bool {
+        guard let sent else { return false }
+        return SplashLink.now - sent >= patience && silence >= patience
     }
 }

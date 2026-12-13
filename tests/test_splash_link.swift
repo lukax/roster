@@ -124,21 +124,52 @@ import Foundation
         usleep(50_000); expect(failed.raised == 1)
         close(stdin); close(stdout)
 
-        // An engine that reports itself unhealthy, one that exits, and a stop from this side.
+        // Cancellation: the wait for the engine's acknowledgement starts once CANCEL is written,
+        // however long that write waited behind another request's frame; CANCEL goes out once; and
+        // an engine still serving another request is not declared unresponsive.
+        var cancel = SplashCancel(), writes = 0
+        expect(!cancel.unanswered(silence: 60, patience: 0.2))
+        cancel.send { usleep(400_000); writes += 1 }
+        expect(!cancel.unanswered(silence: 60, patience: 0.2), "The acknowledgement wait ran while CANCEL waited to be written")
+        cancel.send { writes += 1 }
+        expect(writes == 1, "CANCEL was sent twice")
+        usleep(250_000)
+        expect(!cancel.unanswered(silence: 0.1, patience: 0.2), "An engine serving another request was declared unresponsive")
+        expect(cancel.unanswered(silence: 0.3, patience: 0.2))
+
+        // An engine that reports itself unhealthy, one that exits, and a stop from this side: each is
+        // noticed at once. Until then the reader of an idle engine sleeps, with no clock to look at.
         for end in 0..<3 {
             let ends = try SplashLink.open(), failed = Flag(), inbox = SplashInbox(ends.link) { failed.raise() }
             expect(try inbox.open() == 1)
             expect(try inbox.take(1, wait: 0.05).isEmpty)
+            if end == 0 {
+                let before = wakeups()
+                usleep(1_000_000)
+                expect(wakeups() - before <= 4, "An idle reader woke the process \(wakeups() - before) times in a second")
+            }
+            let began = SplashLink.now
             switch end {
             case 0: expect(engineWrite(ends.engineOutput, failure(2, 1)))
             case 1: close(ends.engineInput); close(ends.engineOutput)
             default: ends.link.shutdown()
             }
             let message = fails { _ = try collect(inbox, 1, 1) }
+            expect(SplashLink.now - began < 0.5, "The reader noticed after \(SplashLink.now - began) s")
             expect(message == (end == 0 ? "The native Splash engine reported an unhealthy session." : "Lost the bundled Splash engine connection."), message ?? "no failure")
             usleep(50_000); expect(failed.raised == 1)
             if end != 1 { close(ends.engineInput); close(ends.engineOutput) }
         }
-        print("Splash engine link: stalled reader, routing, whole frames and failures passed")
+        print("Splash engine link: stalled reader, routing, whole frames, cancellation, idle sleep and failures passed")
+    }
+
+    /// How often a timer or an interrupt has woken this process, as Activity Monitor counts idle wake-ups.
+    static func wakeups() -> UInt64 {
+        var info = rusage_info_v2()
+        let status = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(getpid(), RUSAGE_INFO_V2, $0) }
+        }
+        precondition(status == 0, "proc_pid_rusage failed")
+        return info.ri_interrupt_wkups + info.ri_pkg_idle_wkups
     }
 }
