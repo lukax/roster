@@ -101,9 +101,12 @@ def exercise(server, weights, warm):
             env['ROSTER_IDLE_SWITCH_TOKEN'] = token
         else:
             env.pop('ROSTER_IDLE_SWITCH_TOKEN', None)
+        launched = time.monotonic()
         proc = subprocess.Popen(args, env=env, stdout=log, stderr=log)
         try:
-            end = time.monotonic() + 30
+            # On hosted runners a freshly built server has stayed silent for more than 30 s after its
+            # first launch. Only startup gets this allowance; an exit still fails at once.
+            end = launched + 180
             while True:
                 try:
                     with response('/health') as res:
@@ -111,9 +114,12 @@ def exercise(server, weights, warm):
                             break
                 except (ConnectionRefusedError, ConnectionResetError, http.client.RemoteDisconnected):
                     pass
-                if proc.poll() is not None or time.monotonic() >= end:
-                    raise RuntimeError('worker did not start')
+                if proc.poll() is not None:
+                    raise RuntimeError(f'worker exited with {proc.returncode} before becoming healthy')
+                if time.monotonic() >= end:
+                    raise RuntimeError('worker was not healthy within 180 s')
                 time.sleep(.05)
+            print(f'Worker healthy {time.monotonic() - launched:.1f} s after launch.')
             assert gate() == (409 if warm else 404), 'awake or untracked worker accepted shutdown'
             payload = {'prompt': 'Once upon a time there was a little cat. ' * 5,
                        'n_predict': 2, 'id_slot': 1, 'cache_prompt': True, 'ignore_eos': True}
