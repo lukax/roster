@@ -391,6 +391,12 @@ struct TestModelDelete {
         let updatedBench = ModelBenchmarkResult(timestamp: Date(), prefillTokPerSec: 1100, decodeTokPerSec: 145.5, rssGiB: 32.0, promptTokens: 50, predictedTokens: 96, config: badgeBenchCfg)
         try ModelBenchmarkResult.save(firstBench, id: id, controlRoot: control)
         expect(ModelBenchmarkResult.load(id: id, controlRoot: control).first?.compactDecode == "120 tok/s", "first benchmark save failed")
+        // A Splash benchmark is labelled with the slots it ran with, as a llama.cpp one is.
+        for (slots, label) in [(2, "2 slots"), (1, "1 slot")] {
+            let cfg = ModelBenchmarkResult.Config(modelID: id, artifact: "art-1", backend: "splash", contextTokens: 65536, kvCache: "bf16", parallelSlots: slots, draftPath: nil, mtp: true, generation: nil)
+            let bench = ModelBenchmarkResult(timestamp: Date(), prefillTokPerSec: 1000, decodeTokPerSec: 120.0, rssGiB: 24.0, promptTokens: 50, predictedTokens: 96, config: cfg)
+            expect(bench.configSummary == "Splash Metal · 64K · BF16 KV · \(label) · DFlash2", "Splash benchmark label: \(bench.configSummary ?? "none")")
+        }
         try ModelBenchmarkResult.save(updatedBench, id: id, controlRoot: control)
         let reloadedBench = ModelBenchmarkResult.load(id: id, controlRoot: control)
         expect(reloadedBench.count == 1 && reloadedBench.first?.compactDecode == "146 tok/s", "re-benchmark did not update saved speed")

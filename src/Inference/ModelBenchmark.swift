@@ -39,7 +39,7 @@ struct ModelBenchmarkResult: Codable, Equatable, Sendable {
     var configSummary: String? {
         guard let c = config, let mtp = c.mtp else { return nil }
         if c.backend == "splash" {
-            return "Splash Metal · \(ContextPreference.formatTokens(c.contextTokens)) · BF16 KV · 1 slot · DFlash2"
+            return "Splash Metal · \(ContextPreference.formatTokens(c.contextTokens)) · BF16 KV · \(c.parallelSlots) slot\(c.parallelSlots == 1 ? "" : "s") · DFlash2"
         }
         let backend = c.backend == "mlx" ? "MLX" : "llama.cpp \(c.backend == "cpu" ? "CPU" : "Metal")"
         let strategy = c.speculation.flatMap(SpeculationStrategy.init(rawValue:))?.label ?? "MTP \(mtp ? "on" : "off")"
