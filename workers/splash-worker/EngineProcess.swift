@@ -2,25 +2,11 @@ import Darwin
 import Foundation
 import Security
 
-enum SplashEngineError: LocalizedError {
-    case invalid(String), transport(String), rejected, cancelled
-
-    var errorDescription: String? {
-        switch self {
-        case let .invalid(message), let .transport(message): return message
-        case .rejected: return "Splash could not admit this request."
-        case .cancelled: return "Splash request cancelled."
-        }
-    }
-    static var frame: Self { .transport("Invalid response from the bundled Splash engine.") }
-}
-
-/// Owns the only reader/writer of the full-duplex SPLH socket. Lifecycle methods
-/// may run concurrently with generation. Never close/reuse the descriptor while
-/// another thread can be in poll/read; shutdown wakes it, deinit closes it.
+/// The sandboxed engine process and the link to it. Lifecycle methods may run concurrently with
+/// generation; stopping ends the link first, which fails every transfer in flight.
 final class SplashChild: @unchecked Sendable {
     private let lock = NSLock()
-    private let fd: Int32
+    let link: SplashLink
     private var pid: pid_t
     private let home: URL
 
@@ -36,13 +22,16 @@ final class SplashChild: @unchecked Sendable {
         let fm = FileManager.default
         home = fm.temporaryDirectory.appendingPathComponent("roster-splash-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        var socket: Int32 = -1, child: pid_t = -1
-        let error = splash_spawn(executable.path, root.path, home.path, String(context), budget, &socket, &child)
+        let ends: (link: SplashLink, engineInput: Int32, engineOutput: Int32)
+        do { ends = try SplashLink.open() } catch { try? fm.removeItem(at: home); throw error }
+        var child: pid_t = -1
+        let error = splash_spawn(executable.path, root.path, home.path, String(context), budget, ends.engineInput, ends.engineOutput, &child)
+        close(ends.engineInput); close(ends.engineOutput)
         guard error == 0 else {
             try? fm.removeItem(at: home)
             throw SplashEngineError.transport("Could not start the sandboxed Splash engine (\(error)).")
         }
-        fd = socket
+        link = ends.link
         pid = child
     }
 
@@ -67,7 +56,7 @@ final class SplashChild: @unchecked Sendable {
         return engine
     }
 
-    deinit { stop(); Darwin.close(fd) }
+    deinit { stop() }
 
     // pid is never signalled after being reaped; a still-owned zombie reserves
     // its PID. No waitpid(-1), process-name matching or external kill command.
@@ -82,13 +71,13 @@ final class SplashChild: @unchecked Sendable {
 
     func stop() {
         lock.lock(); defer { lock.unlock() }
-        _ = shutdown(fd, SHUT_RDWR)
+        link.shutdown()
         if runningLocked() {
             // EOF is native's normal shutdown. Escalate if it cannot service it.
             for signal: Int32 in [0, SIGTERM] {
                 if signal != 0 { _ = kill(pid, signal) }
-                let end = Self.now + 0.75
-                while runningLocked(), Self.now < end { usleep(10_000) }
+                let end = SplashLink.now + 0.75
+                while runningLocked(), SplashLink.now < end { usleep(10_000) }
                 if pid < 0 { break }
             }
             if pid > 0 {
@@ -98,34 +87,5 @@ final class SplashChild: @unchecked Sendable {
             }
         }
         try? FileManager.default.removeItem(at: home)
-    }
-
-    static var now: Double { Double(DispatchTime.now().uptimeNanoseconds) * 1e-9 }
-
-    private func transfer(_ buffer: UnsafeMutableRawBufferPointer, writing: Bool, until: Double,
-                          tick: () throws -> Void) throws {
-        var transferred = 0
-        while transferred < buffer.count {
-            try tick()
-            guard Self.now < until else { throw SplashEngineError.transport("Splash engine timed out.") }
-            let next = buffer.baseAddress!.advanced(by: transferred), remaining = buffer.count - transferred
-            let count = writing ? Darwin.write(fd, next, remaining) : Darwin.read(fd, next, remaining)
-            if count > 0 { transferred += count; continue }
-            if count < 0, errno == EINTR { continue }
-            guard count < 0, errno == EAGAIN || errno == EWOULDBLOCK else {
-                throw SplashEngineError.transport("Lost the bundled Splash engine connection.")
-            }
-            var event = pollfd(fd: fd, events: Int16(writing ? POLLOUT : POLLIN), revents: 0)
-            if poll(&event, 1, 100) < 0, errno != EINTR { throw SplashEngineError.transport("Splash socket wait failed.") }
-        }
-    }
-
-    func read(count: Int, until: Double, tick: () throws -> Void) throws -> Data {
-        var data = Data(count: count)
-        try data.withUnsafeMutableBytes { try transfer($0, writing: false, until: until, tick: tick) }
-        return data
-    }
-    func write(_ data: Data, until: Double, tick: () throws -> Void = {}) throws {
-        try data.withUnsafeBytes { try transfer(UnsafeMutableRawBufferPointer(mutating: $0), writing: true, until: until, tick: tick) }
     }
 }

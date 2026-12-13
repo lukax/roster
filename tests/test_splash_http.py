@@ -1,4 +1,4 @@
-"""Opt-in integration: python3 tests/test_splash_http.py WORKER FIRST_GGUF PACKAGE.
+"""Opt-in integration: python3 tests/test_splash_http.py WORKER FIRST_GGUF PACKAGE [PORT].
 
 Only starts a private, foreground worker; no registration, agents, defaults, or downloads.
 """
@@ -16,11 +16,11 @@ import sys
 import time
 
 
-def main(worker, model, package):
+def main(worker, model, package, port=0):
     worker, model, package = map(lambda p: str(Path(p).absolute()), (worker, model, package))
     alias, token = 'splash-test-' + secrets.token_hex(8), secrets.token_hex(32)
     with socket.socket() as bound:
-        bound.bind(('127.0.0.1', 0))
+        bound.bind(('127.0.0.1', int(port)))
         port = bound.getsockname()[1]
     env = dict(os.environ, ROSTER_IDLE_SWITCH_TOKEN=token)
     proc = subprocess.Popen([worker, '--model', model, '--package', package, '--alias', alias,
@@ -195,6 +195,6 @@ def main(worker, model, package):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 4:
+    if len(sys.argv) not in (4, 5):
         sys.exit(__doc__)
     main(*sys.argv[1:])

@@ -1,11 +1,9 @@
 #include "EngineBridge.h"
 
-#include <cerrno>
 #include <fcntl.h>
 #include <spawn.h>
 #include <cmath>
 #include <cstdlib>
-#include <sys/socket.h>
 #include <unistd.h>
 
 #include "llama.h"
@@ -109,36 +107,26 @@ int32_t splash_single_special(const SplashVocab * state, const char * text) {
 }
 
 int splash_spawn(const char * executable, const char * package, const char * home,
-                 const char * context, const char * budget, int * fd, int * pid) {
+                 const char * context, const char * budget, int input, int output, int * pid) {
     std::string homeEnv = std::string("HOME=") + home;
     const char * argv[] = { "/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)",
         executable, "serve-native", package, context, budget, "0", "--weights", "original", "--ane", "off",
         "--max-concurrent-requests", "1", "--kv-format", "bf16", "--idle-release", "off",
         "--persistent-cache", "off", nullptr };
     const char * env[] = { homeEnv.c_str(), "PATH=/nonexistent", "LC_ALL=C", nullptr };
-    int pair[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) < 0) return errno;
-    int enabled = 1;
-    int error = 0;
-    if (fcntl(pair[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(pair[1], F_SETFD, FD_CLOEXEC) < 0 ||
-        fcntl(pair[0], F_SETFL, O_NONBLOCK) < 0 ||
-        setsockopt(pair[0], SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) < 0) error = errno;
     posix_spawnattr_t attr;
-    if (!error && !(error = posix_spawnattr_init(&attr))) {
-        posix_spawn_file_actions_t actions;
-        if (!(error = posix_spawn_file_actions_init(&actions))) {
-            if (!(error = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT)) &&
-                !(error = posix_spawn_file_actions_adddup2(&actions, pair[1], STDIN_FILENO)) &&
-                !(error = posix_spawn_file_actions_adddup2(&actions, pair[1], STDOUT_FILENO)) &&
-                !(error = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0))) {
-                error = posix_spawn(pid, argv[0], &actions, &attr, const_cast<char **>(argv), const_cast<char **>(env));
-            }
-            posix_spawn_file_actions_destroy(&actions);
+    int error = posix_spawnattr_init(&attr);
+    if (error) return error;
+    posix_spawn_file_actions_t actions;
+    if (!(error = posix_spawn_file_actions_init(&actions))) {
+        if (!(error = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT)) &&
+            !(error = posix_spawn_file_actions_adddup2(&actions, input, STDIN_FILENO)) &&
+            !(error = posix_spawn_file_actions_adddup2(&actions, output, STDOUT_FILENO)) &&
+            !(error = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0))) {
+            error = posix_spawn(pid, argv[0], &actions, &attr, const_cast<char **>(argv), const_cast<char **>(env));
         }
-        posix_spawnattr_destroy(&attr);
+        posix_spawn_file_actions_destroy(&actions);
     }
-    close(pair[1]);
-    if (error) close(pair[0]);
-    else *fd = pair[0];
+    posix_spawnattr_destroy(&attr);
     return error;
 }
