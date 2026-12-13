@@ -93,6 +93,12 @@ class Worker(BaseHTTPRequestHandler):
         if body['messages'][-1].get('content') == 'gated stream':
             # The client must receive an event while the generation is still in progress.
             if not self.server.release.wait(timeout=8): return
+        opening = body['messages'][0].get('content')
+        gate = self.server.gates.get(opening) if isinstance(opening, str) else None
+        if gate:
+            # Hold this reply alone until the test releases it, so two can be answered in either order.
+            gate[0].set()
+            if not gate[1].wait(timeout=8): return
         self.wfile.write(event(model, {'content': 'Roster.'}) + event(model, {}, 'stop') + b'data: [DONE]\n\n')
 
 
@@ -103,6 +109,7 @@ def worker(wire_id=None, context=None):
                         if wire_id else None)
         server.calls = []
         server.release = threading.Event()
+        server.gates = {}
         server.loading_probe = threading.Event()
         thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .05}, daemon=True)
         thread.start()
@@ -310,6 +317,53 @@ def check_tool_loops(port, server, model):
     submit(CHAT, edit_and_retest(10))
     # A rejected edit changed nothing, so the same checks still count as repeats.
     submit(CHAT, edit_and_retest(10, 'Edit rejected: stale tag'), 'block')
+
+    # Two requests to one model at once, as a Splash model with two lanes serves them: the verdict, its
+    # header and its corrective note belong to the looping request alone, and neither reply waits for the other.
+    def together(mode, first_done):
+        order = ['healthy', 'looping']
+        bodies = {name: {'model': model, 'stream': True, 'messages': [{'role': 'user', 'content': 'gate ' + name}] + turns}
+                  for name, turns in [('healthy', history(CHAT, 2)), ('looping', history(CHAT, 12 if mode == 'block' else 3))]}
+        server.gates = {'gate ' + name: (threading.Event(), threading.Event()) for name in order}
+        got = {name: {'headers': threading.Event()} for name in order}
+        before = len(server.calls)
+
+        def send(name):
+            with request(port, CHAT, bodies[name]) as raw:
+                got[name].update(status=raw.status, loop=raw.getheader('X-Roster-Loop'))
+                got[name]['headers'].set()
+                got[name]['data'] = raw.read()
+        threads = {name: threading.Thread(target=send, args=(name,), daemon=True) for name in order}
+        for name in order:
+            threads[name].start()
+            if mode == 'block' and name == 'looping':
+                # Refused at once, while the healthy reply is still being generated.
+                threads[name].join(6)
+                assert not threads[name].is_alive() and threads['healthy'].is_alive()
+            else:
+                assert server.gates['gate ' + name][0].wait(6) and got[name]['headers'].wait(6), name
+        in_flight = [name for name in order if threads[name].is_alive()]
+        assert in_flight == (['healthy'] if mode == 'block' else order), in_flight
+        for name in sorted(in_flight, key=lambda name: name != first_done):
+            waiting = [other for other in in_flight if other != name and threads[other].is_alive()]
+            server.gates['gate ' + name][1].set()
+            threads[name].join(6)
+            assert not threads[name].is_alive() and all(threads[other].is_alive() for other in waiting), (name, waiting)
+        sent = {body['messages'][0]['content']: body['messages'] for _, body in server.calls[before:]}
+        healthy, looping = got['healthy'], got['looping']
+        assert healthy['status'] == 200 and healthy['loop'] is None and healthy['data'].endswith(b'data: [DONE]\n\n'), healthy
+        assert sent['gate healthy'] == bodies['healthy']['messages']
+        if mode == 'block':
+            assert looping['status'] == 400 and json.loads(looping['data'])['error']['code'] == 'repeated_tool_loop', looping
+            assert list(sent) == ['gate healthy'], list(sent)
+        else:
+            assert looping['status'] == 200 and looping['loop'].startswith('nudge; kind=') and looping['data'].endswith(b'data: [DONE]\n\n'), looping
+            note = sent['gate looping'][-1]
+            assert sent['gate looping'][:-1] == bodies['looping']['messages'] and note['role'] == 'user', note
+            assert note['content'].startswith('<system-reminder>') and 'Do not repeat them' in note['content'], note
+        server.gates = {}
+    for mode, first_done in [('nudge', 'healthy'), ('nudge', 'looping'), ('block', 'healthy')]:
+        together(mode, first_done)
 
 
 def check_http(port, first, second, loading):

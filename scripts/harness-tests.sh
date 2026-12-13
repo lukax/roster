@@ -18,11 +18,19 @@ xcrun swiftc -o "$out/test-hosted-repair" src/Repair/HostedRepair.swift tests/te
 xcrun swiftc -o "$out/test-runtime-updates" src/Updates/RuntimeUpdates.swift src/Updates/AppRelease.swift tests/test_runtime_updates.swift
 xcrun swiftc -o "$out/test-app-release" src/Updates/RuntimeUpdates.swift src/Updates/AppRelease.swift tests/test_app_release.swift
 xcrun swiftc -o "$out/test-worker-framing" workers/mlx-worker/Sources/MLXWorker/WorkerHTTPFramer.swift tests/test_worker_http_framing.swift
+xcrun swiftc -o "$out/test-splash-chat" workers/splash-worker/SplashChat.swift tests/test_splash_chat.swift
+xcrun swiftc -o "$out/test-splash-agent-api" workers/splash-worker/SplashChat.swift workers/splash-worker/SplashAgentAPI.swift tests/test_splash_agent_api.swift
+xcrun swiftc -o "$out/test-splash-link" workers/splash-worker/EngineLink.swift tests/test_splash_link.swift
+xcrun swiftc -o "$out/test-splash-lanes" workers/splash-worker/SplashChat.swift workers/splash-worker/SplashLifecycle.swift tests/test_splash_lanes.swift
 echo "--- running ---"
 "$out/test-hosted-repair"
 "$out/test-runtime-updates"
 "$out/test-app-release"
 "$out/test-worker-framing"
+"$out/test-splash-chat"
+"$out/test-splash-agent-api"
+"$out/test-splash-link"
+"$out/test-splash-lanes"
 "$out/test_automatic_app_installer"
 "$out/test_app_update_download"
 "$out/test_app_update_install"
