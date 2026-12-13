@@ -77,15 +77,38 @@ enum SplashContextPreference {
     static let options = [minimumTokens, 8192, 16384, 32768, 65536, 131072, 262144, 524288]
     static let automaticCeiling = 65_536
 
-    // Qualified caps for the prepared BF16, single-slot package, not a general KV estimator.
-    static func reservationMiB(for tokens: Int) -> Int {
-        // Use the tested 512K budget for the long-window tier rather than
-        // extending the short-window slope or assuming a cheaper intermediate cap.
-        tokens > 65_536 ? 88 * 1024 : 52 * 1024 + (tokens - minimumTokens) / 4
+    // The reservation is the Metal memory cap the worker passes to the engine, measured for the
+    // prepared BF16 package on a 128 GiB M5 Max (governance/PROGRESS.md, "Splash context"). The
+    // engine allocates KV as prompts arrive and fills what the window leaves with cached prefixes,
+    // so its footprint grows toward this cap and stops below it.
+
+    /// Hardware qualification, not a memory need: Splash has only run on Macs with this budget.
+    static let qualifiedBudgetMiB = 52 * 1024
+    /// The engine's plan before any KV with every expert resident, for the largest reviewed build
+    /// (AtomicChat AD-IQ4_XS): 23,016 MiB of weights, arenas and reserves plus 218 MiB of minimum
+    /// dynamic memory. The UD-IQ4_XS builds need 21,513 MiB and keep the difference as cache room.
+    /// Under this plus the window's KV the engine streams experts from disk and decodes about
+    /// 40% slower.
+    static let residentBaseMiB = 23_234
+    /// Unrelated side prompts (titles, probes) of up to 32K tokens stay cached beside a full
+    /// window: their KV plus a quarter for their cached states and whole KV extents.
+    static let sidePrefixMiB = kvMiB(tokens: 32_768) * 5 / 4
+    /// Cached states of the window's own request (up to 0.3 GiB observed) and extent rounding.
+    static let runtimeMarginMiB = 512
+    /// One more lane's recurrent state in the engine's plan. Not measured under concurrent
+    /// requests; nothing depends on it while Splash serves one lane.
+    static let additionalLaneMiB = 136
+
+    /// BF16 KV takes 675,840 bytes per 32-token page: 165 MiB per 8,192 tokens.
+    static func kvMiB(tokens: Int) -> Int { (tokens * 165 + 8191) / 8192 }
+
+    static func reservationMiB(for tokens: Int, lanes: Int = 1) -> Int {
+        let mib = residentBaseMiB + kvMiB(tokens: tokens) + sidePrefixMiB + runtimeMarginMiB + (lanes - 1) * additionalLaneMiB
+        return (mib + 1023) / 1024 * 1024
     }
 
     /// Automatic: the largest window up to 64K whose reservation fits the model
-    /// budget, so coding agents fit by default. 4K is the floor Splash requires.
+    /// budget, so coding agents fit by default. 4K is the smallest window offered.
     static func automatic(budgetGiB: Double) -> Int {
         options.last { $0 <= automaticCeiling && Double(reservationMiB(for: $0)) <= budgetGiB * 1024 } ?? minimumTokens
     }

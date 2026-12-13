@@ -23,8 +23,8 @@ import uuid
 PREFIX = 'local.roster.'
 A, B = 'hub-abcd1', 'hub-bcde2'
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/models.sh'
-SPLASH_RESERVATION_MIB = {4096: 53248, 8192: 54272, 16384: 56320, 32768: 60416, 65536: 68608,
-                          131072: 90112, 262144: 90112, 524288: 90112}
+SPLASH_RESERVATION_MIB = {4096: 25600, 8192: 25600, 16384: 25600, 32768: 25600, 65536: 26624,
+                          131072: 27648, 262144: 30720, 524288: 35840}
 
 
 def executable(path, program):
@@ -712,7 +712,7 @@ esac''')
         executable(self.helpers / 'model-admission', '''
 case "$1" in
   --profile|--preflight)
-    printf '%s splash %s %s\\n%s\\n%s\\n%s\\n%s\\n' "${CHARGE:-53248}" "${CTX:-4096}" "${FIELDS:-1 bf16 none none}" \
+    printf '%s splash %s %s\\n%s\\n%s\\n%s\\n%s\\n' "${CHARGE:-25600}" "${CTX:-4096}" "${FIELDS:-1 bf16 none none}" \
         "$WEIGHTS" "${DRAFT:--}" "${PROJECTOR:--}" "${PACKAGE:-$WEIGHTS.splash}";;
   --verify-splash-runtime) [ -z "$DAMAGED" ] || { echo 'blocked untrusted helper'; exit 1; }; echo ok;;
   --admit) printf '%s\\n' "$@" > "$HOME/last-admission"; echo 'start fits';;
@@ -740,16 +740,16 @@ esac''')
             with self.subTest(profile=unsafe):
                 self.assert_command('start', A, code=1, **unsafe)
         self.assertFalse(self.job(A).exists())
-        self.assert_command('start', A, CTX='524288', CHARGE='90112')
+        self.assert_command('start', A, CTX='524288', CHARGE='35840')
         argv = (self.home / 'job-argv' / (PREFIX + A)).read_text().splitlines()
-        self.assertEqual(argv[:3], ['/usr/bin/env', 'ROSTER_RESERVATION_MIB=90112', 'ROSTER_DRAFT_ID=none'])
+        self.assertEqual(argv[:3], ['/usr/bin/env', 'ROSTER_RESERVATION_MIB=35840', 'ROSTER_DRAFT_ID=none'])
         self.assertEqual(argv[4:], [str(worker), '--model', str(weights), '--package', str(weights) + '.splash',
                                     '--alias', 'Qwen4-35B-A3B-Uncensored-AD', '--host', '127.0.0.1',
                                     '--port', '8091', '--ctx-size', '524288', '--sleep-idle-seconds', '300',
                                     '--temp', '0.6', '--top-p', '0.9', '--min-p', '0.0', '--repeat-penalty', '1.0'])
         # The next profile is back to 4K, but discovery must report the submitted profile until restart.
         self.assertEqual(self.assert_command('inspect-library', A).split(maxsplit=6)[3:6], ['524288', 'splash', '-'])
-        self.assertIn('Invalid response', self.assert_command('restart', A, code=1, CTX='524288', CHARGE='90111'))
+        self.assertIn('Invalid response', self.assert_command('restart', A, code=1, CTX='524288', CHARGE='35839'))
         self.assertIn('untrusted helper', self.assert_command('restart', A, code=1, DAMAGED='1'))
         self.assertTrue(self.job(A).exists())
         self.assertNotIn('remove ', self.events.read_text())

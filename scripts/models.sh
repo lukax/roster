@@ -356,10 +356,12 @@ EOF
       [ -f "$helpers/splash-worker" ] && [ ! -L "$helpers/splash-worker" ] && [ -x "$helpers/splash-worker" ] || {
       verdict='blocked Cannot verify the bundled Splash helper location.'; return 1
     }
-    # Independently enforce the prepared package's BF16 reservation floor.
+    # Independently enforce the prepared package's BF16 engine cap, as SplashContextPreference
+    # computes it: resident base, the window's KV at 165 MiB per 8,192 tokens, side-prefix room
+    # and the runtime margin, in whole GiB.
     case "$ctx" in
-      4096|8192|16384|32768|65536) splash_min_mib=$((53248 + (ctx - 4096) / 4));;
-      131072|262144|524288) splash_min_mib=90112;;
+      4096|8192|16384|32768|65536|131072|262144|524288)
+        splash_min_mib=$(((23234 + (ctx * 165 + 8191) / 8192 + 825 + 512 + 1023) / 1024 * 1024));;
       *) return 1;;
     esac
     [ "$reservation" -ge "$splash_min_mib" ] &&

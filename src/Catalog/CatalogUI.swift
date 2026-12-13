@@ -1043,7 +1043,7 @@ struct CatalogBrowser: View {
                                         .foregroundStyle(.secondary).fixedSize()
                                 }
                                 if model.splashBytes(file) != nil {
-                                    Text("Splash reserves 52 GiB at the default 4K context.")
+                                    Text("Splash reserves \(SplashContextPreference.reservationMiB(for: SplashContextPreference.options.first!) / 1024) to \(SplashContextPreference.reservationMiB(for: SplashContextPreference.options.last!) / 1024) GiB, by context window.")
                                         .font(.caption).foregroundStyle(.secondary)
                                 } else {
                                     let fit = CatalogFit(bytes: file.bytes, budget: budget, workload: model.workload)

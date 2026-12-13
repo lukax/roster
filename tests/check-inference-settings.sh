@@ -21,7 +21,7 @@ case "$1" in
     context-info)
         if [ "$2" = hub-splash ]; then
             budget=$(cat "$INFERENCE_FIXTURE_ROOT/splash-budget")
-            echo "65536 4096 0 52 $budget 0 fixed"
+            echo "65536 4096 0 25 $budget 0 fixed"
         else echo '65536 8192 131072 6 16 0 adjustable'; fi;;
     next-profile)
         case "$2" in
@@ -29,9 +29,10 @@ case "$1" in
             hub-blocked|hub-draft) echo '7168 metal 8192 1 q8 none none';;
             hub-splash)
                 budget=$(cat "$INFERENCE_FIXTURE_ROOT/splash-budget"); tokens=4096
-                for t in 8192 16384 32768 65536; do [ $((53248 + (t - 4096) / 4)) -le $((budget * 1024)) ] && tokens=$t; done
+                charge() { echo $(((23234 + ($1 * 165 + 8191) / 8192 + 825 + 512 + 1023) / 1024 * 1024)); }
+                for t in 8192 16384 32768 65536; do [ "$(charge $t)" -le $((budget * 1024)) ] && tokens=$t; done
                 if [ -f "$INFERENCE_FIXTURE_ROOT/splash-ctx/$2" ]; then tokens=$(cat "$INFERENCE_FIXTURE_ROOT/splash-ctx/$2"); fi
-                if [ "$tokens" -gt 65536 ]; then charge=90112; else charge=$((53248 + (tokens - 4096) / 4)); fi
+                charge=$(charge "$tokens")
                 echo "$charge splash $tokens 1 bf16 none none";;
             hub-mlx) echo '6144 mlx 8192 1 q4 none none';;
             *) exit 2;;
