@@ -66,8 +66,29 @@ flowchart LR
 
 ## Apple Silicon Performance
 
-> [!TIP]
-> **`437.8 tok/s` sustained, `469.4 tok/s` peak decode** on six short Python scaffolding prompts with **AtomicChat Qwen4-35B-A3B Uncensored AD-IQ4_XS**, **Apple M5 Max (128 GiB)** and **Splash 1.8.1 + Inco DFlash2**.
+**Roster 1.24.0 · Apple M5 Max (128 GiB) · Splash 1.8.1 + Inco DFlash2**  
+Single-stream Qwen4-35B-A3B results in tokens per second, with a 25 GiB reservation and no prompt-cache hits. Sustained decode excludes the first batch; peak is the fastest answer. End-to-end includes prompt processing and all output tokens.
+
+| Qwen4 variant | Python workload | Answers | Sustained decode | Peak decode | End-to-end |
+| --- | --- | ---: | ---: | ---: | ---: |
+| AtomicChat Uncensored AD-IQ4_XS | Fresh scaffolding | 6 | **433.5** | 463.7 | 400.4 |
+| Unsloth UD-IQ4_XS | Fresh scaffolding | 6 | **431.6** | 469.7 | 392.4 |
+| SC117 Abliterated UD-IQ4_XS | Fresh scaffolding | 6 | **437.3** | 455.4 | 399.3 |
+| AtomicChat Uncensored AD-IQ4_XS | Repetitive records | 6 | **532.4** | 651.5 | 484.5 |
+| AtomicChat Uncensored AD-IQ4_XS | Whole-module edits | 3 | **725.9** | 771.7 | 546.3 |
+
+**Use fresh scaffolding to compare models.** Records and edits exceeded 500 decode tok/s because speculative decoding can reuse repeated output or unchanged source. All 27 answers parsed with the requested function. All three edited modules matched the expected syntax tree; the benchmark did not execute generated code.
+
+Reproduce one row with [`tests/bench_splash.py`](tests/bench_splash.py) and a prepared package:
+
+```sh
+python3 tests/bench_splash.py "$APP" "$FIRST_SHARD" "$NEW_OUTPUT_DIR" --backend splash --reservation-mib 25600 --suite fresh --compact
+```
+
+For records, replace `fresh` with `records`. For edits, use `--suite edits` without `--compact`. Splash uses the draft in the package, not the llama.cpp draft selector.
+
+<details>
+<summary>Matched comparison: AtomicChat Uncensored AD-IQ4_XS across Splash versions and drafts</summary>
 
 Single stream, 4K context, 25 GiB reservation, greedy, thinking off, zero cached prompt tokens. Each configuration ran twice in mirrored order (A/B/C/C/B/A), reversing prompt order within each suite on the second pass. Decode rates are tokens after the first batch divided by decode time. Wall rates include all output tokens and prompt processing.
 
@@ -79,9 +100,9 @@ Single stream, 4K context, 25 GiB reservation, greedy, thinking off, zero cached
 
 The peak was `build_visit` (524 tokens in 1,116.347 ms after the first batch). All 132 answers parsed with the requested function; one `settle_ticks` answer each on A and C hit the 768-token cap and is included. Parsing does not establish correctness. In a separate bounded arithmetic check, each configuration passed 12/12 standard functions and 7/12 harder ones. Outputs can differ between runs.
 
-Run `python3 tests/bench_splash.py "$APP" "$FIRST_SHARD" "$NEW_OUTPUT_DIR" --backend splash --reservation-mib 25600 --compact --suite fresh --repeat 2` with a prepared package. Use `algorithms` or `scaffolding` for the other suites. The Splash worker uses the draft in the package, not the llama.cpp draft selector.
+Add `--repeat 2` to the fresh scaffolding command above for the two-pass result. Use `algorithms` or `scaffolding` for the other suites.
 
-Two separate workloads measure how much repeated text helps speculative decoding. Use `--suite records --compact` for explicit nested Python dictionaries, or `--suite edits` **without** `--compact` to make small changes to complete Python modules. The latter checks each returned syntax tree against the intended edit without running generated code. Neither rate represents general code generation: the model can reuse earlier output or unchanged source even with prompt caching off.
+</details>
 
 <details>
 <summary>Earlier comparison: llama.cpp vs Splash 1.7.8 with RadixArk DFlash2</summary>
