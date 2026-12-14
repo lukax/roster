@@ -67,7 +67,24 @@ flowchart LR
 ## Apple Silicon Performance
 
 > [!TIP]
-> **Up to `411.4 tok/s` peak decode (`385.9 tok/s` sustained)** on **Qwen4-35B-A3B AD-IQ4_XS** running on an **Apple M5 Max (128 GiB)** with bundled **Splash + RadixArk DFlash2**.
+> **`437.8 tok/s` sustained, `469.4 tok/s` peak decode** on six short Python scaffolding prompts with **AtomicChat Qwen4-35B-A3B Uncensored AD-IQ4_XS**, **Apple M5 Max (128 GiB)** and **Splash 1.8.1 + Inco DFlash2**.
+
+Single stream, 4K context, 25 GiB reservation, greedy, thinking off, zero cached prompt tokens. Each configuration ran twice in mirrored order (A/B/C/C/B/A), reversing prompt order within each suite on the second pass. Decode rates are tokens after the first batch divided by decode time. Wall rates include all output tokens and prompt processing.
+
+| Compact Python suite (tok/s) | A · 1.7.8 + RadixArk | B · 1.8.1 + RadixArk | C · 1.8.1 + Inco | C vs A | C wall |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Algorithms (16 answers) | 331.0 | 353.8 | 367.7 | +11.1% | 350.7 |
+| Short scaffolding (16) | 381.2 | 429.4 | 434.0 | +13.9% | 393.9 |
+| Fresh scaffolding (12) | 386.8 | 423.8 | 437.8 | +13.2% | 406.2 |
+
+The peak was `build_visit` (524 tokens in 1,116.347 ms after the first batch). All 132 answers parsed with the requested function; one `settle_ticks` answer each on A and C hit the 768-token cap and is included. Parsing does not establish correctness. In a separate bounded arithmetic check, each configuration passed 12/12 standard functions and 7/12 harder ones. Outputs can differ between runs.
+
+Run `python3 tests/bench_splash.py "$APP" "$FIRST_SHARD" "$NEW_OUTPUT_DIR" --backend splash --reservation-mib 25600 --compact --suite fresh --repeat 2` with a prepared package. Use `algorithms` or `scaffolding` for the other suites. The Splash worker uses the draft in the package, not the llama.cpp draft selector.
+
+Two separate workloads measure how much repeated text helps speculative decoding. Use `--suite records --compact` for explicit nested Python dictionaries, or `--suite edits` **without** `--compact` to make small changes to complete Python modules. The latter checks each returned syntax tree against the intended edit without running generated code. Neither rate represents general code generation: the model can reuse earlier output or unchanged source even with prompt caching off.
+
+<details>
+<summary>Earlier comparison: llama.cpp vs Splash 1.7.8 with RadixArk DFlash2</summary>
 
 Measured on an **Apple M5 Max (128 GiB)** running **Qwen4-35B-A3B AD-IQ4_XS** (single stream, 4K context, greedy sampling, no prompt-cache hits, all answers finished before the 768-token cap):
 
@@ -86,11 +103,15 @@ In the paired comparison, each backend generated 16 compact answers per suite: e
 
 Reproduce the paired comparison with [`tests/bench_splash.py`](tests/bench_splash.py) and `--compact --reservation-mib 25600` (add `--suite scaffolding --repeat 2` for short scaffolding). Results vary by Mac chip, model, and context size — run your own side-by-side measurements in **Model settings → Local benchmark**.
 
+</details>
+
 <details>
 <summary><strong>Automatic Splash on M5 Max &amp; Qwen4 DFlash2 details</strong></summary>
 
-- **Automatic Splash setup:** In **Add model**, open [Unsloth’s Qwen4 GGUF repository](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) and select **UD-IQ4_XS** (Qwen’s original weights), or [AtomicChat’s Qwen4 GGUF repository](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) and select the root **AD-IQ4_XS** variant. On an **M5 Max running macOS 26.4 or later** with at least **52 GiB of model memory budget**, **Review installation → Include Splash acceleration** is on by default. Roster installs the verified target revision ([Unsloth `3260a77d`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad) or [AtomicChat `220263cd`](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/tree/220263cd4e7087d6f95292b1facd6445b2326a07)) and a [790 MB RadixArk DFlash2 draft](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8), verifies their hashes, and prepares the tokenizer locally using copy-on-write where available (keeping the original GGUFs; resumable in the same download row). No Xcode, shell command, or separate drafter selection is needed.
+- **Automatic Splash setup:** In **Add model**, open [Unsloth’s Qwen4 GGUF repository](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) and select **UD-IQ4_XS** (Qwen’s original weights), or [AtomicChat’s Qwen4 GGUF repository](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) and select the root **AD-IQ4_XS** variant. On an **M5 Max running macOS 26.4 or later** with at least **52 GiB of model memory budget**, **Review installation → Include Splash acceleration** is on by default. Roster installs the verified target revision ([Unsloth `3260a77d`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad) or [AtomicChat `220263cd`](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/tree/220263cd4e7087d6f95292b1facd6445b2326a07)) and a [790 MB Inco DFlash2 draft](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2/tree/c5a9152602aa9af9165e518f1df3aa09688217fe), verifies their hashes, and prepares the tokenizer locally using copy-on-write where available (keeping the original GGUFs; resumable in the same download row). Existing verified RadixArk packages use the new engine without replacing or downloading weights.
 - **Abliterated build:** [SC117’s **UD-IQ4_XS**](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/tree/8e83888d9935112e126c806a859fa32c17a6cba7) (revision `8e83888d`) is offered the same acceleration in installation review.
+- **Existing Splash installs:** RadixArk packages still start offline. To upgrade the draft, select the same variant in **Add model** with **Include Splash acceleration** enabled. Roster verifies the Inco draft and swaps it in without replacing the target weights. Restart the model to use it.
+- **llama.cpp on M5 Max:** Auto uses the model’s own two-token MTP when available or your paired DFlash2 draft. Both now use faster verification for compatible Q4_K/Q5_K expert tensors. No draft is silently paired or downloaded.
 - **Context & reservations:** On the next start, **Automatic** uses Splash for that verified package (text only, two slots) and picks the largest of **4K / 8K / 16K / 32K / 64K** whose reservation (**25 / 25 / 26 / 26 / 27 GiB**) fits the model memory budget. In **Model settings → Advanced inference**, you can also pick a fixed window, including **128K / 256K / 512K** (**28 / 30 / 36 GiB**). The reservation is the engine’s memory cap plus 512 MiB for the worker process: weights and runtime take up to 22.7 GiB, every 8K tokens of context another 165 MiB, each slot past the first 320 MiB, and earlier prompts stay cached in whatever the cap leaves. Over-budget choices are marked and won’t auto-restart a running model. **Parallel slots** there (1, 2 or 4; 2 unless you save another) sets how many requests Splash serves at once, each with the whole window: a side request such as a title or a subagent runs beside a reply instead of after it. In exchange a reply runs at about half speed while another long new prompt is read, two long new prompts read together finish about 6% later than one after the other, and replies generated side by side are not token-identical to ones generated alone. Turn off acceleration in installation review to download the ordinary catalog revision. Other Macs and variants keep their usual backend.
 - **Sampling defaults:** When a client omits sampling settings, Splash applies the values published in the model’s GGUF (for this Qwen4 package: temperature `1.0`, top-k `20`, top-p `0.95`), matching `llama.cpp`. **Model settings → Advanced inference → Sampling preset** overrides them on the next start; explicit request values such as `temperature: 0` still take precedence.
 - **Reasoning:** Splash returns a reply’s reasoning as `reasoning_content`, beside `content`, and reads it back from the assistant turns a client resends, as the `llama.cpp` backend does. Thinking stays off unless the request enables it (`enable_thinking`, `reasoning_effort: high`). Reasoning takes at most half of the reply’s output limit; `thinking_budget_tokens` or `reasoning_budget_tokens` sets another limit, `-1` removes it and `0` turns thinking off.

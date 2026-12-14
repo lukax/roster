@@ -207,6 +207,19 @@ Two lanes are the default because a side request no longer waits for a reply and
 Splash Automatic context is the largest window up to 64K whose reservation fits the model budget (64K on 96 GiB), not a fixed 4K that no coding agent fits. Splash samples with the GGUF’s published `general.sampling.*` values when a client omits them, matching llama.cpp; at a captured loop point, greedy decoding repeated the same tool call on both engines.
 Splash reasoning is a channel of its own: replies return `reasoning_content`, resent assistant turns are rendered with it (the Qwen4 template keeps earlier reasoning by default), and the omp plugin registers models as reasoning-capable so omp’s thinking level reaches the template and omp replays each turn’s reasoning. A thinking reply carries the engine’s strict-thinking flag and a thinking budget (half the output limit unless the request sets one), because this model otherwise ends some replies inside `<think>` with no answer or call. On the captured omp loop the model had made 189 tool-only turns with thinking forced off; at that point neither sampling (temperature 1.0, presence penalty 1.5: 14/14 repeats) nor thinking without earlier reasoning (15/16) changed the next call. The change therefore targets new sessions and does not recover a history that already repeats; two 25-step replays of that session with reasoning replayed made no repeated call, which is too short to establish the rate over a long session.
 
+### Splash 1.8.1 — Qwen4 Uncensored
+The native engine now uses upstream SPLH 20 with Roster’s high-bit timing extension. New packages pin Inco DFlash2 `c5a91526`; previously prepared RadixArk packages remain valid offline, and partial transfers are isolated by draft revision. The two checkpoints share a config, not a weight digest or length.
+
+On the 128 GiB M5 Max, two mirrored passes through the signed workers (4K, greedy, uncached, one stream) measured 386.8 → 423.8 → 437.8 sustained decode tok/s on the six fresh scaffolding tasks (old engine, new engine, new engine with Inco). `tests/bench_splash.py --suite fresh --compact` now includes those prompts. On a separate 47,352-token input the three profiles decoded at 258, 284 and 284 tok/s; each reused 45,056 tokens on the follow-up. All passed the same 12 standard and 7 of 12 held-out arithmetic functions; unsupported expressions were not counted as passes. This is not evidence of general quality parity.
+
+### Qwen4 Uncensored — lookup-heavy workloads
+`bench_splash.py` separates repetitive record generation and whole-module edits from the original fresh prompts. Module edits require the expected syntax tree. Keep adaptive verification: fixed widths and draft pruning did not consistently improve the original single-stream workload.
+
+### Qwen4 release defaults
+On M5 Max, Splash installs pair all three reviewed IQ4_XS targets with Inco. Across two mirrored six-prompt passes at 64K with two lanes and one active request, RadixArk → Inco measured 444.8 → 446.1 decode tok/s on Unsloth and 439.0 → 446.8 on SC117. The Unsloth difference is within run variation. Existing verified packages remain usable offline; repeating installation upgrades only the draft.
+
+On the AtomicChat IQ4_XS target under llama.cpp, the packed K=512 Q4_K/Q5_K Metal path raised two-token MTP from 114.1 to 119.0 and ordinary paired DFlash2 from 133.8 to 139.8 tok/s (six uncached code and prose continuations, mirrored order, 64K). All 24 paired token sequences matched. Enable it for those strategies on M5 Max as well as the seven-token preset; keep the shorter automatic depth for chat and edits.
+
 ## Category audit (mandate checklist)
 | Category | Status | Evidence |
 |---|---|---|
