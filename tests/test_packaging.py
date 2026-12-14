@@ -50,7 +50,7 @@ class OfflinePackaging(unittest.TestCase):
                     self.assertEqual(archive.read_bytes(), b'incomplete cached download')
 
     def test_corrupt_offline_splash_source_is_not_built_or_shipped(self):
-        archive = self.cache / 'splash-src-5c70870d77156074615081e173eecc09db3fee31.tar.gz'
+        archive = self.cache / 'splash-src-2589261feaeb32d6b50e64ae95ca90ea1c9f4e4d.tar.gz'
         archive.write_bytes(b'unverified source')
         result = self.shell('packaging/build-splash-engine.sh', 'offline', self.work)
         self.assertNotEqual(result.returncode, 0)

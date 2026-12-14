@@ -1021,7 +1021,7 @@ enum Hub {
             }
         }
         let model = root.appendingPathComponent(first)
-        if (try? SplashPackage(validating: model)) != nil { return root }
+        if (try? SplashPackage(validating: model).currentDraft) == true { return root }
         guard supportsSplashInstall(variant) else {
             throw HubError("Model installed for llama.cpp. Splash is no longer available for this model on this Mac.")
         }
@@ -1031,9 +1031,10 @@ enum Hub {
         let lock = try openDirectory(inputs)
         defer { try? lock.close() }
         guard flock(lock.fileDescriptor, LOCK_EX | LOCK_NB) == 0 else { throw HubError("Another download is preparing Splash for this model.") }
-        if (try? SplashPackage(validating: model)) != nil { return root }
-        let draft = inputs.appendingPathComponent("draft")
+        if (try? SplashPackage(validating: model).currentDraft) == true { return root }
         let companions = SplashPackage.companions
+        // A partial download from a previous draft must not be resumed against different bytes.
+        let draft = inputs.appendingPathComponent(companions[0].revision)
         try directory(draft)
         do {
             let files = companions.map { HubFile(path: $0.path, bytes: $0.bytes) }

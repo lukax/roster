@@ -19,6 +19,7 @@ class SplashAdmission(unittest.TestCase):
     SIZES = [22_629_933_344, 12_800_286_912]
     DESCRIBED = b'AtomicChat/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS'
     TOKENIZER_CONFIG, TEMPLATE = 6192, 11_670
+    DRAFT_BYTES = 790_326_328
 
     def test_sealed_runtime_and_prepared_profile(self):
         chip = subprocess.check_output(['/usr/sbin/sysctl', '-n', 'machdep.cpu.brand_string'], text=True).strip()
@@ -94,7 +95,7 @@ class SplashAdmission(unittest.TestCase):
                 sparse(model.parent, name, length, 'selected/' + name)
                 sparse(bundle, 'target/' + name, length, 'target/' + name)
             descriptor = b'{"version":1,"model":"' + self.DESCRIBED + b'","target_format":"gguf","vision_format":"none"}\n'
-            for name, length in {'draft/model.safetensors': 790_326_352, 'draft/config.json': 2072, 'config.json': 317,
+            for name, length in {'draft/model.safetensors': self.DRAFT_BYTES, 'draft/config.json': 2072, 'config.json': 317,
                                  'tokenizer/config.json': 317, 'tokenizer/tokenizer.json': 10_085_554, 'tokenizer/tokenizer_config.json': self.TOKENIZER_CONFIG,
                                  'tokenizer/chat_template.jinja': self.TEMPLATE, 'model.json': len(descriptor)}.items():
                 sparse(bundle, name, length, name, descriptor if name == 'model.json' else b'')
@@ -218,6 +219,7 @@ class OriginalSplashAdmission(SplashAdmission):
     SIZES = [20_516_282_464, 11_520_258_240]
     DESCRIBED = b'unsloth/Qwen4-35B-A3B-UD-IQ4_XS'
     TOKENIZER_CONFIG, TEMPLATE = 6181, 11_373
+    DRAFT_BYTES = 790_326_352  # Previously prepared RadixArk packages stay admissible.
 
 
 class AbliteratedSplashAdmission(OriginalSplashAdmission):

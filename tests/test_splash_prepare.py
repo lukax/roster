@@ -4,6 +4,7 @@
 """
 from contextlib import closing
 import filecmp
+import json
 import os
 from pathlib import Path
 import select
@@ -90,6 +91,15 @@ class SplashPreparation(unittest.TestCase):
         self.assertIn(str(self.tokenizer) + '/', self.prepare())
         self.assert_unpublished()
 
+    def test_draft_size_alone_does_not_authorize_either_checkpoint(self):
+        shutil.copyfile(ROOT / 'tests/fixtures/splash-draft-config.json', self.draft / 'config.json')
+        weights = self.draft / 'model.safetensors'
+        for size in (790_326_328, 790_326_352):
+            with self.subTest(size=size):
+                sparse(weights, size)
+                self.assertIn('SHA-256 mismatch: ' + str(weights), self.prepare())
+                self.assert_unpublished()
+
     def test_existing_unreceipted_directory_is_not_adopted_or_replaced(self):
         self.root.mkdir(mode=0o700)
         keep = self.root / 'local file'
@@ -143,6 +153,29 @@ class SplashPreparation(unittest.TestCase):
         self.draft.unlink()
         self.prepare(ok=True)  # No companions available on this call.
         self.assertEqual(receipt.stat().st_ctime_ns, before.st_ctime_ns)
+        current = os.environ.get('ROSTER_SPLASH_TEST_PACKAGE')
+        if current and (source / 'draft/model.safetensors').stat().st_size == 790_326_352:
+            old = json.loads(receipt.read_bytes())
+            self.draft.mkdir()
+            shutil.copyfile(ROOT / 'tests/fixtures/splash-draft-config.json', self.draft / 'config.json')
+            sparse(self.draft / 'model.safetensors', 790_326_328)
+            self.assertIn('SHA-256 mismatch', self.prepare())
+            self.assertEqual(json.loads(receipt.read_bytes()), old)
+            shutil.rmtree(self.draft)
+            self.draft.symlink_to(Path(current).resolve() / 'draft', target_is_directory=True)
+            self.prepare(ok=True)
+            self.draft.unlink()
+            new = json.loads(receipt.read_bytes())
+            self.assertEqual({k for k in old if old[k] != new[k]}, {'draft/config.json', 'draft/model.safetensors'})
+            self.assertEqual((self.root / 'draft/model.safetensors').stat().st_size, 790_326_328)
+            self.prepare(ok=True)
+            # Interrupted upgrade: either complete generation, never a mixture.
+            receipt.write_text(json.dumps([old, new]))
+            self.prepare(ok=True)
+            receipt.write_text(json.dumps([old, {**new, 'draft/config.json': old['draft/config.json']}]))
+            self.assertIn('assets changed', self.prepare())
+            receipt.write_text(json.dumps(new))
+            before = receipt.stat()
         # The verified private copy must not mask substitution of the selected sibling.
         sibling = self.models / self.second
         sibling.unlink()

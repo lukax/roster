@@ -90,10 +90,10 @@ final class SplashLink: @unchecked Sendable {
     }
 }
 
-/// SPLH v17 plus Roster's v18 live elapsed-microseconds field on TOKENS only.
+/// SPLH v20 with the high bit marking Roster's elapsed-microseconds field on TOKENS.
 /// The wire count, not emitted Strings or callback count, measures the decode.
 enum SplashWire {
-    static let version: UInt16 = 18
+    static let version: UInt16 = 0x8000 | 20
     static let magic: UInt32 = 0x484c5053 // SPLH
     static func header(_ kind: UInt16, _ size: Int) -> Data {
         var data = Data(capacity: size + 16)
@@ -103,7 +103,7 @@ enum SplashWire {
     static func receive(_ link: SplashLink, until: Double) throws -> (kind: UInt16, body: Data) {
         let h = try link.read(count: 16, until: until)
         guard h.field(UInt32.self, 0) == magic, h.field(UInt16.self, 4) == version else {
-            throw SplashEngineError.transport("Incompatible bundled Splash protocol (requires SPLH v18).")
+            throw SplashEngineError.transport("Incompatible bundled Splash protocol (requires Roster SPLH v20).")
         }
         let kind = h.field(UInt16.self, 6), size = h.u64(8)
         let limit: ClosedRange<UInt64>

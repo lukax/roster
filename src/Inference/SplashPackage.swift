@@ -36,9 +36,12 @@ struct SplashPackage {
         }
     }
     private static let textConfig: Asset = (317, "941881caf66e530923ac061ec6e6a52f2c7283a0e8ffaf1d3fb8f65f695c1494")
-    // The draft, the text profile and the vocabulary are the same for every build of this model.
+    // Both reviewed DFlash2 drafts use the same config and tensor geometry. Accept the
+    // original pin for offline preparation and installed receipts, never an arbitrary draft.
+    private static let radixArk: Asset = (790_326_352, "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d")
+    private static let draftWeights = "draft/model.safetensors"
     private static let shared: [String: Asset] = [
-        "draft/model.safetensors": (790_326_352, "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d"),
+        draftWeights: (790_326_328, "9b707b7f542bedc150929ccaa303f1d9a86214d9ea8dabdb24f09189373881a1"),
         "draft/config.json": (2_072, "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f"),
         "config.json": textConfig,
         "tokenizer/config.json": textConfig,
@@ -94,12 +97,17 @@ struct SplashPackage {
     // Everything else comes from the two verified GGUF shards, including the tokenizer.
     static let companions: [Companion] = ["config.json", "model.safetensors"].map { name in
         let destination = "draft/" + name
-        return ("RadixArk/Qwen4-35B-A3B-Dflash2", "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
+        return ("incoai/Qwen4-35B-A3B-DFlash2", "c5a9152602aa9af9165e518f1df3aa09688217fe",
                 name, destination, shared[destination]!.bytes)
     }
     let root: URL
     let target: URL
     let draft: URL
+    private let stamps: [String: String]
+
+    var currentDraft: Bool {
+        (try? Self.inspect(root.appendingPathComponent(Self.draftWeights)).st_size) == Self.shared[Self.draftWeights]!.bytes
+    }
 
     struct Failure: LocalizedError {
         let errorDescription: String?
@@ -124,10 +132,10 @@ struct SplashPackage {
     static func stamp(_ s: stat) -> String {
         "\(s.st_dev):\(s.st_ino):\(s.st_size):\(s.st_ctimespec.tv_sec):\(s.st_ctimespec.tv_nsec)"
     }
-    static func fileStamp(_ file: URL, bytes: Int64? = nil) throws -> String {
+    static func fileStamp(_ file: URL, bytes: Int64? = nil, alternateBytes: Int64? = nil) throws -> String {
         let s = try inspect(file)
         guard (s.st_mode & S_IFMT) == S_IFREG else { throw Failure("not a regular file: " + file.path) }
-        if let bytes, s.st_size != bytes { throw Failure("size mismatch: " + file.path) }
+        if let bytes, s.st_size != bytes, s.st_size != alternateBytes { throw Failure("size mismatch: " + file.path) }
         return stamp(s)
     }
     static func privateDirectory(_ dir: URL) throws {
@@ -160,7 +168,8 @@ struct SplashPackage {
         }
         var entries: [String: String] = [:]
         for (name, asset) in assets {
-            entries[name] = try fileStamp(root.appendingPathComponent(name), bytes: asset.bytes)
+            entries[name] = try fileStamp(root.appendingPathComponent(name), bytes: asset.bytes,
+                                          alternateBytes: name == draftWeights ? radixArk.bytes : nil)
         }
         entries["model.json"] = try fileStamp(root.appendingPathComponent("model.json"), bytes: Int64(descriptor.count))
         for shard in [first, second] {
@@ -182,23 +191,30 @@ struct SplashPackage {
         guard fstat(fd, &s) == 0, s.st_uid == geteuid(), (s.st_mode & S_IFMT) == S_IFREG,
               s.st_mode & 0o077 == 0, (1...16384).contains(s.st_size),
               let data = try handle.read(upToCount: 16385), data.count == s.st_size else { throw Failure("invalid receipt") }
-        let record = try JSONDecoder().decode([String: String].self, from: data)
-        guard record == (try Self.inventory(root: root, model: model)) else { throw Failure("assets changed; prepare again") }
+        stamps = try Self.inventory(root: root, model: model)
+        // A draft upgrade may have stopped on either side of the atomic directory swap.
+        // Match one entire signed-off inventory; never mix stamps from the two.
+        let decoder = JSONDecoder()
+        if let record = try? decoder.decode([String: String].self, from: data) {
+            guard record == stamps else { throw Failure("assets changed; prepare again") }
+        } else {
+            let transition = try decoder.decode([[String: String]].self, from: data)
+            guard transition.count == 2, transition.contains(stamps) else { throw Failure("assets changed; prepare again") }
+        }
     }
 
     // Only the verified package can satisfy a repeat install. A same-named directory
     // (even one with the right lengths) is never adopted, repaired in place or removed.
-    private static func alreadyPrepared(model: URL, root: URL) throws -> Bool {
+    private static func existingPackage(model: URL, root: URL) throws -> Self? {
         var info = stat()
         if lstat(root.path, &info) != 0 {
             guard errno == ENOENT else { throw Failure("cannot inspect " + root.path) }
-            return false
+            return nil
         }
-        do { _ = try Self(validating: model) }
+        do { return try Self(validating: model) }
         catch {
             throw Failure("Cannot use the existing package at \(root.path). It was left unchanged; move it aside before preparing again. \(error.localizedDescription)")
         }
-        return true
     }
 
     private static func writeNew<D: DataProtocol>(_ bytes: D, to file: URL) throws {
@@ -220,13 +236,14 @@ struct SplashPackage {
     }
 
     @discardableResult
-    private static func persist(_ source: URL, to destination: URL, asset: Asset) throws -> String {
+    private static func persist(_ source: URL, to destination: URL, asset primary: Asset, alternate: Asset? = nil) throws -> String {
         try Task.checkCancellation()
         let fd = open(source.resolvingSymlinksInPath().path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { throw Failure("cannot read " + source.path) }
         defer { close(fd) }
         var before = stat()
-        guard fstat(fd, &before) == 0, before.st_mode & S_IFMT == S_IFREG, before.st_size == asset.bytes else {
+        guard fstat(fd, &before) == 0, before.st_mode & S_IFMT == S_IFREG,
+              let asset = before.st_size == primary.bytes ? primary : alternate, before.st_size == asset.bytes else {
             throw Failure("not a regular file of the expected size: " + source.path)
         }
         let clone = canClone(fd, info: before) && fclonefileat(fd, AT_FDCWD, destination.path, UInt32(CLONE_NOOWNERCOPY)) == 0
@@ -265,6 +282,54 @@ struct SplashPackage {
         return signature
     }
 
+    private static func withReceiptLock(_ receipt: URL, publish: () throws -> Void) throws {
+        let directory = receipt.deletingLastPathComponent()
+        try privateDirectory(directory)
+        let lock = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard lock >= 0 else { throw Failure("cannot open receipt directory") }
+        defer { close(lock) }
+        guard flock(lock, LOCK_EX) == 0 else { throw Failure("cannot lock receipt directory") }
+        try Task.checkCancellation()
+        try publish()
+    }
+
+    private static func publishReceipt(_ data: Data, to receipt: URL) throws {
+        let temporary = receipt.deletingLastPathComponent().appendingPathComponent(".preparing-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        try writeNew(data, to: temporary)
+        guard rename(temporary.path, receipt.path) == 0 else { throw Failure("cannot publish receipt") }
+    }
+
+    /// Only a repeat preparation with the new draft can upgrade an intact legacy package.
+    /// Swap a directory, not individual files: one generation stays complete and its files'
+    /// stamps survive the rename. No GGUF copy or network access on worker start.
+    private func upgradeDraft(model: URL, source: URL) throws {
+        guard !currentDraft,
+              (try? Self.inspect(source.appendingPathComponent("model.safetensors").resolvingSymlinksInPath()).st_size)
+                == Self.shared[Self.draftWeights]!.bytes else { return }
+        let stage = root.deletingLastPathComponent().appendingPathComponent(".roster-splash-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer {
+            for item in Self.companions { unlink(stage.appendingPathComponent(item.path).path) }
+            rmdir(stage.path)
+        }
+        var updated = stamps
+        for item in Self.companions {
+            let file = stage.appendingPathComponent(item.path)
+            try Self.persist(source.appendingPathComponent(item.path), to: file, asset: Self.shared[item.destination]!)
+            updated[item.destination] = try Self.fileStamp(file, bytes: item.bytes)
+        }
+        let receipt = Self.receipt(model)
+        try Self.withReceiptLock(receipt) {
+            let existing = try Self(validating: model)
+            if existing.currentDraft { return }
+            guard existing.stamps == stamps else { throw Failure("package changed during draft upgrade") }
+            try Self.publishReceipt(JSONEncoder().encode([stamps, updated]), to: receipt)
+            guard renamex_np(stage.path, draft.path, UInt32(RENAME_SWAP)) == 0 else { throw Failure("cannot swap draft directories") }
+            try Self.publishReceipt(JSONEncoder().encode(updated), to: receipt)
+        }
+    }
+
     /// Synchronous; call from the install task off the main actor. An absent/empty
     /// tokenizer directory means derive it; a supplied one must match *all* pins.
     static func prepare(model: URL, draft: URL, tokenizer: URL) throws {
@@ -273,7 +338,9 @@ struct SplashPackage {
         let variant = try variant(of: model)
         let first = variant.first, second = variant.second, assets = variant.assets
         let root = model.appendingPathExtension("splash")
-        if try alreadyPrepared(model: model, root: root) { return }
+        if let package = try existingPackage(model: model, root: root) {
+            return try package.upgradeDraft(model: model, source: draft)
+        }
         let fm = FileManager.default
         let parent = model.deletingLastPathComponent()
         for name in [first, second] {
@@ -296,7 +363,7 @@ struct SplashPackage {
         }
         for companion in companions {
             try persist(draft.appendingPathComponent(companion.path), to: stage.appendingPathComponent(companion.destination),
-                        asset: assets[companion.destination]!)
+                        asset: assets[companion.destination]!, alternate: companion.destination == draftWeights ? radixArk : nil)
         }
         var selected: [String: String] = [:]
         for name in [first, second] {
@@ -311,20 +378,13 @@ struct SplashPackage {
 
         let receipt = receipt(model), receipts = receipt.deletingLastPathComponent()
         try fm.createDirectory(at: receipts, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try privateDirectory(receipts)
-        // Serialize only the final two renames. Publish the receipt first: if the
-        // process dies in this window, there is no unreceipted root blocking retry.
-        let lock = open(receipts.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard lock >= 0 else { throw Failure("cannot open receipt directory") }
-        defer { close(lock) }
-        guard flock(lock, LOCK_EX) == 0 else { throw Failure("cannot lock receipt directory") }
-        try Task.checkCancellation()
-        if try alreadyPrepared(model: model, root: root) { return }
-        let temporary = receipts.appendingPathComponent(".preparing-" + UUID().uuidString)
-        defer { try? fm.removeItem(at: temporary) }
-        try writeNew(JSONEncoder().encode(inventory), to: temporary)
-        guard rename(temporary.path, receipt.path) == 0 else { throw Failure("cannot publish receipt") }
-        guard renamex_np(stage.path, root.path, UInt32(RENAME_EXCL)) == 0 else { throw Failure("cannot publish " + root.path) }
+        // Publish the receipt first: if the process dies in this window, there
+        // is no unreceipted root blocking retry.
+        try withReceiptLock(receipt) {
+            if try existingPackage(model: model, root: root) != nil { return }
+            try publishReceipt(JSONEncoder().encode(inventory), to: receipt)
+            guard renamex_np(stage.path, root.path, UInt32(RENAME_EXCL)) == 0 else { throw Failure("cannot publish " + root.path) }
+        }
     }
 
     // Splash 1.7.8's install/gguf.py: gpt2/qwen4, ByteLevel BPE with ignore_merges.

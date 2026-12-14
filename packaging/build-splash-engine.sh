@@ -4,8 +4,8 @@ set -eu
 [ "$#" = 2 ] || { echo 'usage: build-splash-engine.sh online|offline RESOURCES_DIRECTORY' >&2; exit 2; }
 mode=$1
 case "$mode" in online|offline) ;; *) exit 2;; esac
-commit=5c70870d77156074615081e173eecc09db3fee31
-sha=44c7e2dc70b8a12f345a1996097f2df1af9cb6588d196f5f5a538abb2e365899
+commit=2589261feaeb32d6b50e64ae95ca90ea1c9f4e4d
+sha=c5731a4765187649859aaf73a80cd7d530672cc3b7942b9dac5fe341e819248f
 cache="$HOME/Library/Caches/LocalModels-build"
 mkdir -p "$cache"
 work=$(mktemp -d "$cache/.splash-build.XXXXXXXX")
@@ -35,4 +35,4 @@ out="$2/splash-engine"
 mkdir "$out"
 /usr/bin/install -m 755 "$work/build/splash" "$out/splash"
 /usr/bin/install -m 644 "$work/build/splash.metallib" "$work/build/host-step.metallib" "$work/LICENSE" "$work/THIRD_PARTY_NOTICES" "$out/"
-printf '\nRoster builds Splash 1.7.8 (%s) with a local wire protocol modification to report native decode timing with each token batch.\n' "$commit" >> "$out/THIRD_PARTY_NOTICES"
+printf '\nRoster builds Splash 1.8.1 (%s) with a local wire protocol modification to report native decode timing with each token batch.\n' "$commit" >> "$out/THIRD_PARTY_NOTICES"

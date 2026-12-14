@@ -216,7 +216,7 @@ final class SplashEngine: @unchecked Sendable {
         defer { inbox.close(id); if !terminal { child.stop() } }
         let timeout: UInt64 = 3_600_000_000
         let deadline = SplashLink.now + Double(timeout) / 1e6
-        var frame = SplashWire.header(1, 118 + 4 * (tokens.count + (thinking == nil ? 0 : 1)))
+        var frame = SplashWire.header(1, 122 + 4 * (tokens.count + (thinking == nil ? 0 : 1)))
         frame.integer(id); frame.integer(UInt8(1)); frame.integer(UInt8(0)) // normal priority, unconstrained
         frame.integer(UInt64(Date().timeIntervalSince1970 * 1e6) + timeout); frame.integer(timeout)
         frame.integer(UInt32(maxTokens)); frame.integer(UInt32(tokens.count)); frame.integer(UInt32(0)) // no images
@@ -230,6 +230,7 @@ final class SplashEngine: @unchecked Sendable {
             frame.integer(UInt32(thinking.mayCallTools ? tokenizer.toolCall : tokenizer.endThink))
         } else { frame.integer(UInt32.max); frame.integer(UInt32(0)); frame.integer(UInt32(0)) }
         frame.integer(UInt32(prompt.head))
+        frame.integer(UInt32(0)) // No self-opening thinking tokens: Qwen4's template opens the block.
         tokens.withUnsafeBytes { frame.append(contentsOf: $0) } // arm64 macOS is little-endian
         if thinking != nil { frame.integer(UInt32(tokenizer.endThink)) }
 

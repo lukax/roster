@@ -89,11 +89,42 @@ private final class QueueTransport: URLProtocol {
         }
         let id = Hub.selectedEntryIDs(rev, paths: [first]).first!
         let (ok, profile) = control("next-profile", LocalModel(id: id, name: "Qwen4", logPath: ""))
-        guard ok, profile.split(separator: " ").dropFirst().first == "splash", profile.contains(" 1 bf16") else { throw Failure(message: profile) }
+        guard ok, let next = NextStartProfile(profile, expectedPath: Hub.splashTarget(variant).path),
+              next.backend == .splash, next.slots == ParallelSlotsPreference.splashDefault,
+              next.context == SplashContextPreference.automaticCeiling else { throw Failure(message: profile) }
         print("Verified real pinned installation, interrupted companion recovery and Automatic next start: \(profile)")
     }
+    // Optional offline exercise using two real, already verified packages.
+    @MainActor static func draftUpgrade(legacy: URL, current: URL, home: URL) async throws {
+        let variant = SplashPackage.original
+        let revision = Hub.splashRevision(variant)
+        let model = Hub.splashTarget(variant)
+        let source = Downloads.Source.splash(revision, [variant.path])
+        let folder = model.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for name in [variant.first, variant.second] {
+            guard clonefile(legacy.appendingPathComponent("target/" + name).path, folder.appendingPathComponent(name).path, 0) == 0
+            else { throw Failure(message: "Could not clone pinned GGUF: \(errno)") }
+        }
+        _ = try await Hub.install(revision, paths: [variant.path], configuration: QueueTransport.configuration()) { _ in }
+        try SplashPackage.prepare(model: model, draft: legacy.appendingPathComponent("draft"), tokenizer: legacy.appendingPathComponent("tokenizer"))
+        let store = home.appendingPathComponent("upgrade.json")
+        let item = Downloads.Item(id: UUID(), source: source, state: .paused)
+        try JSONEncoder().encode([item]).write(to: store)
+        precondition(Hub.alreadyInstalled(revision, paths: [variant.path]))
+        precondition(Downloads(file: store).items.first?.id == item.id, "Restoring an upgrade must retain the paused item")
+        try SplashPackage.prepare(model: model, draft: current.appendingPathComponent("draft"), tokenizer: legacy.appendingPathComponent("tokenizer"))
+        precondition(Downloads(file: store).items.isEmpty && source.alreadyInstalled, "The upgraded package must satisfy the queue")
+        print("Verified paused upgrade recovery and completed upgrade removal")
+    }
+
     @MainActor static func main() async throws {
         guard let home = ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"], FileManager.default.homeDirectoryForCurrentUser.path == home, !FileManager.default.fileExists(atPath: home + "/Models") else { throw Failure(message: "Requires a fresh isolated home") }
+        if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--draft-upgrade" {
+            try await draftUpgrade(legacy: URL(fileURLWithPath: CommandLine.arguments[2]),
+                                   current: URL(fileURLWithPath: CommandLine.arguments[3]), home: URL(fileURLWithPath: home))
+            return
+        }
         if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--splash-fixture" {
             try await splashInstall(from: URL(fileURLWithPath: CommandLine.arguments[2]), home: URL(fileURLWithPath: home))
             return

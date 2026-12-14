@@ -342,7 +342,7 @@ final class SplashHTTPServer: @unchecked Sendable {
 @main struct SplashWorkerMain {
     static func main() {
         let args = Array(CommandLine.arguments.dropFirst())
-        if args == ["--version"] { print("splash-worker 1.7.8 (Roster)"); return }
+        if args == ["--version"] { print("splash-worker 1.8.1 (Roster)"); return }
         if args == ["--help"] { print(SplashConfig.usage); return }
         do {
             let config = try SplashConfig(args), lanes = SplashLanes(config)

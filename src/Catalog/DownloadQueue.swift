@@ -41,7 +41,8 @@ import Combine
             case .catalog(let revision, let paths): return Hub.alreadyInstalled(revision, paths: paths)
             case .splash(let revision, _):
                 guard let variant = Hub.splashVariant(revision) else { return false }
-                return (try? SplashPackage(validating: Hub.splashTarget(variant))) != nil
+                // An older draft can serve offline but does not complete a requested upgrade.
+                return (try? SplashPackage(validating: Hub.splashTarget(variant)).currentDraft) == true
                     && installations.allSatisfy { Hub.alreadyInstalled($0.0, paths: $0.1) }
             }
         }
