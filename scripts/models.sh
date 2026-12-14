@@ -775,13 +775,17 @@ submit_job() {
   fi
   # This strategy and draft path were sized together in the approved manifest.
   # Never reread the preference after admission or load a previously disabled draft.
+  # Pack complete K=512 Q4_K/Q5_K expert tiles during verification on the measured GPU.
+  # The kernel checks tensor geometry; this changes neither draft depth nor admission.
+  case "$mode_kind:$spec_hint" in
+    metal:mtp|metal:draft-dflash2|metal:draft-dflash2-code)
+      if [ "$(/usr/sbin/sysctl -n machdep.cpu.brand_string 2>/dev/null)" = 'Apple M5 Max' ]; then
+        metal_expert_tiles=GGML_METAL_K512_MIN_ROWS=2
+      fi;;
+  esac
   case "$spec_hint" in
       draft-dflash2-code)
         # Depth seven is valid only when its rollback buffers were admitted.
-        # Only opt in on the GPU for which the packed reduction was validated.
-        if [ "$(/usr/sbin/sysctl -n machdep.cpu.brand_string 2>/dev/null)" = 'Apple M5 Max' ]; then
-          metal_expert_tiles=GGML_METAL_K512_MIN_ROWS=2
-        fi
         set -- "$@" --spec-type ngram-simple,draft-dflash2 --spec-draft-p-min 0.4 --spec-draft-n-max 7 --model-draft "$draft_weights";;
       draft-dflash2-prob)
         set -- "$@" --spec-type ngram-simple,draft-dflash2 --spec-draft-sampling probabilistic --model-draft "$draft_weights";;

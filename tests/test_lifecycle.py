@@ -928,6 +928,7 @@ esac''')
         target_path = folder / 'Target-Q8.gguf'
         draft_path = folder / 'Draft-DFlash.gguf'
         target_path.write_bytes(profile_gguf('qwen4exp', 2, extra_uint32={
+            'nextn_predict_layers': 1,
             'ssm.inner_size': 4096, 'ssm.state_size': 128, 'ssm.group_count': 16,
             'ssm.time_step_rank': 32, 'full_attention_interval': 4, 'hyper_connection.count': 4,
         }))
@@ -950,8 +951,18 @@ esac''')
         self.assertEqual(argv[argv.index('--spec-draft-p-min') + 1], '0.4')
         self.assertEqual(argv[argv.index('--model-draft') + 1], str(draft_path))
         self.assertNotIn('--spec-draft-n-max', argv)
-        self.assertNotIn('GGML_METAL_K512_MIN_ROWS=2', argv)
+        m5_max = subprocess.check_output(['/usr/sbin/sysctl', '-n', 'machdep.cpu.brand_string'], text=True).strip() == 'Apple M5 Max'
+        self.assertEqual('GGML_METAL_K512_MIN_ROWS=2' in argv, m5_max)
         self.assert_command('stop', target)
+
+        (self.control / 'draft' / target).unlink()
+        self.assert_command('start', target)
+        argv = (self.home / 'job-argv' / (PREFIX + target)).read_text().splitlines()
+        self.assertEqual(argv[argv.index('--spec-type') + 1], 'draft-mtp,ngram-simple')
+        self.assertEqual(argv[argv.index('--spec-draft-n-max') + 1], '2')
+        self.assertEqual('GGML_METAL_K512_MIN_ROWS=2' in argv, m5_max)
+        self.assert_command('stop', target)
+        (self.control / 'draft' / target).write_text(draft_id + '\n')
 
         (self.control / 'spec').mkdir(exist_ok=True)
         (self.control / 'spec' / target).write_text('dflash2-code\n')
@@ -959,7 +970,6 @@ esac''')
         argv = (self.home / 'job-argv' / (PREFIX + target)).read_text().splitlines()
         self.assertEqual(argv[argv.index('--spec-draft-n-max') + 1], '7')
         self.assertEqual(argv[argv.index('--spec-draft-p-min') + 1], '0.4')
-        m5_max = subprocess.check_output(['/usr/sbin/sysctl', '-n', 'machdep.cpu.brand_string'], text=True).strip() == 'Apple M5 Max'
         self.assertEqual('GGML_METAL_K512_MIN_ROWS=2' in argv, m5_max)
         self.assertEqual(argv[argv.index('--model-draft') + 1], str(draft_path))
         self.assert_command('stop', target)
@@ -969,6 +979,7 @@ esac''')
         argv = (self.home / 'job-argv' / (PREFIX + target)).read_text().splitlines()
         self.assertEqual(argv[argv.index('--spec-type') + 1], 'ngram-simple,draft-dflash2')
         self.assertEqual(argv[argv.index('--spec-draft-sampling') + 1], 'probabilistic')
+        self.assertNotIn('GGML_METAL_K512_MIN_ROWS=2', argv)
         self.assert_command('stop', target)
 
         (self.control / 'spec' / target).write_text('off\n')
