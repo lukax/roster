@@ -530,16 +530,116 @@ def check_omp_config(executable, home):
     print('omp received a streamed reply through its copied unified-router config.')
 
 
+def check_autopilot(port, proc, first, second, cloud):
+    def command(value):
+        proc.stdin.write((value + '\n').encode())
+        proc.stdin.flush()
+        sleep(.05)
+
+    command('assign-fast')
+    # 1. Local Only (default air-gap): known tiers map locally, auth headers never leak to local workers.
+    command('mode-local')
+    cloud_before = len(cloud.calls)
+    first_before = len(first.calls)
+    second_before = len(second.calls)
+    with request(port, MESSAGES, {'model': 'claude-haiku-4-5', 'max_tokens': 32, 'messages': [{'role': 'user', 'content': 'hi'}]},
+                 extra_headers={'x-api-key': 'sk-ant-real-secret', 'x-roster-mode': 'shield'}) as raw:
+        assert raw.status == 200, raw.status
+        assert 'local-only' in (raw.getheader('X-Roster-Route') or ''), raw.getheader('X-Roster-Route')
+        assert json.loads(raw.read())['content'][0]['text'] == 'Anthropic reply.'
+    assert len(second.calls) == second_before + 1, 'haiku should route to roster/fast (second)'
+    assert 'x-api-key' not in {k.lower() for k in second.last_headers}, 'client auth must never leak to local worker'
+    assert len(cloud.calls) == cloud_before, 'local-only air-gap must never touch cloud'
+
+    # 2. Shield mode: fast/haiku runs locally (subagent offload), primary sonnet goes to cloud with real auth.
+    command('mode-shield')
+    second_before = len(second.calls)
+    with request(port, MESSAGES, {'model': 'claude-haiku-4-5', 'max_tokens': 32, 'messages': [{'role': 'user', 'content': 'explore'}]},
+                 extra_headers={'x-api-key': 'sk-ant-real-secret'}) as raw:
+        assert raw.status == 200
+        assert 'local-shield' in (raw.getheader('X-Roster-Route') or ''), raw.getheader('X-Roster-Route')
+        raw.read()
+    assert len(second.calls) == second_before + 1
+    assert 'x-api-key' not in {k.lower() for k in second.last_headers}
+
+    with request(port, MESSAGES, {'model': 'claude-sonnet-4-6', 'max_tokens': 64, 'messages': [{'role': 'user', 'content': 'primary'}]},
+                 extra_headers={'x-api-key': 'sk-ant-real-secret'}) as raw:
+        assert raw.status == 200
+        assert 'cloud-primary' in (raw.getheader('X-Roster-Route') or ''), raw.getheader('X-Roster-Route')
+        assert json.loads(raw.read())['content'][0]['text'] == 'Anthropic reply.'
+    assert len(cloud.calls) == cloud_before + 1
+    assert cloud.last_headers.get('x-api-key') == 'sk-ant-real-secret'
+
+    # 3. Local-First mode: normal turn stays local; @frontier escalates to cloud with prefix stripped.
+    command('mode-local-first')
+    first_before = len(first.calls)
+    with request(port, MESSAGES, {'model': 'claude-sonnet-4-6', 'max_tokens': 64, 'messages': [{'role': 'user', 'content': 'normal'}]},
+                 extra_headers={'x-api-key': 'sk-ant-real-secret'}) as raw:
+        assert raw.status == 200
+        assert 'local-primary' in (raw.getheader('X-Roster-Route') or ''), raw.getheader('X-Roster-Route')
+        raw.read()
+    assert len(first.calls) == first_before + 1
+
+    cloud_before = len(cloud.calls)
+    with request(port, MESSAGES, {'model': 'roster/code', 'max_tokens': 64, 'enable_thinking': False,
+                                  'messages': [{'role': 'user', 'content': '@frontier Solve deadlock'}]},
+                 extra_headers={'x-api-key': 'sk-ant-real-secret'}) as raw:
+        assert raw.status == 200
+        assert 'cloud-escalated' in (raw.getheader('X-Roster-Route') or ''), raw.getheader('X-Roster-Route')
+        raw.read()
+    assert len(cloud.calls) == cloud_before + 1
+    cloud_body = cloud.calls[-1][1]
+    assert cloud_body['messages'][0]['content'] == 'Solve deadlock', cloud_body
+    assert 'enable_thinking' not in cloud_body, cloud_body
+
+    # 4. Local-First loop rescue: 12-round repeated tool loop escalates to cloud instead of 400.
+    loop_msgs = []
+    for i in range(12):
+        cid = f'loop_{i}'
+        loop_msgs += [
+            {'role': 'assistant', 'content': [{'type': 'tool_use', 'id': cid, 'name': 'eval', 'input': {'code': 'inspect'}}]},
+            {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': cid, 'content': 'same'}]},
+        ]
+    cloud_before = len(cloud.calls)
+    with request(port, MESSAGES, {'model': 'roster/code', 'max_tokens': 64, 'messages': loop_msgs},
+                 extra_headers={'x-api-key': 'sk-ant-real-secret'}) as raw:
+        assert raw.status == 200, raw.status
+        assert 'cloud-escalated' in (raw.getheader('X-Roster-Route') or ''), raw.getheader('X-Roster-Route')
+        raw.read()
+    assert len(cloud.calls) == cloud_before + 1
+
+    # 5. Local roster/deep escalation: @frontier routes to local deep model without touching cloud.
+    command('assign-deep')
+    second_before = len(second.calls)
+    cloud_before = len(cloud.calls)
+    with request(port, MESSAGES, {'model': 'roster/code', 'max_tokens': 64,
+                                  'messages': [{'role': 'user', 'content': '@frontier Deep local check'}]},
+                 extra_headers={'x-api-key': 'sk-ant-real-secret'}) as raw:
+        assert raw.status == 200, raw.status
+        assert 'local-escalated' in (raw.getheader('X-Roster-Route') or ''), raw.getheader('X-Roster-Route')
+        raw.read()
+    assert len(second.calls) == second_before + 1, 'roster/deep should handle local escalation'
+    assert len(cloud.calls) == cloud_before, 'local deep escalation must not touch cloud'
+
+    # Check GET /v1/roster/autopilot telemetry endpoint
+    ap = fetch(port, '/v1/roster/autopilot')
+    assert ap['mode'] == 'local-first' and ap['uses_cloud'] is True, ap
+    assert ap['ledger']['subagents_offloaded'] >= 1 and ap['ledger']['cloud_requests'] >= 3 and ap['ledger']['loops_rescued'] >= 1, ap
+
+    # Restore local-only before remaining lifecycle tests
+    command('mode-local')
+
+
 def exercise(executable, opencode, omp):
     with tempfile.TemporaryDirectory() as home, worker('wire-a', 16384) as first, \
-            worker('wire-b', 8192) as second, worker() as loading:
+            worker('wire-b', 8192) as second, worker() as loading, worker('cloud-a', 200000) as cloud:
         # sync(enabled:port:) requires a concrete unprivileged port. Let the OS
         # choose one; the Swift host announces readiness only after its own bind.
         with socket.socket() as reservation:
             reservation.bind((HOST, 0))
             port = reservation.getsockname()[1]
         config = Path(home).resolve() / 'ready.json'
-        args = [executable, str(port), *(str(w.server_port) for w in (first, second, loading)), str(config)]
+        args = [executable, str(port), *(str(w.server_port) for w in (first, second, loading)), str(config), str(cloud.server_port)]
         env = dict(os.environ, HOME=home, CFFIXED_USER_HOME=home)
         with subprocess.Popen(args, stdin=subprocess.PIPE, env=env) as proc:
             try:
@@ -549,6 +649,7 @@ def exercise(executable, opencode, omp):
                     assert monotonic() < deadline, 'Timed out starting router'
                     sleep(.02)
                 check_http(port, first, second, loading)
+                check_autopilot(port, proc, first, second, cloud)
                 if opencode:
                     from opencode_client import check_opencode
                     check_opencode(opencode, config.read_text(), 'fixture-a')

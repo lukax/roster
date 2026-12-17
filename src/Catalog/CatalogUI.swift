@@ -855,6 +855,7 @@ struct CatalogBrowser: View {
                     .hidden()
             }
             .padding(.horizontal, 14).padding(.vertical, 10)
+            .panelColumn()
             HStack(spacing: 8) {
                 optionsButton
                 Spacer(minLength: 4)
@@ -863,6 +864,7 @@ struct CatalogBrowser: View {
                 }.help("Import a GGUF file or manage your model folders.")
             }.buttonStyle(.bordered).controlSize(.small)
                 .padding(.horizontal, 14).padding(.bottom, 10)
+                .panelColumn()
             if interaction.optionsExpanded {
                 workloadPicker.padding(.horizontal, 14).padding(.bottom, 8)
             }
@@ -898,7 +900,7 @@ struct CatalogBrowser: View {
                 }
             } else if model.submitted.isEmpty {
                 ScrollView {
-                    recommendations.padding()
+                    recommendations.panelColumn().padding()
                 }
             } else {
                 ScrollView {
@@ -914,6 +916,7 @@ struct CatalogBrowser: View {
     private func catalogRows<Rows: View>(@ViewBuilder _ rows: () -> Rows) -> some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 8, content: rows)
+                .panelColumn()
                 .padding(.horizontal, 14).padding(.vertical, 10)
         }
     }

@@ -145,7 +145,7 @@ struct RepairAssistant: View {
                     }
                 }
                 if session.ready { Button("Disconnect", action: session.disconnect) }
-        }.padding(12).rowSurface()
+        }.padding(12).cardSurface()
     }
 
     @ViewBuilder private var connection: some View {

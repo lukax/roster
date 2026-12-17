@@ -297,16 +297,22 @@ struct NativeChatView: View {
                              : "Ask a question or bring text to work on. \(chat.modelName) runs on this Mac and has no access to your folders.")
                             .font(.body).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
-                    if let model, model.contextTokens != nil || model.isMLX || model.hasVision {
+                    if let model, model.contextTokens != nil || model.isMLX || model.isSplash || model.hasVision {
                         HStack(spacing: 6) {
                             if let contextChip { contextChip }
                             else if let tokens = model.contextTokens {
                                 metaChip("memorychip", "\(ContextPreference.formatTokens(tokens)) context")
                             }
-                            if model.isMLX { metaChip("bolt.horizontal", "MLX") }
+                            if model.isSplash { metaChip("bolt.fill", "Splash") }
+                            else if model.isMLX { metaChip("bolt.horizontal", "MLX") }
                             if model.hasVision { metaChip("eye", "Vision") }
+                            if model.benchmark?.agentReadiness?.rating == "Agent Ready" {
+                                metaChip("checkmark.seal.fill", "Agent Ready")
+                            }
                         }.padding(.top, 2)
                     }
+                    Text("⌘N New chat · ⇧⌘H History · / Slash commands")
+                        .font(.caption2).foregroundStyle(.tertiary).padding(.top, 2)
                     if workspace && !needsFolder && chat.draft.isEmpty && chat.attachments.isEmpty {
                         HStack(spacing: 8) {
                             starter("Folder overview", draft: "Give me an overview of this folder.")
@@ -518,14 +524,14 @@ struct NativeChatView: View {
 
     // Slash commands run client-side in the composer; type `/` for the completion
     // chip. Keep this list small — each entry is also a suggestion.
-    private static let commands: [(name: String, hint: String)] = [
-        ("/new", "Clear this conversation"),
-        ("/capabilities", "Show this model's advertised capabilities"),
-        ("/research", "Answer from cited public https sources"),
-        ("/parallel", "Draft independent Python functions together"),
+    private static let commands: [(name: String, symbol: String, hint: String)] = [
+        ("/new", "square.and.pencil", "Clear this conversation"),
+        ("/capabilities", "cpu", "Show this model's advertised capabilities"),
+        ("/research", "globe", "Answer from cited public https sources"),
+        ("/parallel", "square.split.2x2", "Draft independent Python functions together"),
     ]
 
-    private func commandCompletions(for draft: String) -> [(name: String, hint: String)] {
+    private func commandCompletions(for draft: String) -> [(name: String, symbol: String, hint: String)] {
         let token = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard token.hasPrefix("/"), !token.contains(" ") else { return [] }
         return Self.commands.filter {
@@ -533,7 +539,7 @@ struct NativeChatView: View {
         }
     }
 
-    private func commandCompletionsView(_ completions: [(name: String, hint: String)]) -> some View {
+    private func commandCompletionsView(_ completions: [(name: String, symbol: String, hint: String)]) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             ForEach(completions, id: \.name) { command in
                 Button {
@@ -545,6 +551,9 @@ struct NativeChatView: View {
                     composing = true
                 } label: {
                     HStack(spacing: 8) {
+                        Image(systemName: command.symbol)
+                            .font(.caption).foregroundStyle(Color.accentColor)
+                            .frame(width: 16).accessibilityHidden(true)
                         Text(command.name).font(.callout.monospaced().weight(.semibold)).foregroundStyle(Color.accentColor)
                         Text(command.hint).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         Spacer(minLength: 4)

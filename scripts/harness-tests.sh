@@ -10,7 +10,7 @@ app_srcs=$(. ./scripts/sources.sh; app_library_sources)
 out=$(mktemp -d "$HOME/harness-build.XXXXXXXX")
 qhome=$(mktemp -d "$HOME/queue-test.XXXXXXXX")
 trap 'rm -rf "$out" "$qhome"' EXIT
-for t in test_queue test_local_import test_chat_stream test_ranges test_external test_markdown test_components test_catalog_search test_catalog_navigation test_fetch_gate test_activity test_automatic_app_installer test_app_update_download test_app_update_install test_model_delete; do
+for t in test_queue test_local_import test_chat_stream test_ranges test_external test_markdown test_components test_catalog_search test_catalog_navigation test_fetch_gate test_activity test_automatic_app_installer test_app_update_download test_app_update_install test_model_delete test_autopilot; do
     echo "compiling ${t}…"
     xcrun swiftc -o "$out/$t" $app_srcs "tests/$t.swift"
 done
@@ -39,6 +39,7 @@ python3 tests/test_recovery_repair.py
 python3 tests/test_doctor.py
 "$out/test_activity"
 "$out/test_fetch_gate"
+"$out/test_autopilot"
 "$out/test_markdown"
 "$out/test_components"
 "$out/test_catalog_search"

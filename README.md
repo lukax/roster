@@ -178,11 +178,21 @@ Open **Settings → Local services → Model connections → Install roster CLI*
 
 ```sh
 roster status                   # list installed models, roles, context, and status
+roster autopilot                # show Autopilot mode, local share %, and est. savings
 roster start claude             # launches Claude Code against Roster's /v1/messages endpoint
+roster start claude --shield    # keeps primary turns on cloud while offloading fast subagents locally
 roster start codex              # launches Codex against Roster's /v1/responses endpoint
 roster start opencode           # uses the reviewed roster provider and selected local model
 roster start omp --model ID     # launches omp with a specific model or role alias
 ```
+
+### Autopilot & Hybrid Routing
+
+Roster defaults to **Local Only** (100% air-gapped — zero bytes leave your Mac, while known agent tiers like `claude-haiku-*`, `claude-sonnet-*`, `gpt-5-mini`, and `o4-mini` map automatically to your `roster/fast`, `roster/code`, and `roster/deep` roles). Switch live from the menu-bar popover without restarting your coding agent:
+
+- **Local Only (default):** Strict offline air-gap with automatic local tier routing.
+- **Rate-Limit Shield (opt-in):** Keeps primary coding turns on your cloud model while offloading fast subagents, Explore searches, and compaction locally at Apple Silicon speed.
+- **Local-First (opt-in):** Runs all turns locally and escalates only when `RouterToolLoop` detects a stuck loop, context approaches the local window, or you prefix a prompt with `@frontier`.
 
 Without `--model`, Roster prefers your `roster/code` role. Otherwise it looks for a usable coding window (at least 32K when available), prefers a ready or sleeping model over a cold start within that group, then compares context up to 64K and measured decode speed. `roster start` never edits global dotfiles — it scopes the choice to that session and relies on the unified router for memory-checked startup.
 

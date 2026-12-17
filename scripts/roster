@@ -7,7 +7,8 @@ usage() {
 Usage:
   roster status [--port PORT]
   roster models [--port PORT]
-  roster start <claude|codex|opencode|omp> [--model ID] [--port PORT] [-- <agent args...>]
+  roster autopilot [--port PORT]
+  roster start <claude|codex|opencode|omp> [--model ID] [--shield] [--port PORT] [-- <agent args...>]
   roster help
 
 Environment:
@@ -48,6 +49,35 @@ require_router() {
 
 fetch_models() {
   /usr/bin/curl -q --noproxy '*' -fsS --max-time 5 "http://127.0.0.1:$port/v1/models"
+}
+
+fetch_autopilot() {
+  /usr/bin/curl -q --noproxy '*' -fsS --max-time 5 "http://127.0.0.1:$port/v1/roster/autopilot"
+}
+
+format_autopilot() {
+  /usr/bin/osascript -l JavaScript -e '
+    ObjC.import("Foundation");
+    function run() {
+      var data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+      var text = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding));
+      var p = JSON.parse(text);
+      var l = p.ledger || {};
+      var share = (typeof l.local_share_percent === "number") ? (l.local_share_percent + "%") : "-";
+      var saved = (typeof l.estimated_saved_usd === "number") ? ("$" + l.estimated_saved_usd.toFixed(2)) : "$0.00";
+      var lines = [
+        "Mode:\t" + (p.mode || "local-only") + (p.uses_cloud ? " (cloud armed)" : " (air-gapped)"),
+        "Local:\t" + (l.local_requests || 0) + " req · " + share + " share · est. " + saved + " saved",
+        "Cloud:\t" + (l.cloud_requests || 0) + " req · " + (l.subagents_offloaded || 0) + " subagents local · " + (l.loops_rescued || 0) + " loops rescued"
+      ];
+      var roles = p.roles || {};
+      var keys = Object.keys(roles).sort();
+      if (keys.length > 0) {
+        lines.push("Roles:\t" + keys.map(function(k) { return k + "=" + roles[k]; }).join(", "));
+      }
+      return lines.join("\n");
+    }
+  '
 }
 
 format_models() {
@@ -149,6 +179,19 @@ case "$cmd" in
     require_router
     fetch_models | format_models
     exit 0;;
+  autopilot)
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --port)
+          [ "$#" -ge 2 ] || { usage; exit 2; }
+          port=$2; shift 2;;
+        *) usage; exit 2;;
+      esac
+    done
+    valid_port "$port" || { printf 'Invalid port: %s\n' "$port" >&2; exit 2; }
+    require_router
+    fetch_autopilot | format_autopilot
+    exit 0;;
   start)
     [ "$#" -ge 1 ] || { usage; exit 2; }
     agent=$1
@@ -158,11 +201,14 @@ case "$cmd" in
       *) printf 'Unsupported agent: %s (expected claude, codex, opencode, or omp)\n' "$agent" >&2; exit 2;;
     esac
     model=
+    shield=false
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --model|-m)
           [ "$#" -ge 2 ] || { usage; exit 2; }
           model=$2; shift 2;;
+        --shield)
+          shield=true; shift;;
         --port)
           [ "$#" -ge 2 ] || { usage; exit 2; }
           port=$2; shift 2;;
@@ -177,6 +223,21 @@ case "$cmd" in
       exit 127
     }
     require_router
+    base="http://127.0.0.1:$port"
+    if [ "$shield" = true ]; then
+      case "$agent" in
+        claude)
+          export ANTHROPIC_BASE_URL="$base"
+          export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+          exec claude "$@";;
+        codex)
+          export OPENAI_BASE_URL="$base/v1"
+          exec codex "$@";;
+        *)
+          printf -- '--shield is supported for claude and codex.\n' >&2
+          exit 2;;
+      esac
+    fi
     if [ "$agent" = opencode ]; then
       # A model option after the launcher separator belongs to OpenCode.
       # Keep its argv intact rather than passing two competing model flags.

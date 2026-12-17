@@ -267,6 +267,10 @@ struct Dashboard: View {
                         if let error = downloads.storageError {
                             Label(error, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.red)
                         }
+                        if term.isEmpty && !models.isEmpty {
+                            AutopilotDashboardCard(compact: compactRows)
+                            AgentQuickConnectCard()
+                        }
                         if models.isEmpty {
                             Button { act(.addModel) } label: {
                                 PanelEmptyState(symbol: hover.dropping ? "arrow.down.doc" : "plus",
@@ -486,6 +490,17 @@ struct Dashboard: View {
                         .contentShape(Capsule())
                         .fixedSize()
                         .help(m.benchmarkHelp ?? "Measured speed: \(bench.shortDecode)")
+                        if let readiness = bench.agentReadiness, readiness.rating == "Agent Ready" {
+                            HStack(spacing: 2.5) {
+                                Image(systemName: "checkmark.seal.fill").imageScale(.small)
+                                Text("Agent Ready")
+                            }
+                            .font(.caption2.weight(.semibold)).foregroundStyle(.green)
+                            .padding(.horizontal, 5.5).padding(.vertical, 1.5).tintedPill(.green)
+                            .contentShape(Capsule())
+                            .fixedSize()
+                            .help("Passed tool-call schema and code-edit readiness checks (\(readiness.passedCount)/\(readiness.totalCount)).")
+                        }
                     }
                 }
                 if m.endpointVerified {
@@ -822,5 +837,155 @@ enum LibraryContract {
             backend: fields["backend"] ?? "default",
             plan: plan
         )
+    }
+}
+
+@MainActor private struct AutopilotDashboardCard: View {
+    @ObservedObject private var router = LocalModelRouter.shared
+    let compact: Bool
+
+    private var modeTint: Color {
+        switch router.autopilotMode {
+        case .localOnly: return .green
+        case .localFirst: return .orange
+        case .shield: return .teal
+        }
+    }
+
+    var body: some View {
+        let ledger = router.ledger
+        let showMetrics = ledger.totalRequests > 0 || router.autopilotMode != .localOnly
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                IconTile(symbol: router.autopilotMode.symbol, color: modeTint, size: 28, corner: 7)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Autopilot")
+                        .font(.callout.weight(.semibold))
+                    if !compact {
+                        Text(router.autopilotMode == .localOnly ? "Air-gapped · 100% local"
+                             : router.autopilotMode == .shield ? "Cloud primary · local subagents"
+                             : "Local primary · auto-escalate")
+                            .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 4)
+                AutopilotModePicker(selection: router.autopilotMode) { mode in
+                    router.setAutopilotMode(mode)
+                }
+            }
+            if router.autopilotMode == .localFirst {
+                HStack(spacing: 8) {
+                    Toggle(isOn: $router.escalateNextTurn) {
+                        Text("Escalate next turn to frontier")
+                            .font(.caption).foregroundStyle(router.escalateNextTurn ? Color.orange : Color.secondary)
+                    }
+                    .toggleStyle(.switch).controlSize(.mini)
+                    Spacer(minLength: 4)
+                    Text("or prefix @frontier").font(.caption2).foregroundStyle(.tertiary)
+                }
+            }
+            if showMetrics {
+                let shareText = ledger.localSharePercent.map { "\($0)%" } ?? "—"
+                let tokensText = ledger.localTokens > 0 ? AutopilotLedger.formatTokenCount(ledger.localTokens) : "\(ledger.localRequests) req"
+                let savedText = String(format: "$%.2f", ledger.estimatedSavedUSD)
+                let rescuedValue = router.autopilotMode == .shield ? "\(ledger.subagentsOffloaded)" : "\(ledger.loopsRescued)"
+                let rescuedLabel = router.autopilotMode == .shield ? "Subagents" : "Loops rescued"
+                HStack(spacing: 10) {
+                    MetricTile(label: "Kept local", value: shareText, tint: .green)
+                    MetricTile(label: "On-Mac", value: tokensText)
+                    MetricTile(label: rescuedLabel, value: rescuedValue, tint: ledger.loopsRescued > 0 ? .orange : .primary)
+                    MetricTile(label: "Est. saved", value: savedText, tint: .teal)
+                }
+                if let share = ledger.localSharePercent {
+                    MeterBar(fraction: Double(share) / 100.0, tint: modeTint, height: 4)
+                }
+            }
+            if let latest = router.recentEvents.first {
+                HStack(spacing: 6) {
+                    StatusDot(color: latest.destination == "Cloud" ? .blue : latest.destination == "Escalated" ? .orange : .green, size: 5.5)
+                    Text(verbatim: "\(latest.client) · \(latest.destination) · \(latest.modelName)")
+                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    if let tps = latest.decodeTPS {
+                        Text(String(format: "%.0f tok/s", tps))
+                            .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                    if let hit = latest.cacheHitPercent {
+                        Text("cache \(hit)%")
+                            .font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
+                    }
+                }
+            }
+            if let bust = router.lastCacheBust {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill").font(.caption2).foregroundStyle(.orange)
+                    Text(verbatim: "\(bust.model): \(bust.detail)")
+                        .font(.caption2).foregroundStyle(.orange).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    Button { router.clearCacheBustAlert() } label: {
+                        Image(systemName: "xmark").font(.caption2).foregroundStyle(.secondary)
+                    }.buttonStyle(.borderless).accessibilityLabel("Dismiss cache alert")
+                }
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+        }
+        .padding(11)
+        .cardSurface(tint: router.autopilotMode == .localOnly ? nil : modeTint)
+    }
+}
+
+@MainActor private struct AgentQuickConnectCard: View {
+    private final class State: ObservableObject {
+        @Published var status: RosterCLISetup.Status = .unavailable
+        @Published var detected: [String] = []
+        @Published var feedback = ""
+    }
+    @StateObject private var state = State()
+    @AppStorage("dismissedAgentQuickConnect") private var dismissed = false
+
+    private func refresh() {
+        state.status = RosterCLISetup.inspect()
+        state.detected = RosterCLISetup.detectAgents().filter { $0.path != nil }.map(\.name)
+    }
+
+    var body: some View {
+        Group {
+            if !dismissed, case .notInstalled = state.status, !state.detected.isEmpty {
+                HStack(spacing: 10) {
+                    IconTile(symbol: "terminal", color: .accentColor, size: 28, corner: 7)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Connect \(state.detected.prefix(2).joined(separator: " & "))")
+                            .font(.callout.weight(.semibold))
+                        Text("Install the roster CLI to launch agents with `roster start claude` or `--shield`.")
+                            .font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                        if !state.feedback.isEmpty {
+                            Text(state.feedback).font(.caption2).foregroundStyle(.orange)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    Button("Install CLI") {
+                        guard let target = RosterCLISetup.bundledScriptURL() else {
+                            state.feedback = "Open from ~/Applications/Roster.app to link."
+                            return
+                        }
+                        do {
+                            try RosterCLISetup.installLink(targetURL: target)
+                            refresh()
+                        } catch {
+                            state.feedback = error.localizedDescription
+                        }
+                    }.buttonStyle(.borderedProminent).controlSize(.small)
+                    Button { dismissed = true } label: {
+                        Image(systemName: "xmark").font(.caption2).foregroundStyle(.secondary)
+                    }.buttonStyle(.borderless).accessibilityLabel("Dismiss quick connect")
+                }
+                .padding(10)
+                .cardSurface(tint: .accentColor)
+            }
+        }
+        .onAppear(perform: refresh)
     }
 }

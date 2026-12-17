@@ -13,6 +13,14 @@ struct ModelBenchmarkResult: Codable, Equatable, Sendable {
         var speculation: String?
     }
 
+    struct AgentReadiness: Codable, Equatable, Sendable {
+        let toolCallValid: Bool
+        let editAdherence: Bool
+        let passedCount: Int
+        let totalCount: Int
+        let rating: String
+    }
+
     let timestamp: Date
     let prefillTokPerSec: Double
     let decodeTokPerSec: Double
@@ -20,6 +28,7 @@ struct ModelBenchmarkResult: Codable, Equatable, Sendable {
     let promptTokens: Int
     let predictedTokens: Int
     var config: Config?
+    var agentReadiness: AgentReadiness? = nil
 
     func matches(_ candidate: Config) -> Bool {
         guard var measured = config, let mtp = measured.mtp,
@@ -260,6 +269,92 @@ enum ModelBenchmark {
         return ModelBenchmarkResult(timestamp: Date(), prefillTokPerSec: prefill, decodeTokPerSec: decode,
                                     rssGiB: rss, promptTokens: promptN, predictedTokens: predictedN,
                                     config: config)
+    }
+
+    @MainActor static func runAgentCheck(model: PanelModel) async throws -> ModelBenchmarkResult.AgentReadiness {
+        activeRuns += 1
+        defer { activeRuns -= 1 }
+        let port = model.port
+        guard (1...65535).contains(port),
+              let url = URL(string: "http://127.0.0.1:\(port)/v1/chat/completions") else {
+            throw Failure(message: "Invalid model endpoint.")
+        }
+        let session = LoopbackHTTP.session(timeout: 60)
+        defer { session.invalidateAndCancel() }
+
+        // Probe 1: structured tool-call schema adherence.
+        let toolPayload: [String: Any] = [
+            "messages": [["role": "user", "content": "Call get_line_count for path README.md."]],
+            "tools": [[
+                "type": "function",
+                "function": [
+                    "name": "get_line_count",
+                    "description": "Count lines in a file.",
+                    "parameters": [
+                        "type": "object",
+                        "properties": ["path": ["type": "string"]],
+                        "required": ["path"]
+                    ]
+                ]
+            ]],
+            "tool_choice": "auto",
+            "max_tokens": 96,
+            "temperature": 0,
+            "stream": false,
+            "cache_prompt": false,
+            "enable_thinking": false,
+            "chat_template_kwargs": ["enable_thinking": false]
+        ]
+        var toolReq = URLRequest(url: url)
+        toolReq.httpMethod = "POST"
+        toolReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        toolReq.httpBody = try JSONSerialization.data(withJSONObject: toolPayload)
+        var toolValid = false
+        if let (data, resp) = try? await session.data(for: toolReq),
+           (resp as? HTTPURLResponse)?.statusCode == 200 {
+            let repaired = LocalModelRouter.repairChatResponse(data, hadTools: true, repairEnabled: true).data
+            if let obj = try? JSONSerialization.jsonObject(with: repaired) as? [String: Any],
+               let choices = obj["choices"] as? [[String: Any]],
+               let msg = choices.first?["message"] as? [String: Any],
+               let calls = msg["tool_calls"] as? [[String: Any]],
+               let fn = calls.first?["function"] as? [String: Any],
+               (fn["name"] as? String) == "get_line_count",
+               let rawArgs = fn["arguments"] as? String,
+               let parsed = try? JSONSerialization.jsonObject(with: Data(rawArgs.utf8)) as? [String: Any],
+               let pathArg = parsed["path"] as? String,
+               pathArg.contains("README.md") {
+                toolValid = true
+            }
+        }
+
+        // Probe 2: targeted code edit adherence.
+        let editPayload: [String: Any] = [
+            "messages": [["role": "user", "content": "Fix the bug in `def double(n): return n + 1` so it returns `n * 2`. Reply with only the Python function."]],
+            "max_tokens": 64,
+            "temperature": 0,
+            "stream": false,
+            "cache_prompt": false,
+            "enable_thinking": false,
+            "chat_template_kwargs": ["enable_thinking": false]
+        ]
+        var editReq = URLRequest(url: url)
+        editReq.httpMethod = "POST"
+        editReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        editReq.httpBody = try JSONSerialization.data(withJSONObject: editPayload)
+        var editValid = false
+        if let (data, resp) = try? await session.data(for: editReq),
+           (resp as? HTTPURLResponse)?.statusCode == 200,
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let choices = obj["choices"] as? [[String: Any]],
+           let msg = choices.first?["message"] as? [String: Any],
+           let content = msg["content"] as? String {
+            editValid = content.contains("def double") && (content.contains("n * 2") || content.contains("2 * n"))
+        }
+
+        let passed = (toolValid ? 1 : 0) + (editValid ? 1 : 0)
+        let rating = passed == 2 ? "Agent Ready" : passed == 1 ? "Basic" : "Chat only"
+        return ModelBenchmarkResult.AgentReadiness(toolCallValid: toolValid, editAdherence: editValid,
+                                                   passedCount: passed, totalCount: 2, rating: rating)
     }
 
     private static func residentGiB(pid: Int32) -> Double? {

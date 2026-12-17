@@ -36,6 +36,7 @@ struct ModelPanel: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     let route: PanelRoute, dashboard: Dashboard, guide: StarterGuide
     @ObservedObject private var inventory = ToolInventory.shared
+    @ObservedObject private var router = LocalModelRouter.shared
     let focusLocalServices: Bool
     let catalog: CatalogModel, workspace: ChatSession?, localChat: ChatSession?, historyChat: ChatSession?
     let settingsOrigin: ChatSession.Mode?
@@ -152,6 +153,18 @@ struct ModelPanel: View {
                         Text("\(dashboard.models.count) in library · \(serving) serving")
                             .font(.caption).monospacedDigit().foregroundStyle(.secondary)
                     }.padding(.horizontal, 8).padding(.vertical, 2.5).pillSurface()
+                    if router.autopilotMode != .localOnly && !compactHeader {
+                        let mode = router.autopilotMode
+                        let tint: Color = mode == .shield ? .teal : .orange
+                        HStack(spacing: 4) {
+                            StatusDot(color: tint, size: 5.5)
+                            Text(mode.shortLabel).font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(tint)
+                        .padding(.horizontal, 7).padding(.vertical, 2)
+                        .tintedPill(tint)
+                        .help(mode.subtitle)
+                    }
                 }
                 else if notice == nil, case .chat(_, let name, _) = route {
                     // Switching models is the library's job, one Back away.
@@ -240,7 +253,7 @@ struct ModelPanel: View {
                                 Divider()
                                 noticeActions(notice, destructive: destructive)
                             }
-                            .padding(16).frame(maxWidth: 480, alignment: .leading).rowSurface()
+                            .padding(16).frame(maxWidth: 480, alignment: .leading).cardSurface(tint: destructive ? .red : nil)
                             .padding(18)
                         }
                     }
@@ -502,11 +515,12 @@ struct ModelPanel: View {
                 }
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .center, spacing: 12) {
-                        IconTile(symbol: model.icon, color: model.tint, size: 40, corner: 10)
+                        IconTile(symbol: model.icon, color: model.tint, size: 42, corner: 10)
                         titleBlock
                     }
                     modelActions(model, registered: registered)
                 }
+                .padding(12).frame(maxWidth: .infinity, alignment: .leading).cardSurface()
                 PanelSection("Inference", symbol: "cpu") {
                     ModelInferenceSettings(model: model, allModels: dashboard.models, controlRoot: controlRoot,
                                            preview: preview, backendEditor: backendEditor,
@@ -869,14 +883,17 @@ private struct PanelLog: View {
         @Published var copied = false
         @Published var filter = ""
         @Published var follow = true
+        @Published var errorsOnly = false
     }
     @StateObject private var tail = Tail()
     private static let errorMarkers = ["error", "fail", "fatal", "panic", "abort", "exception", "assert", "unusable"]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 PanelSearchField(text: $tail.filter).help("Filter log lines")
+                Toggle("Errors", isOn: $tail.errorsOnly).toggleStyle(.button).controlSize(.small)
+                    .help("Show only lines containing error or failure markers.")
                 Toggle("Follow", isOn: $tail.follow).toggleStyle(.button).controlSize(.small)
                     .help("Keep the newest matching log line visible. Turn off to read earlier lines.")
                 Button {
@@ -901,7 +918,7 @@ private struct PanelLog: View {
                     let lines = tail.text.split(separator: "\n", omittingEmptySubsequences: false)
                     if tail.text.isEmpty {
                         Text("Waiting for the first log entry…").foregroundStyle(.secondary)
-                    } else if tail.filter.isEmpty {
+                    } else if tail.filter.isEmpty && !tail.errorsOnly {
                         ForEach(lines.indices, id: \.self) { i in
                             let isErr = Self.isErrorLine(lines[i])
                             Text(verbatim: String(lines[i])).font(.caption.monospaced())
@@ -911,9 +928,12 @@ private struct PanelLog: View {
                                 .background(isErr ? Color.orange.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                         }
                     } else {
-                        let matches = lines.indices.filter { lines[$0].localizedCaseInsensitiveContains(tail.filter) }
+                        let matches = lines.indices.filter {
+                            (!tail.errorsOnly || Self.isErrorLine(lines[$0])) &&
+                            (tail.filter.isEmpty || lines[$0].localizedCaseInsensitiveContains(tail.filter))
+                        }
                         if matches.isEmpty {
-                            Text("No matching lines").font(.caption).foregroundStyle(.secondary).padding(.vertical, 8)
+                            Text(tail.errorsOnly ? "No error lines" : "No matching lines").font(.caption).foregroundStyle(.secondary).padding(.vertical, 8)
                         } else {
                             ForEach(matches, id: \.self) { i in
                                 let isErr = Self.isErrorLine(lines[i])
@@ -1137,6 +1157,7 @@ private struct ModelSizeBadge: View {
 private struct ModelBenchmarkRow: View {
     private final class State: ObservableObject {
         @Published var running = false
+        @Published var checkingAgent = false
         @Published var error = ""
         @Published var showComparison = false
     }
@@ -1165,22 +1186,34 @@ private struct ModelBenchmarkRow: View {
                 Image(systemName: "gauge.with.dots.needle.67percent").frame(width: 20).foregroundStyle(.secondary)
                 Text("Local benchmark").font(.callout)
                 Spacer(minLength: 4)
-                if state.running {
+                if state.running || state.checkingAgent {
                     ProgressView().controlSize(.small)
                 } else {
-                    Button(model.benchmark == nil ? "Measure" : "Re-run") {
-                        state.running = true
-                        state.error = ""
-                    }.controlSize(.small)
+                    HStack(spacing: 6) {
+                        Button("Agent check") {
+                            state.checkingAgent = true
+                            state.error = ""
+                        }.controlSize(.small)
+                            .help("Run a 2-probe tool-call and code-edit readiness check on this running model.")
+                        Button(model.benchmark == nil ? "Measure" : "Re-run") {
+                            state.running = true
+                            state.error = ""
+                        }.controlSize(.small)
+                    }
                 }
             }
             if let result = model.benchmark {
                 let measured = measuredModels(current: result)
-                HStack(spacing: 16) {
-                    metricStat("Prompt processing", String(format: "%.0f tok/s", result.prefillTokPerSec))
-                    metricStat("Output", String(format: "%.1f tok/s", result.decodeTokPerSec))
+                HStack(spacing: 12) {
+                    MetricTile(label: "Prompt", value: String(format: "%.0f tok/s", result.prefillTokPerSec))
+                    MetricTile(label: "Output", value: String(format: "%.1f tok/s", result.decodeTokPerSec), tint: .accentColor)
                     if let rss = result.rssGiB {
-                        metricStat("Memory", String(format: "%.1f GiB", rss))
+                        MetricTile(label: "Memory", value: String(format: "%.1f GiB", rss))
+                    }
+                    if let readiness = result.agentReadiness {
+                        MetricTile(label: "Agent", value: readiness.rating,
+                                   detail: "\(readiness.passedCount)/\(readiness.totalCount) checks",
+                                   tint: readiness.rating == "Agent Ready" ? .green : .secondary)
                     }
                 }.padding(.leading, 28)
                 if let rank = rankLabel(for: measured) {
@@ -1225,6 +1258,28 @@ private struct ModelBenchmarkRow: View {
                 Text(verbatim: state.error).font(.caption).foregroundStyle(.orange).padding(.leading, 28)
             }
         }.padding(.vertical, 9)
+            .task(id: state.checkingAgent) {
+                guard state.checkingAgent else { return }
+                defer { state.checkingAgent = false }
+                do {
+                    let readiness = try await ModelBenchmark.runAgentCheck(model: model)
+                    try Task.checkCancellation()
+                    if var existing = model.benchmark {
+                        existing.agentReadiness = readiness
+                        try ModelBenchmarkResult.save(existing, id: model.id, controlRoot: controlRoot)
+                        ModelActivity.shared.record("Agent readiness: \(readiness.rating) (\(readiness.passedCount)/\(readiness.totalCount)).", model: model.name)
+                        onSaved(existing)
+                    } else {
+                        var fresh = try await ModelBenchmark.run(model: model)
+                        fresh.agentReadiness = readiness
+                        try ModelBenchmarkResult.save(fresh, id: model.id, controlRoot: controlRoot)
+                        ModelActivity.shared.record("Agent readiness: \(readiness.rating) (\(readiness.passedCount)/\(readiness.totalCount)).", model: model.name)
+                        onSaved(fresh)
+                    }
+                } catch {
+                    if !Task.isCancelled { state.error = error.localizedDescription }
+                }
+            }
             .task(id: state.running) {
                 guard state.running else { return }
                 defer { state.running = false }

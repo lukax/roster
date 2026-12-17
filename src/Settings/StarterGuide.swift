@@ -60,7 +60,8 @@ struct StarterGuide: View {
             let matches: (String) -> Bool = { term.isEmpty || $0.localizedCaseInsensitiveContains(term) }
             let runtimeMatch = matches("Auto updates llama.cpp runtime installed build latest stable check now automatic checks Roster app updates GitHub releases")
             let prefs = matches("Preferences GPU memory budget Workspace folder access Auto-start last model Sleep idle models Open at login Global shortcut Unified API router Tool-call JSON repair")
-            let connectionMatch = matches("Model connections omp plugin Connect OpenCode Claude Code Codex roster CLI role aliases")
+            let autopilotMatch = matches("Autopilot Hybrid routing Local Only Local-First Shield cloud escalation Anthropic OpenAI API key savings ledger")
+            let connectionMatch = matches("Model connections omp plugin Connect OpenCode Claude Code Codex roster CLI role aliases deep")
             let services = runtimeMatch || connectionMatch || matches("Local services Repair assistant Model API Web UI server Component checks External llama.cpp servers") || LocalComponent.allCases.contains { matches($0.title) }
             let listed = models.filter { matches("Model settings") || $0.matchesFilter(term) }.sorted { $0.endpointVerified && !$1.endpointVerified }
             VStack(alignment: .leading, spacing: 16) {
@@ -121,6 +122,10 @@ struct StarterGuide: View {
                 }
                 }
 
+                if autopilotMatch {
+                    AutopilotSettingsSection(router: router)
+                }
+
                 if !listed.isEmpty || matches("Model settings") {
                     PanelSection("Model settings", symbol: "cpu") {
                         if listed.isEmpty {
@@ -136,7 +141,7 @@ struct StarterGuide: View {
                             }.font(.callout).padding(.horizontal, 12).rowSurface()
                         }
                     }
-                } else if !prefs && !services {
+                } else if !prefs && !services && !autopilotMatch {
                     PanelEmptyState(symbol: "magnifyingglass", title: "No matching settings",
                                     detail: "Try a shorter term such as “memory”, “models” or “connection”.") {
                         Button("Clear search") { search.text = "" }.buttonStyle(.bordered).controlSize(.small)
@@ -513,6 +518,17 @@ private struct RosterCLIConnectionRow: View {
             if !found.isEmpty {
                 Text("Detected CLIs: \(found.joined(separator: ", "))")
             }
+            if case .linked = state.status {
+                HStack(spacing: 6) {
+                    Text("roster start claude --shield").font(.caption2.monospaced()).foregroundStyle(.primary)
+                        .padding(.horizontal, 6).padding(.vertical, 3).codeWellSurface()
+                    Button("Copy") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString("roster start claude --shield", forType: .string)
+                        state.message = "Copied `roster start claude --shield`."
+                    }.controlSize(.mini)
+                }
+            }
             if case .linked = state.status, !state.inPath {
                 Text("Add ~/.local/bin to PATH to run `roster` from any terminal.")
                     .foregroundStyle(.orange)
@@ -562,7 +578,7 @@ private struct RoleAliasesEditor: View {
         let installed = models.filter { !$0.needsSetup }
         VStack(alignment: .leading, spacing: 6) {
             Text("Role aliases").fontWeight(.medium).foregroundStyle(.primary)
-            Text("Pin installed models to stable router IDs (roster/code, roster/fast, roster/vision).")
+            Text("Pin installed models to stable router IDs (roster/code, roster/fast, roster/deep, roster/vision).")
             ForEach(ModelRole.allCases) { role in
                 HStack(spacing: 8) {
                     Text(role.aliasID).font(.caption.monospaced()).foregroundStyle(.primary)
@@ -583,5 +599,62 @@ private struct RoleAliasesEditor: View {
             }
         }.controlSize(.small)
             .onAppear(perform: load)
+    }
+}
+
+private struct AutopilotSettingsSection: View {
+    @ObservedObject var router: LocalModelRouter
+    @AppStorage(LocalModelRouter.cloudAnthropicModelKey) private var anthropicModel = CloudUpstream.anthropic.defaultModel
+    @AppStorage(LocalModelRouter.cloudOpenAIModelKey) private var openAIModel = CloudUpstream.openai.defaultModel
+
+    var body: some View {
+        PanelSection("Autopilot & Hybrid Routing", symbol: "bolt.shield") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Text("Routing mode").font(.callout)
+                    Spacer(minLength: 4)
+                    AutopilotModePicker(selection: router.autopilotMode) { mode in
+                        router.setAutopilotMode(mode)
+                    }
+                }
+                Text(router.autopilotMode.subtitle)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if router.autopilotMode.usesCloud {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Cloud escalation targets").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            Text("Anthropic").font(.caption).frame(width: 68, alignment: .leading)
+                            TextField("claude-sonnet-4-6", text: $anthropicModel).textFieldStyle(.roundedBorder).font(.caption.monospaced())
+                        }
+                        HStack(spacing: 8) {
+                            Text("OpenAI").font(.caption).frame(width: 68, alignment: .leading)
+                            TextField("gpt-5", text: $openAIModel).textFieldStyle(.roundedBorder).font(.caption.monospaced())
+                        }
+                        Text("Optional session API keys (memory only, never saved). Claude Code and Codex also pass through your active session auth automatically.")
+                            .font(.caption2).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 8) {
+                            Text("Anthropic key").font(.caption).frame(width: 82, alignment: .leading)
+                            SecureField("Optional sk-ant-…", text: $router.anthropicSessionKey).textFieldStyle(.roundedBorder).font(.caption)
+                        }
+                        HStack(spacing: 8) {
+                            Text("OpenAI key").font(.caption).frame(width: 82, alignment: .leading)
+                            SecureField("Optional sk-…", text: $router.openAISessionKey).textFieldStyle(.roundedBorder).font(.caption)
+                        }
+                    }
+                }
+                if router.ledger.totalRequests > 0 {
+                    Divider()
+                    HStack(spacing: 8) {
+                        Text("Weekly ledger: \(router.ledger.localRequests) local · \(router.ledger.cloudRequests) cloud · est. \(String(format: "$%.2f", router.ledger.estimatedSavedUSD)) saved")
+                            .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        Button("Reset stats") { router.resetLedger() }.controlSize(.small)
+                    }
+                }
+            }.padding(12).rowSurface()
+        }
     }
 }

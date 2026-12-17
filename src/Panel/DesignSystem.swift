@@ -43,6 +43,26 @@ extension View {
             }
     }
 
+    /// Elevated hero card surface with optional subtle semantic tint wash and hairline bezel.
+    func cardSurface(tint: Color? = nil) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return self
+            .background {
+                ZStack {
+                    shape.fill(.quaternary.opacity(0.42))
+                    if let tint {
+                        shape.fill(tint.opacity(0.06))
+                    }
+                }
+            }
+            .overlay {
+                shape.strokeBorder(
+                    (tint ?? Color(nsColor: .separatorColor)).opacity(tint == nil ? 0.5 : 0.28),
+                    lineWidth: 0.75
+                ).allowsHitTesting(false)
+            }
+    }
+
     /// Subtle macOS hover highlight for interactive rows and toolbar controls.
     func hoverSurface(cornerRadius: CGFloat = 6, accent: Bool = false) -> some View {
         self.modifier(HoverHighlight(cornerRadius: cornerRadius, accent: accent))
@@ -66,6 +86,88 @@ struct StatusDot: View {
             .fill(color)
             .frame(width: size, height: size)
             .accessibilityHidden(true)
+    }
+}
+
+/// Compact tabular-numeral metric tile used across Autopilot HUD, Activity, and Model Benchmark.
+struct MetricTile: View {
+    let label: String
+    let value: String
+    var detail: String? = nil
+    var tint: Color = .primary
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Text(verbatim: value)
+                .font(.callout.weight(.semibold))
+                .monospacedDigit()
+                .foregroundStyle(tint)
+                .lineLimit(1)
+            if let detail {
+                Text(verbatim: detail)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// Compact 3-segment mode selector for Autopilot (Local Only / Local-First / Shield).
+struct AutopilotModePicker: View {
+    let selection: AutopilotMode
+    let onSelect: (AutopilotMode) -> Void
+
+    private func tint(for mode: AutopilotMode) -> Color {
+        switch mode {
+        case .localOnly: return .green
+        case .localFirst: return .orange
+        case .shield: return .teal
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(AutopilotMode.allCases) { mode in
+                let active = selection == mode
+                let color = tint(for: mode)
+                Button {
+                    onSelect(mode)
+                } label: {
+                    HStack(spacing: 4) {
+                        if active { StatusDot(color: color, size: 5.5) }
+                        Text(mode.shortLabel)
+                            .font(.caption2.weight(active ? .semibold : .medium))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(active ? color : .secondary)
+                    .padding(.horizontal, 7).padding(.vertical, 3.5)
+                    .background {
+                        if active {
+                            Capsule().fill(color.opacity(0.14))
+                                .overlay { Capsule().strokeBorder(color.opacity(0.32), lineWidth: 0.5) }
+                        }
+                    }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(mode.subtitle)
+                .accessibilityLabel("\(mode.title): \(mode.subtitle)")
+            }
+        }
+        .padding(2)
+        .background(.quaternary.opacity(0.45), in: Capsule())
+        .overlay {
+            Capsule().strokeBorder(Color(nsColor: .separatorColor).opacity(0.35), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+        .animation(.easeOut(duration: 0.14), value: selection)
     }
 }
 

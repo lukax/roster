@@ -427,11 +427,47 @@ private struct ResourceReadout: View {
 
 @MainActor struct ActivityLogView: View {
     @ObservedObject private var activity = ModelActivity.shared
+    @ObservedObject private var router = LocalModelRouter.shared
     var runningModels: [(id: String, name: String, port: Int)] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ResourceReadout()
+            if router.ledger.totalRequests > 0 || router.autopilotMode != .localOnly {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: router.autopilotMode.symbol).font(.caption).foregroundStyle(.secondary)
+                        Text("Autopilot · \(router.autopilotMode.title)").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        if let hit = router.ledger.localCacheHitPercent {
+                            Text("KV cache \(hit)%").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                                .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface()
+                        }
+                    }
+                    HStack(spacing: 10) {
+                        MetricTile(label: "Local share", value: router.ledger.localSharePercent.map { "\($0)%" } ?? "—", tint: .green)
+                        MetricTile(label: "Routed", value: "\(router.ledger.totalRequests)")
+                        MetricTile(label: "Loops rescued", value: "\(router.ledger.loopsRescued)", tint: router.ledger.loopsRescued > 0 ? .orange : .primary)
+                        MetricTile(label: "Est. saved", value: String(format: "$%.2f", router.ledger.estimatedSavedUSD), tint: .teal)
+                    }
+                    if !router.recentEvents.isEmpty {
+                        Divider()
+                        ForEach(router.recentEvents.prefix(4)) { ev in
+                            HStack(spacing: 6) {
+                                StatusDot(color: ev.destination == "Cloud" ? .blue : ev.destination == "Escalated" ? .orange : .green, size: 5.5)
+                                Text(verbatim: "\(ev.client) · \(ev.destination)").font(.caption2.weight(.medium))
+                                Text(verbatim: ev.modelName).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                                Spacer(minLength: 4)
+                                if let note = ev.note {
+                                    Text(verbatim: note).font(.caption2).foregroundStyle(.orange).lineLimit(1)
+                                } else if let tps = ev.decodeTPS {
+                                    Text(String(format: "%.0f tok/s", tps)).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }.padding(10).cardSurface()
+            }
             if !runningModels.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Active models").font(.caption.weight(.semibold)).foregroundStyle(.secondary)

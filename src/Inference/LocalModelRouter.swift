@@ -10,6 +10,9 @@ final class LocalModelRouter: ObservableObject {
     nonisolated static let enabledKey = "unifiedRouterEnabled"
     nonisolated static let portKey = "unifiedRouterPort"
     nonisolated static let toolRepairKey = "routerToolRepairEnabled"
+    nonisolated static let autopilotModeKey = "autopilotMode"
+    nonisolated static let cloudAnthropicModelKey = "autopilotAnthropicModel"
+    nonisolated static let cloudOpenAIModelKey = "autopilotOpenAIModel"
     nonisolated static let defaultPort: UInt16 = 11435
 
     private static let routedPaths: Set<String> = [
@@ -103,6 +106,13 @@ final class LocalModelRouter: ObservableObject {
     @Published private(set) var lastError: String? = nil
     @Published private(set) var routedRequests = 0
     @Published private(set) var stats: [String: ModelStats] = [:]
+    @Published var autopilotMode: AutopilotMode = .localOnly
+    @Published var escalateNextTurn = false
+    @Published var anthropicSessionKey = ""
+    @Published var openAISessionKey = ""
+    @Published private(set) var ledger: AutopilotLedger = AutopilotLedger()
+    @Published private(set) var recentEvents: [ActiveAgentEvent] = []
+    @Published private(set) var lastCacheBust: (model: String, detail: String, at: Date)? = nil
 
     private var routes: [Route] = []
     @Published private var installed: [String: Installed] = [:]
@@ -112,6 +122,8 @@ final class LocalModelRouter: ObservableObject {
     /// sending; the library loads a moment later). They resume once it is, or fail after a short wait.
     private var awaitingLibrary: [UUID: () -> Void] = [:]
     private let startupTimeout: Duration
+    private let upstreamOverrides: [CloudUpstream: URL]
+    private var cacheBustTracker = CacheBustTracker()
     private var startups: [String: Startup] = [:]
     @Published private var metadata: [Worker: ModelInfo] = [:]
     private var probes: [Worker: Task<Void, Never>] = [:]
@@ -126,8 +138,110 @@ final class LocalModelRouter: ObservableObject {
 
     var baseURLString: String { "http://127.0.0.1:\(port)/v1" }
 
-    init(startupTimeout: Duration = .seconds(180)) {
+    init(startupTimeout: Duration = .seconds(180), upstreamOverrides: [CloudUpstream: URL] = [:]) {
         self.startupTimeout = startupTimeout
+        self.upstreamOverrides = upstreamOverrides
+        if let raw = UserDefaults.standard.string(forKey: Self.autopilotModeKey),
+           let saved = AutopilotMode(rawValue: raw) {
+            self.autopilotMode = saved
+        }
+        self.ledger = AutopilotLedger.load()
+    }
+
+    func setAutopilotMode(_ mode: AutopilotMode) {
+        autopilotMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: Self.autopilotModeKey)
+        if mode == .localOnly { escalateNextTurn = false }
+    }
+
+    func resetLedger() {
+        ledger = AutopilotLedger()
+        recentEvents = []
+        lastCacheBust = nil
+        try? ledger.save()
+    }
+
+    func clearCacheBustAlert() {
+        lastCacheBust = nil
+    }
+
+    private func cloudTargetModel(for upstream: CloudUpstream, requested: String?) -> String {
+        if let requested, TierClassifier.classify(model: requested, path: "")?.upstream == upstream {
+            return requested
+        }
+        let key = upstream == .anthropic ? Self.cloudAnthropicModelKey : Self.cloudOpenAIModelKey
+        if let saved = UserDefaults.standard.string(forKey: key)?.trimmingCharacters(in: .whitespacesAndNewlines), !saved.isEmpty {
+            return saved
+        }
+        return upstream.defaultModel
+    }
+
+    private func realAuthHeaders(from clientAuth: [(String, String)], upstream: CloudUpstream) -> [(String, String)] {
+        let filtered = clientAuth.filter { _, value in
+            let lower = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return !lower.isEmpty && lower != "roster-local" && lower != "bearer roster-local"
+        }
+        if !filtered.isEmpty { return filtered }
+        switch upstream {
+        case .anthropic:
+            let key = anthropicSessionKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            return key.isEmpty ? [] : [("x-api-key", key)]
+        case .openai:
+            let key = openAISessionKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            return key.isEmpty ? [] : [("authorization", "Bearer \(key)")]
+        }
+    }
+
+    private func resolveLocalTarget(for tier: ClientTier) -> String? {
+        if let assigned = roleAliases[tier.role.aliasID],
+           installed[assigned] != nil || routes.contains(where: { $0.id == assigned }) {
+            return assigned
+        }
+        if tier != .code, let code = roleAliases[ModelRole.code.aliasID],
+           installed[code] != nil || routes.contains(where: { $0.id == code }) {
+            return code
+        }
+        if let ready = routes.first(where: { metadata[$0.worker] != nil }) {
+            return ready.id
+        }
+        return installed.values
+            .filter { $0.startPlan == nil || $0.startPlan == "start" }
+            .sorted { ($0.decodeTokPerSec ?? 0) > ($1.decodeTokPerSec ?? 0) }
+            .first?.id
+    }
+
+    private func recordAutopilot(clientName: String, tier: String, destination: String, modelName: String,
+                                 modelID: String?, isCloud: Bool, promptTokens: Int, cachedTokens: Int,
+                                 outputTokens: Int, toolRepairs: Int, decodeTPS: Double?,
+                                 subagentOffloaded: Bool = false, loopRescued: Bool = false, note: String? = nil) {
+        ledger.rollWeekIfNeeded()
+        if isCloud {
+            ledger.cloudRequests += 1
+            ledger.cloudPromptTokens += max(0, promptTokens)
+            ledger.cloudOutputTokens += max(0, outputTokens)
+        } else {
+            ledger.localRequests += 1
+            ledger.localPromptTokens += max(0, promptTokens)
+            ledger.localCachedTokens += max(0, cachedTokens)
+            ledger.localOutputTokens += max(0, outputTokens)
+        }
+        if subagentOffloaded { ledger.subagentsOffloaded += 1 }
+        if loopRescued { ledger.loopsRescued += 1 }
+        ledger.toolRepairs += max(0, toolRepairs)
+
+        var eventNote = note
+        if !isCloud, let modelID, let bust = cacheBustTracker.observe(modelID: modelID, promptTokens: promptTokens, cachedTokens: cachedTokens) {
+            ledger.cacheBustAlerts += 1
+            lastCacheBust = (modelName, bust, Date())
+            eventNote = eventNote ?? bust
+        }
+        try? ledger.save()
+
+        let hitPercent: Int? = promptTokens > 0 ? min(100, Int((Double(max(0, cachedTokens)) / Double(promptTokens) * 100.0).rounded())) : nil
+        let event = ActiveAgentEvent(client: clientName, tier: tier, destination: destination, modelName: modelName,
+                                     decodeTPS: decodeTPS, cacheHitPercent: isCloud ? nil : hitPercent, note: eventNote)
+        recentEvents.insert(event, at: 0)
+        if recentEvents.count > 12 { recentEvents.removeLast(recentEvents.count - 12) }
     }
 
     func updateInstalled(_ models: [Installed], start: @escaping @MainActor (String) async throws -> Void) {
@@ -354,12 +468,17 @@ final class LocalModelRouter: ObservableObject {
         let path: String
         let contentLength: Int
         let extraHeaders: [(String, String)]
+        let clientAuthHeaders: [(String, String)]
+        let rosterHeaders: [String: String]
 
-        init(method: String, path: String, contentLength: Int, extraHeaders: [(String, String)] = []) {
+        init(method: String, path: String, contentLength: Int, extraHeaders: [(String, String)] = [],
+             clientAuthHeaders: [(String, String)] = [], rosterHeaders: [String: String] = [:]) {
             self.method = method
             self.path = path
             self.contentLength = contentLength
             self.extraHeaders = extraHeaders
+            self.clientAuthHeaders = clientAuthHeaders
+            self.rosterHeaders = rosterHeaders
         }
     }
 
@@ -471,12 +590,58 @@ final class LocalModelRouter: ObservableObject {
         for header in ["anthropic-version", "anthropic-beta"] {
             if let value = fields[header], !value.isEmpty { extra.append((header, value)) }
         }
-        return RequestHead(method: method, path: path, contentLength: length, extraHeaders: extra)
+        var auth: [(String, String)] = []
+        for header in ["authorization", "x-api-key"] {
+            if let value = fields[header], !value.isEmpty { auth.append((header, value)) }
+        }
+        var rosterHdrs: [String: String] = [:]
+        for header in ["x-roster-escalate", "x-roster-tier", "x-roster-mode"] {
+            if let value = fields[header], !value.isEmpty { rosterHdrs[header] = value }
+        }
+        return RequestHead(method: method, path: path, contentLength: length, extraHeaders: extra,
+                           clientAuthHeaders: auth, rosterHeaders: rosterHdrs)
     }
 
     private func handle(_ head: RequestHead, body: Data, client: Client) {
         if head.method == "GET" && head.path == "/health" {
             sendJSON(to: client, status: 200, object: ["status": "ok", "models": metadata.count])
+            return
+        }
+        if head.method == "GET" && head.path == "/v1/roster/autopilot" {
+            let events: [[String: Any]] = recentEvents.map { ev in
+                var row: [String: Any] = [
+                    "client": ev.client,
+                    "tier": ev.tier,
+                    "destination": ev.destination,
+                    "model": ev.modelName
+                ]
+                if let tps = ev.decodeTPS { row["decode_tps"] = tps }
+                if let hit = ev.cacheHitPercent { row["cache_hit_percent"] = hit }
+                if let note = ev.note { row["note"] = note }
+                return row
+            }
+            var ledgerObj: [String: Any] = [
+                "local_requests": ledger.localRequests,
+                "cloud_requests": ledger.cloudRequests,
+                "local_prompt_tokens": ledger.localPromptTokens,
+                "local_cached_tokens": ledger.localCachedTokens,
+                "local_output_tokens": ledger.localOutputTokens,
+                "cloud_prompt_tokens": ledger.cloudPromptTokens,
+                "cloud_output_tokens": ledger.cloudOutputTokens,
+                "subagents_offloaded": ledger.subagentsOffloaded,
+                "loops_rescued": ledger.loopsRescued,
+                "tool_repairs": ledger.toolRepairs,
+                "cache_bust_alerts": ledger.cacheBustAlerts,
+                "estimated_saved_usd": ledger.estimatedSavedUSD
+            ]
+            if let share = ledger.localSharePercent { ledgerObj["local_share_percent"] = share }
+            sendJSON(to: client, status: 200, object: [
+                "mode": autopilotMode.rawValue,
+                "uses_cloud": autopilotMode.usesCloud,
+                "roles": roleAliases,
+                "ledger": ledgerObj,
+                "recent_events": events
+            ])
             return
         }
         if head.method == "GET" && head.path == "/v1/models" {
@@ -533,8 +698,42 @@ final class LocalModelRouter: ObservableObject {
                 sendJSON(to: client, status: 400, object: ["error": ["message": "A model ID is required"]])
                 return
             }
-            guard let id = modelID(for: requested) else {
-                if installed.isEmpty && routes.isEmpty {
+            let exactID = modelID(for: requested)
+            let classified = exactID == nil ? TierClassifier.classify(model: requested, path: head.path) : nil
+            let clientName = TierClassifier.inferClientName(path: head.path, extraHeaders: head.extraHeaders)
+            let headerTier = head.rosterHeaders["x-roster-tier"].flatMap { ClientTier(rawValue: $0.lowercased()) }
+            let tier: ClientTier = headerTier
+                ?? (requested == ModelRole.fast.aliasID ? .fast : requested == ModelRole.deep.aliasID ? .deep : classified?.tier ?? .code)
+            let upstream = classified?.upstream ?? TierClassifier.upstream(for: head.path)
+
+            let frontier = TierClassifier.extractFrontierEscalation(path: head.path, payload: payload)
+            if frontier.triggered { payload = frontier.strippedPayload }
+            let manualEscalate = frontier.triggered || head.rosterHeaders["x-roster-escalate"] == "1" || escalateNextTurn
+
+            // Shield mode: cloud primary turns go straight to pinned upstream; fast/subagent tiers run locally.
+            if autopilotMode == .shield, let classified, tier != .fast {
+                let auth = realAuthHeaders(from: head.clientAuthHeaders, upstream: classified.upstream)
+                if !auth.isEmpty {
+                    let targetModel = cloudTargetModel(for: classified.upstream, requested: requested)
+                    client.responseHeaders += "X-Roster-Route: cloud-primary; tier=\(tier.rawValue)\r\n"
+                    forwardCloud(payload, path: head.path, extraHeaders: head.extraHeaders, authHeaders: auth,
+                                 upstream: classified.upstream, targetModel: targetModel, client: client,
+                                 clientName: clientName, tier: tier.rawValue, destination: "Cloud", loopRescued: false, note: nil)
+                    return
+                }
+            }
+
+            let resolvedID: String?
+            if let exactID {
+                resolvedID = exactID
+            } else if classified != nil {
+                resolvedID = resolveLocalTarget(for: tier)
+            } else {
+                resolvedID = nil
+            }
+
+            guard var id = resolvedID else {
+                if exactID == nil && classified == nil && installed.isEmpty && routes.isEmpty {
                     let key = UUID()
                     awaitingLibrary[key] = { [weak self] in self?.handle(head, body: body, client: client) }
                     Task { @MainActor [weak self] in
@@ -547,27 +746,85 @@ final class LocalModelRouter: ObservableObject {
                 sendJSON(to: client, status: 404, object: ["error": ["message": "Unknown or ambiguous model. Use an ID from /v1/models."]])
                 return
             }
-            switch RouterToolLoop.verdict(path: head.path, payload: payload) {
+
+            let loopVerdict = RouterToolLoop.verdict(path: head.path, payload: payload)
+            var escalationReason: String? = nil
+            if autopilotMode == .localFirst {
+                if manualEscalate { escalationReason = "manual" }
+                else if tier == .deep { escalationReason = "deep_tier" }
+                else if case .block = loopVerdict { escalationReason = "tool_loop" }
+                else if let localCtx = routes.first(where: { $0.id == id }).flatMap({ metadata[$0.worker]?.context }) ?? installed[id]?.context,
+                        localCtx > 0, TierClassifier.estimatedInputTokens(path: head.path, payload: payload) > (localCtx * 92 / 100) {
+                    escalationReason = "context_limit"
+                }
+            }
+
+            if let reason = escalationReason {
+                if manualEscalate { escalateNextTurn = false }
+                if let deepID = roleAliases[ModelRole.deep.aliasID],
+                   deepID != id,
+                   installed[deepID] != nil || routes.contains(where: { $0.id == deepID }) {
+                    id = deepID
+                    client.responseHeaders += "X-Roster-Route: local-escalated; reason=\(reason)\r\n"
+                } else {
+                    let auth = realAuthHeaders(from: head.clientAuthHeaders, upstream: upstream)
+                    if !auth.isEmpty {
+                        let targetModel = cloudTargetModel(for: upstream, requested: classified != nil ? requested : nil)
+                        client.responseHeaders += "X-Roster-Route: cloud-escalated; reason=\(reason)\r\n"
+                        forwardCloud(payload, path: head.path, extraHeaders: head.extraHeaders, authHeaders: auth,
+                                     upstream: upstream, targetModel: targetModel, client: client,
+                                     clientName: clientName, tier: tier.rawValue, destination: "Escalated",
+                                     loopRescued: reason == "tool_loop",
+                                     note: reason == "tool_loop" ? "Loop rescued" : reason == "context_limit" ? "Context escalated" : "Frontier turn")
+                        return
+                    }
+                }
+            }
+
+            var loopNudged = false
+            switch loopVerdict {
             case .pass: break
             case let .nudge(run):
                 payload = RouterToolLoop.nudged(path: head.path, payload: payload, run: run)
-                client.responseHeaders = "X-Roster-Loop: nudge; \(run.header)\r\n"
+                client.responseHeaders += "X-Roster-Loop: nudge; \(run.header)\r\n"
+                loopNudged = true
             case let .block(run):
-                sendJSON(to: client, status: 400, object: ["error": [
-                    "code": "repeated_tool_loop",
-                    "message": run.refusal
-                ]])
-                return
+                if escalationReason == nil || id == resolvedID {
+                    sendJSON(to: client, status: 400, object: ["error": [
+                        "code": "repeated_tool_loop",
+                        "message": run.refusal
+                    ]])
+                    return
+                }
             }
-            let isFastRole = requested == ModelRole.fast.aliasID
+
+            let isShieldOffload = autopilotMode == .shield && classified != nil && tier == .fast
+            if classified != nil {
+                payload = PayloadNormalizer.forLocal(payload, path: head.path)
+            }
+            if isShieldOffload {
+                client.responseHeaders += "X-Roster-Route: local-shield; tier=fast\r\n"
+            } else if classified != nil && !client.responseHeaders.contains("X-Roster-Route:") {
+                let routeKind = autopilotMode == .localOnly ? "local-only" : "local-primary"
+                client.responseHeaders += "X-Roster-Route: \(routeKind); tier=\(tier.rawValue)\r\n"
+            }
+
+            let isFastRole = requested == ModelRole.fast.aliasID || tier == .fast
+            let routeMeta = LocalRouteContext(clientName: clientName, tier: tier.rawValue,
+                                              destination: isShieldOffload ? "Shield" : (escalationReason != nil ? "Escalated" : "Local"),
+                                              subagentOffloaded: isShieldOffload,
+                                              loopRescued: escalationReason == "tool_loop",
+                                              note: isShieldOffload ? "Subagent local" : (loopNudged ? "Loop nudged" : nil))
             let matches = routes.lazy.filter { $0.id == id }.prefix(2)
             if matches.count > 1 {
                 sendJSON(to: client, status: 503, object: ["error": ["message": "Multiple workers claim this model ID"]])
             } else if startups[id] == nil, let route = matches.first, let info = metadata[route.worker] {
-                forward(payload, path: head.path, extraHeaders: head.extraHeaders, client: client, route: route, info: info, disableThinkingByDefault: isFastRole)
+                forward(payload, path: head.path, extraHeaders: head.extraHeaders, client: client, route: route, info: info,
+                        disableThinkingByDefault: isFastRole, routeMeta: routeMeta)
             } else if installed[id] != nil, let startInstalled {
                 awaitStartup(id: id, start: matches.isEmpty ? startInstalled : nil,
-                             payload: payload, path: head.path, extraHeaders: head.extraHeaders, client: client, disableThinkingByDefault: isFastRole)
+                             payload: payload, path: head.path, extraHeaders: head.extraHeaders, client: client,
+                             disableThinkingByDefault: isFastRole, routeMeta: routeMeta)
             } else {
                 sendJSON(to: client, status: 503, object: ["error": ["message": "Model metadata is not available"]])
             }
@@ -591,9 +848,18 @@ final class LocalModelRouter: ObservableObject {
         return named.id
     }
 
+    private struct LocalRouteContext: Sendable {
+        let clientName: String
+        let tier: String
+        let destination: String
+        let subagentOffloaded: Bool
+        let loopRescued: Bool
+        let note: String?
+    }
+
     private func awaitStartup(id: String, start: (@MainActor (String) async throws -> Void)?,
                               payload: [String: Any], path: String, extraHeaders: [(String, String)], client: Client,
-                              disableThinkingByDefault: Bool = false) {
+                              disableThinkingByDefault: Bool = false, routeMeta: LocalRouteContext) {
         let startup = startups[id] ?? Startup()
         client.pendingID = id
         client.deadline?.cancel()
@@ -603,7 +869,7 @@ final class LocalModelRouter: ObservableObject {
             switch readiness {
             case .ready(let route, let info):
                 self.forward(payload, path: path, extraHeaders: extraHeaders, client: client, route: route, info: info,
-                             disableThinkingByDefault: disableThinkingByDefault)
+                             disableThinkingByDefault: disableThinkingByDefault, routeMeta: routeMeta)
             case .unavailable(let message):
                 self.setDeadline(client, seconds: 15)
                 self.sendJSON(to: client, status: 503, object: ["error": ["message": message]])
@@ -656,7 +922,7 @@ final class LocalModelRouter: ObservableObject {
     }
 
     private func forward(_ payload: [String: Any], path: String, extraHeaders: [(String, String)], client: Client, route: Route, info: ModelInfo,
-                         disableThinkingByDefault: Bool = false) {
+                         disableThinkingByDefault: Bool = false, routeMeta: LocalRouteContext) {
         let callerSetThinking = payload["enable_thinking"] != nil ||
             payload["reasoning_effort"] != nil ||
             payload["reasoning_budget_tokens"] != nil ||
@@ -683,6 +949,43 @@ final class LocalModelRouter: ObservableObject {
                 self.recordStats(worker: route.worker, isSplash: route.isSplash, promptTokens: metrics.promptTokens,
                                  cachedTokens: metrics.cachedTokens, toolRepairs: metrics.toolRepairs,
                                  decodeTokPerSec: metrics.decodeTokPerSec)
+                self.recordAutopilot(clientName: routeMeta.clientName, tier: routeMeta.tier, destination: routeMeta.destination,
+                                     modelName: self.installed[route.id]?.name ?? route.alias, modelID: route.id, isCloud: false,
+                                     promptTokens: metrics.promptTokens, cachedTokens: metrics.cachedTokens,
+                                     outputTokens: metrics.outputTokens, toolRepairs: metrics.toolRepairs,
+                                     decodeTPS: metrics.decodeTokPerSec, subagentOffloaded: routeMeta.subagentOffloaded,
+                                     loopRescued: routeMeta.loopRescued, note: routeMeta.note)
+            }
+            self.close(client)
+        }
+    }
+
+    private func forwardCloud(_ payload: [String: Any], path: String, extraHeaders: [(String, String)],
+                              authHeaders: [(String, String)], upstream: CloudUpstream, targetModel: String,
+                              client: Client, clientName: String, tier: String, destination: String,
+                              loopRescued: Bool, note: String?) {
+        let sanitized = PayloadNormalizer.forCloud(payload, path: path, upstream: upstream, targetModel: targetModel)
+        guard let body = try? JSONSerialization.data(withJSONObject: sanitized) else {
+            sendJSON(to: client, status: 500, object: ["error": ["message": "Failed to encode cloud request"]])
+            return
+        }
+        let base = upstreamOverrides[upstream] ?? upstream.baseURL
+        guard let url = URL(string: path, relativeTo: base)?.absoluteURL else {
+            sendJSON(to: client, status: 500, object: ["error": ["message": "Invalid upstream URL"]])
+            return
+        }
+        routedRequests += 1
+        setDeadline(client, seconds: 300)
+        client.task = Task { [weak self, weak client] in
+            let metrics = await Self.proxyToCloud(url: url, body: body, extraHeaders: extraHeaders, authHeaders: authHeaders,
+                                                  connection: client?.connection, responseHeaders: client?.responseHeaders ?? "")
+            guard let self, let client else { return }
+            if let metrics {
+                self.recordAutopilot(clientName: clientName, tier: tier, destination: destination,
+                                     modelName: targetModel, modelID: nil, isCloud: true,
+                                     promptTokens: metrics.promptTokens, cachedTokens: 0,
+                                     outputTokens: metrics.outputTokens, toolRepairs: 0,
+                                     decodeTPS: nil, subagentOffloaded: false, loopRescued: loopRescued, note: note)
             }
             self.close(client)
         }
@@ -848,9 +1151,31 @@ final class LocalModelRouter: ObservableObject {
         return nil
     }
 
+    private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest) async -> URLRequest? {
+            nil
+        }
+    }
+
+    private nonisolated static func extractUsageTokens(from data: Data) -> (prompt: Int, output: Int) {
+        guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return (0, 0) }
+        if let timings = obj["timings"] as? [String: Any] {
+            let p = max(0, (timings["prompt_n"] as? NSNumber)?.intValue ?? 0)
+            let o = max(0, (timings["predicted_n"] as? NSNumber)?.intValue ?? 0)
+            if p > 0 || o > 0 { return (p, o) }
+        }
+        if let usage = obj["usage"] as? [String: Any] {
+            let p = max(0, (usage["input_tokens"] as? NSNumber)?.intValue ?? (usage["prompt_tokens"] as? NSNumber)?.intValue ?? 0)
+            let o = max(0, (usage["output_tokens"] as? NSNumber)?.intValue ?? (usage["completion_tokens"] as? NSNumber)?.intValue ?? 0)
+            return (p, o)
+        }
+        return (0, 0)
+    }
+
     private nonisolated static func proxy(path: String, body: Data, extraHeaders: [(String, String)], to targetPort: Int,
                                           hadTools: Bool, repairEnabled: Bool, connection: NWConnection?,
-                                          responseHeaders: String = "") async -> (promptTokens: Int, cachedTokens: Int, toolRepairs: Int, decodeTokPerSec: Double?)? {
+                                          responseHeaders: String = "") async -> (promptTokens: Int, cachedTokens: Int, outputTokens: Int, toolRepairs: Int, decodeTokPerSec: Double?)? {
         guard !Task.isCancelled, let connection, let url = URL(string: "http://127.0.0.1:\(targetPort)\(path)") else { return nil }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -879,15 +1204,16 @@ final class LocalModelRouter: ObservableObject {
                     }
                 } onCancel: { bytes.task.cancel() }
                 let result = repairChatResponse(buffered, hadTools: hadTools, repairEnabled: repairEnabled)
+                let usage = extractUsageTokens(from: buffered)
                 let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(result.data.count)\r\n\(responseHeaders)Connection: close\r\n\r\n"
                 sentHeaders = true
                 try await sendRaw(Data(header.utf8) + result.data, on: connection)
-                return (result.promptTokens, result.cachedTokens, result.repaired, result.decodeTokPerSec)
+                return (max(result.promptTokens, usage.prompt), result.cachedTokens, usage.output, result.repaired, result.decodeTokPerSec)
             }
             let header = "HTTP/1.1 \(http.statusCode) Response\r\nContent-Type: \(contentType)\r\nTransfer-Encoding: chunked\r\n\(responseHeaders)Connection: close\r\n\r\n"
             sentHeaders = true
             try await sendRaw(Data(header.utf8), on: connection)
-            var ssePrompt = 0, sseCached = 0
+            var ssePrompt = 0, sseCached = 0, sseOutput = 0
             var sseTPS: Double? = nil
             try await withTaskCancellationHandler {
                 var count = 0, chunk = Data()
@@ -901,6 +1227,10 @@ final class LocalModelRouter: ObservableObject {
                             ssePrompt = stats.promptTokens
                             sseCached = stats.cachedTokens
                             if let t = stats.decodeTokPerSec { sseTPS = t }
+                        } else if contentType == "application/json" {
+                            let u = extractUsageTokens(from: chunk)
+                            if u.prompt > 0 { ssePrompt = u.prompt }
+                            if u.output > 0 { sseOutput = u.output }
                         }
                         try await sendChunk(chunk, on: connection)
                         chunk.removeAll(keepingCapacity: true)
@@ -911,17 +1241,91 @@ final class LocalModelRouter: ObservableObject {
                         ssePrompt = stats.promptTokens
                         sseCached = stats.cachedTokens
                         if let t = stats.decodeTokPerSec { sseTPS = t }
+                    } else if contentType == "application/json" {
+                        let u = extractUsageTokens(from: chunk)
+                        if u.prompt > 0 { ssePrompt = u.prompt }
+                        if u.output > 0 { sseOutput = u.output }
                     }
                     try await sendChunk(chunk, on: connection)
                 }
                 try await sendRaw(Data("0\r\n\r\n".utf8), on: connection)
             } onCancel: { bytes.task.cancel() }
-            return http.statusCode == 200 ? (ssePrompt, sseCached, 0, sseTPS) : nil
+            return http.statusCode == 200 ? (ssePrompt, sseCached, sseOutput, 0, sseTPS) : nil
         } catch {
             // Once streaming started, close the incomplete chunked message.
             // Sending a second HTTP response would corrupt the first one.
             guard !sentHeaders, !Task.isCancelled else { return nil }
             let errBody = (try? JSONSerialization.data(withJSONObject: ["error": ["message": error.localizedDescription]])) ?? Data("{\"error\":\"upstream failed\"}".utf8)
+            let resp = Data("HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: \(errBody.count)\r\nConnection: close\r\n\r\n".utf8) + errBody
+            try? await sendRaw(resp, on: connection)
+            return nil
+        }
+    }
+
+    private nonisolated static func proxyToCloud(url: URL, body: Data, extraHeaders: [(String, String)],
+                                                 authHeaders: [(String, String)], connection: NWConnection?,
+                                                 responseHeaders: String = "") async -> (promptTokens: Int, outputTokens: Int)? {
+        guard !Task.isCancelled, let connection else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        for (name, value) in extraHeaders { request.setValue(value, forHTTPHeaderField: name) }
+        for (name, value) in authHeaders { request.setValue(value, forHTTPHeaderField: name) }
+        request.httpBody = body
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 300
+        config.timeoutIntervalForResource = 300
+        let session = URLSession(configuration: config, delegate: NoRedirectDelegate(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        var sentHeaders = false
+        do {
+            let (bytes, response) = try await session.bytes(for: request)
+            defer { bytes.task.cancel() }
+            guard let http = response as? HTTPURLResponse, !(300..<400).contains(http.statusCode) else {
+                throw URLError(.badServerResponse)
+            }
+            let limit = 32 * 1024 * 1024
+            guard response.expectedContentLength <= limit else { throw URLError(.dataLengthExceedsMaximum) }
+            let type = http.mimeType ?? ""
+            let contentType = ["text/event-stream", "application/json", "text/plain"].contains(type) ? type : "application/octet-stream"
+            let header = "HTTP/1.1 \(http.statusCode) Response\r\nContent-Type: \(contentType)\r\nTransfer-Encoding: chunked\r\n\(responseHeaders)Connection: close\r\n\r\n"
+            sentHeaders = true
+            try await sendRaw(Data(header.utf8), on: connection)
+            var promptTokens = 0, outputTokens = 0
+            try await withTaskCancellationHandler {
+                var count = 0, chunk = Data()
+                chunk.reserveCapacity(4096)
+                for try await byte in bytes {
+                    count += 1
+                    guard count <= limit else { throw URLError(.dataLengthExceedsMaximum) }
+                    chunk.append(byte)
+                    if byte == 0x0A || chunk.count >= 4096 {
+                        if contentType == "application/json" {
+                            let u = extractUsageTokens(from: chunk)
+                            if u.prompt > 0 { promptTokens = u.prompt }
+                            if u.output > 0 { outputTokens = u.output }
+                        }
+                        try await sendChunk(chunk, on: connection)
+                        chunk.removeAll(keepingCapacity: true)
+                    }
+                }
+                if !chunk.isEmpty {
+                    if contentType == "application/json" {
+                        let u = extractUsageTokens(from: chunk)
+                        if u.prompt > 0 { promptTokens = u.prompt }
+                        if u.output > 0 { outputTokens = u.output }
+                    }
+                    try await sendChunk(chunk, on: connection)
+                }
+                try await sendRaw(Data("0\r\n\r\n".utf8), on: connection)
+            } onCancel: { bytes.task.cancel() }
+            return http.statusCode == 200 ? (promptTokens, outputTokens) : nil
+        } catch {
+            guard !sentHeaders, !Task.isCancelled else { return nil }
+            let errBody = (try? JSONSerialization.data(withJSONObject: ["error": ["message": error.localizedDescription]])) ?? Data("{\"error\":\"cloud upstream failed\"}".utf8)
             let resp = Data("HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: \(errBody.count)\r\nConnection: close\r\n\r\n".utf8) + errBody
             try? await sendRaw(resp, on: connection)
             return nil

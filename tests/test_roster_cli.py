@@ -26,6 +26,20 @@ class MockRouter(BaseHTTPRequestHandler):
             data = json.dumps({'status': 'ok', 'models': len(self.server.rows)}).encode()
         elif self.path == '/v1/models':
             data = json.dumps({'object': 'list', 'data': self.server.rows}).encode()
+        elif self.path == '/v1/roster/autopilot':
+            data = json.dumps({
+                'mode': 'shield',
+                'uses_cloud': True,
+                'roles': {'roster/code': 'hub-1111'},
+                'ledger': {
+                    'local_requests': 12,
+                    'cloud_requests': 3,
+                    'local_share_percent': 80,
+                    'subagents_offloaded': 9,
+                    'loops_rescued': 1,
+                    'estimated_saved_usd': 4.25,
+                },
+            }).encode()
         else:
             self.send_error(404)
             return
@@ -198,6 +212,32 @@ class RosterCLITests(unittest.TestCase):
         self.assertIn('No usable local model', result.stderr)
         self.assertNotIn('AGENT=', result.stdout)
         self.assertEqual(self.server.requests, [('GET', '/health'), ('GET', '/v1/models')])
+
+    def test_autopilot_status_command(self):
+        res = self.run_cli('autopilot')
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn('shield (cloud armed)', res.stdout)
+        self.assertIn('80% share', res.stdout)
+        self.assertIn('$4.25 saved', res.stdout)
+        self.assertIn('9 subagents local', res.stdout)
+
+    def test_start_claude_shield_preserves_auth_and_model(self):
+        env = dict(self.env, ANTHROPIC_API_KEY='sk-ant-user-real')
+        res = subprocess.run([str(ROSTER_CLI), 'start', 'claude', '--shield', '--', '--print'],
+                             env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn(f'ANTHROPIC_BASE_URL=http://127.0.0.1:{self.port}\n', res.stdout)
+        self.assertIn('ANTHROPIC_MODEL=\n', res.stdout)
+        self.assertIn('ARGS=--print\n', res.stdout)
+
+    def test_start_codex_shield_preserves_key(self):
+        env = dict(self.env, OPENAI_API_KEY='sk-openai-user-real')
+        res = subprocess.run([str(ROSTER_CLI), 'start', 'codex', '--shield'],
+                             env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn(f'OPENAI_BASE_URL=http://127.0.0.1:{self.port}/v1\n', res.stdout)
+        self.assertIn('OPENAI_API_KEY=sk-openai-user-real\n', res.stdout)
+        self.assertIn('ARGS=\n', res.stdout)
 
 
 if __name__ == '__main__':

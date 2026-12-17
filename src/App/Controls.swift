@@ -161,7 +161,8 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     @MainActor func applicationDidFinishLaunching(_ note: Notification) {
         UserDefaults.standard.register(defaults: [
             LocalModelRouter.enabledKey: true,
-            LocalModelRouter.toolRepairKey: true
+            LocalModelRouter.toolRepairKey: true,
+            LocalModelRouter.autopilotModeKey: AutopilotMode.localOnly.rawValue
         ])
         ModelActivity.shared.record("Roster started.")
         GlobalHotkey.shared.onTrigger = { [weak self] in self?.showPanel() }

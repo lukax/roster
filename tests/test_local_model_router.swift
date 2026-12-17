@@ -11,7 +11,13 @@ import Foundation
                                             alias: first.id, originalName: "Twin", reasoningBudget: nil)
         let unavailable = LocalModelRouter.Route(worker: .init(id: "fixture-loading", port: Int(args[4])!, pid: 3),
                                                  alias: "Loading", originalName: "Loading", reasoningBudget: .runtimeDefault)
-        let router = LocalModelRouter(startupTimeout: .seconds(3))
+        var overrides: [CloudUpstream: URL] = [:]
+        if args.count > 6, let anthropicPort = Int(args[6]), anthropicPort > 0 {
+            overrides[.anthropic] = URL(string: "http://127.0.0.1:\(anthropicPort)")!
+        }
+        let router = LocalModelRouter(startupTimeout: .seconds(3), upstreamOverrides: overrides)
+        router.setAutopilotMode(.localOnly)
+        router.resetLedger()
         router.updateRoutes([first, second, unavailable])
         router.updateRoleAliases(["roster/code": first.id])
         router.sync(enabled: true, port: UInt16(args[1])!)
@@ -47,6 +53,11 @@ import Foundation
         var releaseCold = false
         for try await command in FileHandle.standardInput.bytes.lines {
             switch command {
+            case "mode-local": router.setAutopilotMode(.localOnly)
+            case "mode-shield": router.setAutopilotMode(.shield)
+            case "mode-local-first": router.setAutopilotMode(.localFirst)
+            case "assign-fast": router.updateRoleAliases(["roster/code": first.id, "roster/fast": second.id])
+            case "assign-deep": router.updateRoleAliases(["roster/code": first.id, "roster/fast": second.id, "roster/deep": second.id])
             case "retire-b":
                 router.updateRoutes([first, unavailable])
                 precondition(router.stats(for: second.id)?.lastDecodeTokPerSec == nil,

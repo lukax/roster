@@ -561,6 +561,6 @@ private struct RecommendationCard: View {
             }
         }
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-        .rowSurface()
+        .cardSurface(tint: tint == .secondary ? nil : tint)
     }
 }

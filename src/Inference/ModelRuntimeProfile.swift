@@ -607,6 +607,7 @@ enum SamplingPreset: Equatable, Hashable, Sendable {
 enum ModelRole: String, CaseIterable, Identifiable, Sendable {
     case code
     case fast
+    case deep
     case vision
 
     var id: String { rawValue }
@@ -616,6 +617,7 @@ enum ModelRole: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .code: return "Code"
         case .fast: return "Fast"
+        case .deep: return "Deep"
         case .vision: return "Vision"
         }
     }
@@ -624,6 +626,7 @@ enum ModelRole: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .code: return "Primary coding model (default for roster start)"
         case .fast: return "Lightweight model for quick turns or subagents"
+        case .deep: return "Frontier or heavy reasoning model for hard turns and escalations"
         case .vision: return "Multimodal model for image inputs"
         }
     }
