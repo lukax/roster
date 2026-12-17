@@ -83,16 +83,30 @@ struct ComponentCheck {
     }
 
     func check() {
+        runCheck(settleOnSignatureFailure: false)
+    }
+
+    func recheckAfterBundleChange() {
+        runCheck(settleOnSignatureFailure: true)
+    }
+
+    private func runCheck(settleOnSignatureFailure: Bool) {
         guard !checking else { return }
         checking = true
         ModelActivity.shared.record("Checking local services and offline recovery.")
         let bundle = Bundle.main.bundleURL
         Task {
-            checks = await Task.detached(priority: .utility) { Self.inspect(bundle) }.value
+            var inspected = await Task.detached(priority: .utility) { Self.inspect(bundle) }.value
+            if settleOnSignatureFailure, inspected[.signature]?.state == .failed {
+                try? await Task.sleep(for: .milliseconds(1000))
+                inspected = await Task.detached(priority: .utility) { Self.inspect(bundle) }.value
+            }
+            checks = inspected
             checking = false
             if let blockerSummary {
                 ModelActivity.shared.record("\(blockerSummary) See Settings → Local services.", error: true)
             } else {
+                ModelActivity.shared.clearDependencyVerificationError()
                 let recovery = result(for: .recovery)
                 ModelActivity.shared.record(recovery.detail, error: recovery.state == .failed)
             }

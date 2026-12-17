@@ -38,6 +38,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var pendingServiceLanding = false, focusLocalServices = false
     private var hadRequiredFailure = false
     private var bundleEvents: FSEventStreamRef?
+    private var bundleRecheckTask: Task<Void, Never>?
     private var inventoryChangedDuringCheck = false
     private var checkedAutomaticPluginSetup = false
     // Transient status shown as a floating toast, never as a content replacement.
@@ -230,6 +231,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         let updating = exitIntent == .requestedRestart
         exitIntent = updating ? .restarting : .quit
+        stopWatchingInstallation()
         let installedURL = Bundle.main.bundleURL
         sharedWebChat.suspendedForUpdate = true
         LocalModelRouter.shared.stop()
@@ -247,6 +249,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 sender.reply(toApplicationShouldTerminate: false)
                 exitIntent = nil
                 sharedWebChat.suspendedForUpdate = false
+                watchInstallation()
                 render()
                 return
             }
@@ -265,11 +268,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return .terminateLater
     }
     func applicationWillTerminate(_ notification: Notification) {
-        if let stream = bundleEvents {
-            FSEventStreamStop(stream)
-            FSEventStreamInvalidate(stream)
-            FSEventStreamRelease(stream)
-        }
+        stopWatchingInstallation()
         Downloads.shared.save()
         LocalModelRouter.shared.stop()
         GlobalHotkey.shared.unregister()
@@ -288,18 +287,32 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         catalog.openRepository(repo)
         navigate(.catalog)
     }
+    private func stopWatchingInstallation() {
+        bundleRecheckTask?.cancel()
+        bundleRecheckTask = nil
+        if let stream = bundleEvents {
+            FSEventStreamStop(stream)
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+            bundleEvents = nil
+        }
+    }
+
     // Recheck the seal on filesystem changes, not on every model status poll.
     private func watchInstallation() {
+        stopWatchingInstallation()
         var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
                                            retain: nil, release: nil, copyDescription: nil)
         let path = Bundle.main.bundleURL.path
-        guard let stream = FSEventStreamCreate(nil, { _, info, _, _, _, _ in
-            guard let info else { return }
+        guard let stream = FSEventStreamCreate(nil, { _, info, numEvents, _, eventFlags, _ in
+            guard let info, numEvents > 0 else { return }
+            let flags = UnsafeBufferPointer(start: eventFlags, count: numEvents)
+            let rootChanged = flags.contains { ($0 & FSEventStreamEventFlags(kFSEventStreamEventFlagRootChanged)) != 0 }
+            let onlyHistoryDone = flags.allSatisfy { ($0 & FSEventStreamEventFlags(kFSEventStreamEventFlagHistoryDone)) != 0 }
+            guard !onlyHistoryDone else { return }
             MainActor.assumeIsolated {
                 let controls = Unmanaged<Controls>.fromOpaque(info).takeUnretainedValue()
-                guard controls.exitIntent == nil else { return }
-                if ToolInventory.shared.checking { controls.inventoryChangedDuringCheck = true }
-                else { ToolInventory.shared.check() }
+                controls.scheduleBundleRecheck(rootChanged: rootChanged)
             }
         }, &context, [path] as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.5,
             FSEventStreamCreateFlags(kFSEventStreamCreateFlagWatchRoot)) else { return }
@@ -308,12 +321,26 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         else { FSEventStreamInvalidate(stream); FSEventStreamRelease(stream) }
     }
 
+    private func scheduleBundleRecheck(rootChanged: Bool) {
+        guard exitIntent == nil else { return }
+        bundleRecheckTask?.cancel()
+        bundleRecheckTask = Task { @MainActor [weak self] in
+            // Let multi-file DMG copies or two-step bundle swaps settle before running codesign.
+            try? await Task.sleep(for: .milliseconds(750))
+            guard !Task.isCancelled, let self, self.exitIntent == nil else { return }
+            self.bundleRecheckTask = nil
+            if rootChanged { self.watchInstallation() }
+            if ToolInventory.shared.checking { self.inventoryChangedDuringCheck = true }
+            else { ToolInventory.shared.recheckAfterBundleChange() }
+        }
+    }
+
     private func inventoryChecked() {
         let inventory = ToolInventory.shared
         guard exitIntent == nil else { return }
         if inventoryChangedDuringCheck {
             inventoryChangedDuringCheck = false
-            inventory.check()
+            inventory.recheckAfterBundleChange()
             return
         }
         if inventory.healthy && !checkedAutomaticPluginSetup {

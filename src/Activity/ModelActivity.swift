@@ -100,6 +100,7 @@ private actor ActivityFile {
     private var worker: Task<Void, Never>?
     private var restored = false, dirty = false, changedPendingError = false
     private var clearedStatusModels = Set<String>()
+    private var clearedDependencyErrors = false
 
     convenience init(file: URL) { self.init(root: file.deletingLastPathComponent(), path: file.lastPathComponent) }
 
@@ -122,6 +123,7 @@ private actor ActivityFile {
         entries.append(entry)
         if error {
             if text == "Could not verify server status.", let m = entry.model { clearedStatusModels.remove(m) }
+            if Self.isDependencyVerificationError(entry) { clearedDependencyErrors = false }
             pendingError = entry; changedPendingError = true
         }
         markDirty()
@@ -148,6 +150,18 @@ private actor ActivityFile {
 
     func acknowledgeError() {
         guard pendingError != nil else { return }
+        pendingError = nil
+        changedPendingError = true
+        markDirty()
+    }
+
+    private static func isDependencyVerificationError(_ entry: ActivityEntry) -> Bool {
+        entry.model == nil && entry.message.hasSuffix(" See Settings → Local services.")
+    }
+
+    func clearDependencyVerificationError() {
+        clearedDependencyErrors = true
+        guard let current = pendingError, Self.isDependencyVerificationError(current) else { return }
         pendingError = nil
         changedPendingError = true
         markDirty()
@@ -188,14 +202,19 @@ private actor ActivityFile {
                         entries.insert(contentsOf: saved.entries.suffix(Self.capacity - entries.count), at: 0)
                     }
                     if !changedPendingError {
-                        if let savedError = saved.pendingError,
-                           savedError.message == "Could not verify server status.",
-                           let m = savedError.model, clearedStatusModels.contains(m) {
-                            pendingError = nil
-                            changedPendingError = true
-                            dirty = true
+                        if let savedError = saved.pendingError {
+                            let clearedStatus = savedError.message == "Could not verify server status." &&
+                                savedError.model.map { clearedStatusModels.contains($0) } == true
+                            let clearedDependency = clearedDependencyErrors && Self.isDependencyVerificationError(savedError)
+                            if clearedStatus || clearedDependency {
+                                pendingError = nil
+                                changedPendingError = true
+                                dirty = true
+                            } else {
+                                pendingError = saved.pendingError
+                            }
                         } else {
-                            pendingError = saved.pendingError
+                            pendingError = nil
                         }
                     }
                     restored = true
@@ -385,14 +404,16 @@ private struct ResourceReadout: View {
                     let memory = reading.availableGiB.map { String(format: "%02d GiB", Int($0.rounded())) } ?? "–– GiB"
                     HStack(spacing: 3) {
                         Image(systemName: "cpu").font(.caption2).foregroundStyle(.tertiary).accessibilityHidden(true)
-                        Text(verbatim: "100%").hidden().overlay(alignment: .trailing) { Text(verbatim: percent) }
+                        Text(verbatim: "100%").hidden().overlay(alignment: .trailing) {
+                            Text(verbatim: percent).contentTransition(.numericText())
+                        }
                     }
                     .contentShape(Rectangle())
                     .accessibilityElement(children: .ignore).accessibilityLabel("CPU \(percent)")
                     .help("CPU utilization: \(percent) (system-wide)")
                     HStack(spacing: 3) {
                         Image(systemName: "memorychip").font(.caption2).foregroundStyle(.tertiary).accessibilityHidden(true)
-                        Text(verbatim: memory)
+                        Text(verbatim: memory).contentTransition(.numericText())
                     }
                     .contentShape(Rectangle())
                     .accessibilityElement(children: .ignore).accessibilityLabel("MEM \(memory)")
@@ -419,6 +440,8 @@ private struct ResourceReadout: View {
                 Text(verbatim: label).font(.caption).foregroundStyle(.secondary)
             }
             Text(verbatim: value).font(.title3.weight(.semibold)).monospacedDigit()
+                .contentTransition(.numericText())
+                .animation(.easeOut(duration: 0.2), value: value)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
@@ -516,7 +539,9 @@ private struct ResourceReadout: View {
                                 if entry.kind == .failure {
                                     Label { Text(verbatim: entry.message) } icon: { Image(systemName: "exclamationmark.triangle.fill") }
                                         .foregroundStyle(.orange)
-                                } else { Text(verbatim: entry.message) }
+                                } else {
+                                    Label { Text(verbatim: entry.message) } icon: { Image(systemName: "checkmark.circle").foregroundStyle(.tertiary) }
+                                }
                             }.padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
                                 .accessibilityElement(children: .combine)
                             if i + 1 < reversed.count { Divider() }

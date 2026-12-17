@@ -3,14 +3,14 @@ import SwiftUI
 // Canonical surface styles. The design language for rows and status chips is
 // defined once; change it here and every surface follows. Per ADR-0001.
 extension View {
-    /// Standard row/card background: quaternary fill over a 10-point continuous rect with hairline border.
+    /// Standard row/card background: neutral glass fill over a 10-point continuous rect with hairline border.
     func rowSurface() -> some View {
-        self.background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 0.5)
-                    .allowsHitTesting(false)
-            }
+        self.modifier(SurfaceBezel(cornerRadius: 10, elevated: false, tint: nil))
+    }
+
+    /// Unified inset grouped list container for stacked rows separated by hairline dividers.
+    func groupedListSurface() -> some View {
+        self.modifier(SurfaceBezel(cornerRadius: 11, elevated: false, tint: nil))
     }
 
     /// Standard status-chip background: quaternary fill over a capsule with subtle hairline border.
@@ -43,24 +43,9 @@ extension View {
             }
     }
 
-    /// Elevated hero card surface with optional subtle semantic tint wash and hairline bezel.
+    /// Elevated hero card surface with top-edge inner specular highlight and subtle semantic wash.
     func cardSurface(tint: Color? = nil) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        return self
-            .background {
-                ZStack {
-                    shape.fill(.quaternary.opacity(0.42))
-                    if let tint {
-                        shape.fill(tint.opacity(0.06))
-                    }
-                }
-            }
-            .overlay {
-                shape.strokeBorder(
-                    (tint ?? Color(nsColor: .separatorColor)).opacity(tint == nil ? 0.5 : 0.28),
-                    lineWidth: 0.75
-                ).allowsHitTesting(false)
-            }
+        self.modifier(SurfaceBezel(cornerRadius: 12, elevated: true, tint: tint))
     }
 
     /// Subtle macOS hover highlight for interactive rows and toolbar controls.
@@ -89,6 +74,82 @@ struct StatusDot: View {
     }
 }
 
+private struct SurfaceBezel: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    let cornerRadius: CGFloat
+    let elevated: Bool
+    let tint: Color?
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let dark = colorScheme == .dark
+        let baseFill: Color = dark
+            ? Color.white.opacity(elevated ? 0.065 : 0.048)
+            : Color.white.opacity(elevated ? 0.78 : 0.62)
+        content
+            .background {
+                ZStack {
+                    shape.fill(baseFill)
+                    if let tint {
+                        shape.fill(tint.opacity(dark ? 0.075 : 0.055))
+                    }
+                }
+            }
+            .overlay {
+                if elevated {
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                (tint ?? (dark ? Color.white : Color.black)).opacity(tint != nil ? 0.34 : (dark ? 0.20 : 0.12)),
+                                (tint ?? (dark ? Color.white : Color.black)).opacity(tint != nil ? 0.14 : (dark ? 0.05 : 0.06))
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.75
+                    ).allowsHitTesting(false)
+                } else {
+                    shape.strokeBorder(
+                        dark ? Color.white.opacity(0.095) : Color.black.opacity(0.085),
+                        lineWidth: 0.5
+                    ).allowsHitTesting(false)
+                }
+            }
+            .shadow(color: elevated && !dark ? Color.black.opacity(0.055) : .clear, radius: 5, y: 2)
+    }
+}
+
+/// Multi-segment horizontal memory/utilization bar for Model Settings and Autopilot HUD.
+struct SegmentedMemoryBar: View {
+    let primary: Double
+    var secondary: Double = 0
+    var primaryTint: Color = .accentColor
+    var secondaryTint: Color = .orange
+    var height: CGFloat = 6
+
+    var body: some View {
+        let p = primary.isFinite ? min(max(primary, 0), 1) : 0
+        let s = secondary.isFinite ? min(max(secondary, 0), max(0, 1 - p)) : 0
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.primary.opacity(0.09))
+                HStack(spacing: 1.5) {
+                    if p > 0 {
+                        Capsule().fill(primaryTint)
+                            .frame(width: max(height, geo.size.width * p))
+                    }
+                    if s > 0 {
+                        Capsule().fill(secondaryTint.opacity(0.75))
+                            .frame(width: max(height, geo.size.width * s))
+                    }
+                }
+            }
+        }
+        .frame(height: height)
+        .accessibilityHidden(true)
+    }
+}
+
 /// Compact tabular-numeral metric tile used across Autopilot HUD, Activity, and Model Benchmark.
 struct MetricTile: View {
     let label: String
@@ -106,6 +167,8 @@ struct MetricTile: View {
                 .font(.callout.weight(.semibold))
                 .monospacedDigit()
                 .foregroundStyle(tint)
+                .contentTransition(.numericText())
+                .animation(.easeOut(duration: 0.2), value: value)
                 .lineLimit(1)
             if let detail {
                 Text(verbatim: detail)
@@ -121,6 +184,8 @@ struct MetricTile: View {
 
 /// Compact 3-segment mode selector for Autopilot (Local Only / Local-First / Shield).
 struct AutopilotModePicker: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var thumbNamespace
     let selection: AutopilotMode
     let onSelect: (AutopilotMode) -> Void
 
@@ -128,7 +193,7 @@ struct AutopilotModePicker: View {
         switch mode {
         case .localOnly: return .green
         case .localFirst: return .orange
-        case .shield: return .teal
+        case .shield: return .accentColor
         }
     }
 
@@ -146,12 +211,18 @@ struct AutopilotModePicker: View {
                             .font(.caption2.weight(active ? .semibold : .medium))
                             .lineLimit(1)
                     }
-                    .foregroundStyle(active ? color : .secondary)
+                    .foregroundStyle(active ? Color.primary : Color.secondary)
                     .padding(.horizontal, 7).padding(.vertical, 3.5)
                     .background {
                         if active {
-                            Capsule().fill(color.opacity(0.14))
-                                .overlay { Capsule().strokeBorder(color.opacity(0.32), lineWidth: 0.5) }
+                            if reduceMotion {
+                                Capsule().fill(color.opacity(0.14))
+                                    .overlay { Capsule().strokeBorder(color.opacity(0.32), lineWidth: 0.5) }
+                            } else {
+                                Capsule().fill(color.opacity(0.14))
+                                    .overlay { Capsule().strokeBorder(color.opacity(0.32), lineWidth: 0.5) }
+                                    .matchedGeometryEffect(id: "autopilotThumb", in: thumbNamespace)
+                            }
                         }
                     }
                     .contentShape(Capsule())
@@ -167,7 +238,7 @@ struct AutopilotModePicker: View {
             Capsule().strokeBorder(Color(nsColor: .separatorColor).opacity(0.35), lineWidth: 0.5)
                 .allowsHitTesting(false)
         }
-        .animation(.easeOut(duration: 0.14), value: selection)
+        .animation(reduceMotion ? .none : .easeOut(duration: 0.16), value: selection)
     }
 }
 
@@ -234,7 +305,7 @@ struct PanelSection<Trailing: View, Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 5) {
                 if let symbol {
                     Image(systemName: symbol)
@@ -244,6 +315,7 @@ struct PanelSection<Trailing: View, Content: View>: View {
                 }
                 Text(title)
                     .font(.subheadline.weight(.semibold))
+                    .tracking(-0.01)
                     .foregroundStyle(.secondary)
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 4)

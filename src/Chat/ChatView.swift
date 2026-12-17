@@ -360,6 +360,13 @@ struct NativeChatView: View {
                 .frame(maxWidth: .infinity)
             }
             .scrollContentBackground(.hidden)
+            .mask {
+                VStack(spacing: 0) {
+                    Color.black
+                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 14)
+                }
+            }
             .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
             .onChange(of: chat.entries.last?.id) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
             .onChange(of: chat.status != nil) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
@@ -614,6 +621,7 @@ struct NativeChatView: View {
                 if let status = chat.status {
                     ProgressView().controlSize(.small).accessibilityHidden(true)
                     Text(verbatim: status).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                        .contentTransition(.numericText())
                         .lineLimit(2).truncationMode(.middle).help(status)
                     Spacer(minLength: 0)
                     CompactContextMeter(port: chat.port)
@@ -655,9 +663,10 @@ struct NativeChatView: View {
         }
         .overlay {
             RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(composing || dropTarget.over ? Color.accentColor.opacity(0.65) : Color(nsColor: .separatorColor), lineWidth: 1)
+                .strokeBorder(composing || dropTarget.over ? Color.accentColor.opacity(0.65) : Color(nsColor: .separatorColor), lineWidth: 0.75)
                 .allowsHitTesting(false)
         }
+        .shadow(color: .black.opacity(0.06), radius: 8, y: 2)
         .frame(maxWidth: 664).padding(.horizontal, 14).padding(.top, 6).padding(.bottom, 14)
         .help("Drop files, text, or images here to attach; ⌘Return sends")
         .onDrop(of: [.fileURL, .image, .plainText], isTargeted: $dropTarget.over, perform: receiveDrop)
@@ -838,6 +847,7 @@ private struct CopyReplyButton: View {
             }
         } label: {
             Image(systemName: state.copied ? "checkmark" : "doc.on.doc")
+                .contentTransition(.symbolEffect(.replace))
                 .foregroundStyle(state.copied ? Color.accentColor : Color.secondary)
         }
         .buttonStyle(.plain)
@@ -879,13 +889,13 @@ private struct NativeChatRow: View {
         case .assistant:
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 6) {
-                    Image(systemName: "sparkles").foregroundStyle(Color.accentColor).accessibilityHidden(true)
-                    Text(verbatim: modelName).fontWeight(.semibold).foregroundStyle(.secondary)
+                    Image(systemName: "sparkles").foregroundStyle(.tertiary).accessibilityHidden(true)
+                    Text(verbatim: modelName).fontWeight(.medium).foregroundStyle(.secondary)
                     Spacer(minLength: 4)
                     if entry.liveText == nil && !entry.text.isEmpty {
                         CopyReplyButton(text: entry.text)
-                            .opacity(hover.over ? 1 : 0.45)
-                            .animation(.easeOut(duration: 0.12), value: hover.over)
+                            .opacity(hover.over ? 1 : 0)
+                            .animation(.easeOut(duration: 0.14), value: hover.over)
                     }
                 }.font(.caption)
                 if let storage = entry.liveText {

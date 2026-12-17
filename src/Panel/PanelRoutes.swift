@@ -34,6 +34,7 @@ typealias PresentFilePanel = (NSSavePanel, @escaping () -> Void) -> Void
 struct ModelPanel: View {
     private static let appIcon: NSImage? = Bundle.main.url(forResource: "AppIcon", withExtension: "icns").flatMap(NSImage.init(contentsOf:)) ?? NSApp.applicationIconImage
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let route: PanelRoute, dashboard: Dashboard, guide: StarterGuide
     @ObservedObject private var inventory = ToolInventory.shared
     @ObservedObject private var router = LocalModelRouter.shared
@@ -125,6 +126,20 @@ struct ModelPanel: View {
         }
         return dashboard.models.first { $0.id == id }
     }
+    private var routeTransitionKey: String {
+        switch route {
+        case .dashboard: return "dashboard"
+        case .settings: return "settings"
+        case .workspace: return "workspace"
+        case .catalog: return "catalog"
+        case .repair: return "repair"
+        case .activity: return "activity"
+        case .history: return "history"
+        case .modelSettings(let id): return "model-\(id)"
+        case .chat(let id, _, _): return "chat-\(id)"
+        case .log(let name, _): return "log-\(name)"
+        }
+    }
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
@@ -212,12 +227,14 @@ struct ModelPanel: View {
                 }
                 Button(action: toggleSize) {
                     Image(systemName: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                        .contentTransition(.symbolEffect(.replace))
                 }.frame(width: 26, height: 24).contentShape(Rectangle())
                     .hoverSurface(cornerRadius: 6)
                     .help(expanded ? "Restore compact size" : "Expand panel")
                     .accessibilityLabel(expanded ? "Restore compact size" : "Expand panel")
             }.buttonStyle(.borderless).padding(.horizontal, 14).padding(.vertical, 8)
             Divider()
+            Group {
             if let notice {
                 let destructive = notice.button.map {
                     ["Stop", "Move to Trash", "Remove access", "Delete snapshot", "Clear history", "Remove folder"].contains($0)
@@ -328,6 +345,10 @@ struct ModelPanel: View {
                 case .log(_, let url): PanelLog(url: url)
                 }
             }
+            }
+            .id(notice == nil ? routeTransitionKey : "notice")
+            .transition(reduceMotion ? AnyTransition.opacity : AnyTransition.opacity.combined(with: .offset(x: 5)))
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: routeTransitionKey)
             if route != .activity && route != .history && headerChat == nil {
                 Divider()
                 ActivityStatusView(open: openActivity)
@@ -417,7 +438,7 @@ struct ModelPanel: View {
             VStack(alignment: .leading, spacing: 16) {
                 let titleBlock = VStack(alignment: .leading, spacing: 4) {
                     Text(model.name)
-                        .font(.title3.weight(.semibold))
+                        .font(.title3.weight(.semibold)).tracking(-0.01)
                         .lineLimit(2)
                         .textSelection(.enabled)
                     FlowLayout(spacing: 6) {
@@ -519,6 +540,19 @@ struct ModelPanel: View {
                         titleBlock
                     }
                     modelActions(model, registered: registered)
+                    if let profile = preview.profile, let info = preview.contextInfo, info.budgetGiB > 0 {
+                        let reservedGiB = Double(profile.reservedMiB) / 1024.0
+                        let fraction = reservedGiB / info.budgetGiB
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text("Memory footprint").font(.caption2).foregroundStyle(.secondary)
+                                Spacer(minLength: 4)
+                                Text("\(SizeText.gib(reservedGiB)) of \(SizeText.gib(info.budgetGiB)) budget")
+                                    .font(.caption2.monospacedDigit()).foregroundStyle(fraction > 0.9 ? Color.orange : Color.secondary)
+                            }
+                            SegmentedMemoryBar(primary: fraction, primaryTint: fraction > 0.9 ? .orange : (model.running ? .green : .accentColor), height: 5)
+                        }.padding(.top, 2)
+                    }
                 }
                 .padding(12).frame(maxWidth: .infinity, alignment: .leading).cardSurface()
                 PanelSection("Inference", symbol: "cpu") {
@@ -906,8 +940,11 @@ private struct PanelLog: View {
                         tail.copied = false
                     }
                 } label: {
-                    if tail.copied { Label("Copied", systemImage: "checkmark") }
-                    else { Text("Copy") }
+                    if tail.copied {
+                        Label("Copied", systemImage: "checkmark").contentTransition(.symbolEffect(.replace))
+                    } else {
+                        Text("Copy")
+                    }
                 }.controlSize(.small).disabled(displayLog().isEmpty || tail.text == "Loading…")
                     .accessibilityLabel("Copy the shown log to the clipboard")
             }.padding(.horizontal, 12).padding(.vertical, 8)

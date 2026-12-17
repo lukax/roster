@@ -344,7 +344,10 @@ private struct UnifiedRouterRow: View {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(router.baseURLString, forType: .string)
                             copyState.copied = true
-                        } label: { Image(systemName: copyState.copied ? "checkmark" : "doc.on.doc") }
+                        } label: {
+                            Image(systemName: copyState.copied ? "checkmark" : "doc.on.doc")
+                                .contentTransition(.symbolEffect(.replace))
+                        }
                         .buttonStyle(.borderless).controlSize(.small)
                         .accessibilityLabel("Copy router URL").help("Copy \(router.baseURLString)")
                         .task(id: copyState.copied) {

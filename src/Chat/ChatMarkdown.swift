@@ -289,6 +289,7 @@ struct ChatMarkdownView: View {
         case .paragraph: text(block.runs).lineSpacing(3)
         case .heading:
             text(block.runs).font(block.level == 1 ? .title2.bold() : block.level == 2 ? .title3.bold() : .headline)
+                .tracking(-0.01)
                 .padding(.top, 4)
                 .accessibilityAddTraits(.isHeader)
         case .bullet, .ordered:
@@ -347,6 +348,7 @@ private struct MarkdownCodeBlock: View {
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: copyState.copied ? "checkmark" : "doc.on.doc")
+                            .contentTransition(.symbolEffect(.replace))
                         Text(copyState.copied ? "Copied" : "Copy")
                     }
                     .font(.caption)

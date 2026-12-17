@@ -86,6 +86,18 @@ import Foundation
         reopened.record("Start failed.", model: "stories260K", error: true)
         reopened.clearStatusVerificationError(for: "stories260K")
         precondition(reopened.pendingError?.message == "Start failed.")
+
+        // Transient dependency/signature verification errors clear automatically once local services pass.
+        reopened.record("App signature: The app signature is invalid or the installation is incomplete. See Settings → Local services.", error: true)
+        await reopened.flush()
+        precondition(reopened.pendingError?.message.hasSuffix(" See Settings → Local services.") == true)
+        let afterRecovery = ModelActivity(file: file)
+        afterRecovery.clearDependencyVerificationError()
+        await afterRecovery.flush()
+        precondition(afterRecovery.pendingError == nil)
+        afterRecovery.record("Start failed.", error: true)
+        afterRecovery.clearDependencyVerificationError()
+        precondition(afterRecovery.pendingError?.message == "Start failed.")
         print("Activity journal: order, bounded retention, sticky errors, private persistence and recovery verified.")
     }
 }

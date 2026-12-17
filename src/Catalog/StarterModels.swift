@@ -166,10 +166,10 @@ struct RecommendedModels: View {
         var tint: Color {
             switch self {
             case .recommended: return .accentColor
-            case .performance: return .orange
-            case .mlx: return .teal
-            case .compact: return .indigo
-            case .frontier: return .purple
+            case .performance: return .accentColor
+            case .mlx: return .secondary
+            case .compact: return .secondary
+            case .frontier: return .secondary
             }
         }
     }
@@ -555,7 +555,7 @@ private struct RecommendationCard: View {
                 .help(action)
             }
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.headline).lineLimit(2)
+                Text(title).font(.headline).tracking(-0.01).lineLimit(2)
                 Text(detail).font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

@@ -305,20 +305,21 @@ struct Dashboard: View {
                         let activeVisible = visible.filter { models[$0].endpointVerified }
                         let inactiveVisible = visible.filter { !models[$0].endpointVerified }
                         if term.isEmpty && !activeVisible.isEmpty && !inactiveVisible.isEmpty {
-                            VStack(alignment: .leading, spacing: 14) {
+                            VStack(alignment: .leading, spacing: 16) {
                                 PanelSection("Serving", symbol: "bolt.fill", trailing: {
                                     countLabel(activeVisible.count)
                                 }) {
-                                    modelList(activeVisible, matched: matched, compact: compactRows)
+                                    modelList(activeVisible, matched: matched, compact: compactRows, grouped: false)
                                 }
                                 PanelSection("Library", symbol: "square.stack", trailing: {
                                     countLabel(inactiveVisible.count)
                                 }) {
-                                    modelList(inactiveVisible, matched: matched, compact: compactRows)
+                                    modelList(inactiveVisible, matched: matched, compact: compactRows, grouped: true)
                                 }
                             }
                         } else {
-                            modelList(visible, matched: matched, compact: compactRows)
+                            let allStopped = visible.allSatisfy { !models[$0].endpointVerified }
+                            modelList(visible, matched: matched, compact: compactRows, grouped: allStopped && visible.count > 1)
                         }
                         if !pending.isEmpty {
                             PanelSection("Downloads", symbol: "arrow.down.circle", trailing: {
@@ -397,19 +398,37 @@ struct Dashboard: View {
         }
     }
 
-    @ViewBuilder private func modelList(_ indices: [Int], matched: [String: Downloads.Item], compact: Bool) -> some View {
-        LazyVStack(alignment: .leading, spacing: 8) {
-            ForEach(indices, id: \.self) { i in
-                let m = models[i]
-                VStack(spacing: 0) {
-                    if let job = matched[m.id] {
-                        DownloadActivity.nativeRow(job, title: m.name).lineLimit(1).padding(10)
-                    } else {
-                        modelRow(i, m, compact: compact)
+    @ViewBuilder private func modelList(_ indices: [Int], matched: [String: Downloads.Item], compact: Bool, grouped: Bool = false) -> some View {
+        if grouped {
+            VStack(spacing: 0) {
+                ForEach(Array(indices.enumerated()), id: \.element) { offset, i in
+                    let m = models[i]
+                    if offset > 0 { Divider().padding(.leading, 54) }
+                    Group {
+                        if let job = matched[m.id] {
+                            DownloadActivity.nativeRow(job, title: m.name).lineLimit(1).padding(10)
+                        } else {
+                            modelRow(i, m, compact: compact)
+                        }
                     }
-                }.rowSurface()
-                .contextMenu {
-                    rowMenuItems(m)
+                    .contextMenu { rowMenuItems(m) }
+                }
+            }.groupedListSurface()
+        } else {
+            LazyVStack(alignment: .leading, spacing: 8) {
+                ForEach(indices, id: \.self) { i in
+                    let m = models[i]
+                    VStack(spacing: 0) {
+                        if let job = matched[m.id] {
+                            DownloadActivity.nativeRow(job, title: m.name).lineLimit(1).padding(10)
+                        } else {
+                            modelRow(i, m, compact: compact)
+                        }
+                    }
+                    .modifier(RowCardStyle(serving: m.endpointVerified))
+                    .contextMenu {
+                        rowMenuItems(m)
+                    }
                 }
             }
         }
@@ -426,97 +445,70 @@ struct Dashboard: View {
         let rowContent = HStack(spacing: 10) {
             statusTile(m, i)
             VStack(alignment: .leading, spacing: 3) {
-                // The name keeps its line; badges follow it or wrap beneath.
+                // The name keeps its line; at most high-signal pills follow it while specs live quietly below.
                 FlowLayout(spacing: 5, lineSpacing: 3) {
-                    Text(verbatim: m.name).font(.headline)
+                    Text(verbatim: m.name).font(.headline).tracking(-0.01)
                         .lineLimit(compact ? 2 : 1).truncationMode(.middle)
                         .fixedSize(horizontal: false, vertical: compact)
                         .help(m.name)
-                    if let quant = m.quantTag {
-                        Text(quant)
-                            .font(.caption2.weight(.medium)).monospacedDigit().foregroundStyle(.secondary)
-                            .padding(.horizontal, 5.5).padding(.vertical, 1.5).pillSurface()
-                            .contentShape(Capsule())
-                            .fixedSize()
-                            .help(PanelModel.quantHelp(quant))
-                    }
                     if m.isDraftHelper {
                         Text("Draft")
-                            .font(.caption2.weight(.semibold)).foregroundStyle(.indigo)
-                            .padding(.horizontal, 5.5).padding(.vertical, 1.5)
-                            .tintedPill(.indigo)
+                            .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                            .padding(.horizontal, 5.5).padding(.vertical, 1.5).pillSurface()
                             .contentShape(Capsule())
                             .fixedSize()
                             .help("Speculative draft helper — cannot run chat alone. Pair it under a target model’s settings → Draft model to speed up generation.")
                     }
                     if m.isMLX || m.isSplash {
                         Text(m.isSplash ? "Splash" : "MLX")
-                            .font(.caption2.weight(.semibold)).foregroundStyle(.teal)
+                            .font(.caption2.weight(.semibold)).foregroundStyle(Color.accentColor)
                             .padding(.horizontal, 6).padding(.vertical, 1.5)
-                            .background(Color.teal.opacity(0.12), in: Capsule())
+                            .tintedPill(.accentColor)
                             .contentShape(Capsule())
                             .fixedSize()
                             .help(m.isSplash
                                   ? "Splash accelerated backend — runs a prepared high-speed Metal package for this model."
                                   : "Native Apple Silicon MLX backend — runs directly on unified memory with Apple’s MLX framework.")
                     }
-                    if m.hasVision {
-                        HStack(spacing: 3) {
-                            Image(systemName: "eye")
-                            if !compact { Text("Vision") }
-                        }
-                        .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
-                        .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface()
-                        .contentShape(Capsule())
-                        .fixedSize()
-                        .help("Supports image input — a matching vision projector (mmproj) is attached so you can drop images into chat.")
-                    }
                     ForEach(m.roles) { role in
                         Text(role.rawValue)
-                            .font(.caption2.weight(.medium)).foregroundStyle(Color.accentColor)
-                            .padding(.horizontal, 6).padding(.vertical, 1.5)
-                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+                            .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+                            .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface()
                             .contentShape(Capsule())
                             .fixedSize()
                             .help("Assigned as your default \(role.rawValue.lowercased()) model (\(role.aliasID)) for connected tools and API clients.")
                     }
-                    if !compact, let bench = m.benchmark {
+                    if !compact, let readiness = m.benchmark?.agentReadiness, readiness.rating == "Agent Ready" {
                         HStack(spacing: 2.5) {
-                            Image(systemName: "bolt.fill").imageScale(.small)
-                            Text(bench.compactDecode).monospacedDigit()
+                            Image(systemName: "checkmark.seal.fill").imageScale(.small)
+                            Text("Agent Ready")
                         }
-                        .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
-                        .padding(.horizontal, 5.5).padding(.vertical, 1.5).pillSurface()
+                        .font(.caption2.weight(.semibold)).foregroundStyle(.green)
+                        .padding(.horizontal, 5.5).padding(.vertical, 1.5).tintedPill(.green)
                         .contentShape(Capsule())
                         .fixedSize()
-                        .help(m.benchmarkHelp ?? "Measured speed: \(bench.shortDecode)")
-                        if let readiness = bench.agentReadiness, readiness.rating == "Agent Ready" {
-                            HStack(spacing: 2.5) {
-                                Image(systemName: "checkmark.seal.fill").imageScale(.small)
-                                Text("Agent Ready")
-                            }
-                            .font(.caption2.weight(.semibold)).foregroundStyle(.green)
-                            .padding(.horizontal, 5.5).padding(.vertical, 1.5).tintedPill(.green)
-                            .contentShape(Capsule())
-                            .fixedSize()
-                            .help("Passed tool-call schema and code-edit readiness checks (\(readiness.passedCount)/\(readiness.totalCount)).")
-                        }
+                        .help("Passed tool-call schema and code-edit readiness checks (\(readiness.passedCount)/\(readiness.totalCount)).")
                     }
                 }
                 if m.endpointVerified {
-                    let cacheTag = m.routerStats?.cacheHitPercent.map { " · cache \($0)%" } ?? ""
+                    let parts: [String] = [
+                        m.chatReadiness,
+                        ctxTag.map { "\($0) ctx" },
+                        m.quantTag,
+                        compactBench,
+                        m.hasVision ? "Vision" : nil,
+                        m.routerStats?.cacheHitPercent.map { "cache \($0)%" }
+                    ].compactMap { $0 }
                     let statsHelp: String = {
-                        guard let stats = m.routerStats, stats.requests > 0 else { return "" }
+                        let base = "localhost:\(m.port)"
+                        guard let stats = m.routerStats, stats.requests > 0 else { return base }
                         let cachePart = stats.cacheHitPercent.map { " · \($0)% prompt cache hit" } ?? ""
                         let repairPart = stats.toolRepairs > 0 ? " · \(stats.toolRepairs) tool repair\(stats.toolRepairs == 1 ? "" : "s")" : ""
-                        return "\(stats.requests) routed request\(stats.requests == 1 ? "" : "s")\(cachePart)\(repairPart)"
+                        return "\(base) · \(stats.requests) routed request\(stats.requests == 1 ? "" : "s")\(cachePart)\(repairPart)"
                     }()
-                    let inlineBench = compact ? compactBench.map { " · \($0)" } ?? "" : ""
-                    HStack(spacing: 5) {
-                        StatusDot(color: m.tint, size: 6)
-                        Text("\(m.chatReadiness) · \(compact ? ":" : "localhost:")\(String(m.port))\(ctxTag.map { " · \($0) ctx" } ?? "")\(inlineBench)\(cacheTag)")
-                            .monospacedDigit().lineLimit(1)
-                    }.font(.caption).foregroundStyle(.secondary)
+                    Text(verbatim: parts.joined(separator: " · "))
+                        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.tail)
                         .help(statsHelp)
                         .accessibilityHidden(true)
                 } else if transitioning {
@@ -530,7 +522,8 @@ struct Dashboard: View {
                             .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     } else {
                         let base = m.rowCaption
-                        let detail = compactBench.flatMap { compact ? "\(base) · \($0)" : nil } ?? base
+                        let extras = [m.quantTag, compactBench, m.hasVision ? "Vision" : nil].compactMap { $0 }
+                        let detail = ([base] + extras).joined(separator: " · ")
                         Text(verbatim: detail).font(.caption).monospacedDigit()
                             .foregroundStyle(lowMemory ? Color.orange : Color.secondary)
                             .lineLimit(1)
@@ -840,6 +833,14 @@ enum LibraryContract {
     }
 }
 
+@MainActor private struct RowCardStyle: ViewModifier {
+    let serving: Bool
+    func body(content: Content) -> some View {
+        if serving { content.cardSurface() }
+        else { content.rowSurface() }
+    }
+}
+
 @MainActor private struct AutopilotDashboardCard: View {
     @ObservedObject private var router = LocalModelRouter.shared
     let compact: Bool
@@ -848,91 +849,115 @@ enum LibraryContract {
         switch router.autopilotMode {
         case .localOnly: return .green
         case .localFirst: return .orange
-        case .shield: return .teal
+        case .shield: return .accentColor
         }
     }
 
     var body: some View {
         let ledger = router.ledger
-        let showMetrics = ledger.totalRequests > 0 || router.autopilotMode != .localOnly
-        VStack(alignment: .leading, spacing: 9) {
+        let isMinimal = router.autopilotMode == .localOnly && ledger.totalRequests == 0 && router.recentEvents.isEmpty && router.lastCacheBust == nil
+        if isMinimal {
             HStack(spacing: 8) {
-                IconTile(symbol: router.autopilotMode.symbol, color: modeTint, size: 28, corner: 7)
+                Image(systemName: router.autopilotMode.symbol)
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 20)
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Autopilot")
-                        .font(.callout.weight(.semibold))
-                    if !compact {
-                        Text(router.autopilotMode == .localOnly ? "Air-gapped · 100% local"
-                             : router.autopilotMode == .shield ? "Cloud primary · local subagents"
-                             : "Local primary · auto-escalate")
-                            .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                    }
+                Text("Autopilot").font(.callout.weight(.medium))
+                if !compact {
+                    Text("· Air-gapped").font(.caption).foregroundStyle(.tertiary)
                 }
                 Spacer(minLength: 4)
                 AutopilotModePicker(selection: router.autopilotMode) { mode in
                     router.setAutopilotMode(mode)
                 }
             }
-            if router.autopilotMode == .localFirst {
+            .padding(.horizontal, 11).padding(.vertical, 7)
+            .rowSurface()
+        } else {
+            let showMetrics = ledger.totalRequests > 0 || router.autopilotMode != .localOnly
+            VStack(alignment: .leading, spacing: 9) {
                 HStack(spacing: 8) {
-                    Toggle(isOn: $router.escalateNextTurn) {
-                        Text("Escalate next turn to frontier")
-                            .font(.caption).foregroundStyle(router.escalateNextTurn ? Color.orange : Color.secondary)
+                    IconTile(symbol: router.autopilotMode.symbol, color: modeTint, size: 28, corner: 7)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Autopilot")
+                            .font(.callout.weight(.semibold)).tracking(-0.01)
+                        if !compact {
+                            Text(router.autopilotMode == .localOnly ? "Air-gapped · 100% local"
+                                 : router.autopilotMode == .shield ? "Cloud primary · local subagents"
+                                 : "Local primary · auto-escalate")
+                                .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        }
                     }
-                    .toggleStyle(.switch).controlSize(.mini)
                     Spacer(minLength: 4)
-                    Text("or prefix @frontier").font(.caption2).foregroundStyle(.tertiary)
-                }
-            }
-            if showMetrics {
-                let shareText = ledger.localSharePercent.map { "\($0)%" } ?? "—"
-                let tokensText = ledger.localTokens > 0 ? AutopilotLedger.formatTokenCount(ledger.localTokens) : "\(ledger.localRequests) req"
-                let savedText = String(format: "$%.2f", ledger.estimatedSavedUSD)
-                let rescuedValue = router.autopilotMode == .shield ? "\(ledger.subagentsOffloaded)" : "\(ledger.loopsRescued)"
-                let rescuedLabel = router.autopilotMode == .shield ? "Subagents" : "Loops rescued"
-                HStack(spacing: 10) {
-                    MetricTile(label: "Kept local", value: shareText, tint: .green)
-                    MetricTile(label: "On-Mac", value: tokensText)
-                    MetricTile(label: rescuedLabel, value: rescuedValue, tint: ledger.loopsRescued > 0 ? .orange : .primary)
-                    MetricTile(label: "Est. saved", value: savedText, tint: .teal)
-                }
-                if let share = ledger.localSharePercent {
-                    MeterBar(fraction: Double(share) / 100.0, tint: modeTint, height: 4)
-                }
-            }
-            if let latest = router.recentEvents.first {
-                HStack(spacing: 6) {
-                    StatusDot(color: latest.destination == "Cloud" ? .blue : latest.destination == "Escalated" ? .orange : .green, size: 5.5)
-                    Text(verbatim: "\(latest.client) · \(latest.destination) · \(latest.modelName)")
-                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                    Spacer(minLength: 4)
-                    if let tps = latest.decodeTPS {
-                        Text(String(format: "%.0f tok/s", tps))
-                            .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                    }
-                    if let hit = latest.cacheHitPercent {
-                        Text("cache \(hit)%")
-                            .font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
+                    AutopilotModePicker(selection: router.autopilotMode) { mode in
+                        router.setAutopilotMode(mode)
                     }
                 }
-            }
-            if let bust = router.lastCacheBust {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill").font(.caption2).foregroundStyle(.orange)
-                    Text(verbatim: "\(bust.model): \(bust.detail)")
-                        .font(.caption2).foregroundStyle(.orange).lineLimit(1).truncationMode(.middle)
-                    Spacer(minLength: 4)
-                    Button { router.clearCacheBustAlert() } label: {
-                        Image(systemName: "xmark").font(.caption2).foregroundStyle(.secondary)
-                    }.buttonStyle(.borderless).accessibilityLabel("Dismiss cache alert")
+                if router.autopilotMode == .localFirst {
+                    HStack(spacing: 8) {
+                        Toggle(isOn: $router.escalateNextTurn) {
+                            Text("Escalate next turn to frontier")
+                                .font(.caption).foregroundStyle(router.escalateNextTurn ? Color.orange : Color.secondary)
+                        }
+                        .toggleStyle(.switch).controlSize(.mini)
+                        Spacer(minLength: 4)
+                        Text("or prefix @frontier").font(.caption2).foregroundStyle(.tertiary)
+                    }
                 }
-                .padding(.horizontal, 8).padding(.vertical, 4)
-                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                if showMetrics {
+                    let shareText = ledger.localSharePercent.map { "\($0)%" } ?? "—"
+                    let tokensText = ledger.localTokens > 0 ? AutopilotLedger.formatTokenCount(ledger.localTokens) : "\(ledger.localRequests) req"
+                    let savedText = String(format: "$%.2f", ledger.estimatedSavedUSD)
+                    let rescuedValue = router.autopilotMode == .shield ? "\(ledger.subagentsOffloaded)" : "\(ledger.loopsRescued)"
+                    let rescuedLabel = router.autopilotMode == .shield ? "Subagents" : "Loops rescued"
+                    HStack(spacing: 10) {
+                        MetricTile(label: "Kept local", value: shareText, tint: .green)
+                        MetricTile(label: "On-Mac", value: tokensText)
+                        MetricTile(label: rescuedLabel, value: rescuedValue, tint: ledger.loopsRescued > 0 ? .orange : .primary)
+                        MetricTile(label: "Est. saved", value: savedText, tint: .primary)
+                    }
+                    if let share = ledger.localSharePercent {
+                        SegmentedMemoryBar(primary: Double(share) / 100.0, secondary: Double(100 - share) / 100.0,
+                                           primaryTint: .green, secondaryTint: .orange, height: 4)
+                    }
+                }
+                if let latest = router.recentEvents.first {
+                    HStack(spacing: 6) {
+                        StatusDot(color: latest.destination == "Cloud" ? .secondary : latest.destination == "Escalated" ? .orange : .green, size: 5.5)
+                        Text(verbatim: "\(latest.client) · \(latest.destination) · \(latest.modelName)")
+                            .font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        if let tps = latest.decodeTPS {
+                            Text(String(format: "%.0f tok/s", tps))
+                                .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                                .contentTransition(.numericText())
+                        }
+                        if let hit = latest.cacheHitPercent {
+                            Text("cache \(hit)%")
+                                .font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
+                                .contentTransition(.numericText())
+                        }
+                    }
+                }
+                if let bust = router.lastCacheBust {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill").font(.caption2).foregroundStyle(.orange)
+                        Text(verbatim: "\(bust.model): \(bust.detail)")
+                            .font(.caption2).foregroundStyle(.orange).lineLimit(1).truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        Button { router.clearCacheBustAlert() } label: {
+                            Image(systemName: "xmark").font(.caption2).foregroundStyle(.secondary)
+                        }.buttonStyle(.borderless).accessibilityLabel("Dismiss cache alert")
+                    }
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
             }
+            .padding(11)
+            .cardSurface(tint: router.autopilotMode == .localOnly ? nil : modeTint)
         }
-        .padding(11)
-        .cardSurface(tint: router.autopilotMode == .localOnly ? nil : modeTint)
     }
 }
 
