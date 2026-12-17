@@ -607,11 +607,13 @@ struct ModelPanel: View {
                                     .padding(.leading, 28)
                                 }
                             }.padding(.vertical, 9)
+                        }
+                        if model.running || model.benchmark != nil {
                             Divider().padding(.leading, 28)
                             ModelBenchmarkRow(model: model, allModels: dashboard.models, controlRoot: controlRoot) { result in
                                 onBenchmark(model.id, result)
                             }
-                                .id(model.workerPID)
+                                .id("\(model.id)-\(model.workerPID)")
                         }
                     }.padding(.horizontal, 12).padding(.vertical, 2).rowSurface()
                 }
@@ -1193,10 +1195,18 @@ private struct ModelSizeBadge: View {
 
 private struct ModelBenchmarkRow: View {
     private final class State: ObservableObject {
-        @Published var running = false
-        @Published var checkingAgent = false
+        @Published var phase: ModelBenchmark.Phase?
         @Published var error = ""
         @Published var showComparison = false
+        var task: Task<Void, Never>?
+
+        var isRunning: Bool { phase != nil }
+
+        func cancel() {
+            task?.cancel()
+            task = nil
+            phase = nil
+        }
     }
     @StateObject private var state = State()
     let model: PanelModel
@@ -1217,26 +1227,63 @@ private struct ModelBenchmarkRow: View {
         return "Output #\(idx + 1) of \(measured.count) measured at this context"
     }
 
+    private func runBenchmark() {
+        state.cancel()
+        state.error = ""
+        state.phase = .speed
+        state.task = Task { @MainActor in
+            defer {
+                state.phase = nil
+                state.task = nil
+            }
+            do {
+                let result = try await ModelBenchmark.runSuite(model: model) { phase in
+                    state.phase = phase
+                }
+                try Task.checkCancellation()
+                do {
+                    try ModelBenchmarkResult.save(result, id: model.id, controlRoot: controlRoot)
+                    if let readiness = result.agentReadiness {
+                        ModelActivity.shared.record("Benchmark: \(result.shortDecode) · \(readiness.rating) (\(readiness.passedCount)/\(readiness.totalCount)).", model: model.name)
+                    } else {
+                        ModelActivity.shared.record("Measured local speed: \(result.shortDecode).", model: model.name)
+                    }
+                    onSaved(result)
+                } catch {
+                    state.error = "Measured, but could not save: \(error.localizedDescription)"
+                }
+            } catch {
+                if !Task.isCancelled { state.error = error.localizedDescription }
+            }
+        }
+    }
+
+    private var actionTitle: String {
+        guard let result = model.benchmark else { return "Run" }
+        return result.agentReadiness == nil ? "Run full check" : "Re-run"
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 8) {
                 Image(systemName: "gauge.with.dots.needle.67percent").frame(width: 20).foregroundStyle(.secondary)
-                Text("Local benchmark").font(.callout)
+                Text("Benchmark").font(.callout)
                 Spacer(minLength: 4)
-                if state.running || state.checkingAgent {
-                    ProgressView().controlSize(.small)
-                } else {
+                if state.isRunning {
                     HStack(spacing: 6) {
-                        Button("Agent check") {
-                            state.checkingAgent = true
-                            state.error = ""
-                        }.controlSize(.small)
-                            .help("Run a 2-probe tool-call and code-edit readiness check on this running model.")
-                        Button(model.benchmark == nil ? "Measure" : "Re-run") {
-                            state.running = true
-                            state.error = ""
-                        }.controlSize(.small)
+                        ProgressView().controlSize(.small)
+                        Text(state.phase?.rawValue ?? "Running…")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Button("Cancel") { state.cancel() }.controlSize(.small)
                     }
+                } else if model.state == "ready" {
+                    Button(actionTitle, action: runBenchmark)
+                        .controlSize(.small)
+                        .help("Measure prompt/output speed and run 3 agent readiness checks (tool calls, code edits, strict JSON).")
+                } else if model.state == "sleeping" {
+                    Text("Wake model to run").font(.caption).foregroundStyle(.tertiary)
+                } else {
+                    Text("Start model to re-run").font(.caption).foregroundStyle(.tertiary)
                 }
             }
             if let result = model.benchmark {
@@ -1247,12 +1294,43 @@ private struct ModelBenchmarkRow: View {
                     if let rss = result.rssGiB {
                         MetricTile(label: "Memory", value: String(format: "%.1f GiB", rss))
                     }
-                    if let readiness = result.agentReadiness {
-                        MetricTile(label: "Agent", value: readiness.rating,
-                                   detail: "\(readiness.passedCount)/\(readiness.totalCount) checks",
-                                   tint: readiness.rating == "Agent Ready" ? .green : .secondary)
-                    }
                 }.padding(.leading, 28)
+
+                if let readiness = result.agentReadiness {
+                    let tint: Color = readiness.rating == "Agent Ready" ? .green : (readiness.passedCount > 0 ? .orange : .secondary)
+                    let symbol = readiness.rating == "Agent Ready" ? "checkmark.seal.fill" : (readiness.passedCount > 0 ? "exclamationmark.triangle" : "bubble.left")
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 6) {
+                            Image(systemName: symbol).font(.caption).foregroundStyle(tint).accessibilityHidden(true)
+                            Text(readiness.rating).font(.caption.weight(.semibold)).foregroundStyle(tint)
+                            Text("\(readiness.passedCount)/\(readiness.totalCount)")
+                                .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                            Spacer(minLength: 4)
+                            HStack(spacing: 8) {
+                                ForEach(readiness.checks, id: \.label) { check in
+                                    HStack(spacing: 3) {
+                                        Image(systemName: check.passed ? "checkmark.circle.fill" : "xmark.circle")
+                                            .font(.caption2)
+                                            .foregroundStyle(check.passed ? Color.green : Color.secondary)
+                                            .accessibilityHidden(true)
+                                        Text(check.label)
+                                            .font(.caption2)
+                                            .foregroundStyle(check.passed ? .primary : .secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 9).padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .codeWellSurface()
+                    .padding(.leading, 28)
+                } else {
+                    Text("Speed measured automatically · Run full check to test tool calls, code edits, and JSON output.")
+                        .font(.caption2).foregroundStyle(.tertiary)
+                        .padding(.leading, 28)
+                }
+
                 if let rank = rankLabel(for: measured) {
                     HStack(spacing: 8) {
                         Text([rank, result.configSummary].compactMap { $0 }.joined(separator: " · "))
@@ -1279,6 +1357,11 @@ private struct ModelBenchmarkRow: View {
                                         Text(String(format: "· %.1fG", rss))
                                             .font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
                                     }
+                                    if let readiness = entry.result.agentReadiness {
+                                        Text(readiness.rating == "Agent Ready" ? "· Agent Ready" : "· \(readiness.passedCount)/\(readiness.totalCount)")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(readiness.rating == "Agent Ready" ? .green : .secondary)
+                                    }
                                 }
                                 if let summary = entry.result.configSummary {
                                     Text(summary).font(.caption2).foregroundStyle(.tertiary)
@@ -1295,52 +1378,7 @@ private struct ModelBenchmarkRow: View {
                 Text(verbatim: state.error).font(.caption).foregroundStyle(.orange).padding(.leading, 28)
             }
         }.padding(.vertical, 9)
-            .task(id: state.checkingAgent) {
-                guard state.checkingAgent else { return }
-                defer { state.checkingAgent = false }
-                do {
-                    let readiness = try await ModelBenchmark.runAgentCheck(model: model)
-                    try Task.checkCancellation()
-                    if var existing = model.benchmark {
-                        existing.agentReadiness = readiness
-                        try ModelBenchmarkResult.save(existing, id: model.id, controlRoot: controlRoot)
-                        ModelActivity.shared.record("Agent readiness: \(readiness.rating) (\(readiness.passedCount)/\(readiness.totalCount)).", model: model.name)
-                        onSaved(existing)
-                    } else {
-                        var fresh = try await ModelBenchmark.run(model: model)
-                        fresh.agentReadiness = readiness
-                        try ModelBenchmarkResult.save(fresh, id: model.id, controlRoot: controlRoot)
-                        ModelActivity.shared.record("Agent readiness: \(readiness.rating) (\(readiness.passedCount)/\(readiness.totalCount)).", model: model.name)
-                        onSaved(fresh)
-                    }
-                } catch {
-                    if !Task.isCancelled { state.error = error.localizedDescription }
-                }
-            }
-            .task(id: state.running) {
-                guard state.running else { return }
-                defer { state.running = false }
-                do {
-                    let result = try await ModelBenchmark.run(model: model)
-                    try Task.checkCancellation()
-                    do {
-                        try ModelBenchmarkResult.save(result, id: model.id, controlRoot: controlRoot)
-                        ModelActivity.shared.record("Measured local speed: \(result.shortDecode).", model: model.name)
-                        onSaved(result)
-                    } catch {
-                        state.error = "Measured, but could not save: \(error.localizedDescription)"
-                    }
-                } catch {
-                    if !Task.isCancelled { state.error = error.localizedDescription }
-                }
-            }
-    }
-
-    private func metricStat(_ label: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text(label).font(.caption2).foregroundStyle(.tertiary)
-            Text(verbatim: value).font(.caption.weight(.medium)).monospacedDigit().foregroundStyle(.secondary)
-        }
+            .onDisappear { state.cancel() }
     }
 }
 

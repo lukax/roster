@@ -531,6 +531,31 @@ struct TestModelDelete {
                "a dynamically chosen MTP mode is only attributable to the measured worker")
         let legacy = try JSONDecoder().decode(ModelBenchmarkResult.self, from: Data(#"{"timestamp":0,"prefillTokPerSec":100,"decodeTokPerSec":20,"promptTokens":64,"predictedTokens":32}"#.utf8))
         expect(!legacy.matches(benchCfg), "untagged timings must not be offered as a speed prediction")
+
+        let readyAgent = ModelBenchmarkResult.AgentReadiness.make(toolCallValid: true, editAdherence: true, jsonAdherence: true)
+        expect(readyAgent.rating == "Agent Ready" && readyAgent.passedCount == 3 && readyAgent.totalCount == 3 && readyAgent.checks.count == 3,
+               "3/3 agent checks must rate as Agent Ready")
+        let partialAgent = ModelBenchmarkResult.AgentReadiness.make(toolCallValid: true, editAdherence: false, jsonAdherence: true)
+        expect(partialAgent.rating == "Partial" && partialAgent.passedCount == 2 && partialAgent.totalCount == 3,
+               "2/3 agent checks must rate as Partial")
+        let chatOnlyAgent = ModelBenchmarkResult.AgentReadiness.make(toolCallValid: false, editAdherence: false, jsonAdherence: false)
+        expect(chatOnlyAgent.rating == "Chat only" && chatOnlyAgent.passedCount == 0 && chatOnlyAgent.totalCount == 3,
+               "0/3 agent checks must rate as Chat only")
+        let legacyReadiness = try JSONDecoder().decode(ModelBenchmarkResult.AgentReadiness.self,
+                                                       from: Data(#"{"toolCallValid":true,"editAdherence":true,"passedCount":2,"totalCount":2,"rating":"Agent Ready"}"#.utf8))
+        expect(legacyReadiness.jsonAdherence == nil && legacyReadiness.checks.count == 2 && legacyReadiness.rating == "Agent Ready",
+               "legacy 2-check AgentReadiness JSON must decode cleanly")
+        var withAgent = bench
+        withAgent.agentReadiness = readyAgent
+        try ModelBenchmarkResult.save(withAgent, id: id, controlRoot: control)
+        expect(ModelBenchmarkResult.load(id: id, controlRoot: control).first?.agentReadiness == readyAgent,
+               "benchmark save/load must preserve AgentReadiness")
+        expect(ModelBenchmark.isValidStrictJSONProbe("  {\"ok\": true, \"count\": 3}\n"),
+               "strict JSON probe must accept valid JSON object")
+        expect(!ModelBenchmark.isValidStrictJSONProbe("```json\n{\"ok\": true, \"count\": 3}\n```"),
+               "strict JSON probe must reject markdown fences")
+        expect(!ModelBenchmark.isValidStrictJSONProbe("{\"ok\": true, \"count\": 2}"),
+               "strict JSON probe must reject wrong values")
         let pieceOne = control.appendingPathComponent("bench-00001-of-00002.gguf")
         let pieceTwo = control.appendingPathComponent("bench-00002-of-00002.gguf")
         try Data([1]).write(to: pieceOne); try Data([2]).write(to: pieceTwo)

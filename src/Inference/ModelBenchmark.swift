@@ -16,9 +16,28 @@ struct ModelBenchmarkResult: Codable, Equatable, Sendable {
     struct AgentReadiness: Codable, Equatable, Sendable {
         let toolCallValid: Bool
         let editAdherence: Bool
+        var jsonAdherence: Bool? = nil
         let passedCount: Int
         let totalCount: Int
         let rating: String
+
+        var checks: [(label: String, passed: Bool)] {
+            var list: [(String, Bool)] = [
+                ("Tool calls", toolCallValid),
+                ("Code edits", editAdherence)
+            ]
+            if let jsonAdherence {
+                list.append(("Strict JSON", jsonAdherence))
+            }
+            return list
+        }
+
+        static func make(toolCallValid: Bool, editAdherence: Bool, jsonAdherence: Bool) -> Self {
+            let passed = (toolCallValid ? 1 : 0) + (editAdherence ? 1 : 0) + (jsonAdherence ? 1 : 0)
+            let rating = passed == 3 ? "Agent Ready" : passed > 0 ? "Partial" : "Chat only"
+            return Self(toolCallValid: toolCallValid, editAdherence: editAdherence, jsonAdherence: jsonAdherence,
+                        passedCount: passed, totalCount: 3, rating: rating)
+        }
     }
 
     let timestamp: Date
@@ -203,9 +222,30 @@ enum ModelBenchmark {
         }
     }
 
+    enum Phase: String, Sendable {
+        case speed = "Measuring speed…"
+        case toolCalling = "Checking tool calls…"
+        case codeEditing = "Checking code edits…"
+        case structuredJSON = "Checking JSON output…"
+    }
+
     @MainActor static func run(model: PanelModel) async throws -> ModelBenchmarkResult {
         activeRuns += 1
         defer { activeRuns -= 1 }
+        return try await runSpeed(model: model)
+    }
+
+    @MainActor static func runSuite(model: PanelModel, onPhase: @escaping @MainActor (Phase) -> Void) async throws -> ModelBenchmarkResult {
+        activeRuns += 1
+        defer { activeRuns -= 1 }
+        onPhase(.speed)
+        var result = try await runSpeed(model: model)
+        try Task.checkCancellation()
+        result.agentReadiness = try await runAgentProbes(port: model.port, onPhase: onPhase)
+        return result
+    }
+
+    @MainActor private static func runSpeed(model: PanelModel) async throws -> ModelBenchmarkResult {
         guard let path = model.weightsPath else { throw Failure(message: "Model weights are unavailable.") }
         let port = model.port, pid = model.workerPID, id = model.id
         @Sendable func inspect() async -> Worker? {
@@ -271,10 +311,24 @@ enum ModelBenchmark {
                                     config: config)
     }
 
-    @MainActor static func runAgentCheck(model: PanelModel) async throws -> ModelBenchmarkResult.AgentReadiness {
+    static func isValidStrictJSONProbe(_ content: String) -> Bool {
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.first == "{", trimmed.last == "}",
+              let obj = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8)) as? [String: Any],
+              (obj["ok"] as? Bool) == true,
+              (obj["count"] as? NSNumber)?.intValue == 3 else {
+            return false
+        }
+        return true
+    }
+
+    @MainActor static func runAgentCheck(model: PanelModel, onPhase: (@MainActor (Phase) -> Void)? = nil) async throws -> ModelBenchmarkResult.AgentReadiness {
         activeRuns += 1
         defer { activeRuns -= 1 }
-        let port = model.port
+        return try await runAgentProbes(port: model.port, onPhase: onPhase)
+    }
+
+    @MainActor private static func runAgentProbes(port: Int, onPhase: (@MainActor (Phase) -> Void)?) async throws -> ModelBenchmarkResult.AgentReadiness {
         guard (1...65535).contains(port),
               let url = URL(string: "http://127.0.0.1:\(port)/v1/chat/completions") else {
             throw Failure(message: "Invalid model endpoint.")
@@ -282,7 +336,21 @@ enum ModelBenchmark {
         let session = LoopbackHTTP.session(timeout: 60)
         defer { session.invalidateAndCancel() }
 
+        func send(_ payload: [String: Any]) async throws -> Data {
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                throw Failure(message: "Server returned HTTP \(code).")
+            }
+            return data
+        }
+
         // Probe 1: structured tool-call schema adherence.
+        onPhase?(.toolCalling)
         let toolPayload: [String: Any] = [
             "messages": [["role": "user", "content": "Call get_line_count for path README.md."]],
             "tools": [[
@@ -305,29 +373,26 @@ enum ModelBenchmark {
             "enable_thinking": false,
             "chat_template_kwargs": ["enable_thinking": false]
         ]
-        var toolReq = URLRequest(url: url)
-        toolReq.httpMethod = "POST"
-        toolReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        toolReq.httpBody = try JSONSerialization.data(withJSONObject: toolPayload)
+        let toolData = try await send(toolPayload)
         var toolValid = false
-        if let (data, resp) = try? await session.data(for: toolReq),
-           (resp as? HTTPURLResponse)?.statusCode == 200 {
-            let repaired = LocalModelRouter.repairChatResponse(data, hadTools: true, repairEnabled: true).data
-            if let obj = try? JSONSerialization.jsonObject(with: repaired) as? [String: Any],
-               let choices = obj["choices"] as? [[String: Any]],
-               let msg = choices.first?["message"] as? [String: Any],
-               let calls = msg["tool_calls"] as? [[String: Any]],
-               let fn = calls.first?["function"] as? [String: Any],
-               (fn["name"] as? String) == "get_line_count",
-               let rawArgs = fn["arguments"] as? String,
-               let parsed = try? JSONSerialization.jsonObject(with: Data(rawArgs.utf8)) as? [String: Any],
-               let pathArg = parsed["path"] as? String,
-               pathArg.contains("README.md") {
-                toolValid = true
-            }
+        let repaired = LocalModelRouter.repairChatResponse(toolData, hadTools: true, repairEnabled: true).data
+        if let obj = try? JSONSerialization.jsonObject(with: repaired) as? [String: Any],
+           let choices = obj["choices"] as? [[String: Any]],
+           let msg = choices.first?["message"] as? [String: Any],
+           let calls = msg["tool_calls"] as? [[String: Any]],
+           let fn = calls.first?["function"] as? [String: Any],
+           (fn["name"] as? String) == "get_line_count",
+           let rawArgs = fn["arguments"] as? String,
+           let parsed = try? JSONSerialization.jsonObject(with: Data(rawArgs.utf8)) as? [String: Any],
+           let pathArg = parsed["path"] as? String,
+           pathArg.contains("README.md") {
+            toolValid = true
         }
 
+        try Task.checkCancellation()
+
         // Probe 2: targeted code edit adherence.
+        onPhase?(.codeEditing)
         let editPayload: [String: Any] = [
             "messages": [["role": "user", "content": "Fix the bug in `def double(n): return n + 1` so it returns `n * 2`. Reply with only the Python function."]],
             "max_tokens": 64,
@@ -337,24 +402,38 @@ enum ModelBenchmark {
             "enable_thinking": false,
             "chat_template_kwargs": ["enable_thinking": false]
         ]
-        var editReq = URLRequest(url: url)
-        editReq.httpMethod = "POST"
-        editReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        editReq.httpBody = try JSONSerialization.data(withJSONObject: editPayload)
+        let editData = try await send(editPayload)
         var editValid = false
-        if let (data, resp) = try? await session.data(for: editReq),
-           (resp as? HTTPURLResponse)?.statusCode == 200,
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        if let obj = try? JSONSerialization.jsonObject(with: editData) as? [String: Any],
            let choices = obj["choices"] as? [[String: Any]],
            let msg = choices.first?["message"] as? [String: Any],
            let content = msg["content"] as? String {
             editValid = content.contains("def double") && (content.contains("n * 2") || content.contains("2 * n"))
         }
 
-        let passed = (toolValid ? 1 : 0) + (editValid ? 1 : 0)
-        let rating = passed == 2 ? "Agent Ready" : passed == 1 ? "Basic" : "Chat only"
-        return ModelBenchmarkResult.AgentReadiness(toolCallValid: toolValid, editAdherence: editValid,
-                                                   passedCount: passed, totalCount: 2, rating: rating)
+        try Task.checkCancellation()
+
+        // Probe 3: strict JSON output without markdown fences or prose.
+        onPhase?(.structuredJSON)
+        let jsonPayload: [String: Any] = [
+            "messages": [["role": "user", "content": "Reply with valid JSON only, no markdown or explanation: {\"ok\": true, \"count\": 3}"]],
+            "max_tokens": 48,
+            "temperature": 0,
+            "stream": false,
+            "cache_prompt": false,
+            "enable_thinking": false,
+            "chat_template_kwargs": ["enable_thinking": false]
+        ]
+        let jsonData = try await send(jsonPayload)
+        var jsonValid = false
+        if let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
+           let choices = obj["choices"] as? [[String: Any]],
+           let msg = choices.first?["message"] as? [String: Any],
+           let content = msg["content"] as? String {
+            jsonValid = isValidStrictJSONProbe(content)
+        }
+
+        return .make(toolCallValid: toolValid, editAdherence: editValid, jsonAdherence: jsonValid)
     }
 
     private static func residentGiB(pid: Int32) -> Double? {
