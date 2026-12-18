@@ -53,19 +53,79 @@ import SwiftUI
     }
 }
 
+private struct PreferenceDisclosure: View {
+    let title: String, icon: String
+    let expanded: Bool
+    var value: String? = nil
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: icon).frame(width: 20).foregroundStyle(.secondary)
+                    .padding(.trailing, 4).accessibilityHidden(true)
+                Text(title).lineLimit(1).minimumScaleFactor(0.9)
+                Spacer(minLength: 0)
+                if let value {
+                    Text(value).font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize()
+                }
+                Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                    .font(.caption.weight(.semibold)).frame(width: 24, height: 20).accessibilityHidden(true)
+            }.contentShape(Rectangle()).hoverSurface(cornerRadius: 6)
+        }.buttonStyle(.plain).accessibilityValue(expanded ? "Expanded" : "Collapsed")
+    }
+}
+
+struct PanelTransparencyRow: View {
+    private final class Expansion: ObservableObject { @Published var open = false }
+    @StateObject private var expansion = Expansion()
+    private var transparency = PanelTransparency()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                PreferenceDisclosure(title: "Panel transparency", icon: "circle.lefthalf.filled",
+                                     expanded: expansion.open) {
+                    expansion.open.toggle()
+                }.help("Customize panel transparency")
+                Toggle("Panel transparency", isOn: Binding(get: { transparency.isOn }, set: { transparency.isOn = $0 }))
+                    .labelsHidden().toggleStyle(.switch).controlSize(.small)
+            }.disabled(transparency.overrideReason != nil)
+            if let reason = transparency.overrideReason {
+                Text("The panel stays solid while \(reason) is on in macOS. Your setting is saved.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else if expansion.open && !transparency.isOn {
+                Text("Turn on panel transparency to adjust the level.").font(.caption).foregroundStyle(.secondary)
+            } else if expansion.open {
+                Divider()
+                HStack(spacing: 8) {
+                    Slider(value: transparency.$percent, in: 1...100, step: 1)
+                        .accessibilityLabel("Transparency level")
+                        .accessibilityValue("\(Int(transparency.percent))%")
+                    Text("\(Int(transparency.percent))%")
+                        .monospacedDigit().foregroundStyle(Color.panelDetail).frame(width: 42, alignment: .trailing)
+                    Button("Reset") { transparency.percent = PanelTransparency.defaultPercent }
+                        .controlSize(.small).disabled(transparency.percent == PanelTransparency.defaultPercent)
+                        .help("Reset panel transparency to \(Int(PanelTransparency.defaultPercent))%.")
+                }
+            }
+        }.padding(.vertical, 8)
+    }
+}
+
 enum PreferenceKind { case memory, login, modelCaps }
 
 private enum PreferenceChange {
-    case memory(fromMB: UInt64, toGiB: UInt64)
+    case memory(fromMB: UInt64, toMB: UInt64)
     case login(enable: Bool)
 
 }
 
 private final class PreferenceForm: ObservableObject {
-    @Published var draft = 0.0
     @Published var expanded = false
-    var editingBudget = false
-    var pendingBudget: Task<Void, Never>?
+    @Published var customBudget = false
+    @Published var draftGiB = 1.0
+    var originalBudgetMB: UInt64?
     @Published var message = ""
     @Published var loginError = false
     // Keep the field's unparsed text while typing (including a trailing comma).
@@ -144,22 +204,27 @@ struct PanelPreferences: View {
         Group {
             if kind == .memory {
                 let status = current()
+                let custom = form.expanded ? form.customBudget : (status.wiredMB ?? 0) > 0
                 VStack(alignment: .leading, spacing: 8) {
-                    Button {
-                        form.expanded.toggle()
-                        if form.expanded { reset() }
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "memorychip").frame(width: 20).foregroundStyle(.secondary)
-                            Text("GPU memory budget")
-                            Spacer()
-                            Text(form.expanded && status.wiredMB != nil ? budgetLabel : status.wiredLabel)
-                                .foregroundStyle(.secondary).monospacedDigit()
-                            Image(systemName: form.expanded ? "chevron.up" : "chevron.down").font(.caption)
-                        }.padding(.horizontal, 4).padding(.vertical, 2).contentShape(Rectangle())
-                            .hoverSurface(cornerRadius: 6)
-                    }.buttonStyle(.plain).padding(.horizontal, -4).accessibilityValue(form.expanded ? "Expanded" : "Collapsed")
-                    if form.expanded { Divider(); memory(status).onDisappear { form.pendingBudget?.cancel(); form.editingBudget = false } }
+                    HStack(spacing: 8) {
+                        let label = form.expanded ? (custom ? "Custom" : "Auto") : status.wiredLabel
+                        PreferenceDisclosure(title: "GPU memory budget", icon: "memorychip",
+                                             expanded: form.expanded, value: status.wiredMB == nil ? nil : label) {
+                            form.expanded.toggle()
+                            if form.expanded { reset() }
+                        }.help("Current GPU memory budget: \(status.wiredLabel)")
+                        Toggle("Custom GPU memory budget", isOn: Binding(get: { custom }, set: { enabled in
+                            if !form.expanded {
+                                loadBudget(status.wiredMB)
+                                form.expanded = true
+                            }
+                            form.message = ""
+                            form.customBudget = enabled
+                        })).labelsHidden().toggleStyle(.switch).controlSize(.small)
+                            .disabled(status.wiredMB == nil)
+                            .help("Off lets macOS manage GPU memory. On lets you choose a custom limit.")
+                    }
+                    if form.expanded { Divider(); memory(status) }
                 }.font(.callout).padding(.vertical, 8)
             } else if kind == .login {
                 VStack(alignment: .leading, spacing: 4) {
@@ -173,62 +238,50 @@ struct PanelPreferences: View {
     }
 
     private func reset() {
-        if kind == .memory { form.draft = current().wiredMB.map { Double($0) / 1024 } ?? 0 }
+        if kind == .memory && form.expanded { loadBudget(current().wiredMB) }
         form.message = ""
         form.loginError = false
     }
 
-    private var budgetLabel: String {
-        form.draft == 0 ? "Auto" : "\(Int(form.draft.rounded())) GiB"
+    private func loadBudget(_ mb: UInt64?) {
+        form.originalBudgetMB = mb
+        guard let mb else { return }
+        form.customBudget = mb > 0
+        let initial = mb > 0 ? Double(mb) / 1024 : (RecommendedModels.budgetGiB(wiredMB: 0)?.rounded(.down) ?? 1)
+        form.draftGiB = min(max(initial, 1), Double(Self.maximum))
     }
 
     private func memory(_ status: SettingsStatus) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Slider(value: Binding(get: { form.draft }, set: { value in
-                form.draft = value
-                if !form.editingBudget { scheduleBudget(previous: status.wiredMB) }
-            }), in: 0...Double(max(Self.maximum, 1)), step: 1, onEditingChanged: { editing in
-                form.editingBudget = editing
-                form.pendingBudget?.cancel()
-                if !editing { scheduleBudget(previous: status.wiredMB) }
-            })
-            .simultaneousGesture(TapGesture(count: 2).onEnded {
-                form.draft = 0
-                scheduleBudget(previous: status.wiredMB)
-            })
-            .disabled(Self.maximum == 0 || status.wiredMB == nil)
-            .accessibilityLabel("GPU memory budget").accessibilityValue(budgetLabel)
-            HStack {
-                if form.draft > 0, status.wiredMB != nil {
-                    Button("Reset to Auto") {
-                        form.draft = 0
-                        scheduleBudget(previous: status.wiredMB)
+        VStack(alignment: .leading, spacing: 8) {
+            if let previous = form.originalBudgetMB, status.wiredMB != nil {
+                let target = form.customBudget ? UInt64(form.draftGiB * 1024) : 0
+                if form.customBudget {
+                    let label = SettingsStatus.wiredLabel(for: target)
+                    HStack(spacing: 8) {
+                        Slider(value: $form.draftGiB, in: 1...Double(Self.maximum), step: 1)
+                            .accessibilityLabel("Custom GPU memory budget").accessibilityValue(label)
+                            .help("Choose a limit from 1 to \(Self.maximum) GiB.")
+                        Text(label).monospacedDigit().fixedSize()
                     }
-                    .buttonStyle(.borderless).font(.caption2)
-                    .foregroundStyle(Color.accentColor)
-                    .help("Follow macOS’s automatic GPU memory limit.")
                 } else {
-                    Text("Auto")
+                    Text("Let macOS manage the GPU memory limit.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-                Spacer()
-                Text("\(Self.maximum) GiB")
-            }.font(.caption2).monospacedDigit().foregroundStyle(.tertiary)
-            Text(status.wiredMB == nil ? "Current limit unavailable." : "Double-click for Auto. Changes require macOS approval.")
-                .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 6) {
+                    Image(systemName: "lock.shield").foregroundStyle(.orange).accessibilityHidden(true)
+                    Text("Administrator approval required. This affects all apps.")
+                        .font(.caption).foregroundStyle(Color.panelDetail).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button("Apply") { apply(.memory(fromMB: previous, toMB: target)) }
+                        .controlSize(.small).disabled(target == previous)
+                }
+                if target != previous {
+                    Text("Current limit: \(status.wiredLabel)").font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                Text("Current limit unavailable.").font(.caption).foregroundStyle(.secondary)
+            }
             if !form.message.isEmpty { Text(form.message).font(.caption).textSelection(.enabled) }
-        }
-    }
-
-    private func scheduleBudget(previous: UInt64?) {
-        form.pendingBudget?.cancel()
-        form.message = ""
-        let gib = UInt64(form.draft.rounded())
-        guard let previous, gib <= Self.maximum, gib * 1024 != previous else { return }
-        // Let a double-click replace the first click before requesting authorization.
-        form.pendingBudget = Task { @MainActor in
-            do { try await Task.sleep(for: .seconds(NSEvent.doubleClickInterval)) } catch { return }
-            apply(.memory(fromMB: previous, toGiB: gib))
         }
     }
 
@@ -249,27 +302,27 @@ struct PanelPreferences: View {
 
     private func apply(_ change: PreferenceChange) {
         switch change {
-        case let .memory(previous, gib):
-            defer { form.draft = current().wiredMB.map { Double($0) / 1024 } ?? 0 }
-            guard current().wiredMB == previous else {
+        case let .memory(previous, target):
+            let before = current().wiredMB
+            guard before == previous else {
+                loadBudget(before)
                 form.message = "The current GPU limit changed. Review the new value before applying."
                 ModelActivity.shared.record(form.message, error: true); return
             }
-            let target = gib * 1024
             ModelActivity.shared.record("Requesting GPU memory budget change.")
             var error: NSDictionary?
             let command = "do shell script \"/usr/sbin/sysctl -w iogpu.wired_limit_mb=\(target)\" with administrator privileges"
-            if NSAppleScript(source: command)?.executeAndReturnError(&error) == nil {
+            let result = NSAppleScript(source: command)?.executeAndReturnError(&error)
+            let actual = current().wiredMB
+            loadBudget(actual)
+            if result == nil {
                 if (error?[NSAppleScript.errorNumber] as? Int) == -128 { form.message = "Change canceled." }
                 else { form.message = error?[NSAppleScript.errorMessage] as? String ?? "macOS could not apply the GPU budget." }
                 let cancelled = (error?[NSAppleScript.errorNumber] as? Int) == -128
                 ModelActivity.shared.record(cancelled ? "GPU budget change cancelled." : "macOS could not apply the GPU budget.", error: !cancelled)
             } else {
-                let applied = current().wiredMB == target
-                if applied {
-                    form.draft = Double(target) / 1024
-                    form.message = "GPU memory budget updated."
-                } else { form.message = "macOS did not report the requested budget." }
+                let applied = actual == target
+                form.message = applied ? "GPU memory budget updated." : "macOS did not report the requested budget."
                 ModelActivity.shared.record(form.message, error: !applied)
             }
         case let .login(enable):

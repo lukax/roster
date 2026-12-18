@@ -25,6 +25,11 @@ struct CatalogFit {
         else { remaining = nil }
     }
 
+    static func baseNeed(for file: HubFile, allowMLX: Bool) -> Double? {
+        guard !Hub.isDraftSidecar(file.path), file.path != "config.json" || allowMLX else { return nil }
+        return CatalogFit(bytes: file.bytes, budget: nil, workload: .automatic).need
+    }
+
     func caption(showHeadroom: Bool = false) -> String {
         let context = "\(workload.contextLabel) fit unverified"
         guard let need else { return "Base estimate unavailable · \(context)" }
@@ -56,7 +61,7 @@ enum CatalogPick: String, CaseIterable {
 
 @MainActor
 final class CatalogModel: ObservableObject {
-    @Published var query = ""
+    private(set) var discovery: RepositorySearch
     @Published var workload: ModelWorkload = .automatic
     @Published var showingLocalImport = false
     @Published var localPath = "~/Models" {
@@ -199,8 +204,6 @@ final class CatalogModel: ObservableObject {
     }
     private let splashSupport: @Sendable (SplashPackage.Variant) -> Bool
     @Published var inspectedDownload: UUID?
-    @Published private(set) var submitted = ""
-    @Published private(set) var repos: [String] = []
     @Published private(set) var repo: String?
     @Published private(set) var revision: HubRevision? {
         didSet {
@@ -214,26 +217,21 @@ final class CatalogModel: ObservableObject {
     private(set) var qualityCaptions: [String: String] = [:]
     private(set) var visibleFiles: [HubFile] = []
     private var cachedBestFit: (budget: Double, paths: [CatalogPick: String])?
-    @Published private(set) var searching = false
     @Published private(set) var loading = false
-    enum SearchIssue { case unsupportedLink, request(String) }
-    @Published private(set) var searchError: SearchIssue?
     @Published private(set) var fileError: String?
     @Published private(set) var chosen: Set<String> = []
     @Published private var totalBytes: Int64 = 0
     @Published private(set) var destination: URL?
-    private var searchTask: Task<Void, Never>?
     private var fileTask: Task<Void, Never>?
     private let onInstall: () -> Void
-    private let searchRepositories: (String) async throws -> [String]
     private let loadRevision: (String) async throws -> HubRevision
 
     let requestScanFolder: () -> Void
-    init(searchRepositories: @escaping (String) async throws -> [String] = Hub.search,
+    init(searchRepositories: @escaping RepositorySearch.Lookup = Hub.search,
          loadRevision: @escaping (String) async throws -> HubRevision = Hub.files,
          splashSupport: @escaping @Sendable (SplashPackage.Variant) -> Bool = { Hub.supportsSplashInstall($0) },
          onInstall: @escaping () -> Void, requestScanFolder: @escaping () -> Void) {
-        self.searchRepositories = searchRepositories
+        discovery = RepositorySearch(lookup: searchRepositories)
         self.loadRevision = loadRevision
         self.splashSupport = splashSupport
         self.onInstall = onInstall
@@ -289,26 +287,12 @@ final class CatalogModel: ObservableObject {
         }
     }
 
-    private var pendingSearch: Task<Void, Never>?
-
-    func updateQuery(_ text: String) {
-        query = text
-        cancelPendingSearch()
-        searchTask?.cancel()
-        searching = false
-        searchError = nil
-        submitted = ""
-        repos = []
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        pendingSearch = Task {
-            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
-            guard !Task.isCancelled else { return }
-            pendingSearch = nil
-            search(openExactMatch: false)
-        }
+    func review(_ id: String, from search: RepositorySearch) {
+        // Back from file review should restore the library's full result list and sort.
+        discovery = search
+        showingLocalImport = false
+        select(id)
     }
-
-    private func cancelPendingSearch() { pendingSearch?.cancel(); pendingSearch = nil }
 
     @discardableResult
     func openDropped(_ url: URL) -> Bool {
@@ -318,73 +302,22 @@ final class CatalogModel: ObservableObject {
     }
 
     func openRepository(_ repo: String) {
-        cancelPendingSearch()
-        searchTask?.cancel()
         showingLocalImport = false
-        query = repo
-        submitted = repo
-        repos = [repo]
-        searching = false
-        searchError = nil
+        discovery.update(repo)
         select(repo)
     }
 
     func findGGUFs(for repo: String) {
         guard let name = repo.split(separator: "/").last else { return }
-        query = name.lowercased().hasSuffix("-gguf") ? String(name) : "\(name)-GGUF"
-        search()
+        search(name.lowercased().hasSuffix("-gguf") ? String(name) : "\(name)-GGUF")
     }
 
-    static func isMLXRepo(_ id: String) -> Bool {
-        let lower = id.lowercased()
-        if lower.hasPrefix("mlx-community/") { return true }
-        return lower.contains("-mlx") || lower.contains("_mlx") || lower.contains("/mlx-")
-    }
-
-    static func prioritizeMLX(_ repos: [String], query: String, mlxAvailable: Bool) -> [String] {
-        guard mlxAvailable, !query.localizedCaseInsensitiveContains("gguf"), !query.contains("/") else { return repos }
-        let mlx = repos.filter { isMLXRepo($0) }
-        guard !mlx.isEmpty else { return repos }
-        let rest = repos.filter { !isMLXRepo($0) }
-        return mlx + rest
-    }
-
-    func search(openExactMatch: Bool = true) {
-        cancelPendingSearch()
-        let direct = Hub.repositoryID(from: query, allowBareID: true)
-        if openExactMatch, let direct { openRepository(direct); return }
-        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !term.isEmpty else { return }
-        searchTask?.cancel()
-        // Live results belong to the search list behind any repository selected in the meantime.
-        if openExactMatch { select(nil) }
-        submitted = direct ?? term
-        searchError = nil
-        repos = []
-        // Direct lookup must also work for repositories absent from ranked search results.
-        if let direct {
-            searching = false
-            repos = [direct]
-            return
-        }
-        if Hub.looksLikeLink(term) {
-            searching = false
-            searchError = .unsupportedLink
-            return
-        }
-        searching = true
-        searchTask = Task {
-            guard !Task.isCancelled else { return }
-            do {
-                let matches = try await searchRepositories(term)
-                guard !Task.isCancelled else { return }
-                repos = Self.prioritizeMLX(matches, query: term, mlxAvailable: StarterSetup.hasMLXWorker)
-            } catch {
-                guard !Task.isCancelled else { return }
-                searchError = .request(error.localizedDescription)
-                ModelActivity.shared.record("Catalog search failed.", error: true)
-            }
-            searching = false
+    func search(_ text: String) {
+        if let direct = Hub.repositoryID(from: text, allowBareID: true) {
+            openRepository(direct)
+        } else {
+            select(nil)
+            discovery.update(text, immediately: true)
         }
     }
 
@@ -430,6 +363,14 @@ final class CatalogModel: ObservableObject {
     func rankedVisibleFiles(budget: Double?) -> [HubFile] {
         let picks = recommendations(budget: budget)
         var ordered = visibleFiles
+        if discovery.fitsOnly {
+            guard let budget else { return [] }
+            let allowMLX = discovery.supportsMLX(repo ?? "")
+            ordered = ordered.filter { file in
+                guard let need = CatalogFit.baseNeed(for: file, allowMLX: allowMLX) else { return false }
+                return need <= budget
+            }
+        }
         var position = 0
         for pick in CatalogPick.allCases {
             guard let path = picks[pick], let index = ordered.firstIndex(where: { $0.path == path }), index >= position else { continue }
@@ -630,7 +571,7 @@ struct RepositorySearchInput: NSViewRepresentable {
         field.usesSingleLineMode = true
         cell.isScrollable = true
         field.font = .systemFont(ofSize: NSFont.systemFontSize)
-        field.placeholderString = "Search models or paste a link"
+        field.placeholderString = "Search models & Hugging Face"
         field.setAccessibilityLabel("Search")
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -654,12 +595,14 @@ struct RepositorySearchInput: NSViewRepresentable {
 @MainActor
 struct CatalogBrowser: View {
     @ObservedObject var model: CatalogModel
+    @ObservedObject private var discovery: RepositorySearch
     @StateObject private var interaction = CatalogInteraction()
 
     private let budget: () -> Double?
     let recommendations: RecommendedModels
     init(model: CatalogModel, budget: @escaping () -> Double?, recommendations: RecommendedModels) {
         self.model = model
+        discovery = model.discovery
         self.budget = budget
         self.recommendations = recommendations
     }
@@ -686,7 +629,7 @@ struct CatalogBrowser: View {
                 Label("Drop to open this Hugging Face model", systemImage: "link")
                     .font(.callout.weight(.medium))
                     .padding(.horizontal, 12).padding(.vertical, 7)
-                    .background(.regularMaterial, in: Capsule())
+                    .background(Color.panelBackground, in: Capsule())
                     .overlay { Capsule().strokeBorder(Color.accentColor, lineWidth: 1) }
                     .padding(10)
                     .allowsHitTesting(false)
@@ -762,7 +705,7 @@ struct CatalogBrowser: View {
                                         Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)
                                     }
                                 }.padding(.horizontal, 10).padding(.vertical, 7).frame(maxWidth: .infinity, alignment: .leading)
-                                    .rowSurface().hoverSurface(cornerRadius: 10).contentShape(Rectangle())
+                                    .hoverSurface(cornerRadius: 10).rowSurface().contentShape(Rectangle())
                             }.buttonStyle(.plain)
                         }
                     }
@@ -842,10 +785,10 @@ struct CatalogBrowser: View {
 
     private var search: some View {
         VStack(alignment: .leading, spacing: 0) {
-            let query = Binding(get: { model.query }, set: { model.updateQuery($0) })
+            let query = discovery.text
             PanelSearchField(text: query) {
                 RepositorySearchInput(text: query, openRepository: model.openRepository,
-                                      submit: { model.search() }, focusRequest: interaction.searchFocusRequest)
+                                      submit: { model.search(discovery.query) }, focusRequest: interaction.searchFocusRequest)
             }
             .help("Search by name, or paste a Hugging Face model link or owner/repository ID to open it.")
             .onAppear { interaction.searchFocusRequest += 1 }
@@ -869,45 +812,12 @@ struct CatalogBrowser: View {
                 workloadPicker.padding(.horizontal, 14).padding(.bottom, 8)
             }
             Divider()
-            if model.searching {
-                loading("Searching for “\(model.submitted)”…").padding()
-            } else if let error = model.searchError {
-                ScrollView {
-                    switch error {
-                    case .unsupportedLink:
-                        message("link", "Unsupported model link", "Use an HTTPS Hugging Face model link or search by model name.") {
-                            Button("Edit Search") { interaction.searchFocusRequest += 1 }
-                        }.padding()
-                    case .request(let detail):
-                        message("exclamationmark.triangle", "Search unavailable", detail) {
-                            Button("Retry Search") { model.search() }
-                        }.padding()
-                    }
-                }
-            } else if !model.repos.isEmpty {
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
-                    Text("Repositories").font(.headline).fixedSize()
-                    Text("· \(model.submitted)").font(.callout).foregroundStyle(.secondary)
-                        .lineLimit(1).truncationMode(.middle)
-                    Spacer(minLength: 4)
-                    Text("\(model.repos.count)").monospacedDigit().foregroundStyle(.secondary)
-                        .accessibilityLabel("\(model.repos.count) results")
-                }.padding(.horizontal, 14).padding(.top, 10)
-                catalogRows {
-                    ForEach(model.repos, id: \.self) { id in
-                        CatalogResultRow(id: id, open: model.select)
-                    }
-                }
-            } else if model.submitted.isEmpty {
-                ScrollView {
+            ScrollView {
+                if discovery.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     recommendations.panelColumn().padding()
-                }
-            } else {
-                ScrollView {
-                    message("magnifyingglass", "No matching repositories",
-                            "No results for “\(model.submitted)”. Try a shorter name or an exact owner/repository ID.") {
-                        Button("Edit Search") { interaction.searchFocusRequest += 1 }
-                    }.padding()
+                } else {
+                    RepositoryResults(search: discovery, budget: budget(), open: model.select, edit: { interaction.searchFocusRequest += 1 })
+                        .panelColumn().padding(.horizontal, 14).padding(.vertical, 10)
                 }
             }
         }
@@ -944,14 +854,15 @@ struct CatalogBrowser: View {
                             Button("Find similar GGUF models") { model.findGGUFs(for: repo) }
                         }
                     } else {
-                        fileControls(model.modelFiles.count)
-                        if model.visibleFiles.isEmpty {
+                        let files = model.rankedVisibleFiles(budget: budget)
+                        fileControls(visible: files.count, budget: budget)
+                        if files.isEmpty {
                             message("line.3.horizontal.decrease.circle", "No matching files",
-                                    "No paths match this filter. Filtering doesn’t change your selection.") {
-                                Button("Clear Filter") { model.filter = "" }
+                                    "No files match these filters. Filtering doesn’t change your selection.") {
+                                Button("Clear Filters") { model.filter = ""; discovery.fitsOnly = false }
                             }
                         } else {
-                            ForEach(model.rankedVisibleFiles(budget: budget), id: \.path) { file in
+                            ForEach(files, id: \.path) { file in
                                 CatalogFileRow(file: file, fit: CatalogFit(bytes: file.bytes, budget: budget, workload: model.workload),
                                                badges: model.badges(for: file.path, budget: budget),
                                                projector: model.revision.flatMap { Hub.pairedProjector(for: file.path, in: $0) },
@@ -978,7 +889,7 @@ struct CatalogBrowser: View {
         }
     }
 
-    private func fileControls(_ count: Int) -> some View {
+    private func fileControls(visible: Int, budget: Double?) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Text("Model files").font(.headline)
@@ -992,8 +903,9 @@ struct CatalogBrowser: View {
                 workloadPicker
                 PanelSearchField(text: $model.filter).help("Filter model files by path")
             }
-            if !model.filter.isEmpty {
-                Text("Showing \(model.visibleFiles.count) of \(count) files.")
+            MacFitToggle(search: discovery, budget: budget)
+            if !model.filter.isEmpty || discovery.fitsOnly {
+                Text("Showing \(visible) of \(model.modelFiles.count) files. Selection unchanged.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }.padding(.vertical, 3)
@@ -1112,32 +1024,33 @@ private extension Downloads.Item {
     }
 }
 
-private final class RowHover: ObservableObject {
-    @Published var over = false
-}
-
-@MainActor private struct CatalogResultRow: View {
-    let id: String
+@MainActor struct CatalogResultRow: View {
+    let hit: HubHit
     let open: (String) -> Void
     @ObservedObject private var downloads = Downloads.shared
-    @StateObject private var hover = RowHover()
-    init(id: String, open: @escaping (String) -> Void) {
-        self.id = id
-        self.open = open
-    }
     var body: some View {
+        let id = hit.id
         Button { open(id) } label: {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     if let slash = id.firstIndex(of: "/") {
                         Text(id[id.index(after: slash)...]).fontWeight(.medium).lineLimit(2)
-                        Text(id[..<slash]).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     } else {
                         Text(id).fontWeight(.medium).lineLimit(2)
                     }
+                    HStack(spacing: 6) {
+                        if let slash = id.firstIndex(of: "/") { Text(id[..<slash]) }
+                        if let count = hit.downloads {
+                            Label(count.formatted(.number.notation(.compactName)), systemImage: "arrow.down")
+                                .accessibilityLabel("\(count) downloads")
+                        }
+                        if let date = hit.modified {
+                            Text(date, style: .date).accessibilityLabel("Updated \(date, style: .date)")
+                        }
+                    }.font(.caption).foregroundStyle(Color.panelDetail).lineLimit(1)
                 }.truncationMode(.middle)
                 Spacer(minLength: 4)
-                if CatalogModel.isMLXRepo(id) && StarterSetup.hasMLXWorker {
+                if hit.isMLX && StarterSetup.hasMLXWorker {
                     Text("Native MLX")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.green)
@@ -1150,8 +1063,8 @@ private final class RowHover: ObservableObject {
                 }
                 Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
                     .accessibilityHidden(true)
-            }.padding(9).rowSurface().contentShape(Rectangle())
-                .hoverSurface(cornerRadius: 10, accent: true)
+            }.padding(9).contentShape(Rectangle())
+                .hoverSurface(cornerRadius: 10).rowSurface()
         }.buttonStyle(.plain).help(id).accessibilityHint("Browse repository files")
     }
 }
@@ -1165,7 +1078,6 @@ private final class RowHover: ObservableObject {
     let splash: Bool
     let selected: Bool
     let setSelected: (Bool) -> Void
-    @StateObject private var hover = RowHover()
 
     private func badgeColor(_ pick: CatalogPick) -> Color {
         switch pick {
@@ -1213,7 +1125,7 @@ private final class RowHover: ObservableObject {
                     Spacer(minLength: 0)
                     Text(size).font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
                 }
-                Text(caption).font(.caption).foregroundStyle((fit.remaining ?? 0) < 0 ? Color.orange : Color.secondary)
+                Text(caption).font(.caption).foregroundStyle((fit.remaining ?? 0) < 0 ? Color.orange : Color.panelDetail)
                 if splash { Label("Automatic Splash available", systemImage: "bolt").font(.caption).foregroundStyle(.secondary) }
                 if let quality { Text(quality).font(.caption).foregroundStyle(.secondary) }
                 if !badges.isEmpty {
@@ -1231,16 +1143,13 @@ private final class RowHover: ObservableObject {
                     }
                 }
             }.padding(.vertical, 2).contentShape(Rectangle())
-        }.toggleStyle(.checkbox).padding(9).rowSurface()
-            .background(selected ? Color.accentColor.opacity(0.11) : hover.over ? Color.primary.opacity(0.04) : .clear, in: shape)
+        }.toggleStyle(.checkbox).padding(9).hoverSurface(cornerRadius: 10).rowSurface()
             .overlay {
                 if selected {
                     shape.strokeBorder(Color.accentColor.opacity(0.45), lineWidth: 1).allowsHitTesting(false)
                 }
             }
             .animation(.easeOut(duration: 0.12), value: selected)
-            .onHover { hover.over = $0 }
-            .onDisappear { hover.over = false }
             .help(file.path)
             .accessibilityLabel("\(file.path), \(size), \(caption)\(quality.map { ". \($0)" } ?? "")\(badges.map { ", \($0.rawValue). \($0.reason)" }.joined())")
     }

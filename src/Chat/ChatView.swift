@@ -180,7 +180,7 @@ struct ChatHistoryView: View {
                                 .help("Delete snapshot")
                                 .accessibilityLabel("Delete \(snapshot.title)")
                             }
-                            .padding(10).rowSurface().hoverSurface(cornerRadius: 10)
+                            .padding(10).hoverSurface(cornerRadius: 10).rowSurface()
                         }
                     }
                 }
@@ -192,7 +192,6 @@ struct ChatHistoryView: View {
 }
 
 struct NativeChatView: View {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @ObservedObject var chat: ChatSession
     let presentFilePanel: PresentFilePanel
     var model: PanelModel? = nil
@@ -231,8 +230,6 @@ struct NativeChatView: View {
                 }
             }
         }
-        // On the normal path the popover itself supplies the material, including behind every turn.
-        .background { if reduceTransparency { Color(nsColor: .windowBackgroundColor) } }
         .task(id: chat.conversationID) { await chat.refreshSavedSessions() }
     }
 
@@ -561,7 +558,7 @@ struct NativeChatView: View {
                         Image(systemName: command.symbol)
                             .font(.caption).foregroundStyle(Color.accentColor)
                             .frame(width: 16).accessibilityHidden(true)
-                        Text(command.name).font(.callout.monospaced().weight(.semibold)).foregroundStyle(Color.accentColor)
+                        Text(command.name).font(.callout.monospaced().weight(.semibold)).foregroundStyle(.primary)
                         Text(command.hint).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         Spacer(minLength: 4)
                     }
@@ -657,8 +654,7 @@ struct NativeChatView: View {
         .padding(.horizontal, 13).padding(.vertical, 10)
         .background {
             let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
-            if reduceTransparency { shape.fill(Color(nsColor: .controlBackgroundColor)) }
-            else { shape.fill(.regularMaterial) }
+            shape.fill(Color(nsColor: .controlBackgroundColor))
             if dropTarget.over { shape.fill(Color.accentColor.opacity(0.05)) }
         }
         .overlay {
@@ -813,7 +809,6 @@ private final class DropTarget: ObservableObject {
 private struct FolderNavRow: View {
     let url: URL
     let browse: (URL) -> Void
-    @StateObject private var hover = HoverState()
     var body: some View {
         Button { browse(url) } label: {
             HStack(spacing: 10) {
@@ -822,11 +817,10 @@ private struct FolderNavRow: View {
                 Spacer()
                 Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)
             }.padding(.vertical, 8).padding(.horizontal, 8).contentShape(Rectangle())
-                .background(hover.over ? Color.accentColor.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .hoverSurface()
         }.buttonStyle(.plain)
             .accessibilityHint("Browse this folder without granting access")
             .help("Browse \(url.path)")
-            .onHover { hover.over = $0 }
     }
 }
 

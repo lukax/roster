@@ -132,13 +132,15 @@ struct RecommendedModels: View {
     }
     @StateObject private var scanState = LibraryScan()
 
-    private var gpuGiB: Double {
-        guard let wired = settings().wiredMB else { return 0 }
+    private static func gpuGiB(wiredMB: UInt64?) -> Double {
+        guard let wired = wiredMB else { return 0 }
         return wired > 0 ? Double(wired) / 1024 : Double(Self.device?.recommendedMaxWorkingSetSize ?? 0) / ModelFootprint.gib
     }
 
-    var budgetGiB: Double? {
-        let gpu = gpuGiB
+    var budgetGiB: Double? { Self.budgetGiB(wiredMB: settings().wiredMB) }
+
+    static func budgetGiB(wiredMB: UInt64?) -> Double? {
+        let gpu = gpuGiB(wiredMB: wiredMB)
         return gpu > 0 ? ModelFootprint.budgetGiB(physical: Self.physicalGiB, metal: gpu) : nil
     }
 
@@ -370,7 +372,7 @@ struct RecommendedModels: View {
     }
 
     var body: some View {
-        let gpu = gpuGiB
+        let gpu = Self.gpuGiB(wiredMB: settings().wiredMB)
         let workload = catalog.workload
         let budget = ModelFootprint.budgetGiB(physical: Self.physicalGiB, metal: gpu)
         let live = Self.liveFit(installed, workload: workload)
@@ -408,21 +410,25 @@ struct RecommendedModels: View {
                     }
                 }.padding(12).frame(maxWidth: .infinity, alignment: .leading).rowSurface()
             } else if let live, let tokens = live.contextTokens {
-                RecommendationCard(eyebrow: "Keep installed · Live", tint: .green, title: live.name,
-                    detail: "The local endpoint reports \(ContextPreference.formatTokens(tokens)) per chat. \(live.state == "sleeping" ? "Sending a message wakes it." : "No restart or download needed.")",
-                    action: "Open chat", perform: { openChat(live.id) })
+                installedRow(live, action: "Open chat",
+                    summary: "\(ContextPreference.formatTokens(tokens)) per chat",
+                    detail: live.state == "sleeping" ? "Sending a message wakes it." : "No restart or download needed.") {
+                    openChat(live.id)
+                }
             } else if let fit = current.flatMap({ InstalledRecommendation.preferred($0.profiles, workload: workload) }),
                       let model = installed.first(where: { $0.id == fit.id }) {
                 let timing = fit.benchmark.map { "Measured locally: \($0.summary)." } ?? "Speed unmeasured."
                 if fit.availability == .waitForMemory {
-                    RecommendationCard(eyebrow: "Keep installed · Waiting for memory", tint: .orange, title: model.name,
-                        detail: "This model fits the budget, but not the memory available now. Its next start needs about \(SizeText.gib(fit.reservationGiB)). Free memory to use it; no download is needed.",
-                        action: "Model settings", perform: { review(model.id) })
+                    installedRow(model, action: "Model settings", summary: "Low memory", tint: .orange,
+                        detail: "Free memory to use this model. Its next start needs about \(SizeText.gib(fit.reservationGiB)).") {
+                        review(model.id)
+                    }
                 } else {
                     let next = model.stopped ? (model.decision == "switch" ? "Review switch" : "Start and chat") : "Model settings"
-                    RecommendationCard(eyebrow: "Keep installed · Next start", tint: .green, title: model.name,
-                        detail: "The next launch plan provides \(ContextPreference.formatTokens(fit.plannedTokens)) per chat (\(fit.kv) KV, \(fit.slots) slot\(fit.slots == 1 ? "" : "s")). Estimated \(SizeText.gib(fit.reservationGiB)). \(timing)",
-                        action: next, perform: { model.stopped ? openChat(model.id) : review(model.id) })
+                    installedRow(model, action: next, summary: "\(ContextPreference.formatTokens(fit.plannedTokens)) next start",
+                        detail: "\(fit.kv) KV, \(fit.slots) slot\(fit.slots == 1 ? "" : "s"). Estimated \(SizeText.gib(fit.reservationGiB)). \(timing)") {
+                        model.stopped ? openChat(model.id) : review(model.id)
+                    }
                 }
             } else if current == nil && !inputs.isEmpty {
                 ProgressView("Checking installed launch plans…").controlSize(.small)
@@ -478,6 +484,15 @@ struct RecommendedModels: View {
         }
     }
 
+    private func installedRow(_ model: PanelModel, action: String, summary: String, tint: Color = .green,
+                              detail: String, perform: @escaping () -> Void) -> some View {
+        recommendationRow(title: model.name, subtitle: "\(action) · \(summary)",
+                          symbol: model.icon, tint: tint, installed: true, perform: perform)
+            .padding(.horizontal, 10).rowSurface()
+            .help("\(model.name) — \(detail)")
+            .accessibilityHint(detail)
+    }
+
     @ViewBuilder
     private func categoryRow(_ category: Category, pick: DownloadPick, need: Double) -> some View {
         if let queued = queuedDownload(for: pick) {
@@ -485,45 +500,45 @@ struct RecommendedModels: View {
         } else {
             let match = installedMatch(for: pick)
             let starter = StarterModel.defaults.first { $0.repo == pick.id && $0.artifacts.first?.file == pick.file }
-            Button {
+            recommendationRow(title: pick.name,
+                              subtitle: "\(pick.subtitle) · \(SizeText.bytes(pick.bytes)) · ~\(SizeText.gib(need))",
+                              symbol: category.symbol, tint: category.tint, category: category.title, installed: match != nil) {
                 if let match { review(match.id) }
                 else if let starter { setup.install(starter) }
                 else { browse(pick.id, pick.file) }
-            } label: {
-                HStack(spacing: 10) {
-                    IconTile(symbol: category.symbol, color: category.tint, size: 28, corner: 7)
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(pick.name).font(.callout.weight(.semibold)).lineLimit(1)
-                            Text(category.title)
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(category.tint)
-                                .padding(.horizontal, 6).padding(.vertical, 1.5)
-                                .tintedPill(category.tint)
-                            if match != nil {
-                                Text("Installed")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.green)
-                                    .padding(.horizontal, 6).padding(.vertical, 1.5)
-                                    .tintedPill(.green)
-                            }
-                        }
-                        Text("\(pick.subtitle) · \(SizeText.bytes(pick.bytes)) · ~\(SizeText.gib(need))")
-                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                    Spacer(minLength: 4)
-                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary).accessibilityHidden(true)
-                }
-                .padding(.vertical, 8).padding(.horizontal, 4)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                .hoverSurface(cornerRadius: 8)
-            }.buttonStyle(.plain)
+            }
         }
     }
-}
 
+    private func recommendationRow(title: String, subtitle: String, symbol: String, tint: Color,
+                                   category: String? = nil, installed: Bool, perform: @escaping () -> Void) -> some View {
+        Button(action: perform) {
+            HStack(spacing: 10) {
+                IconTile(symbol: symbol, color: tint, size: 28, corner: 7).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(verbatim: title).font(.callout.weight(.semibold)).lineLimit(1)
+                        if let category {
+                            Text(category).font(.caption2.weight(.semibold)).foregroundStyle(tint)
+                                .padding(.horizontal, 6).padding(.vertical, 1.5).tintedPill(tint)
+                        }
+                        if installed {
+                            Text("Installed").font(.caption2.weight(.semibold)).foregroundStyle(.green)
+                                .padding(.horizontal, 6).padding(.vertical, 1.5).tintedPill(.green)
+                        }
+                    }
+                    Text(verbatim: subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary).accessibilityHidden(true)
+            }
+            .padding(.vertical, 8).padding(.horizontal, 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .hoverSurface(cornerRadius: 8)
+        }.buttonStyle(.plain)
+    }
+}
 
 /// One recommendation style for MLX, compact MoE and curated GGUF picks.
 private struct RecommendationCard: View {

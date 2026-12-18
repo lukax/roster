@@ -11,6 +11,7 @@ import Vision
             checkQualityEvidence()
             await checkNavigation()
             await checkCatalogFit()
+            await checkFitFilter()
             checkPlans()
             await checkRecommendationView()
             await checkNativeInput()
@@ -96,6 +97,16 @@ import Vision
                      "Filtering must not promote a smaller file when the best fit is hidden")
         precondition(model.rankedVisibleFiles(budget: 11).map(\.path) == ["small.gguf"])
 
+        model.discovery.fitsOnly = true
+        precondition(model.rankedVisibleFiles(budget: 7).isEmpty && model.rankedVisibleFiles(budget: nil).isEmpty)
+        precondition(model.rankedVisibleFiles(budget: 8).map(\.path) == ["small.gguf"])
+        model.filter = ""
+        let fitting = model.rankedVisibleFiles(budget: 11).map(\.path)
+        precondition(fitting.first == firstShard && Set(fitting) == [firstShard, "small.gguf", "z.gguf"],
+                     "Keep both exact-fit families and the smaller option: \(fitting)")
+        model.filter = "small"
+        model.discovery.fitsOnly = false
+
         let split = model.modelFiles.first { $0.path == firstShard }!
         let fit = CatalogFit(bytes: split.bytes, budget: 11, workload: .chat)
         precondition(fit.caption().contains("needs about \(SizeText.gib(11)) · within base budget · 8K fit unverified") &&
@@ -151,6 +162,56 @@ import Vision
         precondition(withDraft.badges(for: "Q8_0/model-Q8_0.gguf", budget: 16) == [.largest])
         precondition(withDraft.badges(for: "Q6_K/model-Q6_K.gguf", budget: 16) == [.smaller])
         precondition(withDraft.badges(for: "UD-IQ4_XS/model-UD-IQ4_XS.gguf", budget: 16) == [.fast4Bit])
+    }
+
+    private static func checkFitFilter() async {
+        let gib: Int64 = 1 << 30
+        let hits = [
+            HubHit(id: "lab/mixed", downloads: 10, modified: .now, gguf: true),
+            HubHit(id: "lab/split", downloads: 20, modified: .distantPast, gguf: true),
+            HubHit(id: "lab/partial", gguf: true), HubHit(id: "lab/vision", gguf: true),
+            HubHit(id: "lab/unknown", gguf: true), HubHit(id: "lab/offline", gguf: true),
+            HubHit(id: "mlx-community/tiny", downloads: 30, mlx: true), HubHit(id: "lab/transformers")
+        ]
+        let files: RepositorySearch.FileLookup = { id in
+            let weights: [HubFile]
+            switch id {
+            case "lab/mixed":
+                weights = [HubFile(path: "large.gguf", bytes: 100 * gib), HubFile(path: "small.gguf", bytes: 4 * gib)]
+            case "lab/split":
+                weights = [HubFile(path: "a-00001-of-00002.gguf", bytes: 2 * gib),
+                           HubFile(path: "a-00002-of-00002.gguf", bytes: 4 * gib)]
+            case "lab/partial":
+                weights = [HubFile(path: "a-00001-of-00002.gguf", bytes: gib), HubFile(path: "dflash-draft.gguf", bytes: 10)]
+            case "lab/vision":
+                weights = [HubFile(path: "tiny.gguf", bytes: 6 * gib), HubFile(path: "mmproj-tiny.gguf", bytes: gib)]
+            case "lab/unknown": weights = [HubFile(path: "m.gguf", bytes: -1)]
+            case "mlx-community/tiny":
+                weights = [HubFile(path: "config.json", bytes: 1), HubFile(path: "model.safetensors", bytes: 3 * gib)]
+            case "lab/offline": throw URLError(.notConnectedToInternet)
+            default: preconditionFailure("Non-model result reached file lookup")
+            }
+            return HubRevision(repo: id, sha: String(repeating: "a", count: 40), files: weights)
+        }
+        for mlx in [false, true] {
+            let search = RepositorySearch(lookup: { _ in hits }, loadFiles: files, mlxAvailable: mlx)
+            search.update("test", immediately: true)
+            await until("Missing results") { !search.searching }
+            search.fitsOnly = true
+            await search.checkFits()
+            precondition(!search.checkingFits && search.failedChecks == 1)
+            precondition(search.visibleResults(budget: nil).isEmpty)
+            precondition(search.visibleResults(budget: 8).isEmpty)
+            let native = mlx ? ["mlx-community/tiny"] : []
+            search.order = .downloads
+            precondition(search.visibleResults(budget: 11).map(\.id) == native + ["lab/split", "lab/mixed"])
+            precondition(search.visibleResults(budget: 10).map(\.id) == native + ["lab/mixed"])
+            search.order = .recent
+            precondition(search.visibleResults(budget: 11).first?.id == "lab/mixed")
+            precondition(search.visibleResults(budget: 12).contains { $0.id == "lab/vision" })
+            search.fitsOnly = false
+            precondition(search.visibleResults(budget: 8).count == hits.count)
+        }
     }
 
     private static func checkPlans() {
@@ -234,17 +295,7 @@ import Vision
         window.makeKeyAndOrderFront(nil)
         defer { window.orderOut(nil) }
         func snapshot(_ label: String) async -> [VNRecognizedText] {
-            try! await Task.sleep(for: .milliseconds(150))
-            host.layoutSubtreeIfNeeded()
-            let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
-            host.cacheDisplay(in: host.bounds, to: bitmap)
-            if let dir = ProcessInfo.processInfo.environment["CATALOG_CAPTURE"] {
-                try! bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: dir).appendingPathComponent(label + ".png"))
-            }
-            let request = VNRecognizeTextRequest()
-            request.usesCPUOnly = true
-            try! VNImageRequestHandler(cgImage: bitmap.cgImage!).perform([request])
-            return (request.results ?? []).compactMap { $0.topCandidates(1).first }
+            await capture(host, label: label)
         }
         let live = await snapshot("live")
         let words = live.map(\.string).joined(separator: " ")
@@ -336,10 +387,10 @@ import Vision
 
     @MainActor private final class Lookups {
         var searches = [String](), revisions = [String]()
-        var stale: CheckedContinuation<[String], Never>?
+        var stale: CheckedContinuation<[HubHit], Never>?
         var returned = false
 
-        func search(_ term: String) async throws -> [String] {
+        func search(_ term: String) async throws -> [HubHit] {
             searches.append(term)
             if term == "stale" {
                 let result = await withCheckedContinuation { stale = $0 }
@@ -347,7 +398,7 @@ import Vision
                 return result
             }
             if term == "offline" && searches.filter({ $0 == term }).count == 1 { throw URLError(.notConnectedToInternet) }
-            return ["found/" + term]
+            return [HubHit(id: "found/" + term)]
         }
 
         func revision(_ id: String) async throws -> HubRevision {
@@ -359,37 +410,73 @@ import Vision
     private static func checkNavigation() async {
         let probe = Lookups()
         let model = CatalogModel(searchRepositories: probe.search, loadRevision: probe.revision, onInstall: {}, requestScanFolder: {})
+        let search = model.discovery
         for invalid in ["https://user:secret@hf.co/org/model", "other.example/org/model?token=secret",
-                        "localhost/private?token=secret", "https://hf.co/org/model/not-a-view"] {
-            model.query = invalid
-            model.search()
-            guard case .unsupportedLink? = model.searchError, !model.searching else { preconditionFailure("Unsupported URL reached remote search") }
+                        "localhost/private?token=secret", "https://hf.co/org/model/not-a-view", "~/Models/private",
+                        "hf_private", "/Users/local/Downloads/model.gguf"] {
+            model.search(invalid)
+            guard case .unsupportedLink? = search.issue, !search.searching else { preconditionFailure("Unsupported URL reached remote search") }
         }
-        model.updateQuery("typed/partial")
-        model.select("starter/selected") // A recommendation can be selected before the debounce fires.
-        await until("Live results were lost") { model.repos == ["typed/partial"] && !model.loading }
+        search.update("typed/partial")
+        model.select("starter/selected")
+        await until("Live results were lost") { search.results.map(\.id) == ["typed/partial"] && !model.loading }
         precondition(model.repo == "starter/selected" && probe.revisions == ["starter/selected"])
         model.select(nil)
-        precondition(model.repos == ["typed/partial"])
-        model.search()
+        precondition(search.results.map(\.id) == ["typed/partial"])
+        model.search(search.query)
         model.openRepository("pasted/new") // Supersede the selection before its request starts.
         await until("Pasted repo did not load") { !model.loading }
         precondition(model.revision?.repo == "pasted/new" && !probe.revisions.contains("typed/partial"))
 
-        model.query = "stale"
-        model.search()
+        model.search("stale")
         await until("Old lookup never started") { probe.stale != nil }
         model.openRepository("direct/winner")
-        probe.stale!.resume(returning: ["stale/loser"])
+        probe.stale!.resume(returning: [HubHit(id: "stale/loser")])
         await until("Direct repository did not finish") { probe.returned && !model.loading }
-        precondition(model.repos == ["direct/winner"] && model.revision?.repo == "direct/winner")
-        model.query = "offline"
-        model.search()
-        await until("Failed request did not finish") { !model.searching }
-        guard case .request? = model.searchError else { preconditionFailure("Remote failures should be retryable") }
-        model.search()
-        await until("Retry did not finish") { !model.searching }
-        precondition(model.searchError == nil && model.repos == ["found/offline"] && probe.searches == ["stale", "offline", "offline"])
+        precondition(search.results.map(\.id) == ["direct/winner"] && model.revision?.repo == "direct/winner")
+        model.search("offline")
+        await until("Failed request did not finish") { !search.searching }
+        guard case .request? = search.issue else { preconditionFailure("Remote failures should be retryable") }
+        model.search(search.query)
+        await until("Retry did not finish") { !search.searching }
+        precondition(search.issue == nil && search.results.map(\.id) == ["found/offline"] && probe.searches == ["stale", "offline", "offline"])
+
+        var lookups = 0
+        let library = RepositorySearch(lookup: { _ in
+            lookups += 1
+            return [HubHit(id: "new/Kimi-GGUF", downloads: 10, modified: .now),
+                    HubHit(id: "old/Kimi-GGUF", downloads: 20, modified: .distantPast), HubHit(id: "owner/Kimi")]
+        })
+        library.update("ki")
+        library.update("")
+        library.update("kimi")
+        await until("Automatic search never finished") { !library.searching }
+        precondition(library.results.first?.id == "owner/Kimi")
+        library.order = .downloads
+        precondition(library.results.map(\.id) == ["old/Kimi-GGUF", "new/Kimi-GGUF", "owner/Kimi"])
+        library.order = .recent
+        precondition(library.results.first?.id == "new/Kimi-GGUF")
+        model.review("new/Kimi-GGUF", from: library)
+        await until("Review did not load") { !model.loading }
+        model.select(nil)
+        precondition(model.discovery.results.first?.id == "new/Kimi-GGUF" && model.discovery.query == "kimi")
+        library.order = .best
+        precondition(library.results.first?.id == "owner/Kimi" && lookups == 1)
+        library.update("  ")
+        precondition(library.results.isEmpty && !library.searching)
+    }
+
+    private static func capture(_ host: NSView, label: String) async -> [VNRecognizedText] {
+        try! await Task.sleep(for: .milliseconds(150))
+        host.layoutSubtreeIfNeeded()
+        let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        if let dir = ProcessInfo.processInfo.environment["CATALOG_CAPTURE"] {
+            try! bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: dir).appendingPathComponent(label + ".png"))
+        }
+        let request = VNRecognizeTextRequest()
+        try! VNImageRequestHandler(cgImage: bitmap.cgImage!).perform([request])
+        return (request.results ?? []).compactMap { $0.topCandidates(1).first }
     }
 
     private static func editableField(in view: NSView) -> NSTextField? {
@@ -400,9 +487,20 @@ import Vision
 
     private static func checkNativeInput() async {
         var opened = [URL]()
-        let host = NSHostingView(rootView: Dashboard(models: [], busy: false) { action in
-            if case .addModelURL(let url) = action { opened.append(url) }
+        var queries = [String]()
+        let local = PanelModel(id: "local", name: "Kimi Local", state: "stopped", port: 0)
+        let search = RepositorySearch(lookup: { term in
+            queries.append(term)
+            return [HubHit(id: "moonshotai/Kimi-K3.1-Pro", downloads: 177173, modified: Date(timeIntervalSince1970: 1_797_000_000)),
+                    HubHit(id: "KarLexAI/Kimi-K3.1-Pro-GGUF", downloads: 123805, gguf: true),
+                    HubHit(id: "lab/Kimi-Compact-GGUF", downloads: 120, gguf: true)]
+        }, loadFiles: { id in
+            let bytes: Int64 = id.hasPrefix("lab/") ? 4_000_000_000 : 592_677_343_328
+            return HubRevision(repo: id, sha: String(repeating: "a", count: 40), files: [HubFile(path: "model.gguf", bytes: bytes)])
         })
+        let host = NSHostingView(rootView: Dashboard(models: [local], busy: false, budget: 96, search: search) { action in
+            if case .addModelURL(let url) = action { opened.append(url) }
+        }.background(Color(nsColor: .windowBackgroundColor)))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
         window.contentView = host
         window.makeKeyAndOrderFront(nil)
@@ -411,6 +509,18 @@ import Vision
         let field = editableField(in: host)!
         precondition(window.makeFirstResponder(field))
         guard let editor = field.currentEditor() as? NSTextView else { preconditionFailure("Missing native search editor") }
+        editor.insertText("ki", replacementRange: editor.selectedRange())
+        editor.insertText("mi", replacementRange: editor.selectedRange())
+        await until("Library edits did not trigger a Hub search") { !queries.isEmpty }
+        let words = await capture(host, label: "library-search").map(\.string).joined(separator: " ")
+        precondition(queries == ["kimi"] && words.contains("Kimi Local") && words.contains("Hugging Face") && words.contains("GGUF"), words)
+        precondition(words.contains("Fits my Mac") && words.contains("K3.1"), words)
+        search.fitsOnly = true
+        await until("Library did not check file sizes") { !search.checkingFits }
+        let filtered = await capture(host, label: "fits-my-mac").map(\.string).joined(separator: " ")
+        precondition(filtered.contains("Kimi Local") && filtered.contains("Compact") && !filtered.contains("K3.1"), filtered)
+        search.fitsOnly = false
+        editor.selectAll(nil)
         let url = "https://huggingface.co/Qwen/Qwen4-35B-A3B"
         for part in ["https://huggingface.co/Qwen/", "Q", "wen4-35B-A3B"] {
             editor.insertText(part, replacementRange: editor.selectedRange())

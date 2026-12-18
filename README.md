@@ -150,11 +150,17 @@ Reproduce the paired comparison with [`tests/bench_splash.py`](tests/bench_splas
 2. Open the disk image and copy **Roster.app** to `~/Applications` (for an upgrade, stop managed models and quit the old app first).
 3. Eject the image, launch **Roster.app**, and click the rooster in the menu bar.
 
+In **App Settings → Preferences**:
+
+- **Panel transparency** is on by default at 8%. Turn it off for a solid panel. Click the row or chevron to adjust or reset the level. Your level is preserved when the switch is off or macOS forces a solid backdrop.
+- Turn **GPU memory budget** off for **Auto** (macOS manages the limit) or on for **Custom** (choose a limit in GiB). The limit affects all apps. Click **Apply** and approve the change as an administrator in macOS. Closing the row discards unapplied changes.
+
 ### 2. Run your first model
 
-1. Open **Add model** and search or paste a Hugging Face link (**Filters** adjusts recommendation workload and file paths). For weights already on disk, choose **Add from Mac… → Scan folder…**.
-2. Pick a quantization and click **Review Install…** to inspect download size and estimated memory headroom. Recommendations never select or download anything automatically.
-3. Click **Start** in the library. No tuning is required:
+1. Type in the library to filter installed models and automatically search Hugging Face below them. **Best match** considers the model name, GGUF or native MLX format, downloads, likes and recent updates. Choose **Most downloads** or **Recently updated** for a strict sort. Select a result or paste a Hugging Face link to review files. For local weights, open **Add model → Add from Mac… → Scan folder…**.
+2. Turn on **Fits my Mac** to show Hugging Face repositories with at least one complete GGUF or native MLX option within your Mac’s estimated base memory budget. Roster checks file metadata, including split weights and paired projectors, without downloading weights. The same filter narrows the file list. The final launch check still depends on context and available memory.
+3. Pick a quantization and click **Review Install…** to inspect download size and estimated memory headroom. Recommendations never select or download anything automatically.
+4. Click **Start** in the library. No tuning is required:
    - **llama.cpp & MLX:** Automatic selects up to **64K** native context per chat within this Mac’s model memory budget (including all slots and any paired draft), or at most **8K** when cache metadata is unavailable.
    - **Splash:** Automatic picks the largest tested window up to **64K** that fits.
    - **DeepSeek V4.1 Coder:** Accepts any window up to its native **1M** context, priced from `llama.cpp`’s own sparse-attention memory projection.
@@ -248,7 +254,7 @@ cd roster
 
 - **Offline by default:** Installed models, native chat, and the loopback API work completely offline.
 - **Updates:** Update checks request public release metadata from GitHub (and download the official DMG when Auto updates is enabled). No model names, prompts, or logs are sent.
-- **Downloads & web tools:** Catalog searches and downloads contact Hugging Face; `fetch_url` and `/research` contact public HTTPS sources.
+- **Downloads & web tools:** Library and Add model searches send model names to Hugging Face after a short typing pause. Downloads also contact Hugging Face. `fetch_url` and `/research` contact public HTTPS sources.
 - **Optional repair assistant:** Sends a diagnostic only after you connect a provider, review the exact contents, and choose to send. It cannot execute commands.
 
 ### Offline recovery

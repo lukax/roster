@@ -13,6 +13,21 @@ struct HubRevision: Sendable, Codable {
     let files: [HubFile]
 }
 
+struct HubHit: Identifiable, Sendable {
+    let id: String
+    var downloads: Int?
+    var likes: Int?
+    var modified: Date?
+    var gguf = false
+    var mlx = false
+
+    var isMLX: Bool {
+        let lower = id.lowercased()
+        return mlx || lower.hasPrefix("mlx-community/") || lower.contains("-mlx")
+            || lower.contains("_mlx") || lower.contains("/mlx-")
+    }
+}
+
 private struct HubError: LocalizedError {
     let errorDescription: String?
     init(_ message: String) { errorDescription = message }
@@ -204,23 +219,63 @@ enum Hub {
         return try JSONDecoder().decode(type, from: data)
     }
 
-    static func search(_ query: String) async throws -> [String] {
-        try await search(query) { fragment, ggufOnly in
-            struct Hit: Decodable { let id: String }
-            var parameters = [URLQueryItem(name: "sort", value: "downloads"), URLQueryItem(name: "direction", value: "-1"), URLQueryItem(name: "limit", value: "60")]
-            if !fragment.isEmpty { parameters.append(.init(name: "search", value: fragment)) }
-            if ggufOnly { parameters.append(.init(name: "filter", value: "gguf")) }
-            return try await metadata(["api", "models"], parameters, as: [Hit].self).map(\.id)
+    private static func searchPage(_ fragment: String, ggufOnly: Bool, sort: String) async throws -> [HubHit] {
+        struct Hit: Decodable {
+            let id: String
+            let downloads, likes: Int?
+            let lastModified: String?
+            let tags: [String]?
+        }
+        var parameters = [URLQueryItem(name: "sort", value: sort), .init(name: "direction", value: "-1"),
+                          .init(name: "limit", value: "60")]
+        for field in ["downloads", "likes", "lastModified", "tags"] {
+            parameters.append(.init(name: "expand", value: field))
+        }
+        if !fragment.isEmpty { parameters.append(.init(name: "search", value: fragment)) }
+        if ggufOnly { parameters.append(.init(name: "filter", value: "gguf")) }
+        let hits = try await metadata(["api", "models"], parameters, as: [Hit].self)
+        return hits.map { hit in
+            let modified = hit.lastModified.flatMap {
+                (try? Date($0, strategy: .iso8601.time(includingFractionalSeconds: true))) ?? (try? Date($0, strategy: .iso8601))
+            }
+            return HubHit(id: hit.id, downloads: hit.downloads, likes: hit.likes, modified: modified,
+                          gguf: hit.tags?.contains("gguf") == true, mlx: hit.tags?.contains("mlx") == true)
         }
     }
 
-    static func search(_ query: String, lookup: (String, Bool) async throws -> [String]) async throws -> [String] {
+    static func search(_ query: String) async throws -> [HubHit] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return try await search(term) { fragment, ggufOnly in
+            // Include new releases outside the most-downloaded page. Keep fuzzy probes to one page.
+            guard !term.isEmpty, fragment == term else {
+                return try await searchPage(fragment, ggufOnly: ggufOnly, sort: "downloads")
+            }
+            async let popular = searchPage(term, ggufOnly: false, sort: "downloads")
+            async let recent = searchPage(term, ggufOnly: false, sort: "lastModified")
+            var hits: [HubHit]
+            do { hits = try await popular }
+            catch {
+                try Task.checkCancellation()
+                let fallback = try await recent
+                guard !fallback.isEmpty else { throw error }
+                return fallback
+            }
+            do { hits += try await recent }
+            catch {
+                try Task.checkCancellation()
+                if hits.isEmpty { throw error }
+            }
+            return hits
+        }
+    }
+
+    static func search(_ query: String, lookup: (String, Bool) async throws -> [HubHit]) async throws -> [HubHit] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         try Task.checkCancellation()
         let exact = try await lookup(term, false)
         try Task.checkCancellation()
-        // Preserve the Hub's normal search (including owner searches and popular models).
-        let valid = exact.filter { (try? repoParts($0, allowAlias: true)) != nil }
+        var seen = Set<String>()
+        let valid = exact.filter { (try? repoParts($0.id, allowAlias: true)) != nil && seen.insert($0.id.lowercased()).inserted }
         guard valid.isEmpty else { return valid }
         guard term.count <= 133 else { return [] }
         let lower = term.lowercased()
@@ -250,12 +305,12 @@ enum Hub {
             // A middle transposition in a four-letter name spoils both bigrams.
             probes.append(String([key[0], key[2], key[1], key[3]]))
         }
-        var queried: Set<String> = [lower], seen = Set<String>()
-        var matches: [(id: String, edits: Int, gap: Int)] = []
+        var queried: Set<String> = [lower]
+        var matches: [(hit: HubHit, edits: Int, gap: Int)] = []
         var failure: Error?
         for fragment in probes where !fragment.contains(where: \.isWhitespace) && queried.insert(fragment).inserted {
             try Task.checkCancellation()
-            let hits: [String]
+            let hits: [HubHit]
             do { hits = try await lookup(fragment, gguf) }
             catch {
                 try Task.checkCancellation()
@@ -264,17 +319,42 @@ enum Hub {
                 continue
             }
             try Task.checkCancellation()
-            for id in hits where seen.insert(id).inserted {
-                guard let parts = try? repoParts(id, allowAlias: true), let basename = parts.last else { continue }
+            for hit in hits where seen.insert(hit.id.lowercased()).inserted {
+                guard let parts = try? repoParts(hit.id, allowAlias: true), let basename = parts.last else { continue }
                 let candidate = modelKey(gguf ? ggufBase(basename) ?? basename[...] : basename[...])
                 if let edits = modelEdits(key, in: candidate) {
-                    matches.append((id, edits, abs(candidate.count - key.count)))
+                    matches.append((hit, edits, abs(candidate.count - key.count)))
                 }
             }
         }
         if matches.isEmpty, let failure { throw failure }
-        // For ties, retain the original downloads order of each page.
-        return matches.sorted { ($0.edits, $0.gap) < ($1.edits, $1.gap) }.map(\.id)
+        return matches.sorted { ($0.edits, $0.gap) < ($1.edits, $1.gap) }.map(\.hit)
+    }
+
+    static func bestMatches(_ hits: [HubHit], query: String, mlxAvailable: Bool, now: Date = .now) -> [HubHit] {
+        guard hits.count > 1 else { return hits }
+        let key = modelKey(query)
+        let ggufKey = key + "gguf"
+        let boostMLX = mlxAvailable && !query.localizedCaseInsensitiveContains("gguf") && !query.contains("/")
+        // Score once per hit. A tenfold increase in downloads earns one point;
+        // a fresh release gets up to two, halving after a month.
+        return hits.map { hit -> (hit: HubHit, relevance: Int, score: Double) in
+            let start = hit.id.lastIndex(of: "/").map { hit.id.index(after: $0) } ?? hit.id.startIndex
+            let candidate = modelKey(hit.id[start...])
+            // An exact GGUF conversion competes with exact-name copies of the original.
+            let exact = candidate == key || (hit.gguf && candidate == ggufKey)
+            let relevance = exact ? 3 : candidate.starts(with: key) ? 2
+                : modelEdits(key, in: candidate) == 0 ? 1 : 0
+            var score = log10(1 + Double(max(0, hit.downloads ?? 0)))
+            score += 0.5 * log10(1 + Double(max(0, hit.likes ?? 0)))
+            if let updated = hit.modified {
+                let days = max(0, now.timeIntervalSince(updated) / 86_400)
+                score += 2 / (1 + days / 30)
+            }
+            if boostMLX && hit.isMLX { score += 2.5 }
+            else if hit.gguf { score += 2 }
+            return (hit, relevance, score)
+        }.sorted { ($0.relevance, $0.score) > ($1.relevance, $1.score) }.map(\.hit)
     }
 
     private static func isModelSeparator(_ c: Character) -> Bool {
@@ -376,10 +456,8 @@ enum Hub {
 
     // Unsupported links must not become remote search queries (they can contain credentials).
     static func looksLikeLink(_ term: String) -> Bool {
-        if term.contains("://") || term.hasPrefix("/") || URLComponents(string: term)?.scheme != nil { return true }
-        if term.contains("?") && (term.contains("/") || term.contains("=")) { return true }
-        let authority = term.prefix { !"/?#".contains($0) }
-        return authority.endIndex != term.endIndex && (authority.contains(".") || authority.contains("@") || authority.contains(":"))
+        // Valid repository IDs and Hub URLs have already been handled locally.
+        term.contains(where: { "/\\?@#:=&".contains($0) }) || term.hasPrefix("hf_")
     }
 
     static func files(_ repo: String) async throws -> HubRevision {

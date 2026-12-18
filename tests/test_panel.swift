@@ -203,7 +203,7 @@ import WebKit
     func memory(expanded: Bool) async {
         await expect(expanded ? "inline budget editor" : "collapsed memory row") { rows in
             rows.contains { $0.contains("GPU memory budget") } &&
-                rows.contains { $0.contains("Double-click for Auto") || $0.contains("Current limit unavailable") } == expanded
+                rows.contains { $0.contains("Administrator approval") || $0.contains("Current limit unavailable") } == expanded
         }
     }
 }
@@ -376,7 +376,7 @@ import WebKit
             if ProcessInfo.processInfo.environment["PANEL_TEST_INSTALLED_FIT"] == "1" {
                 await ui.expect("installed model fits coding workload", scrolling: true) { rows in
                     let text = rows.joined(separator: " ")
-                    return text.contains("Keep installed") && text.contains("64K") &&
+                    return text.contains("Installed") && text.contains("64K") &&
                         ["Start and chat", "Open chat", "Review switch", "Model settings"].contains { text.contains($0) }
                 }
             }
@@ -934,7 +934,7 @@ import WebKit
                 dashboard.act(.addModel); verify(.catalog)
                 await ui.expect("automatic recommends the running model", scrolling: true) { rows in
                     let text = rows.joined(separator: " ")
-                    return text.contains("Open chat") && text.contains(ready.name) && !text.contains("Review files")
+                    return text.contains("Installed") && text.contains("Open chat") && !text.contains("Review files")
                 }
                 try capture(".catalog.png")
                 await ui.press("Open chat")
@@ -1024,7 +1024,7 @@ import WebKit
                 host.rootView.guide.openModel(expectedID); verify(.modelSettings(expectedID)); try capture(".model-settings.png"); host.rootView.back()
                 host.rootView.back(); dashboard.act(.addModel); verify(.catalog); try capture(".catalog.png")
                 let catalog = host.rootView.catalog
-                catalog.query = "ggml-org/models-moved"; catalog.search()
+                catalog.search("ggml-org/models-moved")
                 for _ in 0..<100 where catalog.revision == nil && catalog.fileError == nil {
                     try await Task.sleep(for: .milliseconds(100))
                 }
@@ -1153,7 +1153,7 @@ import WebKit
             host.rootView.back(); verify(.dashboard)
             dashboard.act(.workspace(index)); require(host.rootView.workspace === chat, "lost workspace session"); host.rootView.back()
             dashboard.act(.settings); verify(.settings); try capture(".settings.png"); host.rootView.back(); dashboard.act(.addModel); verify(.catalog)
-            let catalog = host.rootView.catalog; catalog.query = "ggml-org/models-moved"; catalog.search()
+            let catalog = host.rootView.catalog; catalog.search("ggml-org/models-moved")
             for _ in 0..<160 where catalog.revision == nil && catalog.fileError == nil { try await Task.sleep(for: .milliseconds(50)) }
             require(catalog.modelFiles.contains { $0.path == "tinyllamas/stories260K.gguf" }, "embedded catalog lookup failed")
             if let file = catalog.modelFiles.first(where: { $0.path == "tinyllamas/stories260K.gguf" }) {

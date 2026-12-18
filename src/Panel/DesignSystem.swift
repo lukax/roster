@@ -48,9 +48,19 @@ extension View {
         self.modifier(SurfaceBezel(cornerRadius: 12, elevated: true, tint: tint))
     }
 
-    /// Subtle macOS hover highlight for interactive rows and toolbar controls.
-    func hoverSurface(cornerRadius: CGFloat = 6, accent: Bool = false) -> some View {
-        self.modifier(HoverHighlight(cornerRadius: cornerRadius, accent: accent))
+    func hoverSurface(cornerRadius: CGFloat = 6) -> some View {
+        modifier(HoverHighlight(cornerRadius: cornerRadius))
+    }
+
+    /// Rows whose action changes on hover already track the pointer.
+    func hoverSurface(cornerRadius: CGFloat, highlighted: Bool) -> some View {
+        modifier(HoverBezel(cornerRadius: cornerRadius, highlighted: highlighted))
+    }
+
+    func actionPill(highlighted: Bool) -> some View {
+        foregroundStyle(highlighted ? Color(nsColor: .windowBackgroundColor) : Color.primary)
+            .padding(.horizontal, 7).padding(.vertical, 3)
+            .background(Color.primary.opacity(highlighted ? 1 : 0.07), in: Capsule())
     }
 
     /// Centered reading column for wide popovers. Compact widths still fill the
@@ -58,6 +68,46 @@ extension View {
     func panelColumn(_ maxWidth: CGFloat = 760) -> some View {
         self.frame(maxWidth: maxWidth, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .center)
+    }
+}
+
+extension Color {
+    static let panelBackground = Color(nsColor: .windowBackgroundColor)
+    static let panelDetail = Color.primary.opacity(0.76)
+}
+
+struct PanelTransparency: DynamicProperty {
+    static let defaultPercent = 8.0
+    @AppStorage("panelTransparency") var percent = Self.defaultPercent
+    @AppStorage("panelTransparencyEnabled") private var enabled = true
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var isOn: Bool {
+        get { enabled && percent > 0 && overrideReason == nil }
+        nonmutating set {
+            // A saved 0% from the original slider is equivalent to Off.
+            if newValue && percent == 0 { percent = Self.defaultPercent }
+            enabled = newValue
+        }
+    }
+
+    var overrideReason: String? {
+        if reduceTransparency { return "Reduce Transparency" }
+        if contrast == .increased { return "Increase Contrast" }
+        return nil
+    }
+}
+
+/// Only the backdrop needs to redraw while the slider moves.
+struct PanelBackdrop: View {
+    private var transparency = PanelTransparency()
+
+    var body: some View {
+        Color.panelBackground
+            .opacity(transparency.isOn ? 1 - transparency.percent / 100 : 1)
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
     }
 }
 
@@ -264,26 +314,40 @@ struct MeterBar: View {
     }
 }
 
+private struct HoverBezel: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let cornerRadius: CGFloat
+    let highlighted: Bool
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let increased = contrast == .increased
+        // An opaque, neutral reading surface stays independent of the system accent
+        // and the desktop behind the popover. Never tint or dim the label itself.
+        let fill = Color(white: scheme == .dark ? 0.23 : 0.91)
+        content
+            .background {
+                if highlighted { shape.fill(fill).allowsHitTesting(false) }
+            }
+            .overlay {
+                if highlighted {
+                    shape.strokeBorder(Color.primary.opacity(increased ? 0.75 : 0.24), lineWidth: increased ? 1.5 : 1)
+                        .allowsHitTesting(false)
+                }
+            }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.1), value: highlighted)
+    }
+}
+
 private struct HoverHighlight: ViewModifier {
     private final class HoverBox: ObservableObject { @Published var over = false }
     @StateObject private var box = HoverBox()
     let cornerRadius: CGFloat
-    let accent: Bool
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        content
-            .background {
-                shape.fill(box.over ? (accent ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.055)) : .clear)
-                    .allowsHitTesting(false)
-            }
-            .overlay {
-                if accent && box.over {
-                    shape.strokeBorder(Color.accentColor.opacity(0.32), lineWidth: 0.75)
-                        .allowsHitTesting(false)
-                }
-            }
-            .animation(.easeOut(duration: 0.12), value: box.over)
+        content.hoverSurface(cornerRadius: cornerRadius, highlighted: box.over)
             .onHover { box.over = $0 }
             .onDisappear { box.over = false }
     }

@@ -33,7 +33,6 @@ typealias PresentFilePanel = (NSSavePanel, @escaping () -> Void) -> Void
 
 struct ModelPanel: View {
     private static let appIcon: NSImage? = Bundle.main.url(forResource: "AppIcon", withExtension: "icns").flatMap(NSImage.init(contentsOf:)) ?? NSApp.applicationIconImage
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let route: PanelRoute, dashboard: Dashboard, guide: StarterGuide
     @ObservedObject private var inventory = ToolInventory.shared
@@ -199,10 +198,14 @@ struct ModelPanel: View {
                                 status
                                 Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
                             }
-                            .foregroundStyle(model.tint)
+                            .foregroundStyle(.primary)
                             .padding(.horizontal, 7).padding(.vertical, 2)
-                            .tintedPill(model.tint)
+                            .overlay {
+                                Capsule().strokeBorder(Color.primary.opacity(0.22), lineWidth: 0.75)
+                                    .allowsHitTesting(false)
+                            }
                             .contentShape(Capsule())
+                            .hoverSurface(cornerRadius: 12)
                         }
                         .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
                         .help("\(model.caption) · Chat and model actions")
@@ -354,7 +357,7 @@ struct ModelPanel: View {
                 ActivityStatusView(open: openActivity)
             }
         }.frame(width: width, height: height, alignment: .top)
-        .background { if reduceTransparency { Color(nsColor: .windowBackgroundColor) } }
+        .background { PanelBackdrop() }
         .background {
             if notice == nil, let chat = headerChat {
                 Group {
@@ -378,7 +381,7 @@ struct ModelPanel: View {
             if let banner {
                 Text(verbatim: banner).font(.callout.weight(.medium)).lineLimit(1)
                     .padding(.horizontal, 16).padding(.vertical, 8)
-                    .background(.regularMaterial, in: Capsule())
+                    .background(Color.panelBackground, in: Capsule())
                     .overlay { Capsule().strokeBorder(Color.accentColor.opacity(0.35), lineWidth: 0.75) }
                     .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
                     .padding(.bottom, route != .activity && headerChat == nil ? 46 : 14)
@@ -1390,11 +1393,10 @@ private struct ModelActionPill<Content: View>: View {
     var body: some View {
         content(hover.active)
             .font(.caption2.weight(.medium))
-            .padding(.horizontal, 7).padding(.vertical, 3)
-            .foregroundStyle(hover.active ? Color.accentColor : Color.secondary)
-            .tintedPill(hover.active ? .accentColor : .secondary)
+            .actionPill(highlighted: hover.active)
             .contentShape(Capsule())
             .onHover { hover.active = $0 }
+            .onDisappear { hover.active = false }
     }
 }
 

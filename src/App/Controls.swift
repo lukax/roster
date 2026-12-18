@@ -637,7 +637,9 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let savedRouterPort = UserDefaults.standard.integer(forKey: LocalModelRouter.portKey)
         let routerPort = (1024...65535).contains(savedRouterPort) ? UInt16(savedRouterPort) : LocalModelRouter.defaultPort
         LocalModelRouter.shared.sync(enabled: routerEnabled, port: routerPort)
-        let dashboard = Dashboard(models: rows, busy: busy) { [weak self] action in self?.perform(action) }
+        let dashboard = Dashboard(models: rows, busy: busy, budget: RecommendedModels.budgetGiB(wiredMB: settings.wiredMB)) {
+            [weak self] action in self?.perform(action)
+        }
         let changed: () -> Void = { [weak self] in self?.settings = Self.readSettings(); self?.render() }
         let guide = StarterGuide(setup: setup, models: rows, settings: Self.readSettings, externalServers: externalServers, busy: busy, restart: { [weak self] in self?.restartModel($0) }, changed: changed, openModel: { [weak self] id in self?.navigate(.modelSettings(id)) }, repair: { [weak self] in self?.navigate(.repair) })
         let size = panelSize()
@@ -903,7 +905,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func perform(_ action: PanelAction) {
         switch action {
-        case .start, .confirmStart, .restart, .stop, .setPort, .selectChat, .chat, .workspace, .copy, .explain, .addModel, .addModelURL, .deleteModel, .removeFolderSource:
+        case .start, .confirmStart, .restart, .stop, .setPort, .selectChat, .chat, .workspace, .copy, .explain, .addModel, .addModelURL, .reviewRepository, .deleteModel, .removeFolderSource:
             guard canRunModelControls() else { return }
         case .revokeFolder, .log, .settings, .modelSettings: break
         }
@@ -981,6 +983,9 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         case .log(let i): showLog(i)
         case .addModel: browse()
         case .addModelURL(let url): browse(url)
+        case let .reviewRepository(id, search):
+            catalog.review(id, from: search)
+            navigate(.catalog)
         case .modelSettings(let id): navigate(.modelSettings(id))
         case .settings: navigate(.settings)
         case .deleteModel(let id): confirmDeleteModel(id)

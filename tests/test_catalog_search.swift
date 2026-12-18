@@ -6,11 +6,35 @@ import Foundation
         try await Hub.search(term) { fragment, ggufOnly in
             catalog.lazy.filter { id, gguf in
                 (!ggufOnly || gguf) && (fragment.isEmpty || id.localizedCaseInsensitiveContains(fragment))
-            }.prefix(60).map(\.0)
-        }
+            }.prefix(60).map { HubHit(id: $0.0, gguf: $0.1) }
+        }.map(\.id)
     }
 
     static func main() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let older = now.addingTimeInterval(-365 * 86_400)
+        let hits = [
+            HubHit(id: "old/Kimi-K3.1-Pro-GGUF", downloads: 100, modified: older, gguf: true),
+            HubHit(id: "recent/Kimi-K3.1-Pro-GGUF", downloads: 50, modified: now, gguf: true),
+            HubHit(id: "liked/Kimi-K3.1-Pro-GGUF", downloads: 50, likes: 20, modified: now, gguf: true),
+            HubHit(id: "popular/Kimi-K3.1-Pro-GGUF", downloads: 1_000_000, modified: older, gguf: true),
+            HubHit(id: "moonshotai/Kimi-K3.1-Pro", downloads: 100_000, likes: 2000, modified: now),
+            HubHit(id: "other/Kimi-K3.1-Pro-adapter", downloads: 100, modified: older),
+            HubHit(id: "copy/Kimi-K3.1-Pro")
+        ]
+        let merged = try await Hub.search("kimi-k3.1-pro") { _, _ in
+            hits + [HubHit(id: "RECENT/Kimi-K3.1-Pro-GGUF"), HubHit(id: "bad/path/extra")]
+        }
+        let best = Hub.bestMatches(merged, query: "kimi-k3.1-pro", mlxAvailable: false, now: now)
+        precondition(best.map(\.id) == [4, 3, 2, 1, 0, 6, 5].map { hits[$0].id },
+                     "Exact names, downloads, freshness, likes, format and overlapping pages: \(best)")
+        let mixed = ["unsloth/Qwen3-8B-GGUF", "mlx-community/Qwen3-8B-4bit", "bartowski/Qwen3-8B-GGUF"]
+        func rank(_ term: String, mlx: Bool) -> [String] {
+            Hub.bestMatches(mixed.map { HubHit(id: $0) }, query: term, mlxAvailable: mlx).map(\.id)
+        }
+        precondition(rank("qwen3", mlx: true) == [mixed[1], mixed[0], mixed[2]])
+        precondition(rank("qwen3 gguf", mlx: true) == mixed && rank("qwen3", mlx: false) == mixed)
+
         let catalog = [("first/deap-seek", true), ("second/Deep_Seek_Instruct", true),
                        ("third/Deep.Seek", true), ("fourth/Deep-Seek", false)]
         let ranked = try await search("deep seek", in: catalog)
@@ -53,10 +77,10 @@ import Foundation
             switch probe {
             case 1: return []
             case 2: throw Offline.failed
-            default: return ["org/Llama"]
+            default: return [HubHit(id: "org/Llama")]
             }
         }
-        precondition(partial == ["org/Llama"], "A failed candidate lookup hid a successful one")
+        precondition(partial.map(\.id) == ["org/Llama"], "A failed candidate lookup hid a successful one")
         do {
             _ = try await Hub.search("llmaa") { term, _ in
                 if term == "llmaa" { return [] }
@@ -73,7 +97,7 @@ import Foundation
                     calls += 1
                     if calls == cancelAt {
                         withUnsafeCurrentTask { $0?.cancel() }
-                        return ["org/Llama"]
+                        return [HubHit(id: "org/Llama")]
                     }
                     precondition(calls < cancelAt, "Search fetched another page after cancellation")
                     return []

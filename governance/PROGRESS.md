@@ -23,7 +23,7 @@ One app module, no framework or package dependency for the directory layout. `sc
 - `Controls` (main): panel path, models/states, busy/refresh, conversations, notices/banners, size state.
 - `ChatSession`: per-conversation transcript/tools/status — owned by `Controls`.
 - `Downloads.shared`: queue — singleton, persisted to `downloads.json`.
-- `CatalogModel`: catalog search/repo/download selection — instance per panel.
+- `RepositorySearch`: live Hugging Face results and sort order in the library and Add model. `CatalogModel` keeps the originating search during repository review and owns file selection.
 - `WorkspaceFolder`: saved grants keyed by stable model id — persisted.
 
 ## Duplicate/standardization ledger
@@ -223,6 +223,17 @@ On the 128 GiB M5 Max, two mirrored passes through the signed workers (4K, greed
 On M5 Max, Splash installs pair all three reviewed IQ4_XS targets with Inco. Across two mirrored six-prompt passes at 64K with two lanes and one active request, RadixArk → Inco measured 444.8 → 446.1 decode tok/s on Unsloth and 439.0 → 446.8 on SC117. The Unsloth difference is within run variation. Existing verified packages remain usable offline; repeating installation upgrades only the draft.
 
 On the AtomicChat IQ4_XS target under llama.cpp, the packed K=512 Q4_K/Q5_K Metal path raised two-token MTP from 114.1 to 119.0 and ordinary paired DFlash2 from 133.8 to 139.8 tok/s (six uncached code and prose continuations, mirrored order, 64K). All 24 paired token sequences matched. Enable it for those strategies on M5 Max as well as the seven-token preset; keep the shorter automatic depth for chat and edits.
+
+### Library and Add model search
+When an installed model fits the workload, Add model shows it in a two-line row with its library action instead of a download. Hover for full fit details.
+
+Library search keeps installed matches first. Both search fields combine popular and recently updated Hugging Face repositories, with local sorting and review before download. Fits my Mac uses the same complete file sizes and base memory budget in search and file review; context fit remains a launch-time check.
+
+### GPU memory budget
+The collapsed GPU memory budget row shows the applied limit in GiB or Auto. The switch in App Settings → Preferences opens a review for Auto (off) or Custom (on). Only Apply requests administrator approval to change the system-wide limit.
+
+### Popover contrast
+App Settings → Preferences has a Panel transparency switch with an expandable level control. Switching it off, Reduce Transparency and Increase Contrast keep the backdrop solid without losing the saved level. Hovered rows use an opaque neutral surface and outline, and model actions reverse foreground and background instead of relying on the system accent.
 
 ## Category audit (mandate checklist)
 | Category | Status | Evidence |

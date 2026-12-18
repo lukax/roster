@@ -59,7 +59,7 @@ struct StarterGuide: View {
             let term = search.text.trimmingCharacters(in: .whitespacesAndNewlines)
             let matches: (String) -> Bool = { term.isEmpty || $0.localizedCaseInsensitiveContains(term) }
             let runtimeMatch = matches("Auto updates llama.cpp runtime installed build latest stable check now automatic checks Roster app updates GitHub releases")
-            let prefs = matches("Preferences GPU memory budget Workspace folder access Auto-start last model Sleep idle models Open at login Global shortcut Unified API router Tool-call JSON repair")
+            let prefs = matches("Preferences GPU memory budget Panel transparency appearance opacity backdrop glass Workspace folder access Auto-start last model Sleep idle models Open at login Global shortcut Unified API router Tool-call JSON repair")
             let autopilotMatch = matches("Autopilot Hybrid routing Local Only Local-First Shield cloud escalation Anthropic OpenAI API key savings ledger")
             let connectionMatch = matches("Model connections omp plugin Connect OpenCode Claude Code Codex roster CLI role aliases deep")
             let services = runtimeMatch || connectionMatch || matches("Local services Repair assistant Model API Web UI server Component checks External llama.cpp servers") || LocalComponent.allCases.contains { matches($0.title) }
@@ -71,6 +71,8 @@ struct StarterGuide: View {
                 PanelSection("Preferences", symbol: "slider.horizontal.3") {
                 VStack(alignment: .leading, spacing: 0) {
                     PanelPreferences(kind: .memory, current: settings, changed: changed)
+                    Divider()
+                    PanelTransparencyRow()
                     Divider()
                     Toggle(isOn: Binding(get: { WorkspaceFolder.accessEnabled }, set: {
                         WorkspaceFolder.accessEnabled = $0

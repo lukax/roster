@@ -1,7 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-enum PanelAction { case chat(Int), selectChat(String), workspace(Int), revokeFolder(String), copy(Int), start(String), confirmStart(String), stop(String), restart(String), setPort(String, Int?), log(Int), explain(Int), modelSettings(String), addModel, addModelURL(URL), settings, deleteModel(String), removeFolderSource(String) }
+enum PanelAction { case chat(Int), selectChat(String), workspace(Int), revokeFolder(String), copy(Int), start(String), confirmStart(String), stop(String), restart(String), setPort(String, Int?), log(Int), explain(Int), modelSettings(String), addModel, addModelURL(URL), reviewRepository(String, RepositorySearch), settings, deleteModel(String), removeFolderSource(String) }
 
 struct PanelModel: Identifiable {
     let id: String, name: String, state: String, port: Int
@@ -197,7 +197,8 @@ struct PanelModel: Identifiable {
 struct SettingsStatus: Equatable {
     let login: String
     let wiredMB: UInt64?
-    var wiredLabel: String {
+    var wiredLabel: String { Self.wiredLabel(for: wiredMB) }
+    static func wiredLabel(for wiredMB: UInt64?) -> String {
         guard let wiredMB else { return "Unavailable" }
         return wiredMB == 0 ? "Auto" : (Double(wiredMB) / 1024).formatted(.number.precision(.fractionLength(0...2))) + " GiB"
     }
@@ -205,17 +206,27 @@ struct SettingsStatus: Equatable {
 
 private final class LibraryInteraction: ObservableObject {
     @Published var modelID: String?
-    @Published var adding = false
     @Published var dropping = false
-    @Published var search = ""
     @Published var searchFocusRequest = 0
 }
 
 struct Dashboard: View {
     @ObservedObject private var downloads = Downloads.shared
     @StateObject private var hover = LibraryInteraction()
+    @StateObject private var discovery: RepositorySearch
     let models: [PanelModel], busy: Bool
+    let budget: Double?
     let act: (PanelAction) -> Void
+
+    init(models: [PanelModel], busy: Bool, budget: Double? = nil, search: RepositorySearch? = nil,
+         act: @escaping (PanelAction) -> Void) {
+        self.models = models
+        self.busy = busy
+        self.budget = budget
+        self.act = act
+        _discovery = StateObject(wrappedValue: search ?? RepositorySearch())
+    }
+
     private func transferRows() -> (matched: [String: Downloads.Item], pending: [Downloads.Item]) {
         var matched = [String: Downloads.Item](), pending = [Downloads.Item]()
         for item in downloads.items {
@@ -233,7 +244,7 @@ struct Dashboard: View {
             let ra = models[a].endpointVerified ? 0 : 1, rb = models[b].endpointVerified ? 0 : 1
             return ra == rb ? a < b : ra < rb
         }
-        let term = hover.search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let term = discovery.query.trimmingCharacters(in: .whitespacesAndNewlines)
         let visible = term.isEmpty ? ordered : ordered.filter { models[$0].matchesFilter(term) }
         GeometryReader { geometry in
             let inset: CGFloat = geometry.size.width >= 650 ? 24 : 16
@@ -243,13 +254,13 @@ struct Dashboard: View {
             let compactRows = geometry.size.width < 430
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 8) {
-                    PanelSearchField(text: $hover.search) {
-                        RepositorySearchInput(text: $hover.search, openRepository: { repo in
+                    PanelSearchField(text: discovery.text) {
+                        RepositorySearchInput(text: discovery.text, openRepository: { repo in
                             if let url = URL(string: "https://huggingface.co/" + repo) { act(.addModelURL(url)) }
                         }, focusRequest: hover.searchFocusRequest)
                     }
                     .onAppear { hover.searchFocusRequest += 1 }
-                    .help("Filter local models or paste a Hugging Face model link to open Add model.")
+                    .help("Filter installed models and automatically search Hugging Face, or paste a model link.")
                     Button { act(.addModel) } label: {
                         if compactToolbar {
                             Image(systemName: "plus").frame(width: 16, height: 16)
@@ -271,7 +282,7 @@ struct Dashboard: View {
                             AutopilotDashboardCard(compact: compactRows)
                             AgentQuickConnectCard()
                         }
-                        if models.isEmpty {
+                        if models.isEmpty && term.isEmpty {
                             Button { act(.addModel) } label: {
                                 PanelEmptyState(symbol: hover.dropping ? "arrow.down.doc" : "plus",
                                                 title: "Add your first model",
@@ -279,28 +290,14 @@ struct Dashboard: View {
                                                     ? "Drop to open this Hugging Face model in the catalog."
                                                     : "Choose a model for chat or coding, or add one you already have. Roster checks what fits before it starts.",
                                                 tint: .accentColor)
-                                    .rowSurface()
+                                    .hoverSurface(cornerRadius: 10).rowSurface()
                                     .contentShape(Rectangle())
                             }.buttonStyle(.plain)
                             .help("See model recommendations, import local weights, or drop a Hugging Face link here.")
                             .accessibilityHint("Opens model recommendations and import options. Nothing downloads automatically.")
-                            .overlay {
-                                let outline = RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                outline.fill(Color.accentColor.opacity(hover.adding ? 0.12 : 0))
-                                    .overlay {
-                                        outline.strokeBorder(Color.accentColor.opacity(hover.adding ? 0.65 : 0), lineWidth: 1)
-                                    }
-                                    .allowsHitTesting(false)
-                            }
-                            .onHover { hover.adding = $0 }
-                            .onDisappear { hover.adding = false }
                         }
                         if !term.isEmpty && visible.isEmpty {
-                            PanelEmptyState(symbol: "magnifyingglass", title: "No matching models",
-                                            detail: "Nothing in your library matches “\(term)”.") {
-                                Button("Clear search") { hover.search = "" }
-                                    .buttonStyle(.bordered).controlSize(.small)
-                            }.rowSurface()
+                            Text("No matching models in your library").font(.callout).foregroundStyle(.secondary)
                         }
                         let activeVisible = visible.filter { models[$0].endpointVerified }
                         let inactiveVisible = visible.filter { !models[$0].endpointVerified }
@@ -320,6 +317,10 @@ struct Dashboard: View {
                         } else {
                             let allStopped = visible.allSatisfy { !models[$0].endpointVerified }
                             modelList(visible, matched: matched, compact: compactRows, grouped: allStopped && visible.count > 1)
+                        }
+                        if !term.isEmpty {
+                            RepositoryResults(search: discovery, budget: budget, open: { act(.reviewRepository($0, discovery)) },
+                                              edit: { hover.searchFocusRequest += 1 })
                         }
                         if !pending.isEmpty {
                             PanelSection("Downloads", symbol: "arrow.down.circle", trailing: {
@@ -352,7 +353,7 @@ struct Dashboard: View {
                     Label("Drop to open this Hugging Face model", systemImage: "link")
                         .font(.callout.weight(.medium))
                         .padding(.horizontal, 12).padding(.vertical, 7)
-                        .background(.regularMaterial, in: Capsule())
+                        .background(Color.panelBackground, in: Capsule())
                         .overlay { Capsule().strokeBorder(Color.accentColor, lineWidth: 1) }
                         .padding(10)
                         .allowsHitTesting(false)
@@ -461,9 +462,9 @@ struct Dashboard: View {
                     }
                     if m.isMLX || m.isSplash {
                         Text(m.isSplash ? "Splash" : "MLX")
-                            .font(.caption2.weight(.semibold)).foregroundStyle(Color.accentColor)
+                            .font(.caption2.weight(.semibold)).foregroundStyle(.primary)
                             .padding(.horizontal, 6).padding(.vertical, 1.5)
-                            .tintedPill(.accentColor)
+                            .pillSurface()
                             .contentShape(Capsule())
                             .fixedSize()
                             .help(m.isSplash
@@ -507,7 +508,7 @@ struct Dashboard: View {
                         return "\(base) · \(stats.requests) routed request\(stats.requests == 1 ? "" : "s")\(cachePart)\(repairPart)"
                     }()
                     Text(verbatim: parts.joined(separator: " · "))
-                        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                        .font(.caption).monospacedDigit().foregroundStyle(Color.panelDetail)
                         .lineLimit(1).truncationMode(.tail)
                         .help(statsHelp)
                         .accessibilityHidden(true)
@@ -525,7 +526,7 @@ struct Dashboard: View {
                         let extras = [m.quantTag, compactBench, m.hasVision ? "Vision" : nil].compactMap { $0 }
                         let detail = ([base] + extras).joined(separator: " · ")
                         Text(verbatim: detail).font(.caption).monospacedDigit()
-                            .foregroundStyle(lowMemory ? Color.orange : Color.secondary)
+                            .foregroundStyle(lowMemory ? Color.orange : Color.panelDetail)
                             .lineLimit(1)
                             .truncationMode(.tail)
                             .help(lowMemory ? "\(m.caption). Starting may slow down your Mac or cause swapping." : PlanContract.detail(m.plan))
@@ -545,14 +546,7 @@ struct Dashboard: View {
                     Image(systemName: "chevron.right").imageScale(.small)
                 }
                 .font(.caption.weight(.medium))
-                .foregroundStyle(highlighted ? Color.accentColor : Color.secondary)
-                .padding(.horizontal, m.endpointVerified ? (compact ? 5 : 8) : 0)
-                .padding(.vertical, m.endpointVerified ? 3 : 0)
-                .background {
-                    if m.endpointVerified {
-                        Capsule().fill(highlighted ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.06))
-                    }
-                }
+                .actionPill(highlighted: highlighted)
                 .help(m.endpointVerified ? "Open chat with \(m.name)"
                       : showReport ? "Why \(m.name) can’t start"
                       : m.decision == "switch" ? "Switch to \(m.name)" : "Start \(m.name)")
@@ -573,7 +567,6 @@ struct Dashboard: View {
         .help("Model actions for \(m.name)")
         .accessibilityLabel("Actions for \(m.name)")
         if m.endpointVerified || canStart || showReport || m.isDraftHelper {
-            let outline = RoundedRectangle(cornerRadius: 10, style: .continuous)
             HStack(spacing: 4) {
                 Button {
                     if m.isDraftHelper && !m.endpointVerified { act(.modelSettings(m.id)) }
@@ -587,9 +580,7 @@ struct Dashboard: View {
                 trailingMenu
             }
                 .accessibilityElement(children: .contain)
-                .background(Color.accentColor.opacity(highlighted ? 0.07 : 0), in: outline)
-                .overlay { outline.strokeBorder(Color.accentColor.opacity(highlighted ? 0.32 : 0), lineWidth: 1).allowsHitTesting(false) }
-                .animation(.easeOut(duration: 0.12), value: highlighted)
+                .hoverSurface(cornerRadius: 10, highlighted: highlighted)
                 .onHover { inside in
                     if inside { hover.modelID = m.id }
                     else if hover.modelID == m.id { hover.modelID = nil }

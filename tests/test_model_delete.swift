@@ -628,15 +628,7 @@ struct TestModelDelete {
         let mlxPlan = try Hub.removalPlan(for: "hub-" + mlxKey, weightsPath: managedMLX.path, sourceRoot: nil, root: modelsRoot)
         expect(mlxPlan.weightCount == 2 && mlxPlan.totalBytes > 4096, "Hub.removalPlan must collect managed MLX files")
 
-        // Round 42: MLX search boost & passive decode tok/s extraction
-        let mixed = ["unsloth/Qwen3-8B-GGUF", "mlx-community/Qwen3-8B-4bit", "bartowski/Qwen3-8B-GGUF"]
-        expect(CatalogModel.prioritizeMLX(mixed, query: "qwen3", mlxAvailable: true) ==
-               ["mlx-community/Qwen3-8B-4bit", "unsloth/Qwen3-8B-GGUF", "bartowski/Qwen3-8B-GGUF"],
-               "prioritizeMLX must float MLX repos first when available")
-        expect(CatalogModel.prioritizeMLX(mixed, query: "qwen3 gguf", mlxAvailable: true) == mixed,
-               "prioritizeMLX must not reorder explicit GGUF searches")
-        expect(CatalogModel.prioritizeMLX(mixed, query: "qwen3", mlxAvailable: false) == mixed,
-               "prioritizeMLX must not reorder when mlx-worker is absent")
+        // Passive decode tok/s extraction
         let timingPayload = Data(#"{"choices":[{"message":{"content":"ok"}}],"timings":{"prompt_n":40,"cache_n":20,"predicted_per_second":218.9}}"#.utf8)
         let repaired = LocalModelRouter.repairChatResponse(timingPayload, hadTools: false, repairEnabled: true)
         expect(repaired.promptTokens == 40 && repaired.cachedTokens == 20 && abs((repaired.decodeTokPerSec ?? 0) - 218.9) < 0.01,
