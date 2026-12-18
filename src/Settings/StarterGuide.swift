@@ -78,12 +78,12 @@ struct StarterGuide: View {
                         WorkspaceFolder.accessEnabled = $0
                         changed()
                     })) { preferenceLabel("Workspace folder access", icon: "folder.badge.gearshape") }
-                    .toggleStyle(SettingsToggleStyle()).padding(.vertical, 8)
+                    .toggleStyle(SettingsToggleStyle()).padding(.vertical, 8).settingsRowHover()
                     .help("Allow Workspace to read its shared folder and propose new files for your review. Turning this off closes the open Workspace without forgetting saved folders.")
                     Divider()
                     Toggle(isOn: Binding(get: { autoStartID != nil }, set: { autoStartID = $0 ? "last" : nil })) {
                         preferenceLabel("Auto-start last model", icon: "play.circle")
-                    }.toggleStyle(SettingsToggleStyle()).padding(.vertical, 8).help("Start the last used model when the app opens.")
+                    }.toggleStyle(SettingsToggleStyle()).padding(.vertical, 8).settingsRowHover().help("Start the last used model when the app opens.")
                     Divider()
                     PanelPreferences(kind: .login, current: settings, changed: changed)
                     Divider()
@@ -95,7 +95,7 @@ struct StarterGuide: View {
                             Text("Never").tag(0)
                             ForEach([5, 15, 30, 60], id: \.self) { Text("\($0) min").tag($0) }
                         }.labelsHidden().fixedSize()
-                    }.padding(.vertical, 8).help("Release model memory after inactivity. A message wakes the model. Changes apply on the next model start.")
+                    }.padding(.vertical, 8).settingsRowHover().help("Release model memory after inactivity. A message wakes the model. Changes apply on the next model start.")
                     Divider()
                     HStack(spacing: 8) {
                         Image(systemName: "command").frame(width: 20).foregroundStyle(.secondary).accessibilityHidden(true)
@@ -106,7 +106,7 @@ struct StarterGuide: View {
                                 Text(preset.label).tag(preset)
                             }
                         }.labelsHidden().fixedSize()
-                    }.padding(.vertical, 8).help("Toggle Roster from any app without Accessibility permissions.")
+                    }.padding(.vertical, 8).settingsRowHover().help("Toggle Roster from any app without Accessibility permissions.")
                     if let failure = hotkey.failure { Text(failure).font(.caption).foregroundStyle(.orange) }
                     Divider()
                     UnifiedRouterRow(enabled: Binding(get: { unifiedRouter }, set: { enabled in
@@ -117,10 +117,10 @@ struct StarterGuide: View {
                         Divider()
                         Toggle(isOn: $toolRepair) {
                             preferenceLabel("Tool-call JSON repair", icon: "wrench.and.screwdriver")
-                        }.toggleStyle(SettingsToggleStyle()).padding(.vertical, 8)
+                        }.toggleStyle(SettingsToggleStyle()).padding(.vertical, 8).settingsRowHover()
                             .help("Normalize minor malformed tool-call JSON and leaked <tool_call> tags in non-streaming router responses.")
                     }
-                }.font(.callout).padding(.horizontal, 12).rowSurface()
+                }.font(.callout).settingsGroup()
                 }
                 }
 
@@ -140,7 +140,7 @@ struct StarterGuide: View {
                                             icon: model.icon, dot: model.endpointVerified ? model.tint : nil) { openModel(model.id) }
                                     if model.id != listed.last?.id { Divider() }
                                 }
-                            }.font(.callout).padding(.horizontal, 12).rowSurface()
+                            }.font(.callout).settingsGroup()
                         }
                     }
                 } else if !prefs && !services && !autopilotMatch {
@@ -218,7 +218,7 @@ struct StarterGuide: View {
                     }
                     setting("Repair assistant", value: repairSession.ready ? "Ready" : "Not connected", icon: "stethoscope", action: repair)
                         .font(.callout)
-                }.padding(.horizontal, 12).rowSurface()
+                }.settingsGroup()
                 }.id("local-services")
                 }
 
@@ -289,9 +289,8 @@ struct StarterGuide: View {
                 if let dot { StatusDot(color: dot, size: 6) }
                 Text(value).foregroundStyle(.secondary).monospacedDigit()
                 Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary).accessibilityHidden(true)
-            }.padding(.vertical, 8).padding(.horizontal, 4).frame(maxWidth: .infinity).contentShape(Rectangle())
-                .hoverSurface(cornerRadius: 6)
-        }.buttonStyle(.plain).padding(.horizontal, -4).accessibilityLabel("\(name): \(value)")
+            }.padding(.vertical, 8).settingsRowHover()
+        }.buttonStyle(.plain).accessibilityLabel("\(name): \(value)")
     }
 }
 
@@ -325,7 +324,7 @@ private struct UnifiedRouterRow: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 HStack(spacing: 8) {
                     Image(systemName: "arrow.triangle.branch").frame(width: 20).foregroundStyle(.secondary)
@@ -361,7 +360,7 @@ private struct UnifiedRouterRow: View {
                 }
                 Toggle("Unified API router", isOn: $enabled)
                     .labelsHidden().toggleStyle(.switch).controlSize(.small).accessibilityHint(help)
-            }
+            }.padding(.vertical, 8).settingsRowHover()
             if enabled && copyState.editingPort {
                 HStack(spacing: 6) {
                     TextField("11435", text: $copyState.portText)
@@ -377,12 +376,12 @@ private struct UnifiedRouterRow: View {
                         }
                     }
                     Button("Cancel") { copyState.editingPort = false }
-                }.controlSize(.small).padding(.leading, 28)
+                }.controlSize(.small).padding(.leading, 28).padding(.bottom, 8)
                 if !copyState.portError.isEmpty {
-                    Text(copyState.portError).font(.caption).foregroundStyle(.orange).padding(.leading, 28)
+                    Text(copyState.portError).font(.caption).foregroundStyle(.orange).padding(.leading, 28).padding(.bottom, 8)
                 }
             }
-        }.padding(.vertical, 8).help(help)
+        }.help(help)
     }
 }
 
@@ -429,7 +428,7 @@ private struct ServiceLabel: View {
             if let expanded {
                 Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption).foregroundStyle(.secondary)
             }
-        }.font(.callout).padding(.vertical, 8).contentShape(Rectangle())
+        }.font(.callout).padding(.vertical, 8).settingsRowHover()
     }
 }
 
@@ -449,9 +448,7 @@ struct ServiceRow<Detail: View>: View {
         VStack(alignment: .leading, spacing: 0) {
             Button { expansion.open.toggle() } label: {
                 ServiceLabel(title: title, status: status, icon: icon, color: color, expanded: expansion.open)
-                    .padding(.horizontal, 4)
-                    .hoverSurface(cornerRadius: 6)
-            }.buttonStyle(.plain).padding(.horizontal, -4).accessibilityLabel("\(title): \(status)")
+            }.buttonStyle(.plain).accessibilityLabel("\(title): \(status)")
                 .accessibilityValue(expansion.open ? "Expanded" : "Collapsed")
             if expansion.open {
                 VStack(alignment: .leading, spacing: 6, content: detail)

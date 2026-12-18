@@ -8,6 +8,21 @@ extension View {
         self.modifier(SurfaceBezel(cornerRadius: 10, elevated: false, tint: nil))
     }
 
+    func settingsGroup() -> some View {
+        padding(.horizontal, 12)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .rowSurface()
+    }
+
+    /// Extend through the group's content inset without moving labels or dividers.
+    func settingsRowHover() -> some View {
+        frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .contentShape(Rectangle())
+            .hoverSurface(cornerRadius: 0)
+            .padding(.horizontal, -12)
+    }
+
     /// Unified inset grouped list container for stacked rows separated by hairline dividers.
     func groupedListSurface() -> some View {
         self.modifier(SurfaceBezel(cornerRadius: 11, elevated: false, tint: nil))
@@ -332,7 +347,8 @@ private struct HoverBezel: ViewModifier {
                 if highlighted { shape.fill(fill).allowsHitTesting(false) }
             }
             .overlay {
-                if highlighted {
+                // Edge-to-edge settings rows already have dividers and a group border.
+                if highlighted && (cornerRadius > 0 || increased) {
                     shape.strokeBorder(Color.primary.opacity(increased ? 0.75 : 0.24), lineWidth: increased ? 1.5 : 1)
                         .allowsHitTesting(false)
                 }

@@ -71,7 +71,7 @@ private struct PreferenceDisclosure: View {
                 }
                 Image(systemName: expanded ? "chevron.up" : "chevron.down")
                     .font(.caption.weight(.semibold)).frame(width: 24, height: 20).accessibilityHidden(true)
-            }.contentShape(Rectangle()).hoverSurface(cornerRadius: 6)
+            }.padding(.vertical, 8).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityValue(expanded ? "Expanded" : "Collapsed")
     }
 }
@@ -82,7 +82,7 @@ struct PanelTransparencyRow: View {
     private var transparency = PanelTransparency()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 PreferenceDisclosure(title: "Panel transparency", icon: "circle.lefthalf.filled",
                                      expanded: expansion.open) {
@@ -90,12 +90,12 @@ struct PanelTransparencyRow: View {
                 }.help("Customize panel transparency")
                 Toggle("Panel transparency", isOn: Binding(get: { transparency.isOn }, set: { transparency.isOn = $0 }))
                     .labelsHidden().toggleStyle(.switch).controlSize(.small)
-            }.disabled(transparency.overrideReason != nil)
+            }.settingsRowHover().disabled(transparency.overrideReason != nil)
             if let reason = transparency.overrideReason {
                 Text("The panel stays solid while \(reason) is on in macOS. Your setting is saved.")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.bottom, 8)
             } else if expansion.open && !transparency.isOn {
-                Text("Turn on panel transparency to adjust the level.").font(.caption).foregroundStyle(.secondary)
+                Text("Turn on panel transparency to adjust the level.").font(.caption).foregroundStyle(.secondary).padding(.bottom, 8)
             } else if expansion.open {
                 Divider()
                 HStack(spacing: 8) {
@@ -107,9 +107,9 @@ struct PanelTransparencyRow: View {
                     Button("Reset") { transparency.percent = PanelTransparency.defaultPercent }
                         .controlSize(.small).disabled(transparency.percent == PanelTransparency.defaultPercent)
                         .help("Reset panel transparency to \(Int(PanelTransparency.defaultPercent))%.")
-                }
+                }.padding(.vertical, 8)
             }
-        }.padding(.vertical, 8)
+        }
     }
 }
 
@@ -205,7 +205,7 @@ struct PanelPreferences: View {
             if kind == .memory {
                 let status = current()
                 let custom = form.expanded ? form.customBudget : (status.wiredMB ?? 0) > 0
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 0) {
                     HStack(spacing: 8) {
                         let label = form.expanded ? (custom ? "Custom" : "Auto") : status.wiredLabel
                         PreferenceDisclosure(title: "GPU memory budget", icon: "memorychip",
@@ -223,14 +223,14 @@ struct PanelPreferences: View {
                         })).labelsHidden().toggleStyle(.switch).controlSize(.small)
                             .disabled(status.wiredMB == nil)
                             .help("Off lets macOS manage GPU memory. On lets you choose a custom limit.")
-                    }
-                    if form.expanded { Divider(); memory(status) }
-                }.font(.callout).padding(.vertical, 8)
+                    }.settingsRowHover()
+                    if form.expanded { Divider(); memory(status).padding(.vertical, 8) }
+                }.font(.callout)
             } else if kind == .login {
                 VStack(alignment: .leading, spacing: 4) {
-                    login(current())
-                    if form.loginError { Text(form.message).font(.caption).textSelection(.enabled) }
-                }.padding(.vertical, 8)
+                    login(current()).padding(.vertical, 8).settingsRowHover()
+                    if form.loginError { Text(form.message).font(.caption).textSelection(.enabled).padding(.bottom, 8) }
+                }
             } else {
                 caps()
             }

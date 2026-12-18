@@ -562,7 +562,7 @@ struct ModelPanel: View {
                     ModelInferenceSettings(model: model, allModels: dashboard.models, controlRoot: controlRoot,
                                            preview: preview, backendEditor: backendEditor,
                                            applySettingsRestart: applySettingsRestart, busy: dashboard.busy)
-                        .padding(.horizontal, 12).padding(.vertical, 2).rowSurface()
+                        .settingsGroup()
                 }
                 PanelSection("Server", symbol: "server.rack") {
                     VStack(alignment: .leading, spacing: 0) {
@@ -674,7 +674,7 @@ struct ModelPanel: View {
                                                  model: model, restartModel: applySettingsRestart)
                             }
                         }
-                    }.padding(.horizontal, 12).padding(.vertical, 2).rowSurface()
+                    }.settingsGroup()
                 }
                 if let url = model.logURL {
                     PanelSection("Logs", symbol: "doc.text.magnifyingglass", trailing: {
