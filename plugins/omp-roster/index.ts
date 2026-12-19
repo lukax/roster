@@ -2,7 +2,8 @@ import { execFile } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { streamSimple } from "@oh-my-pi/pi-ai";
+import { createAssistantMessageEventStream, streamSimple, type AssistantMessageEventStream,
+	type Context, type SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 const exec = promisify(execFile);
@@ -111,6 +112,92 @@ function pickerID(id: string, wire: string, ids: Set<string>) {
 	return `${label}-${id.slice(4, end)}`;
 }
 
+// Qwen can cycle through the same short lines in a changing order. Neither an exact
+// suffix cycle nor a repeated tool call is necessary. Check overlapping windows so
+// the decision is independent of how the server splits reasoning across SSE events.
+class ReasoningLoop {
+	private tail = "";
+
+	push(delta: string) {
+		this.tail += delta;
+		let start = 0;
+		for (; start + 4096 <= this.tail.length; start += 1024) {
+			const counts = new Map<string, number>();
+			let repeated = 0, characters = 0;
+			for (const line of this.tail.slice(start, start + 4096).split("\n")) {
+				if (!line.trim()) continue;
+				const count = (counts.get(line) ?? 0) + 1;
+				counts.set(line, count);
+				// Discount three copies of each line. Require both sustained repetition
+				// and a quarter of the window, not just indentation or a repeated quote.
+				if (count > 3) {
+					characters += line.length;
+					if (++repeated >= 32 && characters >= 1024) return true;
+				}
+			}
+		}
+		if (start) this.tail = this.tail.slice(start);
+		return false;
+	}
+}
+
+// A resumed session can already contain a loop. Filter only the affected thinking
+// blocks on the way out, never the saved transcript, answers, calls or tool results.
+function replayContext(context: Context) {
+	let messages: Context["messages"] | undefined;
+	for (const [i, message] of context.messages.entries()) {
+		if (message.role !== "assistant") continue;
+		let content: typeof message.content | undefined;
+		for (const [j, block] of message.content.entries()) {
+			if (block.type === "thinking" && new ReasoningLoop().push(block.thinking)) {
+				content ??= message.content.slice(0, j);
+			} else content?.push(block);
+		}
+		if (content) {
+			messages ??= context.messages.slice();
+			messages[i] = { ...message, content };
+		}
+	}
+	return messages ? { ...context, messages } : context;
+}
+
+function guardedStream(context: Context, options: SimpleStreamOptions | undefined,
+	open: (context: Context, signal: AbortSignal | undefined, recovery: boolean) => AssistantMessageEventStream) {
+	const caller = options?.signal;
+	if (options?.loopGuard?.enabled === false || process.env.PI_NO_THINKING_LOOP_GUARD === "1") return open(context, caller, false);
+	const clean = replayContext(context);
+	if (!options?.reasoning || options.disableReasoning || options.forceReasoningOff) return open(clean, caller, false);
+
+	const output = createAssistantMessageEventStream();
+	async function forward() {
+		for (const recovery of [false, true]) {
+			const stop = new AbortController();
+			const signal = caller ? AbortSignal.any([caller, stop.signal]) : stop.signal;
+			const source = open(clean, signal, recovery);
+			let detector: ReasoningLoop | undefined;
+			let committed = false;
+			for await (const event of source) {
+				// omp treats the next start as a restart. Never replay an attempt
+				// that has already handed the caller an answer or a tool action.
+				if (event.type === "toolcall_start" || (event.type === "text_delta" && event.delta)) committed = true;
+				if (event.type === "thinking_start") detector = new ReasoningLoop();
+				if (!committed && !signal.aborted && event.type === "thinking_delta" && detector?.push(event.delta)) {
+					stop.abort();
+					break;
+				}
+				output.push(event);
+			}
+			if (!stop.signal.aborted) {
+				output.end(await source.result());
+				return;
+			}
+		}
+		throw new Error("The model kept repeating its reasoning. Try again with thinking off.");
+	}
+	void forward().catch(error => output.fail(error));
+	return output;
+}
+
 export default async function roster(pi: ExtensionAPI) {
 	let registered = false;
 	async function refresh() {
@@ -134,11 +221,12 @@ export default async function roster(pi: ExtensionAPI) {
 				if (!route) throw new Error("Model no longer registered. Run /roster in omp.");
 				// Thinking follows omp's level through the template switch, and each turn's reasoning
 				// returns with its history: a model that cannot read why it made a call makes it again.
-				return streamSimple({ ...model, api: "openai-completions", id: route.wire, baseUrl: `${route.url}/v1`,
+				return guardedStream(context, options, (history, signal, recovery) => streamSimple({
+					...model, api: "openai-completions", id: route.wire, baseUrl: `${route.url}/v1`,
 					compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: "max_tokens",
 						supportsReasoningParams: true, thinkingFormat: "qwen", reasoningDisableMode: "qwen-enable-thinking-false",
-						replayReasoningContent: true, qwenPreserveThinking: true } }, context, {
-					...options, apiKey: "roster-local",
+						replayReasoningContent: true, qwenPreserveThinking: true } }, history, {
+					...options, signal, apiKey: "roster-local",
 					// A replaced listener must never redirect a prompt away from this loopback route.
 					fetch: (input, init) => fetch(input, { ...init, redirect: "manual" }),
 					async onPayload(payload, target) {
@@ -157,11 +245,20 @@ export default async function roster(pi: ExtensionAPI) {
 							const kwargs = body.chat_template_kwargs && typeof body.chat_template_kwargs === "object"
 								? (body.chat_template_kwargs as Record<string, unknown>) : undefined;
 							const thinking = (body.enable_thinking ?? kwargs?.enable_thinking) === true;
-							return { ...body, enable_thinking: thinking, chat_template_kwargs: { ...(kwargs ?? {}), enable_thinking: thinking } };
+							const request: Record<string, unknown> = { ...body, enable_thinking: thinking,
+								chat_template_kwargs: { ...(kwargs ?? {}), enable_thinking: thinking } };
+							if (recovery && thinking) {
+								// Toggling thinking changes the very first Qwen template token,
+								// invalidating the entire cached prompt. Cap just this retry instead.
+								const budget = body.reasoning_budget_tokens ?? body.thinking_budget_tokens;
+								delete request.thinking_budget_tokens;
+								request.reasoning_budget_tokens = typeof budget === "number" && budget >= 0 ? Math.min(budget, 256) : 256;
+							}
+							return request;
 						}
 						return final;
 					},
-				});
+				}));
 			},
 		});
 		registered = true;

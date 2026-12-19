@@ -225,7 +225,7 @@ Open a new `omp` session and pick an installed model under **roster** in `/model
   ```
   (`--no-tools` would also disable the plugin; `PI_AUTO_QA=0` disables omp’s optional `report_issue` tool for that invocation only.)
 - **Copied `models.yml`:** If you use copied `models.yml` settings instead of the plugin, re-copy the **omp** snippet after updating Roster so it declares the `llama.cpp` endpoint and requests non-thinking responses.
-- **Thinking:** The plugin follows omp’s thinking level. With thinking off, replies skip reasoning. At any other level the model reasons before it answers or calls a tool, and omp sends that reasoning back with the conversation so the model can read why it made its earlier calls. Expect slower steps with thinking on.
+- **Thinking:** The plugin follows omp’s thinking level. With thinking off, replies skip reasoning. Otherwise, omp sends earlier reasoning back so the model can read why it made its calls. If reasoning gets stuck repeating lines before any answer or tool call, the plugin retries once with a shorter thinking budget. It skips looping reasoning when replaying a session, without changing saved messages or tool results.
 
 </details>
 

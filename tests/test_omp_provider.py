@@ -60,6 +60,8 @@ class Daemon(BaseHTTPRequestHandler):
         deltas = [({'role': 'assistant', 'content': self.server.reply}, None), ({}, 'stop')]
         if reasoning := getattr(self.server, 'reasoning', None):
             deltas.insert(0, ({'role': 'assistant', 'reasoning_content': reasoning}, None))
+        if self.server.replies:
+            deltas = self.server.replies.pop(0)
         for delta, reason in deltas:
             chunk = dict(id='completion-test', object='chat.completion.chunk', created=1,
                          model=payload['model'], choices=[dict(index=0, delta=delta, finish_reason=reason)])
@@ -84,6 +86,7 @@ class OmpProvider(unittest.IsolatedAsyncioTestCase):
         server.sleeping = sleeping
         server.gets = []
         server.chats = []
+        server.replies = []
         server.reply = f'Reply from {name}.'
         thread = threading.Thread(target=server.serve_forever, args=(0.01,))
         thread.start()
@@ -285,6 +288,82 @@ fi''')
                          [self.hub.reasoning])
         self.assertEqual([m.get('reasoning_content') for m in third['messages'] if m['role'] == 'assistant'],
                          [self.hub.reasoning] * 2)
+
+    @staticmethod
+    def drifting_reasoning():
+        # Vary the order and insert a new line on every pass. No contiguous cycle.
+        lines = ['Recheck the source.', 'Review the same result.', 'Check the other branch.',
+                 'Compare these values.', 'Review the preceding step.']
+        return ''.join('\n'.join(lines[i % 5:] + lines[:i % 5]) + f'\nIteration {i}\n' for i in range(60))
+
+    async def test_drifting_thinking_restarts_once_without_poisoning_history(self):
+        router = self.daemon('Unified', 524288)
+        router.metadata = [dict(advertised(HUB, 524288), roster_name='Qwen4', roster_backend='splash', roster_status='ready')]
+        await self.start_host(tools='', router=router, through_cli=True)
+        await self.request('set_thinking_level', level='high')
+        loop = self.drifting_reasoning()
+        router.replies = [
+            [({'reasoning_content': loop[i:i+137]}, None) for i in range(0, len(loop), 137)]
+            + [({'content': 'Discarded answer.'}, None), ({}, 'stop')],
+        ]
+        router.reasoning = 'The results are sufficient.'
+        self.assertEqual((await self.prompt('Compare these values.'))['status'], 'completed')
+        self.assertEqual((await self.request('get_last_assistant_text'))['text'], router.reply)
+        first, recovery = router.chats
+        self.assertEqual(first['messages'], recovery['messages'])
+        self.assertTrue(first['enable_thinking'] and recovery['enable_thinking'])
+        self.assertNotIn('reasoning_budget_tokens', first)
+        self.assertEqual(recovery['reasoning_budget_tokens'], 256)
+        self.assertEqual(recovery['max_tokens'], first['max_tokens'])
+        self.assertEqual((await self.prompt('Continue.'))['status'], 'completed')
+        follow_up = router.chats[-1]
+        self.assertNotIn('reasoning_budget_tokens', follow_up)
+        self.assertEqual([(m['content'], m.get('reasoning_content')) for m in follow_up['messages']
+                          if m['role'] == 'assistant'], [(router.reply, router.reasoning)])
+
+    async def test_replay_excludes_only_looping_thoughts_and_never_restarts_visible_work(self):
+        await self.start_host(tools='')
+        await self.request('set_model', provider='roster', modelId=HUB_PICKER_ID)
+        await self.request('set_thinking_level', level='high')
+        loop = self.drifting_reasoning()
+        healthy = ''.join(f'Inspect section {i} of the same document.\n' for i in range(150))
+        self.hub.replies = [[({'reasoning_content': healthy}, None), ({'content': 'Already answered.'}, None),
+                             ({'reasoning_content': loop}, None), ({}, 'stop')]]
+        self.assertEqual((await self.prompt(loop))['status'], 'completed')
+        self.assertEqual(len(self.hub.chats), 1)
+        self.assertEqual((await self.prompt('Next turn.'))['status'], 'completed')
+        history = self.hub.chats[-1]['messages']
+        self.assertTrue(any(m['role'] == 'user' and 'Iteration 59' in str(m['content']) for m in history))
+        answer, = [m for m in history if m['role'] == 'assistant']
+        self.assertEqual(answer['content'], 'Already answered.')
+        self.assertEqual(answer['reasoning_content'].strip(), healthy.strip())
+
+    async def test_loop_on_recovery_stops_instead_of_retrying_forever(self):
+        await self.start_host(tools='')
+        await self.request('set_model', provider='roster', modelId=HUB_PICKER_ID)
+        await self.request('set_thinking_level', level='high')
+        self.hub.reasoning = self.drifting_reasoning()
+        failure = await self.prompt('Answer once.')
+        self.assertEqual(failure['status'], 'error', failure)
+        self.assertIn('thinking off', failure['error']['message'])
+        self.assertEqual(len(self.hub.chats), 2)
+
+    async def test_started_tool_survives_loop_without_reexecution(self):
+        await self.start_host()
+        await self.request('set_model', provider='roster', modelId=HUB_PICKER_ID)
+        await self.request('set_thinking_level', level='high')
+        (self.table.parent / 'workspace' / 'sample.txt').write_text('The answer is indigo.')
+        call = {'index': 0, 'id': 'read_once', 'type': 'function',
+                'function': {'name': 'read', 'arguments': json.dumps({'path': 'sample.txt', 'i': 'Reading sample'})}}
+        self.hub.replies = [[({'tool_calls': [call]}, None),
+                             ({'reasoning_content': self.drifting_reasoning()}, None), ({}, 'tool_calls')]]
+        self.assertEqual((await self.prompt('Read the sample.'))['status'], 'completed')
+        first, second = self.hub.chats
+        self.assertNotIn('reasoning_budget_tokens', second)
+        action, result = second['messages'][-2:]
+        self.assertNotIn('reasoning_content', action)
+        self.assertEqual(action['tool_calls'][0]['id'], result['tool_call_id'])
+        self.assertIn('The answer is indigo.', str(result['content']))
 
     async def test_matching_model_names_and_short_keys(self):
         await self.start_host()
