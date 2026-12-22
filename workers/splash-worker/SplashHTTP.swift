@@ -138,7 +138,7 @@ final class SplashHTTPServer: @unchecked Sendable {
             if case .failed = state { fputs("splash-worker: loopback listener failed\n", stderr); self.lanes.stop(); exit(1) }
         }
         listener.newConnectionHandler = { conn in
-            guard self.connections < 32 else { conn.cancel(); return }; self.connections += 1
+            guard self.connections < SplashContextPreference.rotationResidents else { conn.cancel(); return }; self.connections += 1
             let peer = SplashPeer(conn)
             let timeout = DispatchWorkItem { peer.close() }
             self.queue.asyncAfter(deadline: .now() + 15, execute: timeout)

@@ -72,42 +72,14 @@ enum SplashPreference: String {
     }
 }
 
-enum SplashContextPreference {
-    static let minimumTokens = 4096
-    static let options = [minimumTokens, 8192, 16384, 32768, 65536, 131072, 262144, 524288]
-    static let automaticCeiling = 65_536
-
-    // The reservation is the engine's Metal memory cap plus what the job holds outside it, measured
-    // for the prepared BF16 package on a 128 GiB M5 Max (governance/PROGRESS.md, "Splash context"
-    // and "Splash lanes"). The engine allocates KV as prompts arrive and fills what the window
-    // leaves with cached prefixes, so its footprint grows toward its cap and stops below it.
-
-    /// Hardware qualification, not a memory need: Splash has only run on Macs with this budget.
+extension SplashContextPreference {
+    /// Hardware qualification, independent of the selected profile's memory charge.
     static let qualifiedBudgetMiB = 52 * 1024
-    /// The engine's plan before any KV with every expert resident, for the largest reviewed build
-    /// (AtomicChat AD-IQ4_XS): 23,016 MiB of weights, arenas and reserves plus 218 MiB of minimum
-    /// dynamic memory. The UD-IQ4_XS builds need 21,513 MiB and keep the difference as cache room.
-    /// Under this plus the window's KV the engine streams experts from disk and decodes about
-    /// 40% slower.
-    static let residentBaseMiB = 23_234
-    /// Unrelated side prompts (titles, probes) of up to 32K tokens stay cached beside a full
-    /// window: their KV plus a quarter for their cached states and whole KV extents.
-    static let sidePrefixMiB = kvMiB(tokens: 32_768) * 5 / 4
-    /// Cached states of the window's own request (up to 0.3 GiB observed) and extent rounding.
-    static let runtimeMarginMiB = 512
-    /// One more lane once it has served a request: its recurrent state (135 MiB in the engine's
-    /// plan), wider decode buffers and its draft state. The engine's footprint with two lanes in
-    /// use was 151, 303 and 201 MiB above one lane's at 4K, 128K and 512K; an unused lane costs
-    /// nothing measurable.
-    static let additionalLaneMiB = 320
 
-    /// BF16 KV takes 675,840 bytes per 32-token page: 165 MiB per 8,192 tokens.
-    static func kvMiB(tokens: Int) -> Int { (tokens * 165 + 8191) / 8192 }
-
-    static func reservationMiB(for tokens: Int, lanes: Int) -> Int {
-        let mib = residentBaseMiB + kvMiB(tokens: tokens) + sidePrefixMiB + runtimeMarginMiB + (lanes - 1) * additionalLaneMiB
-            + SplashPackage.outsideEngineMiB
-        return (mib + 1023) / 1024 * 1024
+    // Never reduce the user's window to make the optional rotation fit.
+    static func automaticLanes(for tokens: Int, budgetGiB: Double) -> Int {
+        Double(reservationMiB(for: tokens, lanes: rotationLanes)) <= budgetGiB * 1024
+            ? rotationLanes : ParallelSlotsPreference.splashDefault
     }
 
     /// Automatic: the largest window up to 64K whose reservation fits the model
@@ -287,7 +259,9 @@ struct NextStartProfile {
               files.count == (backend == .splash ? 4 : 3),
               let target = files.first, expectedPath.map({ $0 == target }) ?? true,
               let mib = Int(parts[0]), mib > 0, let pool = Int(parts[2]), pool > 0,
-              let slots = Int(parts[3]), ParallelSlotsPreference.options.contains(slots), pool.isMultiple(of: slots) else { return nil }
+              let slots = Int(parts[3]),
+              ParallelSlotsPreference.options.contains(slots) || (backend == .splash && slots == SplashContextPreference.rotationLanes),
+              pool.isMultiple(of: slots) else { return nil }
         switch backend {
         case .splash:
             guard SplashContextPreference.options.contains(pool), mib >= SplashContextPreference.reservationMiB(for: pool, lanes: slots),
@@ -409,23 +383,26 @@ struct ModelContextInfo: Equatable, Sendable {
 
 enum ParallelSlotsPreference: Equatable, Sendable {
     static let options: [Int] = [1, 2, 4]
-    /// Splash serves two lanes unless another count was saved: a side request (a title, a
-    /// subagent) then runs beside a session's reply instead of waiting for it to end
-    /// (governance/PROGRESS.md, "Splash lanes").
+    /// Minimum automatic profile when there is no headroom for rotation.
     static let splashDefault = 2
 
     static func fallback(splash: Bool) -> Int { splash ? splashDefault : 1 }
 
-    /// The saved count; without one, or with one that is not offered, the backend's default.
-    static func read(id: String, controlRoot: URL, splash: Bool = false) -> Int {
+    static func saved(id: String, controlRoot: URL) -> Int? {
         guard let line = SafeProfileFile.readLine(subdirectory: "parallel", id: id, controlRoot: controlRoot),
-              let value = Int(line), options.contains(value) else { return fallback(splash: splash) }
+              let value = Int(line), options.contains(value) else { return nil }
         return value
     }
 
-    static func write(_ slots: Int, id: String, controlRoot: URL, splash: Bool = false) throws {
-        guard options.contains(slots) else { throw ModelRuntimeProfileError.invalidIdentifier }
-        try SafeProfileFile.writeLine(slots == fallback(splash: splash) ? nil : "\(slots)", subdirectory: "parallel", id: id, controlRoot: controlRoot)
+    static func read(id: String, controlRoot: URL, splash: Bool = false) -> Int {
+        saved(id: id, controlRoot: controlRoot) ?? fallback(splash: splash)
+    }
+
+    static func write(_ slots: Int?, id: String, controlRoot: URL, splash: Bool = false) throws {
+        if let slots, !options.contains(slots) { throw ModelRuntimeProfileError.invalidIdentifier }
+        // An explicit two must not become Automatic on the next start.
+        let choice = !splash && slots == 1 ? nil : slots
+        try SafeProfileFile.writeLine(choice.map(String.init), subdirectory: "parallel", id: id, controlRoot: controlRoot)
     }
 }
 

@@ -1359,14 +1359,14 @@ import WebKit
         try "88\n".write(to: budgetFile, atomically: true, encoding: .utf8)
         let llamaContext = ContextPreference.fixed(tokens: 32_768, kv: .q4)
         try ContextPreference.write(llamaContext, id: "hub-splash", controlRoot: root)
-        try ParallelSlotsPreference.write(2, id: "hub-splash", controlRoot: root)
+        try ParallelSlotsPreference.write(2, id: "hub-splash", controlRoot: root, splash: true)
         settingsRestarts.removeAll()
         for (id, caption) in [("hub-splash", "BF16 KV"), ("hub-mlx", "MLX manages")] {
             host.rootView = panel(id, mlx: id == "hub-mlx")
-            // Splash serves two lanes unless another count is saved; the saved 2 is its default, not an override.
+            // Explicit 2 stays fixed even when there is room to rotate.
             await ui.expect("backend slot count", scrolling: true) { rows in
                 let text = rows.joined(separator: " ")
-                return text.contains(caption) && text.contains(id == "hub-splash" ? "2 slots" : "1 slot") && (id != "hub-splash" || text.contains("Automatic settings"))
+                return text.contains(caption) && text.contains(id == "hub-splash" ? "2 slots" : "1 slot") && (id != "hub-splash" || text.contains("Saved overrides: slots"))
             }
             if id == "hub-splash" {
                 await ui.expect("Splash header chips", scrolling: true) { $0.joined().contains("Splash") }
@@ -1394,15 +1394,27 @@ import WebKit
                 await ui.expect("saved Splash slots", scrolling: true) { rows in
                     ParallelSlotsPreference.read(id: id, controlRoot: root, splash: true) == 4 && rows.joined(separator: " ").contains("Saved overrides: slots")
                 }
-                await ui.selectPopup("4 slots", excluding: "KV", item: "2 slots · 27 GiB")
-                await ui.expect("default Splash slots", scrolling: true) { rows in
-                    ParallelSlotsPreference.read(id: id, controlRoot: root, splash: true) == 2 && rows.joined(separator: " ").contains("Automatic settings")
+                await ui.selectPopup("4 slots", excluding: "KV", item: "Auto · 8 slots · 36 GiB")
+                await ui.expect("automatic Splash rotation", scrolling: true) { rows in
+                    let text = rows.joined(separator: " ")
+                    return ParallelSlotsPreference.saved(id: id, controlRoot: root) == nil &&
+                        text.contains("Automatic settings") && text.contains("8 slots") && text.contains("32 streams") && text.contains("reserves 36 GiB")
                 }
-                precondition(settingsRestarts == [id, id])
+                await ui.selectPopup("8 slots", excluding: "KV", item: "2 slots · 27 GiB")
+                await ui.expect("explicit two-slot Splash override", scrolling: true) { rows in
+                    let text = rows.joined(separator: " ")
+                    return ParallelSlotsPreference.saved(id: id, controlRoot: root) == 2 &&
+                        text.contains("Saved overrides: slots") && text.contains("reserves 27 GiB")
+                }
+                await ui.selectPopup("2 slots", excluding: "KV", item: "Auto · 8 slots · 36 GiB")
+                await ui.expect("restored automatic Splash slots", scrolling: true) { rows in
+                    ParallelSlotsPreference.saved(id: id, controlRoot: root) == nil && rows.joined(separator: " ").contains("Automatic settings")
+                }
+                precondition(settingsRestarts == [id, id, id, id])
                 settingsRestarts.removeAll()
-                // The selected 512K fits until the next budget refresh.
+                // The selected 512K fits with rotation until the next budget refresh.
                 try "25\n".write(to: budgetFile, atomically: true, encoding: .utf8)
-                await ui.selectPopup("Auto (", item: "512K · 36 GiB")
+                await ui.selectPopup("Auto (", item: "512K · 45 GiB")
                 await ui.expect("saved Splash profile with its full charge", scrolling: true) { rows in
                     let text = rows.joined(separator: " ")
                     return text.contains("512K context per chat") && text.contains("reserves 36 GiB") && text.contains("Saved overrides: Splash context")
@@ -1414,11 +1426,19 @@ import WebKit
                 await ui.selectPopup("256K", excluding: "context per chat", item: "Auto (8K) · 25 GiB")
                 await ui.expect("restored automatic Splash profile", scrolling: true) { rows in
                     let text = rows.joined(separator: " ")
-                    return text.contains("8K context per chat") && text.contains("reserves 25 GiB") && text.contains("Automatic settings")
+                    return text.contains("8K context per chat") && text.contains("2 slots") && text.contains("reserves 25 GiB") && text.contains("Automatic settings")
                 }
                 precondition(settingsRestarts == [id, id] && SplashContextPreference.read(id: id, controlRoot: root) == nil)
+                // A fixed choice must save even when Auto currently resolves to the same count.
+                await ui.selectPopup("2 slots", excluding: "KV", item: "2 slots · 25 GiB")
+                await ui.expect("fixed slots under memory pressure", scrolling: true) { rows in
+                    ParallelSlotsPreference.saved(id: id, controlRoot: root) == 2 && rows.joined(separator: " ").contains("Saved overrides: slots")
+                }
+                await ui.selectPopup("2 slots", excluding: "KV", item: "Auto · 2 slots · 25 GiB")
+                await ui.expect("cleared slot override under memory pressure", scrolling: true) { rows in
+                    ParallelSlotsPreference.saved(id: id, controlRoot: root) == nil && rows.joined(separator: " ").contains("Automatic settings")
+                }
                 precondition(ContextPreference.read(id: id, controlRoot: root) == llamaContext)
-                precondition(ParallelSlotsPreference.read(id: id, controlRoot: root, splash: true) == 2)
             }
         }
     }

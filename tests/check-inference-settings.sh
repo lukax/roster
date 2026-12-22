@@ -30,9 +30,17 @@ case "$1" in
             hub-splash)
                 budget=$(cat "$INFERENCE_FIXTURE_ROOT/splash-budget"); tokens=4096; lanes=2
                 if [ -f "$INFERENCE_FIXTURE_ROOT/parallel/$2" ]; then lanes=$(cat "$INFERENCE_FIXTURE_ROOT/parallel/$2"); fi
-                charge() { echo $(((23234 + ($1 * 165 + 8191) / 8192 + 825 + 512 + (lanes - 1) * 320 + 512 + 1023) / 1024 * 1024)); }
+                charge() {
+                    states=$lanes
+                    if [ "$states" = 8 ]; then states=32; fi
+                    echo $(((23234 + ($1 * 165 + 8191) / 8192 + 825 + 512 + (states - 1) * 320 + 512 + 1023) / 1024 * 1024))
+                }
                 for t in 8192 16384 32768 65536; do [ "$(charge $t)" -le $((budget * 1024)) ] && tokens=$t; done
                 if [ -f "$INFERENCE_FIXTURE_ROOT/splash-ctx/$2" ]; then tokens=$(cat "$INFERENCE_FIXTURE_ROOT/splash-ctx/$2"); fi
+                if [ ! -f "$INFERENCE_FIXTURE_ROOT/parallel/$2" ]; then
+                    lanes=8
+                    if [ "$(charge "$tokens")" -gt $((budget * 1024)) ]; then lanes=2; fi
+                fi
                 charge=$(charge "$tokens")
                 echo "$charge splash $tokens $lanes bf16 none none";;
             hub-mlx) echo '6144 mlx 8192 1 q4 none none';;

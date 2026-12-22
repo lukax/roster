@@ -64,38 +64,6 @@ private struct NGramProposer {
     }
 }
 
-/// Pure lazy GPU probability distribution with temperature scaling and optional top-p nucleus filtering.
-private func filteredProbs(
-    _ logits: MLXArray, temperature: Float, topP: Float
-) -> MLXArray {
-    let scaled = logits.asType(.float32) / temperature
-    let probs = softmax(scaled, axis: -1)
-    guard topP > 0 && topP < 1.0 else { return probs }
-    let sortedIndices = argSort(probs, axis: -1)
-    let sortedProbs = takeAlong(probs, sortedIndices, axis: -1)
-    let cumProbs = cumsum(sortedProbs, axis: -1)
-    // Keep tokens inside the nucleus plus the boundary token.
-    let keepSorted = (cumProbs - sortedProbs) .< topP
-    let filteredSorted = MLX.where(keepSorted, sortedProbs, MLXArray(Float(0)))
-    let invOrder = argSort(sortedIndices, axis: -1)
-    let filtered = takeAlong(filteredSorted, invOrder, axis: -1)
-    return filtered / maximum(filtered.sum(axis: -1, keepDims: true), MLXArray(Float(1e-8)))
-}
-
-private func sampleLogits(
-    _ logits: MLXArray, temperature: Float, topP: Float
-) -> Int32 {
-    if temperature <= 0 {
-        let tok = argMax(logits, axis: -1)
-        eval(tok)
-        return tok.item(Int32.self)
-    }
-    let probs = filteredProbs(logits, temperature: temperature, topP: topP)
-    let tok = categorical(log(maximum(probs, MLXArray(Float(1e-12)))))
-    eval(tok)
-    return tok.item(Int32.self)
-}
-
 func runQwen4SpeculativeGeneration(
     model: Qwen4MoEModel,
     input: LMInput,
@@ -115,9 +83,14 @@ func runQwen4SpeculativeGeneration(
     let promptVec = promptTokensArray.asArray(Int32.self)
     let totalPromptTokens = cachedTokens + promptCount
     let maxTokens = parameters.maxTokens ?? 2048
-    let temperature = parameters.temperature
-    let topP = parameters.topP
-    let prefillStep = max(64, parameters.prefillStepSize ?? 2048)
+    // Use the worker's native MLX filters for every draw, including the
+    // distributions used to accept or correct a sampled draft.
+    let sampler: any LogitSampler = parameters.temperature <= 0 ? ArgMaxSampler() : parameters.sampler()
+    let distribution = sampler as? any LogitDistributionSampler
+    func sampleToken(_ logits: MLXArray) -> Int32 {
+        sampler.sample(logits: logits.reshaped(1, -1)).item(Int32.self)
+    }
+    let prefillStep = max(64, parameters.prefill.stepSize ?? 2048)
 
     let env = ProcessInfo.processInfo.environment
     let fixedMTPDraft = env["ROSTER_MTP_DRAFT_TOKENS"].flatMap(Int.init).map { max(1, min(6, $0)) }
@@ -133,6 +106,12 @@ func runQwen4SpeculativeGeneration(
     eosIds.insert(model.configuration.eosTokenId)
 
     let useMTP = model.mtp != nil && (cachedTokens == 0 || mtpContinuation != nil)
+    let fastHead = useMTP ? model.draftHead : nil
+
+    func draftLogits(_ mixed: MLXArray) -> MLXArray {
+        (fastHead?.draft(mixed) ?? model.projectLogits(mixed))[0, 0, 0...]
+    }
+
     let mtpCache: [KVCache]? = useMTP ? (mtpContinuation?.cache ?? model.mtp?.newCache()) : nil
 
     let toolProcessor: ToolCallProcessor? = tools.map {
@@ -157,23 +136,41 @@ func runQwen4SpeculativeGeneration(
 
     if let onStart { await onStart(totalPromptTokens) }
 
-    // 1. Prompt prefill (chunked by prefillStepSize, capturing pre-mixer hyper states if MTP active).
+    // MTP pairs hidden state i with token i+1. The previous turn left its
+    // last state unpaired; the first suffix token completes it.
     let tPrefillStart = ContinuousClock.now
-    var promptHyperChunks: [MLXArray] = []
+    if let cont = mtpContinuation, let mtp = model.mtp {
+        _ = mtp(hiddenStates: cont.boundaryHyper, nextTokenIds: promptTokensArray[..<1].reshaped(1, 1),
+                embedTokens: model.embedTokens, cache: cont.cache)
+    }
+    var lastBoundaryHyper: MLXArray?
     var lastLogits: MLXArray!
     var pos = 0
     while pos < promptCount {
         let end = min(pos + prefillStep, promptCount)
         let chunkIds = promptTokensArray[pos ..< end].reshaped([1, end - pos])
-        if useMTP {
-            let (logits, hyper) = model.forwardWithHyper(chunkIds, cache: cache, checkpoints: nil)
-            promptHyperChunks.append(hyper)
-            lastLogits = logits[0, -1, 0...]
-            eval(hyper, lastLogits)
+        if let mtp = model.mtp, let mCache = mtpCache {
+            let (logits, hyper) = model.prefillWithHyper(
+                chunkIds, cache: cache, fastHead: fastHead, finalChunk: end == promptCount)
+            // Look ahead one token into the next chunk. Evaluate the draft KV
+            // now so its lazy graph cannot retain the entire prompt's states.
+            let pairCount = min(end, promptCount - 1) - pos
+            if pairCount > 0 {
+                let ids = promptTokensArray[(pos + 1) ..< (pos + 1 + pairCount)]
+                _ = mtp(hiddenStates: hyper[0..., ..<pairCount, 0...], nextTokenIds: ids.reshaped(1, pairCount),
+                        embedTokens: model.embedTokens, cache: mCache)
+            }
+            if let logits {
+                lastBoundaryHyper = hyper[0..., (-1)..., 0...]
+                lastLogits = logits
+                eval(hyper, logits, cache, mCache)
+            } else {
+                eval(cache, mCache)
+            }
         } else {
-            let logits = model(chunkIds, cache: cache)
-            lastLogits = logits[0, -1, 0...]
-            eval(lastLogits)
+            let logits = model(chunkIds, cache: cache)[0, -1, 0...]
+            lastLogits = logits
+            eval(logits)
         }
         pos = end
     }
@@ -183,7 +180,7 @@ func runQwen4SpeculativeGeneration(
     let promptTPS = prefillSec > 0 ? Double(promptCount) / prefillSec : 0
 
     // Sample first bonus token and emit immediately for minimal TTFT.
-    var bonusToken = sampleLogits(lastLogits, temperature: temperature, topP: topP)
+    var bonusToken = sampleToken(lastLogits)
     var bonusTokenArr = MLXArray([bonusToken]).reshaped([1, 1])
     var generatedTokens: [Int32] = []
     var fullText = ""
@@ -247,77 +244,25 @@ func runQwen4SpeculativeGeneration(
     }
 
     let tDecodeStart = ContinuousClock.now
-    var lastBoundaryHyper: MLXArray? = promptHyperChunks.last.map { $0[0..., (-1)..., 0...] }
-
-    if await emitTokens([bonusToken]) {
-        await finishToolProcessor()
-        let allToks = cachedPrefixTokens + promptVec + generatedTokens
-        return (
-            MLXEngine.GenerationStats(
-                text: fullText, toolCalls: capturedCalls, promptTokens: totalPromptTokens,
-                cachedTokens: cachedTokens, predictedTokens: generatedTokens.count,
-                promptTokPerSec: promptTPS, decodeTokPerSec: 0,
-                reachedLimit: generatedTokens.count >= maxTokens, mtpEnabled: useMTP),
-            allToks,
-            nil
-        )
-    }
-
+    var finished = await emitTokens([bonusToken])
     var ngram = NGramProposer(promptTokens: cachedPrefixTokens + promptVec)
     ngram.append(bonusToken)
 
-    // 2. Prefill or resume MTP module on GPU (zero CPU sync before round 1!).
-    var mtpSeedTokenArr: MLXArray? = nil
-    var mtpSeedProbs: MLXArray? = nil
-    var mtpSeedHyper: MLXArray? = nil
-    var pendingMTPTokens: [Int32] = []
-    var pendingMTPHypers: [MLXArray] = []
-
-    if useMTP, let mtp = model.mtp, let mCache = mtpCache, promptCount > 0 {
-        let promptHyper = promptHyperChunks.count == 1
-            ? promptHyperChunks[0]
-            : concatenated(promptHyperChunks, axis: 1)
-        let mtpIds: MLXArray
-        let mtpHid: MLXArray
-        if cachedTokens > 0, let cont = mtpContinuation {
-            // Warm turn: pair [boundaryHyper, promptHyper] (len promptCount+1) with [promptVec, firstBonus] (len promptCount+1).
-            var tokens = promptVec
-            tokens.append(bonusToken)
-            mtpIds = MLXArray(tokens).reshaped([1, tokens.count])
-            mtpHid = concatenated([cont.boundaryHyper, promptHyper], axis: 1)
-        } else {
-            var shifted = Array(promptVec.dropFirst())
-            shifted.append(bonusToken)
-            mtpIds = MLXArray(shifted).reshaped([1, shifted.count])
-            mtpHid = promptHyper
-        }
-        let (mixed, hyper) = mtp(
-            hiddenStates: mtpHid, nextTokenIds: mtpIds,
-            embedTokens: model.embedTokens, cache: mCache)
-        let seedLogits = model.projectLogits(mixed[0..., (-1)..., 0...])[0, 0, 0...]
-        if temperature <= 0 {
-            mtpSeedTokenArr = argMax(seedLogits, axis: -1).asType(.int32).reshaped([1, 1])
-            mtpSeedProbs = nil
-        } else {
-            let p = filteredProbs(seedLogits, temperature: temperature, topP: topP)
-            mtpSeedTokenArr = categorical(log(maximum(p, MLXArray(Float(1e-12))))).asType(.int32).reshaped([1, 1])
-            mtpSeedProbs = p.reshaped([1, -1])
-        }
-        mtpSeedHyper = hyper[0..., (-1)..., 0...]
-    }
-
-    // 3. Speculative decode loop.
+    // A one-token or immediate EOS turn still has a reusable boundary.
+    // Don't commit the bonus until the target consumes it.
+    var pendingMTPTokens: [Int32] = useMTP ? [bonusToken] : []
+    var pendingMTPHypers: [MLXArray] = lastBoundaryHyper.map { [$0] } ?? []
     var totalRounds = 0
     var totalProposed = 0
     var totalAccepted = 0
     var ngramRounds = 0
     var mtpRounds = 0
 
-    while generatedTokens.count < maxTokens {
+    while !finished {
         let remaining = maxTokens - generatedTokens.count
         var ngramDrafts: [Int32] = []
         var mtpDraftArrs: [MLXArray] = []
-        var mtpDraftProbRows: [MLXArray] = []
+        var draftLogProbs: [MLXArray] = []
         var mtpTentativeCount = 0
 
         // 3a. Try zero-cost N-gram prompt lookup first.
@@ -332,57 +277,39 @@ func runQwen4SpeculativeGeneration(
         // 3b. Fall back to native Qwen4 MTP drafter — 100% lazy on GPU, ZERO intermediate eval()!
         if ngramDrafts.isEmpty, useMTP, let mtp = model.mtp, let mCache = mtpCache, remaining >= 2 {
             let k = min(fixedMTPDraft ?? adaptiveK, remaining - 1)
-            if !pendingMTPTokens.isEmpty {
-                let pendIds = MLXArray(pendingMTPTokens).reshaped([1, pendingMTPTokens.count])
-                let pendHyp = pendingMTPHypers.count == 1
-                    ? pendingMTPHypers[0]
-                    : concatenated(pendingMTPHypers, axis: 1)
-                let (mixed, hyper) = mtp(
-                    hiddenStates: pendHyp, nextTokenIds: pendIds,
-                    embedTokens: model.embedTokens, cache: mCache)
-                let logits = model.projectLogits(mixed[0..., (-1)..., 0...])[0, 0, 0...]
-                if temperature <= 0 {
-                    mtpSeedTokenArr = argMax(logits, axis: -1).asType(.int32).reshaped([1, 1])
-                    mtpSeedProbs = nil
-                } else {
-                    let p = filteredProbs(logits, temperature: temperature, topP: topP)
-                    mtpSeedTokenArr = categorical(log(maximum(p, MLXArray(Float(1e-12))))).asType(.int32).reshaped([1, 1])
-                    mtpSeedProbs = p.reshaped([1, -1])
-                }
-                mtpSeedHyper = hyper[0..., (-1)..., 0...]
-                pendingMTPTokens.removeAll(keepingCapacity: true)
-                pendingMTPHypers.removeAll(keepingCapacity: true)
-            }
+            var ids = MLXArray(pendingMTPTokens).reshaped(1, pendingMTPTokens.count)
+            var states = pendingMTPHypers.count == 1
+                ? pendingMTPHypers[0]
+                : concatenated(pendingMTPHypers, axis: 1)
+            pendingMTPTokens.removeAll(keepingCapacity: true)
+            pendingMTPHypers.removeAll(keepingCapacity: true)
 
-            if let firstDraftArr = mtpSeedTokenArr, var curHyper = mtpSeedHyper {
-                mtpDraftArrs.append(firstDraftArr)
-                if let p0 = mtpSeedProbs { mtpDraftProbRows.append(p0) }
-                var curTokArr = firstDraftArr
-                for _ in 1 ..< k {
-                    let (mixed, hyper) = mtp(
-                        hiddenStates: curHyper, nextTokenIds: curTokArr,
-                        embedTokens: model.embedTokens, cache: mCache)
-                    let logits = model.projectLogits(mixed)[0, 0, 0...]
-                    if temperature <= 0 {
-                        curTokArr = argMax(logits, axis: -1).asType(.int32).reshaped([1, 1])
-                    } else {
-                        let p = filteredProbs(logits, temperature: temperature, topP: topP)
-                        curTokArr = categorical(log(maximum(p, MLXArray(Float(1e-12))))).asType(.int32).reshaped([1, 1])
-                        mtpDraftProbRows.append(p.reshaped([1, -1]))
-                    }
-                    curHyper = hyper
-                    mtpDraftArrs.append(curTokArr)
-                    mtpTentativeCount += 1
+            for depth in 0 ..< k {
+                let (mixed, hyper) = mtp(
+                    hiddenStates: states, nextTokenIds: ids,
+                    embedTokens: model.embedTokens, cache: mCache)
+                let logits = draftLogits(mixed.dim(1) == 1 ? mixed : mixed[0..., (-1)..., 0...])
+                if let distribution {
+                    let proposal = distribution.logProbabilities(logits: logits.reshaped(1, -1))
+                    draftLogProbs.append(proposal)
+                    ids = categorical(proposal).asType(.int32).reshaped(1, 1)
+                } else {
+                    ids = argMax(logits, axis: -1).asType(.int32).reshaped(1, 1)
                 }
-                mtpRounds += 1
+                mtpDraftArrs.append(ids)
+                if depth + 1 < k {
+                    states = hyper.dim(1) == 1 ? hyper : hyper[0..., (-1)..., 0...]
+                }
             }
+            mtpTentativeCount = k - 1
+            mtpRounds += 1
         }
 
         // 3c. Single-token fallback if no drafts available.
         if ngramDrafts.isEmpty && mtpDraftArrs.isEmpty {
             if useMTP {
                 let (logits, hyper) = model.forwardWithHyper(bonusTokenArr, cache: cache, checkpoints: nil)
-                let nextTok = sampleLogits(logits[0, 0, 0...], temperature: temperature, topP: topP)
+                let nextTok = sampleToken(logits)
                 eval(hyper)
                 pendingMTPTokens.append(nextTok)
                 pendingMTPHypers.append(hyper)
@@ -391,11 +318,11 @@ func runQwen4SpeculativeGeneration(
                 bonusTokenArr = MLXArray([nextTok]).reshaped([1, 1])
             } else {
                 let logits = model(bonusTokenArr, cache: cache)
-                bonusToken = sampleLogits(logits[0, 0, 0...], temperature: temperature, topP: topP)
+                bonusToken = sampleToken(logits)
                 bonusTokenArr = MLXArray([bonusToken]).reshaped([1, 1])
             }
             ngram.append(bonusToken)
-            if await emitTokens([bonusToken]) { break }
+            finished = await emitTokens([bonusToken])
             continue
         }
 
@@ -419,8 +346,26 @@ func runQwen4SpeculativeGeneration(
         let accepted: Int
         let nextBonus: Int32
         var emittedThisRound: [Int32] = []
-        if temperature <= 0 {
-            let targetPreds = argMax(verifyLogits[0], axis: -1).asType(.int32)
+        if let distribution, ngramDrafts.isEmpty {
+            // Compare in log space so a masked token can never be accepted.
+            let draftFlat = concatenated(mtpDraftArrs, axis: 1).squeezed(axis: 0)
+            let proposal = concatenated(draftLogProbs, axis: 0)
+            let target = distribution.logProbabilities(logits: verifyLogits[0])
+            let prefix = target[..<numDrafts]
+            let column = draftFlat[0..., .newAxis]
+            let logRatio = takeAlong(prefix, column, axis: -1) - takeAlong(proposal, column, axis: -1)
+            let acceptMask = log(MLXRandom.uniform(low: 0.0, high: 1.0, [numDrafts, 1])) .< logRatio
+            let corrections = categorical(qwen4CorrectionLogits(target: prefix, proposal: proposal)).asType(.int32)
+            let bonus = categorical(target[numDrafts]).asType(.int32)
+
+            eval(draftFlat, acceptMask, corrections, bonus, verifyHyper)
+            accepted = acceptMask.asArray(Bool.self).prefix(while: { $0 }).count
+            nextBonus = accepted < numDrafts ? corrections[accepted].item(Int32.self) : bonus.item(Int32.self)
+            emittedThisRound.append(contentsOf: draftFlat.asArray(Int32.self).prefix(accepted))
+            emittedThisRound.append(nextBonus)
+        } else {
+            // Greedy verification or a deterministic n-gram proposal.
+            let targetPreds = sampler.sample(logits: verifyLogits[0]).asType(.int32)
             let drafts: [Int32]
             let preds: [Int32]
             if !ngramDrafts.isEmpty {
@@ -442,51 +387,6 @@ func runQwen4SpeculativeGeneration(
             }
             accepted = acc
             nextBonus = preds[acc]
-            emittedThisRound.append(nextBonus)
-        } else if !ngramDrafts.isEmpty {
-            // Single-eval vectorized target sampling for N-gram drafts at temp > 0.
-            let pTarget = filteredProbs(verifyLogits[0], temperature: temperature, topP: topP)
-            let targetSampled = categorical(log(maximum(pTarget, MLXArray(Float(1e-12))))).asType(.int32)
-            eval(targetSampled, verifyHyper)
-            let preds = targetSampled.asArray(Int32.self)
-            var acc = 0
-            while acc < numDrafts && preds[acc] == ngramDrafts[acc] {
-                emittedThisRound.append(ngramDrafts[acc])
-                acc += 1
-            }
-            accepted = acc
-            nextBonus = preds[acc]
-            emittedThisRound.append(nextBonus)
-        } else {
-            // Single-eval exact Leviathan/Chen speculative rejection sampling on GPU (temp > 0).
-            let draftFlat = concatenated(mtpDraftArrs, axis: 1).squeezed(axis: 0)
-            let pDraftAll = concatenated(mtpDraftProbRows, axis: 0)
-            let pTarget = filteredProbs(verifyLogits[0], temperature: temperature, topP: topP)
-            let pTargetPrefix = pTarget[0 ..< numDrafts]
-            let idxCol = draftFlat[0..., .newAxis]
-            let pTAtDraft = takeAlong(pTargetPrefix, idxCol, axis: -1).squeezed(axis: -1)
-            let pDAtDraft = takeAlong(pDraftAll, idxCol, axis: -1).squeezed(axis: -1)
-            let ratio = minimum(pTAtDraft / maximum(pDAtDraft, MLXArray(Float(1e-12))), MLXArray(Float(1.0)))
-            let u = MLXRandom.uniform(low: 0.0, high: 1.0, [numDrafts])
-            let acceptMask = u .< ratio
-
-            let residual = maximum(pTargetPrefix - pDraftAll, MLXArray(Float(0)))
-            let resSum = residual.sum(axis: -1, keepDims: true)
-            let safeRes = MLX.where(resSum .> MLXArray(Float(1e-8)), residual / maximum(resSum, MLXArray(Float(1e-8))), pTargetPrefix)
-            let corrToks = categorical(log(maximum(safeRes, MLXArray(Float(1e-12))))).asType(.int32)
-            let bonusTok = categorical(log(maximum(pTarget[numDrafts], MLXArray(Float(1e-12))))).asType(.int32)
-
-            eval(draftFlat, acceptMask, corrToks, bonusTok, verifyHyper)
-            let drafts = draftFlat.asArray(Int32.self)
-            let maskVals = acceptMask.asArray(Bool.self)
-            let corrs = corrToks.asArray(Int32.self)
-            var acc = 0
-            while acc < numDrafts && maskVals[acc] {
-                emittedThisRound.append(drafts[acc])
-                acc += 1
-            }
-            accepted = acc
-            nextBonus = acc < numDrafts ? corrs[acc] : bonusTok.item(Int32.self)
             emittedThisRound.append(nextBonus)
         }
 
@@ -517,18 +417,16 @@ func runQwen4SpeculativeGeneration(
         if let mCache = mtpCache {
             if mtpTentativeCount > 0 {
                 _ = mCache[0].trim(mtpTentativeCount)
+                (mCache[0] as? CacheList)?.syncQwen4Offset()
             }
             pendingMTPTokens.append(contentsOf: emittedThisRound)
             pendingMTPHypers.append(verifyHyper[0..., 0 ..< (accepted + 1), 0...])
-            mtpSeedTokenArr = nil
-            mtpSeedProbs = nil
-            mtpSeedHyper = nil
         }
 
         bonusToken = nextBonus
         bonusTokenArr = MLXArray([nextBonus]).reshaped([1, 1])
         ngram.append(contentsOf: emittedThisRound)
-        if await emitTokens(emittedThisRound) { break }
+        finished = await emitTokens(emittedThisRound)
     }
 
     await finishToolProcessor()

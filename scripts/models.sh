@@ -94,7 +94,8 @@ submitted_value() {
         # MLX serves one request; a Splash job registered before lanes existed has no --parallel.
         if (backend=="mlx" || (backend=="splash" && slots==0)) slots=1
         # llama.cpp divides its pool among the slots; every Splash lane may hold the whole window.
-        window=(ctx ~ /^[1-9][0-9]*$/ && ctx+0<=2147483647 && slots ~ /^[124]$/) ? (backend=="splash" ? ctx+0 : int(ctx/slots)) : 0
+        valid_slots=(slots ~ /^[124]$/ || (backend=="splash" && slots=="8"))
+        window=(ctx ~ /^[1-9][0-9]*$/ && ctx+0<=2147483647 && valid_slots) ? (backend=="splash" ? ctx+0 : int(ctx/slots)) : 0
       }
       for (i=1; i<=n; i++) if (argv[i]=="--port") {
         value=argv[i+1]
@@ -313,6 +314,14 @@ runtime_available() {
   if [ "$id" = deepseek ] && [ ! -r "$scripts/deepseek/run.sh" ]; then verdict='blocked The DeepSeek launcher is missing.'; return 1; fi
 }
 
+# Independent BF16 minimum in whole GiB, matching SplashContextPreference.
+# Width eight retains 32 histories, not eight. KV grows within the shared cap.
+splash_charge() {
+  residents=$1
+  if [ "$residents" = 8 ]; then residents=32; fi
+  splash_min_mib=$(((23234 + (ctx * 165 + 8191) / 8192 + 825 + 512 + (residents - 1) * 320 + 512 + 1023) / 1024 * 1024))
+}
+
 capture_profile() {
   [ "$#" != 0 ] || set -- --profile "$id"
   profile=$("$helpers/model-admission" "$@") || {
@@ -331,7 +340,7 @@ capture_profile() {
 $profile
 EOF
   case "$reservation:$ctx" in *[!0-9:]*|0*|*:0*|:*|*:) return 1;; esac
-  case "$mode_kind:$slots:$cache_type" in metal:[124]:q4|metal:[124]:q8|metal:[124]:f16|cpu:1:f16|mlx:1:q4|mlx:1:q8|mlx:1:f16|splash:[124]:bf16) ;; *) return 1;; esac
+  case "$mode_kind:$slots:$cache_type" in metal:[124]:q4|metal:[124]:q8|metal:[124]:f16|cpu:1:f16|mlx:1:q4|mlx:1:q8|mlx:1:f16|splash:[1248]:bf16) ;; *) return 1;; esac
   case "$spec_hint" in ""|off|ngram-simple|mtp|mtp-k1|draft-simple|draft-dflash|draft-dflash2|draft-dflash2-prob|draft-dflash2-code|draft-eagle3|draft-dspark) ;; *) return 1;; esac
   case "$spec_hint:$draft_id" in
     draft-*:none) return 1;;
@@ -361,13 +370,8 @@ EOF
       [ -f "$helpers/splash-worker" ] && [ ! -L "$helpers/splash-worker" ] && [ -x "$helpers/splash-worker" ] || {
       verdict='blocked Cannot verify the bundled Splash helper location.'; return 1
     }
-    # Independently enforce the prepared package's BF16 reservation, as SplashContextPreference
-    # computes it: resident base, the window's KV at 165 MiB per 8,192 tokens, side-prefix room,
-    # the runtime margin, 320 MiB for each lane past the first and 512 MiB outside the engine's
-    # cap, in whole GiB.
     case "$ctx" in
-      4096|8192|16384|32768|65536|131072|262144|524288)
-        splash_min_mib=$(((23234 + (ctx * 165 + 8191) / 8192 + 825 + 512 + (slots - 1) * 320 + 512 + 1023) / 1024 * 1024));;
+      4096|8192|16384|32768|65536|131072|262144|524288) splash_charge "$slots";;
       *) return 1;;
     esac
     [ "$reservation" -ge "$splash_min_mib" ] &&
@@ -411,6 +415,24 @@ memory_request() {
 $jobs
 EOF
   if [ "$1" = --preflight ]; then capture_profile "$@"; return; fi
+  if [ "$mode_kind:$slots" = splash:8 ]; then
+    # Keep the verified settings manifest stable across switch/port retries.
+    # Only the submitted capacity changes. Reuse the same peer claims, never
+    # reread settings or stop another model to obtain optional concurrency.
+    shift 4
+    result=$("$helpers/model-admission" --admit "$id" splash-rotation "$reservation" "$@") ||
+      { verdict='blocked Cannot estimate Splash memory.'; return 1; }
+    case "$result" in
+      'start '?*) return 0;;
+      compact)
+        slots=2
+        splash_charge "$slots"
+        reservation=$splash_min_mib
+        set -- --admit "$id" splash "$reservation" "$@";;
+      'blocked '?*) verdict=$result; return 1;;
+      *) verdict='blocked Invalid response from Splash memory admission.'; return 1;;
+    esac
+  fi
   result=$("$helpers/model-admission" "$@") || { verdict='blocked Cannot estimate model memory.'; return 1; }
 }
 
@@ -423,7 +445,12 @@ plan() {
   # A dash means launchd still holds the job while its process is gone (crash, or a
   # respawn backoff gap). That must not read as "already running": Start has to relaunch it.
   if [ -n "$existing" ] && [ "$existing" != - ]; then verdict='start Already registered; no change needed.'; return; fi
-  capture_profile || return
+  # Restart preflight already accounted for peer reservations when choosing
+  # Splash capacity. Compare like with like after draining the old process.
+  case "${action:-}:${mode_kind:-}" in
+    restart:splash|restart-port:splash) memory_request --preflight "$id" || return;;
+    *) capture_profile || return;;
+  esac
   if [ -n "${approved_profile:-}" ] && [ "$profile" != "$approved_profile" ]; then
     verdict='blocked The model launch profile changed during the operation. Review the new settings and retry.'; return
   fi
@@ -942,7 +969,7 @@ if [ "$#" -gt 0 ]; then
     plan-library-kv)
       profile_slot=0
       plan
-      printf 'context=%s\nbackend=%s\nplan=%s\n' "$profile_slot" "${mode_kind:-default}" "$verdict";;
+      printf 'context=%s\nbackend=%s\nslots=%s\nplan=%s\n' "$profile_slot" "${mode_kind:-default}" "${slots:-}" "$verdict";;
     start|start-anyway|restart|switch|switch-sleeping|stop) mutate "$1";;
     trial) [ "$id" = deepseek41-coder ] || exit 2; mutate trial;;
     *) exit 2;;

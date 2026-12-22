@@ -21,7 +21,7 @@ xcrun swiftc -o "$out/test-worker-framing" workers/mlx-worker/Sources/MLXWorker/
 xcrun swiftc -o "$out/test-splash-chat" workers/splash-worker/SplashChat.swift tests/test_splash_chat.swift
 xcrun swiftc -o "$out/test-splash-agent-api" workers/splash-worker/SplashChat.swift workers/splash-worker/SplashAgentAPI.swift tests/test_splash_agent_api.swift
 xcrun swiftc -o "$out/test-splash-link" workers/splash-worker/EngineLink.swift tests/test_splash_link.swift
-xcrun swiftc -o "$out/test-splash-lanes" workers/splash-worker/SplashChat.swift workers/splash-worker/SplashLifecycle.swift tests/test_splash_lanes.swift
+xcrun swiftc -o "$out/test-splash-lanes" src/Inference/SplashCapacity.swift workers/splash-worker/SplashChat.swift workers/splash-worker/SplashLifecycle.swift tests/test_splash_lanes.swift
 echo "--- running ---"
 "$out/test-hosted-repair"
 "$out/test-runtime-updates"

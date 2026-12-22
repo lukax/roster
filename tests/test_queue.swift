@@ -90,7 +90,7 @@ private final class QueueTransport: URLProtocol {
         let id = Hub.selectedEntryIDs(rev, paths: [first]).first!
         let (ok, profile) = control("next-profile", LocalModel(id: id, name: "Qwen4", logPath: ""))
         guard ok, let next = NextStartProfile(profile, expectedPath: Hub.splashTarget(variant).path),
-              next.backend == .splash, next.slots == ParallelSlotsPreference.splashDefault,
+              next.backend == .splash, next.slots == SplashContextPreference.rotationLanes,
               next.context == SplashContextPreference.automaticCeiling else { throw Failure(message: profile) }
         print("Verified real pinned installation, interrupted companion recovery and Automatic next start: \(profile)")
     }

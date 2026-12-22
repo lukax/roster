@@ -1,0 +1,441 @@
+--- a/runtime/engine/Bootstrap.mm
++++ b/runtime/engine/Bootstrap.mm
+@@ -507,11 +507,12 @@
+   }
+   // The parser and engine consume the same resolved ceiling. In automatic
+   // mode it cannot be known until resource planning has measured the device.
+-  const protocol::ProtocolLimits limits = protocolLimitsFor(
++  protocol::ProtocolLimits limits = protocolLimitsFor(
+       config.resources.model.capabilities, config.nativeLoop.engine.maxContext);
++  limits.batchWidth = resources->memoryPlan().breakdown().maximumBatchWidth;
+   const protocol::ReadyEvent ready =
+       readyEventFor(config.resources.model, config.nativeLoop.engine, limits,
+-                    resources->memoryPlan().breakdown().maximumBatchWidth);
++                    model::ExecutionLimits::stateSlots(limits.batchWidth));
+   std::unique_ptr<NativeRuntime> nativeLoop;
+   try {
+     connectToGovernor(config.nativeLoop.engine, resources->memoryGovernor());
+--- a/runtime/engine/Engine.cpp
++++ b/runtime/engine/Engine.cpp
+@@ -778,7 +778,7 @@
+   const bool lanesFull =
+       std::count_if(requests_.begin(), requests_.end(), [](const auto &entry) {
+         return entry.second.lane.has_value();
+-      }) >= model_.commandLimits().lanes;
++      }) >= model::ExecutionLimits::stateSlots(model_.commandLimits().lanes);
+   const auto waitForLane = [&](uint64_t id, Request &active) {
+     scheduler_.waitForResources(id);
+     deferResourceRetry(active, now, {}, StateFailure::ConcurrencyLimit);
+--- a/runtime/engine/FdTransport.cpp
++++ b/runtime/engine/FdTransport.cpp
+@@ -313,12 +313,16 @@
+   // From here the loop takes the input's end (LoopWake::inputEnded).
+   wake->inputTaken.store(true, std::memory_order_release);
+   bool deferredControl = false;
++  const bool rotating = loop.batchWidth() == model::ExecutionLimits::rotationWidth;
+ 
+   while (!loop.connectionMustClose()) {
+     if (shutdownRequested())
+       return NativeProcessExit::CleanEof;
+     const auto stepStarted = AwakeClock::now();
+-    {
++    // Give simultaneous arrivals up to 3 ms to fill the first command.
++    // Never wait to coalesce while another request is streaming.
++    const bool idle = rotating && !loop.liveRequests() && !loop.commandInFlight();
++    for (;;) {
+       InputReader::Input input = reader_->take();
+       for (; !input.chunks.empty(); input.chunks.pop_front())
+         if (!loop.receive(input.chunks.front()))
+@@ -336,7 +340,18 @@
+         return loop.finishInput() ? NativeProcessExit::CleanEof
+                                   : loopEnded(loop);
+       }
+-    } // What was taken is freed before control, tick and poll.
++      if (!idle || !loop.liveRequests() || loop.liveRequests() >= loop.batchWidth())
++        break;
++      const double remaining = 3.0 - millisecondsSince(stepStarted);
++      if (remaining <= 0.0)
++        break;
++      pollfd descriptor{wake->readFd, POLLIN, 0};
++      if (poll(&descriptor, 1, static_cast<int>(std::ceil(remaining))) <= 0)
++        break;
++      wake->drain();
++      if (shutdownRequested())
++        return NativeProcessExit::CleanEof;
++    }
+ 
+     deferredControl = wake->takeControl() || deferredControl;
+     if (deferredControl && !loop.commandInFlight()) {
+--- a/runtime/engine/NativeRuntime.hpp
++++ b/runtime/engine/NativeRuntime.hpp
+@@ -103,6 +103,8 @@
+   [[nodiscard]] const std::string &engineFailure() const noexcept {
+     return engineFailure_;
+   }
++  [[nodiscard]] uint32_t batchWidth() const noexcept { return limits_.batchWidth; }
++  [[nodiscard]] size_t liveRequests() const noexcept { return telemetry_.size(); }
+   [[nodiscard]] bool commandInFlight() const noexcept {
+     return core_.commandInFlight();
+   }
+--- a/runtime/engine/Protocol.cpp
++++ b/runtime/engine/Protocol.cpp
+@@ -469,12 +469,12 @@
+   return std::nullopt;
+ }
+ 
+-std::optional<ProtocolIssue> validateStart(const StartEvent &event) {
++std::optional<ProtocolIssue> validateStart(const StartEvent &event, const ProtocolLimits &limits) {
+   if (!event.requestId) {
+     return invalidEvent(IssueCode::InvalidRequestId, 0,
+                         "start event request id must be non-zero");
+   }
+-  if (event.lane >= ExecutionLimits::maximumBatchWidth) {
++  if (event.lane >= ExecutionLimits::stateSlots(limits.batchWidth)) {
+     return invalidEvent(IssueCode::InvalidCount, event.requestId,
+                         "start event lane is invalid");
+   }
+@@ -699,8 +699,8 @@
+   return success(writer.take());
+ }
+ 
+-EncodedEvent encodeStart(const StartEvent &event) {
+-  if (auto issue = validateStart(event))
++EncodedEvent encodeStart(const StartEvent &event, const ProtocolLimits &limits) {
++  if (auto issue = validateStart(event, limits))
+     return failure<std::vector<uint8_t>>(std::move(*issue));
+   Writer writer = frameWriter(FrameType::Start, kStartFixedBytes);
+   writer.u64(event.requestId);
+@@ -1113,6 +1113,9 @@
+ } // namespace
+ 
+ std::optional<ProtocolIssue> validateLimits(const ProtocolLimits &limits) {
++  if (!limits.batchWidth || limits.batchWidth > ExecutionLimits::maximumBatchWidth)
++    return makeIssue(FailureClass::ProtocolFatal, IssueCode::LimitExceeded, 0,
++                     "invalid configured batch width");
+   if (limits.maxFramePayloadBytes < kRequestFixedBytes ||
+       limits.maxFramePayloadBytes > kAbsoluteMaxFramePayloadBytes) {
+     return makeIssue(FailureClass::ProtocolFatal, IssueCode::LimitExceeded, 0,
+@@ -1243,7 +1246,7 @@
+           if constexpr (std::is_same_v<T, ReadyEvent>) {
+             return encodeReady(value);
+           } else if constexpr (std::is_same_v<T, StartEvent>) {
+-            return encodeStart(value);
++            return encodeStart(value, limits);
+           } else if constexpr (std::is_same_v<T, PromptProgressEvent>) {
+             return encodePromptProgress(value, limits);
+           } else if constexpr (std::is_same_v<T, TokensEvent>) {
+--- a/runtime/engine/Protocol.hpp
++++ b/runtime/engine/Protocol.hpp
+@@ -120,6 +120,7 @@
+   uint32_t maxMaskWords = 1U << 20;
+   uint32_t maxImageSpans = 1024; // server/protocol.py's MAX_IMAGE_SPANS; checked, sizes nothing
+   uint32_t imagePatchPixels = ops::kImagePatchPixels; // the side of a grid's patch (ImageSpan)
++  uint32_t batchWidth = model::ExecutionLimits::defaultLanes;
+ };
+ 
+ [[nodiscard]] std::optional<ProtocolIssue>
+--- a/runtime/engine/Scheduler.cpp
++++ b/runtime/engine/Scheduler.cpp
+@@ -392,7 +392,10 @@
+   // command. Honor request priority first. Then decode runs while
+   // prefill owes it time, and otherwise the kinds alternate at command
+   // boundaries so equal-priority work cannot starve.
+-  if (decodeDebtMilliseconds_ > 0.0)
++  // In rotation, serve each ready stream once before the next prefill.
++  if (decodeDebtMilliseconds_ > 0.0 ||
++      (config_.limits.lanes == model::ExecutionLimits::rotationWidth &&
++       get(decode->items.front().requestId).lastDecodeDispatch <= prefillDispatchOrder_))
+     return decode;
+   return lastCommittedKind_ == WorkKind::Decode ? std::move(prefill)
+                                                  : std::move(decode);
+@@ -532,7 +535,9 @@
+ }
+ 
+ uint32_t Scheduler::cutRows(const Lane &leader) const {
+-  const uint32_t floor = std::max(kFloorRows, config_.limits.minimumUnitRows);
++  const uint32_t floor = std::max(config_.limits.lanes == model::ExecutionLimits::rotationWidth
++                                      ? 128u * config_.limits.lanes : kFloorRows,
++                                  config_.limits.minimumUnitRows);
+   uint32_t rows = floor;
+   if (measured_) {
+     // The rows the last command ran in G at its time a row, fewer where this
+@@ -762,6 +767,10 @@
+         request.decodeStage = result.nextDecodeStage;
+         request.phase = Phase::WaitingMask;
+       } else {
++        // Prefill just selected its first token. Join the back of the
++        // rotation instead of jumping ahead of streams already waiting.
++        if (config_.limits.lanes == model::ExecutionLimits::rotationWidth)
++          request.lastDecodeDispatch = decodeDispatchOrder_;
+         request.phase = Phase::Decode;
+       }
+       if (request.phase != Phase::Prefill)
+--- a/runtime/model/KvBlockCache.cpp
++++ b/runtime/model/KvBlockCache.cpp
+@@ -32,6 +32,8 @@
+   if (!layout.spillable()) throw std::invalid_argument("the hot block cache needs a layout that can spill");
+   if (options.format.layout() != layout)
+     throw std::invalid_argument("the hot block cache's slot format is another layout's");
++  if (!options.lanes || options.lanes > kLanes)
++    throw std::invalid_argument("invalid hot block cache batch width");
+   if (!options.readers || !options.shape.laneSlots() || !extentPages)
+     throw std::invalid_argument("the hot block cache needs readers, lane slots and extents");
+   return options;
+@@ -90,6 +92,10 @@
+   }
+   // required(n), in whole extents.
+   [[nodiscard]] uint32_t floorExtents(uint32_t lanes) const noexcept {
++    // Floors belong to state slots, but only one command's reads must fit
++    // simultaneously. The location table is sized for the configured width.
++    if (batchWidth == ExecutionLimits::rotationWidth)
++      lanes = std::min(lanes, batchWidth);
+     return KvBlockCache::floorExtents(lanes, shape, pages.extentPages());
+   }
+   // Allocates extents up to `held` extents under one admission of `admit`,
+@@ -113,6 +119,7 @@
+   const kv::SlotFormat format;
+   const std::shared_ptr<SsdReaders> readers;
+   const SparseKvShape shape;
++  const uint32_t batchWidth;
+   const uint32_t extentSlots;
+   const uint32_t targetExtents;
+   kv::PageStorage pages;
+@@ -125,7 +132,7 @@
+ 
+   // The engine thread's: the state lanes that hold a floor, the extents
+   // allocated, and the counts of every completed command.
+-  std::array<bool, kLanes> floors{};
++  std::array<bool, ExecutionLimits::residentSlots> floors{};
+   uint32_t extents = 0;
+   KvReadStats totals;
+ 
+@@ -148,7 +155,7 @@
+ KvBlockCache::Impl::Impl(metal::MetalBackend &backend, metal::AllocationAdmission admission,
+                          const kv::Layout &layout, uint32_t extentPages, const KvBlockCacheOptions &options)
+     : backend(backend), admission(admission), format(checked(layout, extentPages, options).format),
+-      readers(options.readers), shape(options.shape), extentSlots(extentPages << kPlaceBits),
++      readers(options.readers), shape(options.shape), batchWidth(options.lanes), extentSlots(extentPages << kPlaceBits),
+       targetExtents(KvBlockCache::targetExtents(layout, extentPages, options.targetBytes)),
+       pages(backend, std::move(admission), withoutIndex(layout),
+             static_cast<uint32_t>(KvBlockCache::mostPages(layout, extentPages, options.shape, options.targetBytes,
+@@ -320,7 +327,8 @@
+ 
+ ModelMemoryAdmission KvBlockCache::reserveLane(uint32_t stateLane) {
+   Impl &impl = *impl_;
+-  if (stateLane >= kLanes) throw std::out_of_range("the hot block cache has no such lane");
++  if (stateLane >= ExecutionLimits::stateSlots(impl.batchWidth))
++    throw std::out_of_range("the hot block cache has no such lane");
+   if (holdsLane(stateLane)) return {.ok = true};
+   if (const uint32_t held = impl.floorExtents(impl.floorLanes() + 1); held > impl.extents)
+     if (const metal::AllocationResult result = impl.grow(held, impl.admission); !result)
+@@ -347,7 +355,7 @@
+ }
+ 
+ void KvBlockCache::releaseLane(uint32_t stateLane) noexcept {
+-  if (stateLane < kLanes) impl_->floors[stateLane] = false;
++  if (stateLane < ExecutionLimits::stateSlots(impl_->batchWidth)) impl_->floors[stateLane] = false;
+ }
+ 
+ metal::AllocationResult KvBlockCache::growTowardTarget(const metal::AllocationAdmission &admit) {
+--- a/runtime/model/Model.hpp
++++ b/runtime/model/Model.hpp
+@@ -711,6 +711,13 @@
+ // attention-kernel geometry live with their operators.
+ struct ExecutionLimits final {
+   static constexpr uint32_t maximumBatchWidth = SPLASH_MAXIMUM_BATCH_WIDTH;
++  // Roster rotates resident histories only at width eight. Command lanes
++  // and the Metal ABI remain batch-sized, even for the largest state slot.
++  static constexpr uint32_t rotationWidth = 8;
++  static constexpr uint32_t residentSlots = 32;
++  [[nodiscard]] static constexpr uint32_t stateSlots(uint32_t width) noexcept {
++    return width == rotationWidth ? residentSlots : width;
++  }
+   // The rows of a prefill chunk. A prefill command's lanes fill its chunks
+   // one after another, and the runtime lets at most one lane's rows run past
+   // a chunk: a prefill group has one scratch GDN cell for the state between
+--- a/runtime/model/QwenState.hpp
++++ b/runtime/model/QwenState.hpp
+@@ -501,7 +501,7 @@
+   CompositeStateLayout layout_;
+   std::shared_ptr<StateAllocationTracker> allocations_;
+   std::shared_ptr<QwenBufferPool> pool_;
+-  std::array<Lane, ExecutionLimits::maximumBatchWidth> lanes_;
++  std::array<Lane, ExecutionLimits::residentSlots> lanes_;
+   std::shared_ptr<SlotFile> file_;
+   std::shared_ptr<StateStaging> staging_;
+   // Every lane's and state's cell when cells have no bytes; null otherwise.
+--- a/runtime/model/Runtime.cpp
++++ b/runtime/model/Runtime.cpp
+@@ -554,7 +554,7 @@
+   std::unique_ptr<PrefillArena> prefillArena;
+   std::unique_ptr<DecodeArena> decodeArena;
+   // Each lane's page tables (LaneTables::pages), views of its PageTable.
+-  std::vector<std::vector<MetalBuffer>> laneTableViews;
++  std::vector<MetalBuffer> laneTableViews;
+   // Every state lane's penalty words, bound whole: a batch lane reads the row
+   // of its request's state lane, which need not be its own.
+   MetalBuffer penaltyTable;
+@@ -586,7 +586,7 @@
+     std::shared_ptr<ImageRows> rows;
+   };
+   std::vector<std::weak_ptr<const HeldState>> stateHolds;
+-  std::array<PageTableBinding, kLaneCount> pageTableBindings{};
++  std::array<PageTableBinding, ExecutionLimits::residentSlots> pageTableBindings{};
+   ModelTelemetry counters;
+   // Each place that builds a step's command graph; graphs from one site
+   // share a shape.
+@@ -852,11 +852,13 @@
+     prefillArena = std::make_unique<PrefillArena>(backend, geometry, operators);
+     decodeArena = std::make_unique<DecodeArena>(backend, geometry, operators);
+     constexpr uint64_t tableBytes = uint64_t{kMaximumPageTableEntries} * sizeof(SplashKvPage);
+-    for (uint32_t lane = 0; lane < geometry.target.lanes; ++lane) {
++    const uint32_t slots = ExecutionLimits::stateSlots(geometry.target.lanes);
++    const uint32_t pages = kvPages.layout().blockPages();
++    laneTableViews.reserve(uint64_t{slots} * pages);
++    for (uint32_t lane = 0; lane < slots; ++lane) {
+       const MetalBuffer tables = decodeArena->get(lane, DecodeTensor::PageTable);
+-      std::vector<MetalBuffer> &views = laneTableViews.emplace_back();
+-      for (uint32_t page = 0; page < kvPages.layout().blockPages(); ++page)
+-        views.push_back(backend.view(tables, page * tableBytes, tableBytes));
++      for (uint32_t page = 0; page < pages; ++page)
++        laneTableViews.push_back(backend.view(tables, page * tableBytes, tableBytes));
+     }
+     penaltyTable =
+         decodeArena->all(DecodeTensor::PenaltyState);
+@@ -1378,7 +1380,9 @@
+   }
+ 
+   [[nodiscard]] LaneTables laneTables(uint32_t stateLane) const {
+-    return {laneTableViews.at(stateLane), decodeArena->get(stateLane, DecodeTensor::IndexTable)};
++    MetalBuffer index = decodeArena->get(stateLane, DecodeTensor::IndexTable);
++    const uint32_t pages = kvPages.layout().blockPages();
++    return {std::span(laneTableViews).subspan(uint64_t{stateLane} * pages, pages), std::move(index)};
+   }
+ 
+   [[nodiscard]] LaneTables synchronizedTables(Request &entry,
+@@ -3953,7 +3957,8 @@
+ StateAdmission Runtime::begin(const ModelRequest &request) {
+   Impl::VisionRollback rollback{*impl_, impl_->vision};
+   StateAdmission admission = admitIdleLane(
+-      impl_->states, impl_->geometry.target.lanes, [&](uint32_t lane) { return beginAt(request, lane); });
++      impl_->states, ExecutionLimits::stateSlots(impl_->geometry.target.lanes),
++      [&](uint32_t lane) { return beginAt(request, lane); });
+   rollback.committed = admission.granted();
+   return admission;
+ }
+@@ -3990,9 +3995,9 @@
+   }
+   Impl::VisionRollback rollback{*impl_, impl_->vision};
+   std::vector<Impl::ImageState> images;
+-  StateAdmission admission = admitIdleLane(impl_->states, impl_->geometry.target.lanes, [&](uint32_t lane) {
+-    return impl_->activate(request, lane, images);
+-  });
++  StateAdmission admission = admitIdleLane(
++      impl_->states, ExecutionLimits::stateSlots(impl_->geometry.target.lanes),
++      [&](uint32_t lane) { return impl_->activate(request, lane, images); });
+   if (admission.granted()) {
+     entry.stateLane = *admission.lane;
+     entry.resident = true;
+@@ -4008,7 +4013,7 @@
+ }
+ 
+ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane) {
+-  if (!request.id || stateLane >= impl_->geometry.target.lanes || request.prompt.empty()) {
++  if (!request.id || stateLane >= ExecutionLimits::stateSlots(impl_->geometry.target.lanes) || request.prompt.empty()) {
+     throw std::invalid_argument("invalid executor request activation");
+   }
+   if (impl_->requests.contains(request.id)) {
+--- a/runtime/model/RuntimeArenas.cpp
++++ b/runtime/model/RuntimeArenas.cpp
+@@ -365,7 +365,7 @@
+   const auto sizes = decodeTensorBytes(geometry, operators);
+   const uint32_t held = decodeArenaLanes(geometry, operators);
+   for (uint32_t tensor = 0; tensor < sizes.size(); ++tensor) {
+-    const uint32_t shares = decodeTensorLanes(static_cast<DecodeTensor>(tensor), held);
++    const uint32_t shares = decodeTensorLanes(static_cast<DecodeTensor>(tensor), held, geometry.target.lanes);
+     bytes = checkedAdd(bytes, alignUp(checkedMultiply(sizes[tensor], shares, "decode tensor")), "decode arena");
+   }
+   return bytes;
+@@ -410,7 +410,8 @@
+ 
+ uint64_t decodePageTableBytes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators,
+                               uint32_t pages) {
+-  const uint32_t shares = decodeTensorLanes(DecodeTensor::PageTable, decodeArenaLanes(geometry, operators));
++  const uint32_t shares =
++      decodeTensorLanes(DecodeTensor::PageTable, decodeArenaLanes(geometry, operators), geometry.target.lanes);
+   return alignUp(
+       checkedMultiply(bytesFor<SplashKvPage>(uint64_t{kMaximumPageTableEntries} * pages), shares, "decode tensor"));
+ }
+--- a/runtime/model/RuntimeArenas.hpp
++++ b/runtime/model/RuntimeArenas.hpp
+@@ -789,10 +789,17 @@
+     return false;
+   }
+ }
+-// The lanes' shares a decode tensor holds for steps of up to `lanes` lanes: a
+-// row tensor's storage rows (decodeStorageRows) in shares of kDecodeRows, and
+-// each lane's of the others.
+-[[nodiscard]] constexpr uint32_t decodeTensorLanes(DecodeTensor tensor, uint32_t lanes) noexcept {
++// Only these tensors are indexed by persistent state slot rather than by
++// command lane. Scratch and Metal batch layouts stay unchanged.
++[[nodiscard]] constexpr bool residentTensor(DecodeTensor tensor) noexcept {
++  return tensor == DecodeTensor::PageTable || tensor == DecodeTensor::IndexTable ||
++         tensor == DecodeTensor::PenaltyState || tensor == DecodeTensor::GdnTape;
++}
++// `lanes` may include tile padding or describe a partial batch. Only the
++// configured width determines whether a tensor holds rotating state slots.
++[[nodiscard]] constexpr uint32_t decodeTensorLanes(DecodeTensor tensor, uint32_t lanes, uint32_t width) noexcept {
++  if (width == ExecutionLimits::rotationWidth && residentTensor(tensor))
++    return ExecutionLimits::residentSlots;
+   return decodeRowTensor(tensor) ? decodeStorageRows(lanes) / kDecodeRows : lanes;
+ }
+ // The lanes of the decode tensors a draft step of `lanes` lanes binds: its
+@@ -856,7 +863,8 @@
+       uint64_t stride = sizes[tensor];
+       offsets_[tensor] = cursor;
+       sizes_[tensor] = sizes[tensor];
+-      const uint32_t shares = decodeTensorLanes(static_cast<DecodeTensor>(tensor), held_);
++      const auto kind = static_cast<DecodeTensor>(tensor);
++      const uint32_t shares = decodeTensorLanes(kind, held_, geometry_.target.lanes);
+       if (sizes[tensor]) {
+         for (uint32_t lane = 0; lane < shares; ++lane) {
+           tensors_[lane][tensor] = backend_.view(
+@@ -864,7 +872,7 @@
+         }
+         for (uint32_t lanes = 1; lanes <= held_; ++lanes) {
+           slices_[lanes - 1][tensor] = backend_.view(
+-              base_, cursor, uint64_t{decodeTensorLanes(static_cast<DecodeTensor>(tensor), lanes)} * stride);
++              base_, cursor, uint64_t{decodeTensorLanes(kind, lanes, geometry_.target.lanes)} * stride);
+         }
+       }
+       cursor += alignUp(checkedMultiply(stride, shares, "decode tensor"));
+@@ -904,7 +912,7 @@
+   [[nodiscard]] uint32_t lanes() const noexcept { return geometry_.target.lanes; }
+ 
+   [[nodiscard]] metal::MetalBuffer get(uint32_t lane, DecodeTensor tensor) const {
+-    if (lane >= geometry_.target.lanes)
++    if (lane >= (residentTensor(tensor) ? ExecutionLimits::stateSlots(lanes()) : lanes()))
+       throw std::out_of_range("invalid decode lane");
+     return tensors_[lane][static_cast<uint32_t>(tensor)];
+   }
+@@ -970,7 +978,7 @@
+   // The offset in all(DecodeTensor::GdnTape) of state
+   // lane `stateLane`'s tape slot of parity `parity`.
+   [[nodiscard]] uint64_t gdnTapeSlot(uint32_t stateLane, uint32_t parity) const {
+-    if (stateLane >= geometry_.target.lanes || parity > 1)
++    if (stateLane >= ExecutionLimits::stateSlots(lanes()) || parity > 1)
+       throw std::out_of_range("invalid GDN tape slot");
+     return (uint64_t{stateLane} * 2 + parity) * gdnTapeSlotBytes(geometry_);
+   }
+@@ -992,9 +1000,9 @@
+   RuntimeGeometry geometry_;
+   metal::MetalBuffer base_;
+   TargetArena target_;
+-  // The lanes its tensors hold (decodeArenaLanes).
++  // Batch lanes including tile padding (decodeArenaLanes), not state slots.
+   uint32_t held_ = 0;
+-  std::array<std::array<metal::MetalBuffer, decodeTensorCount>, kLaneCount> tensors_{};
++  std::array<std::array<metal::MetalBuffer, decodeTensorCount>, ExecutionLimits::residentSlots> tensors_{};
+   // slices_[lanes - 1][tensor]: batchSlice's views, empty for an unused
+   // tensor.
+   std::array<std::array<metal::MetalBuffer, decodeTensorCount>, kLaneCount> slices_{};

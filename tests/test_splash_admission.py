@@ -136,15 +136,15 @@ class SplashAdmission(unittest.TestCase):
 
             self.assertEqual(call('--splash-install-supported'), 'ok')
 
-            def splash(ctx):
-                return [f'{SPLASH_RESERVATION_MIB[ctx]} splash {ctx} 2 bf16 none none', str(model), '-', '-', str(bundle)]
+            def splash(ctx, slots=8):
+                return [f'{splash_reservation_mib(ctx, slots)} splash {ctx} {slots} bf16 none none', str(model), '-', '-', str(bundle)]
 
             auto = max(ctx for ctx, charge in SPLASH_RESERVATION_MIB.items() if ctx <= 65536 and charge <= budget * 1024)
             self.assertEqual(call('--profile', model_id).splitlines(), splash(auto))
-            # Two lanes without a saved count; a saved 1, 2 or 4 is charged as saved; anything else is the default.
+            # Only Automatic rotates. A saved 2 is a real cap, not an alias for Auto.
             lanes = control / 'parallel' / model_id
             lanes.parent.mkdir()
-            for saved, served in (('1', 1), ('4', 4), ('2', 2), ('3', 2), ('0', 2), ('two', 2)):
+            for saved, served in (('1', 1), ('4', 4), ('2', 2), ('3', 8), ('0', 8), ('two', 8)):
                 with self.subTest(lanes=saved):
                     lanes.write_text(saved + '\n')
                     fits = max(ctx for ctx in SPLASH_RESERVATION_MIB if ctx <= 65536 and splash_reservation_mib(ctx, served) <= budget * 1024)
@@ -165,7 +165,10 @@ class SplashAdmission(unittest.TestCase):
                         self.assertIn('blocked ', call('--preflight', model_id, ok=False))
                     else:
                         other = [str(remaining_mib)] if remaining_mib else []
-                        self.assertEqual(call('--preflight', model_id, *other).splitlines(), splash(ctx))
+                        self.assertEqual(call('--preflight', model_id, *other).splitlines(), splash(ctx, 2))
+                        roomy = int(budget * 1024) - splash_reservation_mib(ctx, 8)
+                        self.assertEqual(call('--preflight', model_id, str(roomy)).splitlines(), splash(ctx))
+                        self.assertEqual(call('--preflight', model_id, str(roomy + 1)).splitlines(), splash(ctx, 2))
                         self.assertIn('blocked ', call('--preflight', model_id, str(remaining_mib + 1), ok=False))
 
             window.write_text('32768\n')

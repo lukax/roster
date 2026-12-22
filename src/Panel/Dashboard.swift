@@ -781,6 +781,7 @@ enum LibraryContract {
     struct Plan: Equatable {
         let slotContext: Int
         let backend: String
+        let slots: Int?
         let plan: String
     }
 
@@ -819,6 +820,7 @@ enum LibraryContract {
         return Plan(
             slotContext: context,
             backend: fields["backend"] ?? "default",
+            slots: fields["slots"].flatMap(Int.init),
             plan: plan
         )
     }

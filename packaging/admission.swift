@@ -20,7 +20,7 @@ private struct Claim {
 // counts, its wired pages, so just the rest of that reservation is still to be taken.
 // The rest of a footprint may be inactive, and so already counted as live, or compressed.
 // Without that evidence, or outside normal memory pressure, a job is charged in full.
-private func plan(physical: Double, metal: Double, live: Double, candidate: Double, claims: [Claim], creditWired: Bool, allowsTrial: Bool = false, compactHeadroom: Bool = false, normalSplash: Bool = false) -> String {
+private func plan(physical: Double, metal: Double, live: Double, candidate: Double, claims: [Claim], creditWired: Bool, allowsTrial: Bool = false, compactHeadroom: Bool = false, normalSplash: Bool = false, rotation: Bool = false) -> String {
     let active = claims.reduce(0) { $0 + $1.reservation }
     let wired = creditWired ? claims.reduce(0) { $0 + min($1.reservation, $1.wired) } : 0
     let reserve = ModelFootprint.reserveGiB(physical: physical)
@@ -30,6 +30,11 @@ private func plan(physical: Double, metal: Double, live: Double, candidate: Doub
     // The physical/Metal budget above still includes the normal OS reserve.
     let margin = normalSplash && active == 0 ? 0.0 : compactHeadroom && active == 0 ? 1.0 : reserve
     let available = min(physical, live) - margin
+    // Optional concurrency must never require a switch, a swap warning, or
+    // borrowing the OS reserve. Re-admit the same window with two slots.
+    if rotation && (!creditWired || candidate + active > budget || candidate + active - wired > available) {
+        return "compact"
+    }
     // The library shows the first clause before launch; the remaining clauses are the full estimate.
     let need = String(format: "needs about %.1f GiB", candidate)
     let registered = String(format: "; registered %.1f GiB", active) + (wired >= 0.05 ? String(format: " (%.1f GiB wired)", wired) : "")
@@ -380,7 +385,7 @@ private struct LaunchProfile {
     let speculation: SpeculationStrategy?
     private var package: URL?
 
-    init(_ id: String, physical: Double, budget: Double) throws {
+    init(_ id: String, physical: Double, budget: Double, registeredGiB: Double = 0) throws {
         func size(_ context: ModelContextInfo, slots: Int) throws -> (ModelContextInfo, KVCacheQuantization, Int, Int) {
             var info = context
             let pref = info.allowsOverrides ? ContextPreference.read(id: id, controlRoot: controlRoot) : .auto
@@ -405,9 +410,10 @@ private struct LaunchProfile {
         }
         if package != nil {
             // Every lane may hold the whole window, so the window is not divided among them.
-            slots = ParallelSlotsPreference.read(id: id, controlRoot: controlRoot, splash: true)
+            let fixed = ParallelSlotsPreference.saved(id: id, controlRoot: controlRoot)
             totalTokens = SplashContextPreference.read(id: id, controlRoot: controlRoot)
-                ?? SplashContextPreference.automatic(budgetGiB: budget, lanes: slots)
+                ?? SplashContextPreference.automatic(budgetGiB: budget, lanes: fixed ?? ParallelSlotsPreference.splashDefault)
+            slots = fixed ?? SplashContextPreference.automaticLanes(for: totalTokens, budgetGiB: budget - registeredGiB)
             reservationMiB = SplashContextPreference.reservationMiB(for: totalTokens, lanes: slots)
             info = ModelContextInfo(trainedContext: totalTokens, defaultTokens: totalTokens, kvBytesPerToken: 0,
                                     baseGiB: Double(reservationMiB) / 1024, budgetGiB: budget,
@@ -804,6 +810,8 @@ struct AdmissionMain {
         var words = args[...]
         let abnormal = words.last == "pressure"
         if abnormal { words.removeLast() }
+        let rotation = words.last == "rotation"
+        if rotation { words.removeLast() }
         let normalSplash = words.last == "normal-splash"
         if normalSplash { words.removeLast() }
         let fixture = words.prefix(4).compactMap(Double.init)
@@ -816,7 +824,7 @@ struct AdmissionMain {
             guard fixture.count == 4, !claims.isEmpty,
                   (fixture + claims.flatMap { [$0.reservation, $0.wired] }).allSatisfy({ $0.isFinite && $0 >= 0 }) else { exit(2) }
             print(plan(physical: fixture[0], metal: fixture[1], live: fixture[2], candidate: fixture[3], claims: claims,
-                       creditWired: !abnormal, normalSplash: normalSplash))
+                       creditWired: !abnormal, normalSplash: normalSplash, rotation: rotation))
             return
         }
         #endif
@@ -839,7 +847,8 @@ struct AdmissionMain {
             (args.count >= 2 && args[0] == "--preflight") {
             do {
                 let limits = try hardwareLimits(), budget = ModelFootprint.budgetGiB(physical: limits.physical, metal: limits.metal)
-                let profile = try LaunchProfile(args[1], physical: limits.physical, budget: budget)
+                let peers = try args.dropFirst(2).reduce(0.0) { try $0 + reservationGiB($1) }
+                let profile = try LaunchProfile(args[1], physical: limits.physical, budget: budget, registeredGiB: peers)
                 if args[0] == "--context-info" || args[0] == "--recommendation-info" {
                     let info = profile.info
                     let mode = info.allowsOverrides ? (info.supportsQuantizedKV ? "adjustable" : "adjustable-f16") : "fixed"
@@ -854,7 +863,7 @@ struct AdmissionMain {
                     }
                 } else {
                     if args[0] == "--preflight" {
-                        let total = try args.dropFirst(2).reduce(Double(profile.reservationMiB) / 1024) { try $0 + reservationGiB($1) }
+                        let total = Double(profile.reservationMiB) / 1024 + peers
                         guard total <= budget else {
                             throw Unavailable("The proposed profile and other registered models exceed the model memory budget. Reduce the settings or stop another model first.")
                         }
@@ -865,7 +874,7 @@ struct AdmissionMain {
             catch { print("blocked Cannot verify installed model record and weights."); exit(1) }
             return
         }
-        guard args.count >= 4, args[0] == "--admit", ["cpu", "metal", "mlx", "splash"].contains(args[2]) else { exit(2) }
+        guard args.count >= 4, args[0] == "--admit", ["cpu", "metal", "mlx", "splash", "splash-rotation"].contains(args[2]) else { exit(2) }
         do {
             let candidate = args[1], cpu = args[2] == "cpu", splash = args[2] == "splash"
             let candidateGiB = try reservationGiB(args[3])
@@ -890,7 +899,7 @@ struct AdmissionMain {
             let normal = claims.isEmpty && (cpu || splash || candidate == CoderModel.id) && pressure
             print(plan(physical: machine.physical, metal: machine.metal, live: machine.live, candidate: candidateGiB, claims: claims,
                        creditWired: pressure, allowsTrial: normal && candidate == CoderModel.id, compactHeadroom: normal && cpu,
-                       normalSplash: normal && splash))
+                       normalSplash: normal && splash, rotation: args[2] == "splash-rotation"))
         } catch let problem as Unavailable { print("blocked " + problem.reason) }
         catch { print("blocked Cannot inspect the machine memory budget.") }
     }

@@ -88,21 +88,6 @@ private let qwen4FusedInjectAndHCNormSource = """
     }
 """
 
-private let qwen4FusedHCMixSource = """
-    const uint k = thread_position_in_grid.x;
-    const uint row = thread_position_in_grid.y;
-    if (k >= H_) return;
-    const device T* up_p = up + (size_t)row * K_;
-    const device T* nm_p = normed + (size_t)row * K_;
-    float acc = 0.0f;
-    for (uint s = 0; s < 4; ++s) {
-        float u = float(up_p[s * H_ + k]);
-        float sig = 1.0f / (1.0f + metal::exp(-u));
-        acc += sig * float(nm_p[s * H_ + k]);
-    }
-    out[(size_t)row * H_ + k] = T(acc * 0.25f);
-"""
-
 private let qwen4FusedHCNormKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
     name: "qwen4_fused_hc_norm",
     inputNames: ["x", "w", "eps"],
@@ -115,13 +100,6 @@ private let qwen4FusedInjectAndHCNormKernel: MLXFast.MLXFastKernel? = MLXFast.me
     inputNames: ["hyper", "branch", "inject", "w", "eps"],
     outputNames: ["h_out", "n_out"],
     source: qwen4FusedInjectAndHCNormSource
-)
-
-private let qwen4FusedHCMixKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
-    name: "qwen4_fused_hc_mix",
-    inputNames: ["up", "normed"],
-    outputNames: ["out"],
-    source: qwen4FusedHCMixSource
 )
 
 private func qwen4FusedHCNorm(_ x: MLXArray, weight: MLXArray, hc: Int, d: Int, eps: Float) -> MLXArray? {
@@ -168,95 +146,7 @@ private func qwen4FusedInjectAndHCNorm(
     return (outs[0].reshaped(hyper.shape), outs[1].reshaped(hyper.shape))
 }
 
-private func qwen4FusedHCMix(up: MLXArray, normed: MLXArray, hc: Int, d: Int) -> MLXArray? {
-    guard hc == 4, let kernel = qwen4FusedHCMixKernel,
-          Device.defaultDevice().deviceType == .gpu,
-          (up.dtype == .bfloat16 || up.dtype == .float16),
-          normed.dtype == up.dtype
-    else { return nil }
-    let K = hc * d
-    let rows = up.size / K
-    guard rows > 0 else { return nil }
-    let out = kernel(
-        [up.reshaped(rows, K), normed.reshaped(rows, K)],
-        template: [("T", up.dtype), ("H_", d), ("K_", K)],
-        grid: (d, rows, 1),
-        threadGroup: (min(256, d), 1, 1),
-        outputShapes: [[rows, d]],
-        outputDTypes: [up.dtype]
-    )[0]
-    return out.reshaped(Array(up.shape.dropLast()) + [d])
-}
-
-// MARK: - Custom Metal Top-K Router Kernel (E=256, K=8, fused top-k + softmax)
-
-private let qwen4RouterTopKSource = """
-    uint row = threadgroup_position_in_grid.y;
-    uint t = thread_position_in_threadgroup.x;
-
-    threadgroup ulong sk[256];
-    threadgroup float top_v[8];
-
-    float v = static_cast<float>(logits[row * 256 + t]);
-    uint b = (v == 0.0f) ? 0u : as_type<uint>(v);
-    uint mono = isnan(v) ? 0xFFFFFFFFu : (b ^ ((uint)(((int)b) >> 31) | 0x80000000u));
-    uint tie = 0xFFFFFFFFu - t;
-    ulong key = (((ulong)mono) << 32) | (ulong)tie;
-    sk[t] = key;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    int above = 0;
-    for (uint j = 0; j < 256; ++j) {
-        above += (sk[j] > key) ? 1 : 0;
-    }
-    if (above < 8) {
-        top_v[above] = v;
-        inds[row * 8 + above] = t;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (t == 0) {
-        float m = top_v[0];
-        for (uint k = 1; k < 8; ++k) {
-            if (top_v[k] > m) m = top_v[k];
-        }
-        float sum = 0.0f;
-        for (uint k = 0; k < 8; ++k) {
-            top_v[k] = exp(top_v[k] - m);
-            sum += top_v[k];
-        }
-        float inv = 1.0f / sum;
-        for (uint k = 0; k < 8; ++k) {
-            weights[row * 8 + k] = top_v[k] * inv;
-        }
-    }
-"""
-
-private let qwen4RouterTopKKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
-    name: "qwen4_router_topk_softmax_256_8",
-    inputNames: ["logits"],
-    outputNames: ["inds", "weights"],
-    source: qwen4RouterTopKSource
-)
-
-private func qwen4FusedRouterTopK(_ logits: MLXArray) -> (indices: MLXArray, weights: MLXArray)? {
-    guard let kernel = qwen4RouterTopKKernel,
-          Device.defaultDevice().deviceType == .gpu,
-          logits.dim(-1) == 256
-    else { return nil }
-    let rows = logits.size / 256
-    guard rows > 0 else { return nil }
-    let flat = logits.reshaped(rows, 256)
-    let outs = kernel(
-        [flat],
-        grid: (256, rows, 1),
-        threadGroup: (256, 1, 1),
-        outputShapes: [[rows, 8], [rows, 8]],
-        outputDTypes: [.uint32, .float32]
-    )
-    let prefix = Array(logits.shape.dropLast())
-    return (outs[0].reshaped(prefix + [8]), outs[1].reshaped(prefix + [8]))
-}
+private let qwen4FusedRouterTopK = Qwen4Router(simd: Qwen4Fast.enabled)
 
 // MARK: - Single-Kernel Checkpointed Gated DeltaNet (Verify Pass)
 
@@ -419,6 +309,7 @@ public final class Qwen4MoESpeculativeCheckpoints {
                 if trim > 0 {
                     _ = list[0].trim(trim)
                     _ = list[1].trim(trim)
+                    list.syncQwen4Offset()
                 }
             } else if let arrays = cache[i] as? ArraysCache {
                 if let conv = linearConvInput[i], let recHist = linearRecHist[i] {
@@ -782,6 +673,14 @@ private final class Qwen4MoERMSNormGated: Module {
 
 // MARK: - QSA sparse attention
 
+// MLX's CacheList does not advance its own offset when a child updates.
+// Prefix reuse requires every layer (including the recurrent ones) to agree.
+extension CacheList {
+    func syncQwen4Offset() {
+        offset = self[0].offset == self[1].offset ? self[0].offset : 0
+    }
+}
+
 private final class Qwen4MoEIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
     override class var serializedClassName: String? { "MLXWorker.Qwen4MoEIndexerKeyCache" }
 
@@ -1143,6 +1042,7 @@ private final class Qwen4MoEAttention: Module {
         let output = attentionWithCacheUpdate(
             queries: queries, keys: keys, values: values, cache: kvCache, scale: scale,
             mask: sparse.map { .array($0) } ?? mask)
+        cache?.syncQwen4Offset()
         return oProj(output.transposed(0, 2, 1, 3).reshaped(B, S, -1) * sigmoid(gate))
     }
 }
@@ -1526,14 +1426,19 @@ private final class Qwen4MoEGatedResidual: Module {
 
     func mixFromNormed(_ normed: MLXArray) -> (mixed: MLXArray, inject: MLXArray?) {
         let down = inputMixWeightDown(normed)
-        let wUp = inputMixWeightUp(silu(down[.ellipsis, ..<lowrank] / Float(hc)))
+        let activated = silu(down[.ellipsis, ..<lowrank] / Float(hc))
         let mixed: MLXArray
-        if let fused = qwen4FusedHCMix(up: wUp, normed: normed, hc: hc, d: d) {
-            mixed = fused
+        if let projected = qwen4NAXMix(activated, normed: normed, up: inputMixWeightUp, hc: hc, d: d) {
+            mixed = projected
         } else {
-            let prefix = Array(wUp.shape.dropLast())
-            let w = sigmoid(wUp).reshaped(prefix + [hc, d])
-            mixed = (w * normed.reshaped(prefix + [hc, d])).mean(axis: -2)
+            let wUp = inputMixWeightUp(activated)
+            if let fused = qwen4FusedHCMix(up: wUp, normed: normed, hc: hc, d: d) {
+                mixed = fused
+            } else {
+                let prefix = Array(wUp.shape.dropLast())
+                let w = sigmoid(wUp).reshaped(prefix + [hc, d])
+                mixed = (w * normed.reshaped(prefix + [hc, d])).mean(axis: -2)
+            }
         }
         guard useCombine else { return (mixed, nil) }
         return (mixed, 2 * sigmoid(down[.ellipsis, lowrank...] / Float(hc)))
@@ -1996,6 +1901,7 @@ private final class Qwen4MoEDecoderLayer: Module {
         let attention = attentionWithCacheUpdate(
             queries: queries, keys: keys, values: pre[4], cache: kvCache, scale: attn.scale,
             mask: sparse.map { .array($0) } ?? mask)
+        cache.syncQwen4Offset()
         return compiledAttentionPost(self, [h, pre[0], attention, pre[2]])[0]
     }
 
@@ -2207,6 +2113,17 @@ public final class Qwen4MoEModel: Module, LLMModel, KVCacheDimensionProvider {
         }
         let mtpCount = mtp?.prepareFusedProjections() ?? 0
         return (gdnCount, attnCount, mlpCount, mtpCount)
+    }
+
+    var draftHead: Qwen4DraftHead? { Qwen4DraftHead(lmHead) }
+
+    func prefillWithHyper(
+        _ inputs: MLXArray, cache: [KVCache], fastHead: Qwen4DraftHead?, finalChunk: Bool
+    ) -> (logits: MLXArray?, hyperStates: MLXArray) {
+        let (mixed, hyper) = model.forwardWithHyper(inputs, cache: cache)
+        guard finalChunk else { return (nil, hyper) }
+        if let fastHead { return (fastHead.lastPromptLogits(mixed), hyper) }
+        return (projectLogits(mixed)[0, -1, 0...], hyper)
     }
 
     public func projectLogits(_ mixed: MLXArray) -> MLXArray {

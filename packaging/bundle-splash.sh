@@ -28,7 +28,7 @@ fi
 resources="$app/Contents/Resources"
 "$repo/packaging/build-splash-engine.sh" "$mode" "$resources"
 /usr/bin/xcrun clang++ -std=c++17 -O2 -arch arm64 -mmacosx-version-min=26.4 -I"$llama/include" -I"$llama/ggml/include" -I"$llama/common" -I"$llama/src" -I"$llama/vendor" -c "$src/EngineBridge.cpp" -o "$work/EngineBridge.o"
-/usr/bin/xcrun swiftc -parse-as-library -O -target arm64-apple-macos26.4 -import-objc-header "$src/EngineBridge.h" "$src"/*.swift "$repo/src/Inference/SplashPackage.swift" "$repo/workers/mlx-worker/Sources/MLXWorker/WorkerHTTPFramer.swift" "$work/EngineBridge.o" "$helpers/libllama.1.dylib" "$helpers/libllama-common.1.dylib" -lc++ -Xlinker -rpath -Xlinker @loader_path -o "$helpers/splash-worker"
+/usr/bin/xcrun swiftc -parse-as-library -O -target arm64-apple-macos26.4 -import-objc-header "$src/EngineBridge.h" "$src"/*.swift "$repo/src/Inference/SplashCapacity.swift" "$repo/src/Inference/SplashPackage.swift" "$repo/workers/mlx-worker/Sources/MLXWorker/WorkerHTTPFramer.swift" "$work/EngineBridge.o" "$helpers/libllama.1.dylib" "$helpers/libllama-common.1.dylib" -lc++ -Xlinker -rpath -Xlinker @loader_path -o "$helpers/splash-worker"
 identity=${CODESIGN_IDENTITY:--}
 /usr/bin/codesign --force --options runtime ${timestamp:-} --sign "$identity" "$resources/splash-engine/splash"
 # Ad-hoc binaries have no Team ID; macOS hardened library validation rejects

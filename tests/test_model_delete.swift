@@ -362,13 +362,16 @@ struct TestModelDelete {
         expect(ParallelSlotsPreference.read(id: id, controlRoot: control) == 2, "parallel 2 round-trip failed")
         try ParallelSlotsPreference.write(1, id: id, controlRoot: control)
         expect(ParallelSlotsPreference.read(id: id, controlRoot: control) == 1, "parallel reset failed")
-        // Splash serves two lanes without a saved count; a saved 1, 2 or 4 is kept, anything else is the default.
-        expect(ParallelSlotsPreference.read(id: id, controlRoot: control, splash: true) == 2, "Splash default should be 2")
+        expect(ParallelSlotsPreference.saved(id: id, controlRoot: control) == nil, "reset left a fixed slot count")
         for saved in [1, 4, 2] {
             try ParallelSlotsPreference.write(saved, id: id, controlRoot: control, splash: true)
             expect(ParallelSlotsPreference.read(id: id, controlRoot: control, splash: true) == saved, "Splash slots \(saved) round-trip failed")
         }
-        expect(ParallelSlotsPreference.read(id: id, controlRoot: control) == 1, "the Splash default must not be saved as a choice")
+        expect(ParallelSlotsPreference.saved(id: id, controlRoot: control) == 2, "explicit two was lost")
+        try ParallelSlotsPreference.write(nil, id: id, controlRoot: control, splash: true)
+        expect(ParallelSlotsPreference.saved(id: id, controlRoot: control) == nil, "Splash Auto retained a fixed count")
+        expect(SplashContextPreference.automaticLanes(for: 65536, budgetGiB: 36) == 8, "rotation did not fit")
+        expect(SplashContextPreference.automaticLanes(for: 65536, budgetGiB: 35.9) == 2, "rotation exceeded its budget")
         try ParallelSlotsPreference.write(1, id: id, controlRoot: control, splash: true)
         expect(ParallelSlotsPreference.read(id: id, controlRoot: control) == 1 && ParallelSlotsPreference.read(id: id, controlRoot: control, splash: true) == 1, "an explicit 1 must hold for Splash")
         let unknown = control.appendingPathComponent("parallel/\(id)")

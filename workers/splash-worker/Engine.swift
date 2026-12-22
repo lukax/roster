@@ -129,11 +129,12 @@ final class SplashEngine: @unchecked Sendable {
     let contextSize: Int
     var samplingDefaults: SplashSampling { tokenizer.samplingDefaults }
     private var stops = Set<Int32>()
-    private let lanes: Int
+    private let residents: Int
 
     init(package: SplashPackage, contextSize: Int, lanes: Int) throws {
         guard (1...1_048_576).contains(contextSize) else { throw SplashEngineError.invalid("Invalid Splash context size.") }
-        self.contextSize = contextSize; self.lanes = lanes
+        self.contextSize = contextSize
+        residents = SplashContextPreference.residents(lanes: lanes)
         tokenizer = try SplashTokenizer(package.target)
         let child = try SplashChild(root: package.root, context: contextSize, lanes: lanes)
         self.child = child
@@ -148,7 +149,7 @@ final class SplashEngine: @unchecked Sendable {
                 guard data.count == 26 + data.u32(22) else { throw SplashEngineError.frame }
                 throw SplashEngineError.transport("Splash could not start (kind \(data[0]), required bytes \(data.u64(2)), budget bytes \(data.u64(10))).")
             }
-            guard kind == 0x100, data.u32(0) == lanes, data.u32(4) == contextSize,
+            guard kind == 0x100, data.u32(0) == residents, data.u32(4) == contextSize,
                   data[8] == 0, data.u32(9) == tokenizer.count, data.u32(13) > 0,
                   data.u32(17) > 0, data.count == 21 + 4 * data.u32(17) else {
                 throw SplashEngineError.transport("Splash READY did not confirm the exact text-only model, context and lanes.")
@@ -270,7 +271,7 @@ final class SplashEngine: @unchecked Sendable {
                     throw callbackError ?? SplashRefusal(code: String(decoding: b[27..<(27 + b.u32(19))], as: UTF8.self), retryable: b[1] == 1,
                                                          promptTokens: tokens.count, fitsTokens: b[14] == 0 ? 0 : b.u32(15))
                 case 0x101:
-                    guard cached == nil, b.u32(8) < lanes, b.u32(12) <= b.u32(16), b.u32(16) <= tokens.count,
+                    guard cached == nil, b.u32(8) < residents, b.u32(12) <= b.u32(16), b.u32(16) <= tokens.count,
                           b[20] <= 2, b[21] <= 1, b[22] <= 3 else { throw SplashEngineError.frame }
                     cached = b.u32(12); matched = b.u32(16)
                     try accept()

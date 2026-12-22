@@ -29,10 +29,11 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/models.sh'
 def splash_reservation_mib(ctx, lanes):
     # Resident base, the window's KV, side-prefix room, runtime margin, 320 MiB a lane past the first
     # and 512 MiB outside the engine's cap, in whole GiB (SplashContextPreference.reservationMiB).
-    return (23234 + (ctx * 165 + 8191) // 8192 + 825 + 512 + (lanes - 1) * 320 + 512 + 1023) // 1024 * 1024
+    states = 32 if lanes == 8 else lanes
+    return (23234 + (ctx * 165 + 8191) // 8192 + 825 + 512 + (states - 1) * 320 + 512 + 1023) // 1024 * 1024
 
 
-# With the two lanes Splash serves by default.
+# With the two lanes used for low-memory starts.
 SPLASH_RESERVATION_MIB = {4096: 25600, 8192: 25600, 16384: 26624, 32768: 26624, 65536: 27648,
                           131072: 28672, 262144: 30720, 524288: 36864}
 assert all(splash_reservation_mib(ctx, 2) == charge for ctx, charge in SPLASH_RESERVATION_MIB.items())
@@ -735,7 +736,7 @@ esac''')
         for flag, value in [('--temp', '0.75'), ('--top-p', '0.90'), ('--min-p', '0.02'), ('--repeat-penalty', '1.15')]:
             self.assertEqual(args[args.index(flag) + 1], value)
 
-    def test_splash_admits_only_supported_windows_and_applies_only_sampling(self):
+    def splash_runtime(self):
         # This private launchctl records argv without registering or executing a worker.
         weights = self.home / 'Models/Hub/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf'
         worker = self.helpers / 'splash-worker'
@@ -746,10 +747,39 @@ case "$1" in
     printf '%s splash %s %s\\n%s\\n%s\\n%s\\n%s\\n' "${CHARGE:-25600}" "${CTX:-4096}" "${FIELDS:-2 bf16 none none}" \
         "$WEIGHTS" "${DRAFT:--}" "${PROJECTOR:--}" "${PACKAGE:-$WEIGHTS.splash}";;
   --verify-splash-runtime) [ -z "$DAMAGED" ] || { echo 'blocked untrusted helper'; exit 1; }; echo ok;;
-  --admit) printf '%s\\n' "$@" > "$HOME/last-admission"; echo 'start fits';;
+  --admit)
+    printf '%s\\n' "$@" > "$HOME/last-admission"
+    if [ "$3" = splash-rotation ]; then echo "${ROTATION:-start fits}"
+    else echo "${COMPACT:-start fits}"; fi;;
   *) exit 1;;
 esac''')
         self.env.update(WEIGHTS=str(weights), IDLE_MINUTES='5')
+        return weights, worker
+
+    def test_splash_rotation_admission_and_compact_restart(self):
+        self.splash_runtime()
+        profile = dict(CTX='65536', CHARGE='36864', FIELDS='8 bf16 none none')
+        self.assertIn('slots=8', self.assert_command('plan-library-kv', A, **profile).splitlines())
+        self.assertIn('slots=2', self.assert_command('plan-library-kv', A, ROTATION='compact', **profile).splitlines())
+        # No switch or swap consent for the optional larger profile. A shortage
+        # even after falling back still requires the ordinary confirmation.
+        self.assertIn('start-anyway', self.assert_command('start', A, code=1, ROTATION='compact',
+                                                         COMPACT='start-anyway insufficient', **profile))
+        self.assertFalse(self.job(A).exists())
+        self.assert_command('start', A, **profile)
+        submitted = self.home / 'job-argv' / (PREFIX + A)
+        for slots, mib in [(8, 36864), (2, 27648)]:
+            if slots == 2:
+                self.assert_command('restart', A, ROTATION='compact', **profile)
+            args = submitted.read_text().splitlines()
+            self.assertEqual(args[1], f'ROSTER_RESERVATION_MIB={mib}')
+            self.assertEqual(args[args.index('--parallel') + 1], str(slots))
+            self.assertEqual(self.assert_command('inspect-library', A).split(maxsplit=6)[3:5], ['65536', 'splash'])
+            mode = 'splash-rotation' if slots == 8 else 'splash'
+            self.assertEqual((self.home / 'last-admission').read_text().splitlines(), ['--admit', A, mode, str(mib)])
+
+    def test_splash_admits_only_supported_windows_and_applies_only_sampling(self):
+        weights, worker = self.splash_runtime()
         for directory, value in [('parallel', '4'), ('ctx', '32768 q4'), ('spec', 'off'), ('draft', B),
                                  ('reasoning', '4096'), ('sampling', '0.6 0.9 0.0 1.0'), ('caps', 'vision')]:
             (self.control / directory).mkdir()
@@ -763,7 +793,7 @@ esac''')
                                  [f'{charge} splash {ctx} 2 bf16 none none', str(weights), '-', '-', str(weights) + '.splash'])
                 self.assertIn('Invalid response', self.assert_command('start', A, code=1, CTX=str(ctx), CHARGE=str(charge - 1)))
                 # Each lane is charged: one lane may reserve less, four must reserve more.
-                for lanes in (1, 4):
+                for lanes in (1, 4, 8):
                     fields = dict(CTX=str(ctx), FIELDS=f'{lanes} bf16 none none')
                     exact = splash_reservation_mib(ctx, lanes)
                     self.assertEqual(self.assert_command('plan-library', A, CHARGE=str(exact), **fields), f'{ctx} splash start fits')
@@ -1501,6 +1531,17 @@ class AdmissionContext(unittest.TestCase):
         ]:
             with self.subTest(live=live, candidate=candidate, active=active):
                 self.assertEqual(plan(live, candidate, active).split()[0], verdict)
+
+    def test_rotation_preserves_headroom_and_never_evicts_a_peer(self):
+        for live, peer, pressure, expected in [
+            (46.24, '0', [], 'start'), (46.23, '0', [], 'compact'),
+            (110, '0', ['pressure'], 'compact'), (110, '61:61', [], 'compact'),
+            (50, '16:15', [], 'start'), (50, '16:8', [], 'compact'),
+        ]:
+            with self.subTest(live=live, peer=peer, pressure=pressure):
+                verdict = subprocess.check_output([self.helper, '128', '96', str(live), '36', peer,
+                                                   'rotation', *pressure], text=True, timeout=3)
+                self.assertEqual(verdict.split()[0], expected)
 
     def test_splash_borrows_headroom_only_for_a_lone_normal_pressure_launch(self):
         for live, need, active, pressure, expected in [

@@ -2,13 +2,13 @@ import Foundation
 
 struct SplashConfig {
     let model: URL, package: URL, alias: String, port: UInt16, context: Int, idleSeconds: Int
-    // Requests the engine serves at once; the rest wait their turn.
+    // The command width is separate from how many histories can remain resident.
     let lanes: Int
-    static let maxLanes = 4
+    var residents: Int { SplashContextPreference.residents(lanes: lanes) }
     // Roster's sampling preset, if any. Otherwise the model's GGUF defaults apply.
     let sampling: (temperature: Float, topP: Float, minP: Float, repetitionPenalty: Float)?
     let idleToken = ProcessInfo.processInfo.environment["ROSTER_IDLE_SWITCH_TOKEN"]
-    static let usage = "splash-worker --model FIRST_GGUF --package PREPARED_DIR --alias ID --host 127.0.0.1 --port N --ctx-size N --sleep-idle-seconds N [--parallel 1-\(maxLanes)] [--temp T --top-p P --min-p M --repeat-penalty R]"
+    static let usage = "splash-worker --model FIRST_GGUF --package PREPARED_DIR --alias ID --host 127.0.0.1 --port N --ctx-size N --sleep-idle-seconds N [--parallel 1-4|8] [--temp T --top-p P --min-p M --repeat-penalty R]"
 
     init(_ args: [String]) throws {
         let expected = Set(["--model", "--package", "--alias", "--host", "--port", "--ctx-size", "--sleep-idle-seconds"])
@@ -23,7 +23,8 @@ struct SplashConfig {
         guard expected.isSubset(of: options.keys), samplers.isSubset(of: options.keys) || samplers.isDisjoint(with: options.keys) else {
             throw SplashHTTPError(400, Self.usage)
         }
-        guard let lanes = Int(options["--parallel"] ?? "1"), (1...Self.maxLanes).contains(lanes) else { throw SplashHTTPError(400, Self.usage) }
+        guard let lanes = Int(options["--parallel"] ?? "1"),
+              (1...4).contains(lanes) || lanes == SplashContextPreference.rotationLanes else { throw SplashHTTPError(400, Self.usage) }
         self.lanes = lanes
         func value(_ key: String, _ range: ClosedRange<Float>) throws -> Float {
             guard let text = options[key], let v = Float(text), v.isFinite, range.contains(v) else { throw SplashHTTPError(400, Self.usage) }
@@ -47,7 +48,7 @@ struct SplashConfig {
     }
 }
 
-// At most `lanes` requests hold the engine at once, each from its wake and tokenization to its
+// At most `residents` requests hold the engine at once, each from its wake and tokenization to its
 // last token. Metadata reads do not reset idle time; sleeping is published only AFTER stop has
 // reaped the resident Metal process.
 final class SplashLanes: @unchecked Sendable {
@@ -67,7 +68,7 @@ final class SplashLanes: @unchecked Sendable {
         // Like llama.cpp with every slot taken, wait for a lane instead of refusing: agents send
         // side requests (titles, compaction) while a turn is generating and must not fail on them.
         // One request starts a stopped engine; the others wait for that engine, not start their own.
-        while (active >= config.lanes || unloading || opening) && !stopping { condition.wait() }
+        while (active >= config.residents || unloading || opening) && !stopping { condition.wait() }
         if stopping { condition.unlock(); throw SplashHTTPError(503, "Worker is stopping") }
         active += 1
         defer { condition.lock(); active -= 1; activity = .now; condition.broadcast(); condition.unlock() }

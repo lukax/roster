@@ -1,6 +1,6 @@
 import Foundation
 
-// Standalone: compile alongside workers/splash-worker/SplashChat.swift and SplashLifecycle.swift.
+// Standalone: compile alongside SplashCapacity.swift, SplashChat.swift and SplashLifecycle.swift.
 // Stand-ins for the engine and its package, so the worker's own admission runs without a model.
 struct SplashPackage {
     let root: URL
@@ -71,8 +71,8 @@ final class SplashEngine: @unchecked Sendable {
                     "--port", "18399", "--ctx-size", "4096", "--sleep-idle-seconds", "1"]
         let preset = ["--temp", "0.7", "--top-p", "0.9", "--min-p", "0.05", "--repeat-penalty", "1.1"]
         expect(try SplashConfig(base).lanes == 1 && SplashConfig(base + ["--parallel", "2"]).lanes == 2)
-        expect(try SplashConfig(preset + ["--parallel", "\(SplashConfig.maxLanes)"] + base).sampling?.temperature == 0.7)
-        for bad in ["0", "\(SplashConfig.maxLanes + 1)", "two", "-1", "2.0"] { rejects(base + ["--parallel", bad]) }
+        expect(try SplashConfig(preset + ["--parallel", "8"] + base).sampling?.temperature == 0.7)
+        for bad in ["0", "5", "7", "9", "32", "two", "-1", "2.0"] { rejects(base + ["--parallel", bad]) }
         rejects(base + ["--parallel", "2", "--parallel", "2"]); rejects(base + ["--parallel"]); rejects(base + Array(preset.prefix(6)))
         rejects(Array(base.dropFirst(2))); rejects(base + ["--slots", "2"])
 
@@ -129,6 +129,12 @@ final class SplashEngine: @unchecked Sendable {
         expect(SplashEngine.peaks == (1, 1), "Loads in flight and engines alive at once: \(SplashEngine.peaks)")
         later.finish(2); again.stop()
         expect(!SplashEngine.all[born + 1].isRunning && later.errors.isEmpty)
+        // The 33rd caller must wait, but the ninth must reach the native scheduler.
+        let rotation = SplashLanes(try SplashConfig(base + ["--parallel", "8"])), burst = Requests()
+        burst.send(33, to: rotation); burst.enter(32)
+        expect(burst.noneEnters && burst.peak == 32 && SplashEngine.all.last?.lanes == 8)
+        burst.finish(1); burst.enter(1); burst.finish(32); rotation.stop()
+        expect(burst.errors.isEmpty && burst.peak == 32)
         print("Splash lanes: admission, queue, wake, idle sleep, engine replacement and stop passed")
     }
 }

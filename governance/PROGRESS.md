@@ -118,6 +118,20 @@ One app module, no framework or package dependency for the directory layout. `sc
 - Round 57: Fixed false-positive and sticky "App signature invalid" alerts during and after updates. Debounced `FSEventStream` bundle-change checks (750 ms), re-armed the watcher on `kFSEventStreamEventFlagRootChanged`, paused watching during update termination (`Controls.swift`), added a 1 s settle retry for watcher-triggered signature checks (`Dependencies.swift`), and auto-cleared stale dependency verification errors from `ModelActivity.pendingError` on healthy recovery (`ModelActivity.swift`, `test_activity.swift`).
 - Round 58: Unified Local Benchmark and Agent Readiness into one single-button suite (`ModelBenchmark.runSuite`, `ModelBenchmarkRow`). Replaced the separate "Agent check" / "Re-run" buttons with one Run/Re-run action with live phase progress and Cancel, added a 3rd strict JSON probe (`jsonAdherence`, backwards-compatible with legacy 2-check records), propagated HTTP errors instead of silently scoring 0/3, displayed transparent per-check pass/fail indicators and Compare-table agent badges, and surfaced saved benchmarks read-only on stopped models (`ModelBenchmark.swift`, `PanelRoutes.swift`, `test_model_delete.swift`).
 
+- Round 59: Opt-in Qwen4 MLX experiment on M5 Max (`ROSTER_QWEN4_FAST=1`). Compare the 256-expert SIMD router, native 6-bit greedy MTP shortlist and tiled prompt projection offline with `sh tests/bench_mlx_qwen4.sh`. Keep the full target verifier, stock MLX dependency and existing worker protocol. Synthetic kernel parity and latency do not establish draft acceptance, long-context correctness or end-to-end throughput; no automatic rollout.
+
+- Round 60: The opt-in M5 Max path fuses Qwen4 hyper-connection up projection and four-stream mixing with Metal tensor operations for aligned BF16 prompt tiles and 8-bit affine weights on macOS 27+. The offline benchmark compares against Roster’s two-stage mixer and checks the fallback boundaries. Keep the standard Swift MLX worker rather than replace its tokenizer and runtime with Darkbloom’s vendored benchmark runner.
+
+- Round 61: Qwen4’s paired attention and indexer caches publish their shared position after prefill, decoding and draft rollback. `tests/test_mlx_qwen4.py` drives both native worker modes with a sparse synthetic checkpoint, including a token outside the draft shortlist, history-dependent answers, streaming and exact-prefix reuse.
+
+- Round 62: Qwen4 draft prefill pairs each target state with the next prompt token per chunk, materializes both caches and keeps the final state for the next token. A one-token or immediate-stop reply leaves a resumable draft cache. The offline worker checks single-token suffixes and cold and warm requests around the 128-row fixture boundary.
+
+- Round 63: Qwen4 uses the native MLX sampling distribution for both draft and target. Sampled MTP handles proposals with a smaller vocabulary by keeping the target’s remaining probability mass in the correction draw. The offline checks cover a forced out-of-shortlist correction, mixed residuals and equal distributions.
+
+- Round 64: Native Qwen4 acceleration defaults on for M5 Max only. `ROSTER_QWEN4_FAST=0` selects the standard worker path. Offline checks cover default, disabled and explicitly enabled launches; real-checkpoint throughput remains unmeasured.
+
+- Round 65: Automatic Splash concurrency rotates up to 32 resident requests through eight-wide Metal batches only when normal pressure, live headroom and registered reservations permit. Otherwise admission checks two slots without shrinking the window or requesting a switch for the optimization. Fixed counts stay fixed. At 64K the reservations are 36 and 27 GiB respectively. The earlier two-lane measurements below describe the compact profile.
+
 ## Offline recovery on this Mac
 
 Keep **both** the trusted `dist/Local Models-this-Mac.zip` and a separate backup of `~/Models` (including `LocalModels/installed` and every model shard). The ZIP contains the app and its inference runtime, not the weights. Protect that backup: it can include chat history.

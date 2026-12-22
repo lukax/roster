@@ -81,13 +81,13 @@ import Foundation
         precondition(LibraryContract.parseInspection("port=bad\nmode=auto\ncontext=0\nstate=stopped\n") == nil)
         precondition(LibraryContract.parseInspection("port=0\nmode=auto\ncontext=0\n") == nil)
         let parsedPlan = LibraryContract.parsePlan(
-            "context=65536\nbackend=splash\nfuture=ignored\nplan=blocked flag --foo=bar\n"
+            "context=65536\nbackend=splash\nslots=8\nfuture=ignored\nplan=blocked flag --foo=bar\n"
         )
         precondition(parsedPlan == LibraryContract.Plan(
-            slotContext: 65536, backend: "splash", plan: "blocked flag --foo=bar"
+            slotContext: 65536, backend: "splash", slots: 8, plan: "blocked flag --foo=bar"
         ))
         precondition(LibraryContract.parsePlan("context=4096\nplan=start fits\n") == LibraryContract.Plan(
-            slotContext: 4096, backend: "default", plan: "start fits"
+            slotContext: 4096, backend: "default", slots: nil, plan: "start fits"
         ))
         precondition(LibraryContract.parsePlan("context=4096\n") == nil)
         let rawHub = "local.roster.hub-6a0b99481f04dd668f146ea7e6e4e1df5069e5eafc8dc2c277ec3b1a8dfe148e"

@@ -911,6 +911,13 @@ struct CatalogBrowser: View {
         }.padding(.vertical, 3)
     }
 
+    private func splashReservationRange(lanes: Int) -> String {
+        let windows = SplashContextPreference.options
+        let low = SplashContextPreference.reservationMiB(for: windows.first!, lanes: lanes) / 1024
+        let high = SplashContextPreference.reservationMiB(for: windows.last!, lanes: lanes) / 1024
+        return "\(low)–\(high) GiB"
+    }
+
     private func confirmation(_ revision: HubRevision) -> some View {
         let budget = self.budget()
         return VStack(alignment: .leading, spacing: 0) {
@@ -933,7 +940,7 @@ struct CatalogBrowser: View {
                     if model.offersSplash, let variant = model.splashVariant {
                         VStack(alignment: .leading, spacing: 4) {
                             Toggle("Include Splash acceleration", isOn: $model.includeSplash)
-                            Text("Uses the verified IQ4_XS revision \(variant.revision.prefix(8)) and a \(SizeText.bytes(Hub.splashExtraBytes)) draft. Text only · \(ParallelSlotsPreference.splashDefault) slots. Automatic context picks the largest window up to 64K that fits the model memory budget; you can select up to 512K in Model settings. Turn off to install the listed revision for llama.cpp.")
+                            Text("Uses the verified IQ4_XS revision \(variant.revision.prefix(8)) and a \(SizeText.bytes(Hub.splashExtraBytes)) draft. Text only. Auto rotates up to \(SplashContextPreference.rotationResidents) streams in groups of \(SplashContextPreference.rotationLanes), or uses \(ParallelSlotsPreference.splashDefault) slots when memory is tight. Context defaults to the largest window up to 64K that fits the budget. Choose up to 512K or fix the slot count in Model settings. Turn off to install the listed revision for llama.cpp.")
                                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }.padding(9).rowSurface()
                     }
@@ -958,7 +965,7 @@ struct CatalogBrowser: View {
                                         .foregroundStyle(.secondary).fixedSize()
                                 }
                                 if model.splashBytes(file) != nil {
-                                    Text("Splash reserves \(SplashContextPreference.reservationMiB(for: SplashContextPreference.options.first!, lanes: ParallelSlotsPreference.splashDefault) / 1024) to \(SplashContextPreference.reservationMiB(for: SplashContextPreference.options.last!, lanes: ParallelSlotsPreference.splashDefault) / 1024) GiB, by context window.")
+                                    Text("Depending on context, Splash reserves \(splashReservationRange(lanes: SplashContextPreference.rotationLanes)) with rotation or \(splashReservationRange(lanes: ParallelSlotsPreference.splashDefault)) with \(ParallelSlotsPreference.splashDefault) slots.")
                                         .font(.caption).foregroundStyle(.secondary)
                                 } else {
                                     let fit = CatalogFit(bytes: file.bytes, budget: budget, workload: model.workload)

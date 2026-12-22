@@ -179,7 +179,8 @@ enum ModelBenchmark {
             case "splash-worker":
                 // A worker registered before lanes existed has no --parallel and serves one request.
                 guard SplashContextPreference.options.contains(pool), value("--package") == path + ".splash",
-                      let n = Int(value("--parallel") ?? "1"), ParallelSlotsPreference.options.contains(n) else { return nil }
+                      let n = Int(value("--parallel") ?? "1"),
+                      ParallelSlotsPreference.options.contains(n) || n == SplashContextPreference.rotationLanes else { return nil }
                 backend = "splash"; slots = n; kv = "bf16"; mtp = false
             case "llama-server":
                 switch value("--gpu-layers") { case "0": backend = "cpu"; case "all": backend = "metal"; default: return nil }

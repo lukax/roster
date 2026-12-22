@@ -4,6 +4,7 @@
 #include <spawn.h>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <unistd.h>
 
 #include "llama.h"
@@ -112,7 +113,7 @@ int splash_spawn(const char * executable, const char * package, const char * hom
     const char * argv[] = { "/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)",
         executable, "serve-native", package, context, budget, "0", "--weights", "original", "--ane", "off",
         "--max-concurrent-requests", lanes, "--kv-format", "bf16", "--idle-release", "off",
-        "--persistent-cache", "off", nullptr };
+        "--decode-share", std::strcmp(lanes, "8") == 0 ? "0" : "0.5", "--persistent-cache", "off", nullptr };
     const char * env[] = { homeEnv.c_str(), "PATH=/nonexistent", "LC_ALL=C", nullptr };
     posix_spawnattr_t attr;
     int error = posix_spawnattr_init(&attr);

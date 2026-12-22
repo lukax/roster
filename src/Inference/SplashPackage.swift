@@ -5,11 +5,6 @@ import Foundation
 // Trust only receipts written outside the supplied model directory. A receipt pins the
 // identities *after* preparation hashed the exact bytes; no multi-GB poll/startup reads.
 struct SplashPackage {
-    /// What a Splash job holds outside the engine's Metal cap: the worker process, 239 MiB at its
-    /// peak with two lanes streaming 196K-token prompts, and slack. Admission reserves it, and the
-    /// worker takes it off the reservation before passing the rest to the engine as its cap.
-    static let outsideEngineMiB = 512
-
     typealias Asset = (bytes: Int64, sha256: String)
     typealias Companion = (repo: String, revision: String, path: String, destination: String, bytes: Int64)
     /// One reviewed GGUF build at a pinned Hub revision. The offsets index the string

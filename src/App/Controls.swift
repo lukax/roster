@@ -1340,6 +1340,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 default: m.submittedReasoningBudget = Int(info.budget).map(ReasoningBudget.tokens)
                 }
                 let state = info.state
+                var plannedSlots: Int?
                 if m.needsSetup {
                     guard PanelModel.registered(state) else { return nil }
                 }
@@ -1347,6 +1348,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     let (known, output) = control("plan-library-kv", m)
                     if known, let planned = LibraryContract.parsePlan(output) {
                         m.slotContext = planned.slotContext
+                        plannedSlots = planned.slots
                         m.isSplash = planned.slotContext > 0 && planned.backend == "splash"
                         m.plan = planned.plan
                     } else { m.plan = "blocked Could not verify the launch profile." }
@@ -1357,14 +1359,11 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     if !records.isEmpty {
                         if PanelModel.verifiedEndpointState(state), let worker = ModelBenchmark.Worker.inspect(id: m.id, path: path, port: port, pid: m.workerPID) {
                             m.benchmark = records.first { $0.matches(worker.config) }
-                        } else if m.isSplash {
-                            if state == "stopped", let artifact = Hub.benchmarkIdentity(path: path, mlx: false) {
-                                let config = ModelBenchmarkResult.Config(modelID: m.id, artifact: artifact, backend: "splash",
-                                    contextTokens: m.slotContext, kvCache: "bf16",
-                                    parallelSlots: ParallelSlotsPreference.read(id: m.id, controlRoot: controlRoot, splash: true),
-                                    draftPath: path + ".splash", mtp: false, generation: nil)
-                                m.benchmark = records.first { $0.matches(config) }
-                            }
+                        } else if m.isSplash, let plannedSlots, let artifact = Hub.benchmarkIdentity(path: path, mlx: false) {
+                            let config = ModelBenchmarkResult.Config(modelID: m.id, artifact: artifact, backend: "splash",
+                                contextTokens: m.slotContext, kvCache: "bf16", parallelSlots: plannedSlots,
+                                draftPath: path + ".splash", mtp: false, generation: nil)
+                            m.benchmark = records.first { $0.matches(config) }
                         }
                     }
                 }
