@@ -576,15 +576,17 @@ struct SettingsSwitchRow: View {
     }
 }
 
-struct VisionIndicator: View {
+struct ModelIndicator: View {
+    let symbol: String
+    let title: String
     let detail: String
 
     var body: some View {
-        Image(systemName: "eye")
+        Image(systemName: symbol)
             .font(.callout).foregroundStyle(.secondary)
             .frame(width: 20, height: 20).contentShape(Rectangle())
-            .accessibilityLabel("Vision").accessibilityValue(detail)
-            .help("Vision: \(detail)")
+            .accessibilityLabel(title).accessibilityValue(detail)
+            .help("\(title): \(detail)")
     }
 }
 

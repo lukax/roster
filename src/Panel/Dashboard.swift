@@ -563,15 +563,6 @@ struct Dashboard: View {
     }
 
     @ViewBuilder private func statusLine(_ m: PanelModel, _ i: Int) -> some View {
-        if let path = m.sharedFolderPath {
-            let name = URL(fileURLWithPath: path).lastPathComponent
-            HStack(spacing: 5) {
-                Image(systemName: "folder.fill").accessibilityHidden(true)
-                Text(verbatim: name.isEmpty ? path : name).lineLimit(1).truncationMode(.middle)
-                    .accessibilityLabel("Workspace folder: \(path)")
-                Text(WorkspaceFolder.accessEnabled && ModelToolAccess.readEnabled(m.id) ? "· Workspace" : "· Access off").fixedSize()
-            }.font(.caption).foregroundStyle(.secondary).help("Configured Workspace folder: \(path)")
-        }
         if let warning = m.healthWarning {
             Button { act(.modelSettings(m.id)) } label: {
                 Label(warning, systemImage: "exclamationmark.triangle.fill")

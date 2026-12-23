@@ -861,7 +861,7 @@ struct ModelPanel: View {
             .accessibilityValue(model.benchmark?.compactDecode ?? "Not measured")
         }
         if model.hasVision {
-            VisionIndicator(detail: model.endpointVerified ? "This worker accepts image input." : "The selected launch profile includes image input.")
+            ModelIndicator(symbol: "eye", title: "Vision", detail: model.endpointVerified ? "This worker accepts image input." : "The selected launch profile includes image input.")
         }
         ForEach(model.roles) { role in
             Text(role.rawValue).modelPill()
@@ -881,6 +881,19 @@ struct ModelPanel: View {
             VStack(alignment: .leading, spacing: 4) {
                 FlowLayout(spacing: 6) {
                     modelChips(model, preview: preview, backendEditor: editor, showControls: showControls)
+                    if !showControls, let path = model.sharedFolderPath {
+                        let access = WorkspaceFolder.accessEnabled
+                        let readable = access && ModelToolAccess.readEnabled(model.id)
+                        let hint = access ? "Click to change folder" : "Enable Workspace folder access in App Settings"
+                        Button {
+                            FolderSetting.chooseFolder(for: model, presentFilePanel: presentFilePanel) { shareFolder(model.id, $0) }
+                        } label: {
+                            ModelIndicator(symbol: readable ? "folder" : "folder.badge.minus", title: "Workspace folder",
+                                           detail: "\(path) · \(readable ? "Read-only" : "Access off")\n\(hint)")
+                        }
+                        .buttonStyle(.plain).disabled(!access)
+                        .accessibilityLabel("Change Workspace folder for \(model.name)")
+                    }
                 }
                 benchmarkError(model)
                 if let editor, !editor.form.problem.isEmpty {
@@ -1218,7 +1231,7 @@ private struct FolderSetting: View {
     let model: PanelModel, save: (String) -> Void, revoke: () -> Void
     let presentFilePanel: PresentFilePanel
 
-    private func chooseFolder() {
+    static func chooseFolder(for model: PanelModel, presentFilePanel: PresentFilePanel, save: @escaping (String) -> Void) {
         let picker = NSOpenPanel()
         picker.title = "Choose Workspace folder"
         picker.canChooseFiles = false
@@ -1229,7 +1242,6 @@ private struct FolderSetting: View {
         }
         presentFilePanel(picker) {
             guard let url = picker.url else { return }
-            draft.path = url.path
             save(url.path)
         }
     }
@@ -1244,7 +1256,12 @@ private struct FolderSetting: View {
             }
             HStack(spacing: 6) {
                 TextField("Existing folder path", text: $draft.path).textFieldStyle(.roundedBorder).disabled(!WorkspaceFolder.accessEnabled)
-                Button("Choose…", action: chooseFolder).disabled(!WorkspaceFolder.accessEnabled)
+                Button("Choose…") {
+                    Self.chooseFolder(for: model, presentFilePanel: presentFilePanel) { path in
+                        draft.path = path
+                        save(path)
+                    }
+                }.disabled(!WorkspaceFolder.accessEnabled)
             }.controlSize(.small)
             HStack(spacing: 6) {
                 Button("Share folder…") { save(draft.path) }.disabled(!WorkspaceFolder.accessEnabled || draft.path.isEmpty)
