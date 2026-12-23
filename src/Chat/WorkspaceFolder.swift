@@ -1,6 +1,32 @@
 import Darwin
 import Foundation
 
+// Fetch and read preferences belong to the model. Creating a file is never a saved grant.
+enum ModelToolAccess {
+    case fetch, read, fileRequests
+
+    static func fetchEnabled(_ modelID: String) -> Bool {
+        UserDefaults.standard.object(forKey: "ModelFetchEnabled.\(modelID)") as? Bool ?? true
+    }
+
+    static func readEnabled(_ modelID: String) -> Bool {
+        UserDefaults.standard.object(forKey: "ModelWorkspaceReadEnabled.\(modelID)") as? Bool ?? true
+    }
+
+    static func setFetchEnabled(_ enabled: Bool, for modelID: String) {
+        UserDefaults.standard.set(enabled, forKey: "ModelFetchEnabled.\(modelID)")
+    }
+
+    static func setReadEnabled(_ enabled: Bool, for modelID: String) {
+        UserDefaults.standard.set(enabled, forKey: "ModelWorkspaceReadEnabled.\(modelID)")
+    }
+
+    static func forget(_ modelID: String) {
+        UserDefaults.standard.removeObject(forKey: "ModelFetchEnabled.\(modelID)")
+        UserDefaults.standard.removeObject(forKey: "ModelWorkspaceReadEnabled.\(modelID)")
+    }
+}
+
 private struct WorkspaceAccessError: LocalizedError {
     let errorDescription: String?
     init(_ message: String) { errorDescription = message }

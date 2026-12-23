@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { createAssistantMessageEventStream, streamSimple, type AssistantMessageEventStream,
+import { createAssistantMessageEventStream, Effort, streamSimple, type AssistantMessageEventStream,
 	type Context, type SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
@@ -43,14 +43,53 @@ async function endpoint(id: string) {
 	return port >= 1024 && port <= 65535 ? { url: `http://127.0.0.1:${port}`, status: match![2] === "sleeping" ? "sleep" : "ready" } : undefined;
 }
 
-async function modelRows(url: string): Promise<unknown[] | undefined> {
-	const response = await fetch(`${url}/v1/models`, { redirect: "error", signal: AbortSignal.timeout(2000) });
+async function metadata(url: string): Promise<unknown> {
+	const response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(2000) });
 	if (!response.ok) throw new Error(`Model metadata: HTTP ${response.status}`);
-	const body: unknown = await response.json();
+	return response.json();
+}
+
+async function modelRows(url: string): Promise<unknown[] | undefined> {
+	const body = await metadata(`${url}/v1/models`);
 	return body && typeof body === "object" && "data" in body && Array.isArray(body.data) ? body.data : undefined;
 }
 
 type ModelRow = { id: string; meta: { n_ctx: number } };
+type RouterModel = ModelRow & {
+	roster_name: string;
+	roster_status?: unknown;
+	roster_capabilities?: { vision?: unknown; thinking?: unknown };
+};
+
+function routerFeatures(row: RouterModel) {
+	const { vision, thinking } = row.roster_capabilities ?? {};
+	return { vision: vision === true, thinking: thinking === true };
+}
+
+// Older workers expose the template but not an explicit thinking switch.
+// Only a variable in a Jinja expression or statement counts, not prose or comments.
+function templateSwitch(template: unknown) {
+	if (typeof template !== "string") return false;
+	for (const [tag] of template.matchAll(/\{#[\s\S]*?#\}|\{%[\s\S]*?%\}|\{\{[\s\S]*?\}\}/g)) {
+		if (tag.startsWith("{#") || !tag.includes("enable_thinking")) continue;
+		if (/\benable_thinking\b/.test(tag.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, ""))) return true;
+	}
+	return false;
+}
+
+async function workerFeatures(url: string) {
+	// The worker's /v1/models capabilities can be overridden by the operator.
+	const props = await metadata(`${url}/props`).catch(() => undefined) as {
+		modalities?: { vision?: unknown };
+		chat_template_caps?: { supports_thinking?: unknown };
+		chat_template?: unknown;
+	} | undefined;
+	const thinking = props?.chat_template_caps?.supports_thinking;
+	return {
+		vision: props?.modalities?.vision === true,
+		thinking: typeof thinking === "boolean" ? thinking : templateSwitch(props?.chat_template),
+	};
+}
 
 function validModel(row: unknown): row is ModelRow {
 	if (!row || typeof row !== "object" || !("id" in row) || typeof row.id !== "string" || !row.id.trim()) return false;
@@ -59,7 +98,7 @@ function validModel(row: unknown): row is ModelRow {
 		&& Number.isSafeInteger(meta.n_ctx) && meta.n_ctx >= 2;
 }
 
-function isRouterModel(row: unknown): row is ModelRow & { roster_name: string; roster_status?: unknown } {
+function isRouterModel(row: unknown): row is RouterModel {
 	return validModel(row) && "roster_name" in row && typeof row.roster_name === "string" && !!row.roster_name.trim();
 }
 
@@ -74,10 +113,10 @@ async function describe(id: string) {
 	const target = await endpoint(id);
 	if (!target) return;
 	const { url, status } = target;
-	const rows = await modelRows(url);
+	const [rows, features] = await Promise.all([modelRows(url), workerFeatures(url)]);
 	const row = rows?.[0];
 	if (rows?.length !== 1 || !validModel(row)) return;
-	return { id, name: row.id, status, wire: row.id, url, context: row.meta.n_ctx, unified: false };
+	return { id, name: row.id, status, wire: row.id, url, context: row.meta.n_ctx, unified: false, ...features };
 }
 
 async function discover() {
@@ -88,7 +127,7 @@ async function discover() {
 			ids: new Set(rows.map(row => row.id)),
 			models: rows.map(row => ({ id: row.id, name: row.roster_name,
 				status: typeof row.roster_status === "string" && ["ready", "sleep", "loading", "stopped"].includes(row.roster_status) ? row.roster_status : "",
-				wire: row.id, url, context: row.meta.n_ctx, unified: true })),
+				wire: row.id, url, context: row.meta.n_ctx, unified: true, ...routerFeatures(row) })),
 		};
 	}
 	// A session launched against the unified API must not silently rediscover
@@ -112,7 +151,7 @@ function pickerID(id: string, wire: string, ids: Set<string>) {
 	return `${label}-${id.slice(4, end)}`;
 }
 
-// Qwen can cycle through the same short lines in a changing order. Neither an exact
+// Models can cycle through the same short lines in a changing order. Neither an exact
 // suffix cycle nor a repeated tool call is necessary. Check overlapping windows so
 // the decision is independent of how the server splits reasoning across SSE events.
 class ReasoningLoop {
@@ -141,15 +180,15 @@ class ReasoningLoop {
 	}
 }
 
-// A resumed session can already contain a loop. Filter only the affected thinking
-// blocks on the way out, never the saved transcript, answers, calls or tool results.
-function replayContext(context: Context) {
+// A resumed session can contain loops or switch to a model without reasoning
+// replay. Filter only outgoing thinking blocks, never answers, calls or results.
+function replayContext(context: Context, replay: boolean) {
 	let messages: Context["messages"] | undefined;
 	for (const [i, message] of context.messages.entries()) {
 		if (message.role !== "assistant") continue;
 		let content: typeof message.content | undefined;
 		for (const [j, block] of message.content.entries()) {
-			if (block.type === "thinking" && new ReasoningLoop().push(block.thinking)) {
+			if (block.type === "thinking" && (!replay || new ReasoningLoop().push(block.thinking))) {
 				content ??= message.content.slice(0, j);
 			} else content?.push(block);
 		}
@@ -161,12 +200,14 @@ function replayContext(context: Context) {
 	return messages ? { ...context, messages } : context;
 }
 
-function guardedStream(context: Context, options: SimpleStreamOptions | undefined,
+// Undefined means no thinking protocol; false disables this turn, not history replay.
+function guardedStream(context: Context, options: SimpleStreamOptions | undefined, thinking: boolean | undefined,
 	open: (context: Context, signal: AbortSignal | undefined, recovery: boolean) => AssistantMessageEventStream) {
 	const caller = options?.signal;
+	if (thinking === undefined) return open(replayContext(context, false), caller, false);
 	if (options?.loopGuard?.enabled === false || process.env.PI_NO_THINKING_LOOP_GUARD === "1") return open(context, caller, false);
-	const clean = replayContext(context);
-	if (!options?.reasoning || options.disableReasoning || options.forceReasoningOff) return open(clean, caller, false);
+	const clean = replayContext(context, true);
+	if (!thinking) return open(clean, caller, false);
 
 	const output = createAssistantMessageEventStream();
 	async function forward() {
@@ -211,7 +252,9 @@ export default async function roster(pi: ExtensionAPI) {
 			models: Array.from(routes, ([selector, r]) => {
 				const safeContext = r.context >= 16384 ? Math.floor(r.context * 0.9) : r.context;
 				return {
-					id: selector, name: displayName(r), input: ["text"], reasoning: true,
+					id: selector, name: displayName(r), input: r.vision ? ["text", "image"] : ["text"], reasoning: r.thinking,
+					// A template switch is binary, not evidence of multiple effort levels.
+					thinking: r.thinking ? { mode: "effort", efforts: [Effort.High], requiresEffort: false } : undefined,
 					contextWindow: safeContext, maxTokens: Math.min(32768, Math.floor(safeContext / 2)),
 					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 				};
@@ -219,36 +262,45 @@ export default async function roster(pi: ExtensionAPI) {
 			streamSimple(model, context, options) {
 				const route = routes.get(model.id);
 				if (!route) throw new Error("Model no longer registered. Run /roster in omp.");
-				// Thinking follows omp's level through the template switch, and each turn's reasoning
-				// returns with its history: a model that cannot read why it made a call makes it again.
-				return guardedStream(context, options, (history, signal, recovery) => streamSimple({
+				const thinking = route.thinking
+					? !!options?.reasoning && !options.disableReasoning && !options.forceReasoningOff
+					: undefined;
+				return guardedStream(context, options, thinking, (history, signal, recovery) => streamSimple({
 					...model, api: "openai-completions", id: route.wire, baseUrl: `${route.url}/v1`,
+					input: route.vision ? ["text", "image"] : ["text"], reasoning: route.thinking,
+					// The only verified control is enable_thinking, not OpenAI reasoning_effort.
 					compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: "max_tokens",
-						supportsReasoningParams: true, thinkingFormat: "qwen", reasoningDisableMode: "qwen-enable-thinking-false",
-						replayReasoningContent: true, qwenPreserveThinking: true } }, history, {
-					...options, signal, apiKey: "roster-local",
+						supportsReasoningParams: false, replayReasoningContent: route.thinking } }, history, {
+					...options, signal, apiKey: "roster-local", reasoning: route.thinking ? options?.reasoning : undefined,
 					// A replaced listener must never redirect a prompt away from this loopback route.
 					fetch: (input, init) => fetch(input, { ...init, redirect: "manual" }),
 					async onPayload(payload, target) {
 						const final = (await options?.onPayload?.(payload, target)) ?? payload;
+						// A restart can change the loaded projector or template without moving the route.
+						let current;
 						if (route.unified) {
-							if (await routerURL() !== route.url || !(await routerRows(route.url))?.some(r => r.id === route.id)) {
-								throw new Error("Roster router or model changed. Run /roster to refresh.");
+							const row = await routerURL() === route.url && (await routerRows(route.url))?.find(r => r.id === route.id);
+							if (!row) throw new Error("Roster router or model changed. Run /roster to refresh.");
+							current = routerFeatures(row);
+						} else {
+							if ((await endpoint(route.id))?.url !== route.url) {
+								throw new Error("Roster model stopped or moved. Start it in Roster, then run /roster.");
 							}
-						} else if ((await endpoint(route.id))?.url !== route.url) {
-							throw new Error("Roster model stopped or moved. Start it in Roster, then run /roster.");
+							current = route.vision || route.thinking ? await workerFeatures(route.url) : route;
 						}
-						if (final && typeof final === "object" && !Array.isArray(final)) {
+						if ((route.vision && !current.vision) || (route.thinking && !current.thinking)) {
+							throw new Error("Roster model capabilities changed. Run /roster to refresh.");
+						}
+						if (thinking !== undefined && final && typeof final === "object" && !Array.isArray(final)) {
 							// A template thinks when nothing says otherwise. State omp's choice in both
 							// places the workers read it, so thinking is on only when omp asked for it.
 							const body = final as Record<string, unknown>;
 							const kwargs = body.chat_template_kwargs && typeof body.chat_template_kwargs === "object"
 								? (body.chat_template_kwargs as Record<string, unknown>) : undefined;
-							const thinking = (body.enable_thinking ?? kwargs?.enable_thinking) === true;
 							const request: Record<string, unknown> = { ...body, enable_thinking: thinking,
 								chat_template_kwargs: { ...(kwargs ?? {}), enable_thinking: thinking } };
 							if (recovery && thinking) {
-								// Toggling thinking changes the very first Qwen template token,
+								// Toggling thinking can change the very first template token,
 								// invalidating the entire cached prompt. Cap just this retry instead.
 								const budget = body.reasoning_budget_tokens ?? body.thinking_budget_tokens;
 								delete request.thinking_budget_tokens;

@@ -84,12 +84,13 @@ struct TestModelDelete {
 
     // Exercise the planner's stat-based receipt contract on sparse local fixtures.
     // No real weights are read, copied, downloaded or sent to the user's Trash.
-    private static func checkPreparedRemoval(root: URL, control: URL, home: URL) throws {
-        let fm = FileManager.default, folder = root.appendingPathComponent("Hub/org/prepared")
-        let variant = SplashPackage.original, shard = folder.appendingPathComponent(variant.first)
+    private static func checkPreparedRemoval(root: URL, control: URL, home: URL, vision: Bool) throws {
+        let fm = FileManager.default, folder = root.appendingPathComponent(vision ? "Hub/org/vision" : "Hub/org/prepared")
+        let variant = vision ? SplashPackage.original.withVision : SplashPackage.original
+        let shard = folder.appendingPathComponent(variant.first)
         let bundle = shard.appendingPathExtension("splash")
         let privateMode: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
-        for path in ["target", "tokenizer", "draft"] {
+        for path in ["target", "tokenizer", "draft"] + (vision ? ["vision"] : []) {
             try fm.createDirectory(at: bundle.appendingPathComponent(path), withIntermediateDirectories: true, attributes: privateMode)
         }
         try fm.setAttributes(privateMode, ofItemAtPath: bundle.path)
@@ -124,11 +125,15 @@ struct TestModelDelete {
         }
         expect(try Data(contentsOf: extra) == Data([1]), "user file lost on refused removal")
         try fm.removeItem(at: extra)
-        let trashed = home.appendingPathComponent("Prepared removal")
+        let trashed = home.appendingPathComponent(vision ? "Vision removal" : "Prepared removal")
         try Hub.trashManagedModel(try review(), drain: { _ in }, moveToTrash: { try fm.moveItem(at: $0, to: trashed) })
         expect(!fm.fileExists(atPath: bundle.path) && !fm.fileExists(atPath: receipt.path) &&
                fm.fileExists(atPath: trashed.appendingPathComponent(variant.directoryName + "/draft/model.safetensors").path),
                "verified prepared bundle must be recoverable in Trash without leaving a duplicate library entry")
+        if vision {
+            let projector = trashed.appendingPathComponent(variant.directoryName + "/" + SplashPackage.visionCompanion.destination)
+            expect(fm.fileExists(atPath: projector.path), "vision projector must be recoverable with the prepared model")
+        }
     }
 
     @MainActor static func main() async throws {
@@ -279,7 +284,8 @@ struct TestModelDelete {
         expect(ReasoningBudget.read(id: id, controlRoot: control) == .runtimeDefault, "reasoning sidecar should be removed")
         expect(SplashPreference.read(id: id, controlRoot: control) == .automatic, "re-import must not inherit a backend override")
         expect(SplashContextPreference.read(id: id, controlRoot: control) == nil, "re-import must not inherit a larger Splash reservation")
-        try checkPreparedRemoval(root: root, control: control, home: home)
+        try checkPreparedRemoval(root: root, control: control, home: home, vision: false)
+        try checkPreparedRemoval(root: root, control: control, home: home, vision: true)
 
         // 4. Folder-indexed model (sourceRoot != nil) must NEVER be deleted
         let extDir = home.appendingPathComponent("ExternalModels", isDirectory: true)

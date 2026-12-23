@@ -778,6 +778,21 @@ esac''')
             mode = 'splash-rotation' if slots == 8 else 'splash'
             self.assertEqual((self.home / 'last-admission').read_text().splitlines(), ['--admit', A, mode, str(mib)])
 
+    def test_splash_vision_requires_packaged_projector_and_capacity(self):
+        weights, _ = self.splash_runtime()
+        projector = str(weights) + '.splash/vision/mmproj.gguf'
+        profile = dict(CTX='65536', FIELDS='8 bf16 none none')
+        charge = str(splash_reservation_mib(65536, 8) + 3072)
+        self.assert_command('start', A, code=1, CHARGE=charge, PROJECTOR=str(weights), **profile)
+        self.assert_command('start', A, code=1, CHARGE=str(int(charge) - 1), PROJECTOR=projector, **profile)
+        self.assertFalse(self.job(A).exists())
+        self.assertIn('vision=1', self.assert_command('plan-library-kv', A, CHARGE=charge, PROJECTOR=projector, **profile))
+        self.assert_command('start', A, ROTATION='compact', CHARGE=charge, PROJECTOR=projector, **profile)
+        args = (self.home / 'job-argv' / (PREFIX + A)).read_text().splitlines()
+        self.assertEqual(args[1], f'ROSTER_RESERVATION_MIB={splash_reservation_mib(65536, 2) + 3072}')
+        self.assertEqual(args[args.index('--mmproj') + 1], projector)
+        self.assertIn('vision=1', self.assert_command('inspect-library-kv', A))
+
     def test_splash_admits_only_supported_windows_and_applies_only_sampling(self):
         weights, worker = self.splash_runtime()
         for directory, value in [('parallel', '4'), ('ctx', '32768 q4'), ('spec', 'off'), ('draft', B),
@@ -896,6 +911,7 @@ esac''')
         receipt.update(mmprojPath=str(projector), mmprojBytes=projector.stat().st_size)
         write_record()
         self.assertGreater(charge(), text_charge)
+        self.assertIn('vision=1', self.assert_command('plan-library-kv', target).splitlines())
         setting('draft', B)
         setting('ctx', '65536 q8')
         first_slot = charge()
@@ -908,6 +924,7 @@ esac''')
         self.assertEqual(self.assert_command('plan-slot', target, DECISION='blocked memory limit'), '65536 blocked memory limit')
         self.assertFalse(self.job(target).exists(), 'catalog discovery submitted a worker')
         self.assert_command('start', target, CHANGE_AFTER_ADMIT='1')
+        self.assertIn('vision=1', self.assert_command('inspect-library-kv', target).splitlines())
         argv = (self.home / 'job-argv' / (PREFIX + target)).read_text().splitlines()
         for flag, value in [('--model', weights), ('--mmproj', projector), ('--model-draft', draft),
                             ('--spec-type', 'draft-simple'), ('--cache-type-v', 'q8_0'),
@@ -956,7 +973,7 @@ esac''')
         self.env.update(CFFIXED_USER_HOME=str(self.home), FILE_ADMISSION=str(helper))
         folder = self.home / 'Models/Hub'
         target_path = folder / 'Target-Q8.gguf'
-        draft_path = folder / 'Draft-DFlash.gguf'
+        draft_path = folder / 'Renamed.gguf'
         target_path.write_bytes(profile_gguf('qwen4exp', 2, extra_uint32={
             'nextn_predict_layers': 1,
             'ssm.inner_size': 4096, 'ssm.state_size': 128, 'ssm.group_count': 16,
@@ -975,6 +992,10 @@ esac''')
         write_draft(profile_gguf('dflash', 1, extra_uint32={
             'conv_kernel_size': 2, 'selector_rank': 256, 'block_size': 8, 'conv_group_size': 16, 'selector_top_k': 8,
         }))
+        plan = self.assert_command('plan-library-kv', draft_id)
+        self.assertIn('draft=1', plan.splitlines())
+        self.assertIn('plan=blocked ', plan)
+        self.assertIn('draft=0', self.assert_command('plan-library-kv', target).splitlines())
         self.assert_command('start', target)
         argv = (self.home / 'job-argv' / (PREFIX + target)).read_text().splitlines()
         self.assertEqual(argv[argv.index('--spec-type') + 1], 'ngram-simple,draft-dflash2')

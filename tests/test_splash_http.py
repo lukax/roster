@@ -3,6 +3,7 @@
 Only starts private, foreground workers, one lane on PORT and then two on PORT + 1 (any free ports
 without one); no registration, agents, defaults, or downloads.
 """
+import base64
 import concurrent.futures
 import contextlib
 import http.client
@@ -12,10 +13,12 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import struct
 import subprocess
 import sys
 import threading
 import time
+import zlib
 
 
 class Worker:
@@ -23,6 +26,7 @@ class Worker:
 
     def __init__(self, worker, model, package, port=0, lanes=1):
         worker, model, package = map(lambda p: str(Path(p).absolute()), (worker, model, package))
+        self.vision = json.loads((Path(package) / 'model.json').read_text())['vision_format'] == 'gguf'
         self.alias, self.token = 'splash-test-' + secrets.token_hex(8), secrets.token_hex(32)
         with socket.socket() as bound:
             bound.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # a port this test has just used
@@ -31,7 +35,8 @@ class Worker:
         env = dict(os.environ, ROSTER_IDLE_SWITCH_TOKEN=self.token)
         self.proc = subprocess.Popen([worker, '--model', model, '--package', package, '--alias', self.alias,
                                       '--host', '127.0.0.1', '--port', str(self.port), '--ctx-size', '4096',
-                                      '--sleep-idle-seconds', '3'] + (['--parallel', str(lanes)] if lanes > 1 else []),
+                                      '--sleep-idle-seconds', '3'] + (['--parallel', str(lanes)] if lanes > 1 else [])
+                                     + (['--mmproj', str(Path(package) / 'vision/mmproj.gguf')] if self.vision else []),
                                      env=env, stdin=subprocess.DEVNULL)
 
     def client(self, path, body=None, headers=None):
@@ -84,6 +89,44 @@ class Worker:
                 self.proc.wait()
 
 
+def check_images(w):
+    """No text in either picture. Identical prompts must not reuse another image's cached features."""
+    path = '/v1/chat/completions'
+    prompt = 'What color fills the image? Give just the English color name.'
+
+    def picture(rgb):
+        def chunk(tag, data):
+            return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data))
+        header = struct.pack('>IIBBBBB', 256, 256, 8, 2, 0, 0, 0)
+        pixels = (b'\0' + bytes(rgb) * 256) * 256
+        png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + chunk(b'IDAT', zlib.compress(pixels)) + chunk(b'IEND', b'')
+        return 'data:image/png;base64,' + base64.b64encode(png).decode('ascii')
+
+    def request(url):
+        return {'model': w.alias, 'temperature': 0, 'enable_thinking': False, 'max_tokens': 128, 'messages': [{'role': 'user', 'content': [
+            {'type': 'text', 'text': prompt}, {'type': 'image_url', 'image_url': {'url': url}}]}]}
+
+    red, blue = picture((255, 0, 0)), picture((0, 0, 255))
+    w.fetch(path, request('https://unused.invalid/photo.png'), 400)
+    w.fetch(path, request('data:image/png;base64,AAAA'), 400)
+    if not w.vision:
+        w.fetch(path, request(red), 400)
+        return
+    for url, expected in [(red, 'red'), (blue, 'blue'), (red, 'red')]:
+        body = request(url)
+        result = w.fetch(path, body)
+        answer = result['choices'][0]['message']['content'].strip().lower()
+        assert expected in answer and ('red' if expected == 'blue' else 'blue') not in answer, (expected, answer)
+        count = result['usage']['prompt_tokens']
+        assert count > 64 and result['timings']['prompt_n'] == count
+        assert w.fetch('/v1/messages/count_tokens', {'model': w.alias, 'messages': [{'role': 'user', 'content': [
+            {'type': 'text', 'text': prompt},
+            {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': url.split(',')[1]}}]}]})['input_tokens'] == count
+        assert w.fetch('/v1/responses/input_tokens', {'model': w.alias, 'input': [{'role': 'user', 'content': [
+            {'type': 'input_text', 'text': prompt}, {'type': 'input_image', 'image_url': url}]}]})['input_tokens'] == count
+    print('Verified actual image colors, cache isolation and multimodal token counts')
+
+
 def single(w):
     client, fetch, children, until, started, alias, token, proc = w.client, w.fetch, w.children, w.until, w.started, w.alias, w.token, w.proc
     auth = {'x-roster-idle-token': token}
@@ -96,7 +139,10 @@ def single(w):
         assert len(first) == 1, ('expected one resident native child', first)
         assert fetch('/health')['status'] == 'ok'
         props, models = fetch('/props'), fetch('/v1/models')
-        assert not props['is_sleeping'] and not props['modalities']['vision'] and props['default_generation_settings']['n_ctx'] == 4096
+        assert not props['is_sleeping'] and props['modalities']['vision'] == w.vision and props['default_generation_settings']['n_ctx'] == 4096
+        assert ('vision' in models['models'][0]['capabilities']) == w.vision
+        assert props['ui'] is False and props['chat_template_caps'] == dict(supports_tools=True, supports_tool_calls=True, supports_thinking=True)
+        check_images(w)
         assert models['data'][0]['meta']['n_ctx'] == 4096 and 'tools' in models['models'][0]['capabilities']
         for path in ['/', '/index.html', '/slots']:
             fetch(path, status=404)

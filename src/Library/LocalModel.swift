@@ -8,6 +8,7 @@ struct LocalModel: Equatable {
     var healthWarning: String? = nil
     var benchmark: ModelBenchmarkResult? = nil
     var hasVision = false
+    var isDraftHelper = false
     var isMLX = false
     var isSplash = false // Submitted worker, or verified next launch profile if stopped.
     var port = 0 // Only the lifecycle controller supplies an endpoint.
@@ -19,7 +20,7 @@ struct LocalModel: Equatable {
     var slotContext = 0 // Per-slot launch profile (stopped) or submitted argv (registered).
     var submittedReasoningBudget: ReasoningBudget? // nil if unsupported or not registered
     static func == (a: Self, b: Self) -> Bool {
-        guard a.benchmark == b.benchmark, a.slotContext == b.slotContext, a.isSplash == b.isSplash,
+        guard a.benchmark == b.benchmark, a.slotContext == b.slotContext, a.isSplash == b.isSplash, a.isDraftHelper == b.isDraftHelper,
               a.submittedReasoningBudget == b.submittedReasoningBudget else { return false }
         return a.id == b.id && a.name == b.name && a.port == b.port && a.portMode == b.portMode && a.workerPID == b.workerPID && a.needsSetup == b.needsSetup && a.plan == b.plan && a.source?.url == b.source?.url && a.weightsPath == b.weightsPath && a.sourceRoot == b.sourceRoot && a.healthWarning == b.healthWarning && a.hasVision == b.hasVision && a.isMLX == b.isMLX
     }
@@ -55,8 +56,7 @@ struct LocalModel: Equatable {
             let hub = parts.lastIndex(of: "Hub").flatMap { i in parts.count > i + 4 ? i : nil }
             let source = entry.sourceRoot == nil ? hub.flatMap { reference(repo: parts[$0 + 1] + "/" + parts[$0 + 2], revision: parts[$0 + 3], file: parts[($0 + 4)...].joined(separator: "/")) } : nil
             let id = "hub-" + key
-            let vision = entry.mmprojPath != nil || (isMLX && MLXMetadata.inspect(directory: url)?.hasVision == true)
-            result.append(Self(id: id, name: name, source: source, weightsPath: entry.path, sourceRoot: entry.sourceRoot, hasVision: vision, isMLX: isMLX, logPath: "LocalModels/installed/local.roster.\(id).log",
+            result.append(Self(id: id, name: name, source: source, weightsPath: entry.path, sourceRoot: entry.sourceRoot, isMLX: isMLX, logPath: "LocalModels/installed/local.roster.\(id).log",
                                needsSetup: !Hub.installedEntry(entry.path, sizes: entry.sizes, sourceRoot: entry.sourceRoot, backend: entry.backend)))
         }
         // A lost or unreadable registry record must not strand a launchd job.

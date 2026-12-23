@@ -20,7 +20,8 @@ import PDFKit
         let legacySnapshot = #"{"id":"deadbeef","title":"private legacy snapshot","updatedAt":0,"entries":[{"question":"private","answer":"private"}]}"#
         try Data(legacySnapshot.utf8).write(to: legacySnapshots.appendingPathComponent("deadbeef.json"))
         // macOS may retain command-line app preferences across isolated test homes.
-        let fixtureKeys = ["WorkspaceFolderGrant.model-a", "WorkspaceFolderGrant.model-b", "WorkspaceFolderAccessEnabled"]
+        let fixtureKeys = ["WorkspaceFolderGrant.model-a", "WorkspaceFolderGrant.model-b",
+                           "WorkspaceFolderGrant.no-tools", "WorkspaceFolderAccessEnabled"]
         for key in fixtureKeys { UserDefaults.standard.removeObject(forKey: key) }
         defer { for key in fixtureKeys { UserDefaults.standard.removeObject(forKey: key) } }
         let generalFirst = session(.general)
@@ -73,6 +74,148 @@ import PDFKit
             guard let final = chat.entries.last, final.id == first.id, final.text.count >= chars else { fatalError("Lost answer") }
             print("Live workspace: first visible \(chars) characters at \(preview); complete \(final.text.count) characters at \(start.duration(to: .now)).")
             return
+        }
+        // The two models share a display name, port and approved folder, but not tool settings.
+        do {
+            let id = "access-model", peerID = "access-peer"
+            func resetAccess() {
+                for model in [id, peerID] {
+                    ModelToolAccess.forget(model)
+                    UserDefaults.standard.removeObject(forKey: "WorkspaceFolderGrant.\(model)")
+                }
+            }
+            resetAccess()
+            defer { resetAccess() }
+            let workspace = session(.workspace, id: id), plain = session(.general, id: id)
+            let peer = session(.workspace, id: peerID)
+            func changed() {
+                workspace.toolAccessChanged()
+                plain.toolAccessChanged()
+            }
+            func ask(_ question: String, in chat: ChatSession) async throws {
+                precondition(chat.sendMessage(question), question)
+                try await waitFor(question, in: chat) { chat.status == nil || chat.pendingReview != nil }
+                precondition(chat.pendingReview == nil && chat.entries.last?.kind == .assistant
+                             && chat.entries.last?.text == "Answered \(question)", "\(chat.entries.map(\.text))")
+            }
+
+            ModelToolAccess.setFetchEnabled(false, for: id)
+            changed()
+            for chat in [plain, workspace] {
+                let count = chat.entries.count
+                send("/research access-research", to: chat)
+                precondition(chat.status == nil && chat.entries.count > count
+                             && (chat.entries.last?.kind == .notice || chat.entries.last?.kind == .error))
+            }
+            try await ask("access-general", in: plain)
+            try await ask("access-fetch-off", in: workspace)
+
+            // Revoke reading while a valid proposal is awaiting approval.
+            workspace.setFileCreation(true)
+            let snapshot = workspace.snapshotForReload()!
+            precondition(snapshot.allowsFileCreation)
+            send("access-review", to: workspace)
+            try await waitFor("access review", in: workspace) { workspace.pendingReview != nil || workspace.status == nil }
+            guard let review = workspace.pendingReview, review.files.map(\.name) == ["access.md"] else {
+                fatalError("Missing file proposal with only fetch disabled")
+            }
+            ModelToolAccess.setReadEnabled(false, for: id)
+            changed()
+            precondition(workspace.pendingReview == nil && !workspace.allowsFileCreation)
+            workspace.decideFiles(id: review.id, allow: true)
+            try await waitFor("revoked access review", in: workspace) { workspace.status == nil }
+            workspace.setFileCreation(true)
+            precondition(!workspace.allowsFileCreation && workspace.folder?.path == shared.path)
+            let reopened = session(.workspace, id: id)
+            reopened.restoreReloadSnapshot(snapshot)
+            precondition(reopened.hasCompletedTurns && !reopened.allowsFileCreation)
+            reopened.invalidate()
+            try await ask("access-neither", in: workspace)
+            try await ask("access-peer", in: peer)
+
+            ModelToolAccess.setFetchEnabled(true, for: id)
+            changed()
+            let accesses = workspace.entries.filter { $0.kind == .access }.count
+            try await ask("access-read-off", in: workspace)
+            precondition(workspace.entries.filter { $0.kind == .access }.count == accesses)
+            ModelToolAccess.setReadEnabled(true, for: id)
+            changed()
+            precondition(!workspace.allowsFileCreation)
+            workspace.decideFiles(id: review.id, allow: true)
+            precondition(!FileManager.default.fileExists(atPath: shared.appendingPathComponent("access.md").path))
+            try await ask("access-restored", in: workspace)
+        }
+
+        // A Service may only stage its private pasteboard. Never execute slash
+        // commands embedded in the selected text or mix in pending native input.
+        let quick = QuickAskDraft()
+        func rejectsDraft(_ question: String) -> Bool {
+            do { try quick.stage(question: question); return false }
+            catch is ChatFailure { return true }
+            catch { preconditionFailure("Unexpected draft error: \(error)") }
+        }
+        for invalid in ["", " \n\t", String(repeating: "é", count: 4097)] {
+            precondition(rejectsDraft(invalid) && !quick.hasContent)
+        }
+        let fullPrompt = String(repeating: "é", count: 4096)
+        try quick.stage(question: fullPrompt)
+        precondition(rejectsDraft("Replacement") && quick.prompt == fullPrompt && quick.source == nil)
+        quick.clear()
+        let provider = RosterServices { quick }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        func service(_ action: String, _ text: String?) -> String? {
+            board.clearContents()
+            if let text { board.setString(text, forType: .string) }
+            let change = board.changeCount
+            var error: NSString?
+            provider.rosterSelection(board, userData: action, error: &error)
+            precondition(change == board.changeCount, "Modified source pasteboard")
+            return error as String?
+        }
+        for input in [nil, "", " \n", String(repeating: "é", count: 16385)] as [String?] {
+            precondition(service("ask", input) != nil && !quick.hasContent)
+        }
+        precondition(service("unknown", "not a command") != nil && !quick.hasContent)
+        let boundary = String(repeating: "é", count: 16384)
+        precondition(service("ask", boundary) == nil && quick.source?.text == boundary)
+        precondition(rejectsDraft("Replacement") && quick.source?.text == boundary && quick.prompt.isEmpty)
+        quick.clear()
+        let snippet = "/research https://example.com\n  Café "
+        for action in TextAction.allCases {
+            precondition(service(action.rawValue, snippet) == nil)
+            precondition(quick.source?.text == snippet && quick.prompt == action.instruction)
+            precondition(service("rewrite", "must not replace") != nil && quick.source?.text == snippet)
+            quick.clear()
+        }
+        quick.prompt = "Unsent"
+        precondition(service("ask", "other") != nil && quick.prompt == "Unsent" && quick.source == nil)
+        quick.clear()
+        precondition(service("explain", snippet) == nil)
+        let quickChat = session(.general, id: "quick")
+        quickChat.draft = "unsent private draft"
+        let pending = ChatAttachment(name: "pending", content: .text("unsent private file"))
+        quickChat.attachments = [pending]
+        precondition(!chat.sendQuickAsk(quick.question, source: quick.source))
+        precondition(!quickChat.sendQuickAsk(String(repeating: "é", count: 4097), source: nil))
+        precondition(quickChat.entries.isEmpty && quickChat.sendQuickAsk(quick.question, source: quick.source))
+        precondition(!quickChat.sendQuickAsk("second", source: nil))
+        try await waitFor("quick selection", in: quickChat) { quickChat.status == nil }
+        precondition(quickChat.entries.last?.text == "Quick result." && quickChat.entries.count == 2)
+        precondition(quickChat.draft == "unsent private draft" && quickChat.attachments.map(\.id) == [pending.id])
+        precondition(!quickChat.exportMarkdown().contains("example.com"))
+        quickChat.invalidate()
+        precondition(!quickChat.sendQuickAsk("retired", source: nil))
+        let api = LocalChatAPI(port: port)
+        for summarize in [false, true] {
+            let result = try await LocalAutomation.answer(summarize ? "automation-summary" : "automation-ask", summarize: summarize, api: api)
+            precondition(result == "Visible answer.", "Shortcuts exposed hidden reasoning or dropped a delta")
+        }
+        for input in ["", "automation-tool", "automation-empty", "automation-incomplete"] {
+            do {
+                _ = try await LocalAutomation.answer(input, summarize: false, api: api)
+                fatalError("Unexpected Shortcut output for \(input)")
+            } catch is ChatFailure {}
         }
         send("stream", to: chat)
         try await waitFor("first visible chunk before completion", in: chat) { chat.entries.last?.text == "First " && chat.status != nil }
@@ -208,6 +351,19 @@ import PDFKit
         try reopened.approveFolder(shared)
         precondition(reopened.folder?.path == shared.path)
         print("Verified separate grants for models with the same name; parent paths, absolute paths, symlinks and hard links denied.")
+        let plain = session(.workspace, id: "no-tools")
+        precondition(plain.folder?.path == shared.path)
+        plain.updateCapabilities(.init(vision: false, tools: false, slots: 1))
+        plain.setFileCreation(true)
+        precondition(!plain.allowsFileCreation && !plain.supportsParallelDrafts && !plain.supportsScreenshots)
+        precondition(plain.sendMessage("template-without-tools"))
+        try await waitFor("tool-free workspace reply", in: plain) { plain.status == nil }
+        precondition(plain.entries.last?.text == "No tools offered.")
+        plain.updateCapabilities(.init(vision: true, tools: true, slots: 4))
+        precondition(plain.supportsParallelDrafts && plain.supportsScreenshots && !plain.allowsFileCreation)
+        plain.invalidate()
+        let caps = try await generalFirst.advertisedCapabilities()
+        precondition(caps == ["chat", "tools"])
         let general = session(.general)
         await general.refreshSavedSessions()
         await general.manageHistory(.restore(nil))
@@ -289,7 +445,80 @@ import PDFKit
         send("attachments-restored", to: media)
         try await waitFor("restored attachment follow-up", in: media) { media.status == nil }
         media.clear()
+        let computerChat = session(.general, id: "computer")
+        computerChat.draft = "unsent private chat"
+        var ax = false, capture = false, inspections = 0
+        var edits: [String] = []
+        let search = ComputerWindow.Control(role: "TextField", label: "Search albums", action: .fill)
+        let jpeg = NSBitmapImageRep(data: png)!.representation(using: .jpeg, properties: [:])!
+        let computer = ComputerUse(chat: computerChat, permission: { $0 == .accessibility ? ax : capture }) { _, screenshot in
+            inspections += 1
+            return ComputerWindow(title: "Albums", controls: [search], jpeg: screenshot ? jpeg : nil) { index, text in
+                precondition(index == 0)
+                edits.append(text!)
+            }
+        }
+        func settle() async throws {
+            try await waitFor("computer use", in: computerChat) { computer.status == nil }
+        }
+        computer.setScreenshots(true)
+        computer.inspect()
+        precondition(!computer.enabled && !computer.screenshots && inspections == 0)
+        computer.setEnabled(true)
+        computer.select(.current); computer.inspect()
+        precondition(!computer.ready && inspections == 0)
+        ax = true; computer.checkAccess()
+        precondition(computer.ready && !computer.screenshots)
+        computer.setScreenshots(true)
+        try await settle()
+        precondition(!computer.ready && computer.vision == .supported && !computer.screen)
+        capture = true; computer.checkAccess()
+        computer.select(.current); computer.inspect()
+        try await settle()
+        precondition(computer.window?.jpeg == jpeg && inspections == 1)
+        computer.request = "computer-guide"; computer.ask()
+        try await waitFor("computer timings", in: computerChat) { computer.timing == "17 tokens · 32.0 tok/s" }
+        try release("computer-timing"); try await settle()
+        precondition(computer.guidance != nil && computer.step == nil && edits.isEmpty)
+        computer.setScreenshots(false)
+        precondition(computer.window == nil && computer.guidance == nil)
+        computer.choose(.act)
+        for kind in ["decline", "fill", "revoke", "close"] {
+            ax = true; computer.checkAccess()
+            computer.select(.current); computer.inspect()
+            try await settle()
+            computer.request = "computer-" + kind; computer.ask()
+            try await settle()
+            guard let step = computer.step, step.text == "Café" else { fatalError(computer.failure ?? "Missing review") }
+            computer.decide(UUID(), approve: true)
+            precondition(computer.step?.id == step.id)
+            if kind == "revoke" { ax = false }
+            if kind == "close" { computer.close() }
+            computer.decide(step.id, approve: kind != "decline")
+            computer.decide(step.id, approve: true)
+            try await settle()
+            precondition(computer.window == nil && computer.step == nil && edits == (kind == "decline" ? [] : ["Café"]))
+        }
+        precondition(!computer.enabled && computer.request.isEmpty && computerChat.entries.isEmpty && computerChat.draft == "unsent private chat")
+        let button = ComputerWindow.Control(role: "Button", label: "Next", action: .press)
+        let press = #"{"guidance":"Next","action":"press","target":1}"#
+        let parsed = try ComputerStep.parse(press, controls: [button])
+        precondition(parsed.1?.control == button && parsed.1?.text == nil)
+        precondition((try? ComputerStep.parse(press, controls: [button, button])) == nil)
+        for invalid in [press, #"{"guidance":"x","target":true,"action":"fill","text":"x"}"#,
+                        #"{"guidance":"x","target":1,"action":"fill","text":"x\ny"}"#,
+                        #"{"guidance":"x","target":2,"action":"fill","text":"x"}"#,
+                        #"{"guidance":"x","target":1,"action":"fill","text":"x","extra":true}"#] {
+            precondition((try? ComputerStep.parse(invalid, controls: [search])) == nil)
+        }
         try release("text-only")
+        computer.setEnabled(true); computer.setScreenshots(true)
+        try await settle()
+        precondition(computer.vision == .unsupported && !computer.ready)
+        computer.setScreenshots(false)
+        precondition(computer.ready)
+        computer.close()
+        print("Verified opt-in, vision gating, Guide isolation, reviewed actions, revocation and replay protection.")
         await media.importAttachments([imageURL])
         media.send() // Attachment-only message on a text-only server.
         try await waitFor("image OCR reply", in: media) { media.status == nil }

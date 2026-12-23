@@ -255,7 +255,7 @@ enum ModelBenchmark {
                 let (ok, text) = control("inspect", entry)
                 let fields = text.split(separator: " ", maxSplits: 2)
                 guard ok, fields.count == 3, Int(fields[0]) == pid, Int(fields[1]) == port,
-                      fields[2] == "ready" else { return nil }
+                      fields[2] == "ready" || fields[2] == "sleeping" else { return nil }
                 return Worker.inspect(id: id, path: path, port: port, pid: pid)
             }.value
         }

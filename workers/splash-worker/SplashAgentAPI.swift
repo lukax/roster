@@ -22,13 +22,26 @@ final class SplashAgentAPI {
     }
 
     private func invalid(_ message: String) -> SplashHTTPError { SplashHTTPError(400, message) }
-    private func textValue(_ value: Any?, types: Set<String>) throws -> String {
-        if let value = value as? String { return value }
-        guard let parts = value as? [Object] else { throw invalid("Expected text or text blocks") }
-        return try parts.map { part in
-            guard let type = part["type"] as? String, types.contains(type), let text = part["text"] as? String else { throw invalid("Only text content is supported") }
-            return text
-        }.joined()
+    private func part(_ block: Object, types: Set<String>, images: Bool) throws -> Object {
+        guard let type = block["type"] as? String else { throw invalid("Missing content type") }
+        if types.contains(type), let text = block["text"] as? String { return ["type": "text", "text": text] }
+        if images, messagesAPI, type == "image" {
+            guard let source = block["source"] as? Object, source["type"] as? String == "base64",
+                  let mime = source["media_type"] as? String, let data = source["data"] as? String else {
+                throw invalid("Expected a base64 image source")
+            }
+            return ["type": "image_url", "image_url": ["url": "data:\(mime);base64,\(data)"]]
+        }
+        if images, !messagesAPI, type == "input_image" { return block }
+        throw invalid("Unsupported content block")
+    }
+
+    private func content(_ value: Any?, types: Set<String>, images: Bool = false, prefix: String = "") throws -> Any {
+        if let value = value as? String { return prefix + value }
+        guard let parts = value as? [Object] else { throw invalid("Expected text or content blocks") }
+        var result: [Object] = prefix.isEmpty ? [] : [["type": "text", "text": prefix]]
+        for block in parts { result.append(try part(block, types: types, images: images)) }
+        return result
     }
 
     func normalize(_ payload: Object) throws -> Object {
@@ -36,7 +49,7 @@ final class SplashAgentAPI {
               payload["background"] as? Bool != true, payload["store"] as? Bool != true else { throw invalid("Splash accepts stateless turns with explicit history only") }
         var result = payload, history: [Object] = []
         if let system = payload[messagesAPI ? "system" : "instructions"] {
-            history.append(["role": "system", "content": try textValue(system, types: ["text"])])
+            history.append(["role": "system", "content": try content(system, types: ["text"])])
         }
         if messagesAPI {
             guard let list = payload["messages"] as? [Object], !list.isEmpty else { throw invalid("Expected a messages array") }
@@ -44,23 +57,25 @@ final class SplashAgentAPI {
                 guard let role = message["role"] as? String, ["user", "assistant"].contains(role) else { throw invalid("Invalid message role") }
                 if let string = message["content"] as? String { history.append(["role": role, "content": string]); continue }
                 guard let blocks = message["content"] as? [Object], !blocks.isEmpty else { throw invalid("Expected content blocks") }
-                var content = "", toolCalls: [Object] = []
+                var parts: [Object] = [], toolCalls: [Object] = []
                 func flush() {
-                    if !content.isEmpty || !toolCalls.isEmpty {
-                        var m: Object = ["role": role, "content": content]; if !toolCalls.isEmpty { m["tool_calls"] = toolCalls }
-                        history.append(m); content = ""; toolCalls.removeAll()
+                    if !parts.isEmpty || !toolCalls.isEmpty {
+                        var m: Object = ["role": role, "content": parts]; if !toolCalls.isEmpty { m["tool_calls"] = toolCalls }
+                        history.append(m); parts.removeAll(); toolCalls.removeAll()
                     }
                 }
                 for b in blocks {
                     switch b["type"] as? String {
-                    case "text": content += try textValue([b], types: ["text"])
+                    case "text", "image": parts.append(try part(b, types: ["text"], images: role == "user"))
                     case "tool_use" where role == "assistant":
                         guard let key = b["id"] as? String, let name = b["name"] as? String, let args = b["input"] as? Object else { throw invalid("Invalid tool_use block") }
                         toolCalls.append(["type": "function", "id": key, "function": ["name": name, "arguments": args]])
                     case "tool_result" where role == "user":
                         guard let key = b["tool_use_id"] as? String else { throw invalid("Missing tool_use_id") }
-                        flush(); let result = try textValue(b["content"] ?? "", types: ["text"])
-                        history.append(["role": "tool", "tool_call_id": key, "content": b["is_error"] as? Bool == true ? "Tool error: " + result : result])
+                        flush()
+                        let result = try content(b["content"] ?? "", types: ["text"], images: true,
+                                                 prefix: b["is_error"] as? Bool == true ? "Tool error: " : "")
+                        history.append(["role": "tool", "tool_call_id": key, "content": result])
                     case "thinking" where role == "assistant", "redacted_thinking" where role == "assistant": continue
                     default: throw invalid("Unsupported message content block")
                     }
@@ -77,7 +92,7 @@ final class SplashAgentAPI {
                 switch item["type"] as? String ?? "message" {
                 case "message":
                     guard let role = item["role"] as? String, ["system", "developer", "user", "assistant"].contains(role) else { throw invalid("Invalid input message role") }
-                    history.append(["role": role, "content": try textValue(item["content"], types: ["input_text", "output_text", "text"])])
+                    history.append(["role": role, "content": try content(item["content"], types: ["input_text", "output_text", "text"], images: role == "user")])
                 case "function_call":
                     guard let key = item["call_id"] as? String, let name = item["name"] as? String, let args = item["arguments"] as? String else { throw invalid("Invalid function_call item") }
                     let call: Object = ["id": key, "type": "function", "function": ["name": name, "arguments": args]]
@@ -86,7 +101,7 @@ final class SplashAgentAPI {
                     } else { history.append(["role": "assistant", "content": "", "tool_calls": [call]]) }
                 case "function_call_output":
                     guard let key = item["call_id"] as? String else { throw invalid("Missing call_id") }
-                    history.append(["role": "tool", "tool_call_id": key, "content": try textValue(item["output"], types: ["input_text"])])
+                    history.append(["role": "tool", "tool_call_id": key, "content": try content(item["output"], types: ["input_text"], images: true)])
                 case "reasoning": continue // no replay of hidden model state
                 default: throw invalid("Unsupported Responses input item")
                 }

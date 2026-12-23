@@ -332,7 +332,7 @@ struct RecommendedModels: View {
         return downloads.items.first { item in
             switch item.source {
             case .starter(let id): return starter?.id == id
-            case .catalog(let revision, let paths), .splash(let revision, let paths):
+            case .catalog(let revision, let paths), .splash(let revision, let paths, _):
                 return revision.repo == pick.id && paths.contains { $0.localizedCaseInsensitiveContains(pick.file) }
             }
         }
@@ -419,12 +419,12 @@ struct RecommendedModels: View {
                       let model = installed.first(where: { $0.id == fit.id }) {
                 let timing = fit.benchmark.map { "Measured locally: \($0.summary)." } ?? "Speed unmeasured."
                 if fit.availability == .waitForMemory {
-                    installedRow(model, action: "Model settings", summary: "Low memory", tint: .orange,
+                    installedRow(model, action: "Model Controls", summary: "Low memory", tint: .orange,
                         detail: "Free memory to use this model. Its next start needs about \(SizeText.gib(fit.reservationGiB)).") {
                         review(model.id)
                     }
                 } else {
-                    let next = model.stopped ? (model.decision == "switch" ? "Review switch" : "Start and chat") : "Model settings"
+                    let next = model.stopped ? (model.decision == "switch" ? "Review switch" : "Start and chat") : "Model Controls"
                     installedRow(model, action: next, summary: "\(ContextPreference.formatTokens(fit.plannedTokens)) next start",
                         detail: "\(fit.kv) KV, \(fit.slots) slot\(fit.slots == 1 ? "" : "s"). Estimated \(SizeText.gib(fit.reservationGiB)). \(timing)") {
                         model.stopped ? openChat(model.id) : review(model.id)
@@ -437,7 +437,7 @@ struct RecommendedModels: View {
                 if let queued = downloads.items.first(where: { item in
                     switch item.source {
                     case .starter(let id): return starter?.id == id
-                    case .catalog(let revision, let paths), .splash(let revision, let paths):
+                    case .catalog(let revision, let paths), .splash(let revision, let paths, _):
                         return revision.repo == pick.id && paths.contains { $0.localizedCaseInsensitiveContains(pick.file) }
                     }
                 }) {

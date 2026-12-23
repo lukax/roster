@@ -90,6 +90,12 @@ import Foundation
             slotContext: 4096, backend: "default", slots: nil, plan: "start fits"
         ))
         precondition(LibraryContract.parsePlan("context=4096\n") == nil)
+        precondition(LibraryContract.parsePlan("context=65536\nbackend=splash\nvision=1\nplan=start fits")?.hasVision == true)
+        precondition(LibraryContract.parseInspection("port=8091\nmode=auto\ncontext=65536\nbackend=splash\nvision=1\nstate=ready")?.hasVision == true)
+        let files = " splash 65536 8 bf16 none none\n/model.gguf\n-\n/model.gguf.splash/vision/mmproj.gguf\n/model.gguf.splash"
+        precondition(NextStartProfile("39936" + files, expectedPath: "/model.gguf")?.projectorPath != nil)
+        precondition(NextStartProfile("36864" + files, expectedPath: "/model.gguf") == nil)
+        precondition(SplashContextPreference.automaticLanes(for: 65536, budgetGiB: 38, vision: true) == 2)
         let rawHub = "local.roster.hub-6a0b99481f04dd668f146ea7e6e4e1df5069e5eafc8dc2c277ec3b1a8dfe148e"
         let memMsg = "Cannot verify the memory reserved by \(rawHub). Stop that model before starting another."
         precondition(PlanContract.referencedModelID(in: memMsg) == "hub-6a0b99481f04dd668f146ea7e6e4e1df5069e5eafc8dc2c277ec3b1a8dfe148e")
@@ -240,9 +246,26 @@ import Foundation
         var draftRow = PanelModel(id: "df", name: "dflash-Qwen4-35B-A3B", state: "stopped", port: 0)
         draftRow.weightsPath = "/Models/dflash-Qwen4-35B-A3B-Q4_K_M.gguf"
         draftRow.plan = "start needs about 0.4 GiB"
-        precondition(draftRow.quantTag == "Q4_K_M" && draftRow.isDraftHelper && !draftRow.canRequestStart)
+        precondition(draftRow.quantTag == "Q4_K_M" && !draftRow.isDraftHelper && draftRow.canRequestStart)
+        draftRow.weightsPath = "/Models/renamed.gguf"
+        draftRow.isDraftHelper = LibraryContract.parsePlan("context=0\ndraft=1\nplan=blocked Not a chat model")!.isDraftHelper
+        precondition(draftRow.isDraftHelper && !draftRow.canRequestStart)
+        let mlx = ModelCapabilities.launch(vision: true, mlx: true, splash: false)
+        precondition(mlx.vision == false && mlx.webUI == false && mlx.thinking == false)
+        let activeMLX = PanelModel(id: "mlx", name: "Vision", state: "ready", port: 8080, isMLX: true)
+        precondition(!activeMLX.offersWorkerWebUI)
+        let declared = ModelCapabilities.launch(vision: true, mlx: false, splash: true)
+        let text = ModelCapabilities.reported(by: Data(#"{"modalities":{"vision":false},"chat_template_caps":{"supports_tools":true,"supports_tool_calls":false,"supports_thinking":false},"chat_template":"{% if enable_thinking %}"}"#.utf8))
+        let resolved = text.resolvingUnknowns(from: declared)
+        precondition(resolved.vision == false && resolved.thinking == false && resolved.tools == false)
+        let unknown = ModelCapabilities.reported(by: Data(#"{"capabilities":["vision","tools"]}"#.utf8))
+        precondition(unknown.vision == nil && unknown.tools == nil && unknown.thinking == nil)
+        precondition(ModelCapabilities.reported(by: Data(#"{"chat_template":"{# {% if enable_thinking %} #} enable_thinking"}"#.utf8)).thinking == false)
+        precondition(ModelCapabilities.reported(by: Data(#"{"chat_template":"{{ 'enable_thinking' }}"}"#.utf8)).thinking == false)
+        precondition(ModelCapabilities.reported(by: Data(#"{"chat_template":"{% if enable_thinking is defined %}"}"#.utf8)).thinking == true)
         precondition(Hub.isDraftSidecar("MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf") && !Hub.isDraftSidecar("Qwen4-35B-A3B-Q8_0.gguf"))
-        precondition(PanelModel.quantHelp("Q8_0").contains("8-bit") && PanelModel.quantHelp("IQ4_XS").contains("4-bit") && PanelModel.quantHelp("BF16").contains("Full-precision"))
+        precondition(PanelModel.quantHelp("Q8_0").contains("8-bit") && PanelModel.quantHelp("IQ4_XS").contains("4-bit"))
+        precondition(PanelModel.quantHelp("BF16").contains("16-bit") && PanelModel.quantHelp("NVFP4").contains("4-bit"))
 
         print("Verified model-only catalog selection and repositories without weights.")
     }

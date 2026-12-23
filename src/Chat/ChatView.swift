@@ -194,9 +194,8 @@ struct ChatHistoryView: View {
 struct NativeChatView: View {
     @ObservedObject var chat: ChatSession
     let presentFilePanel: PresentFilePanel
-    var model: PanelModel? = nil
-    // The serving model's context window as a menu; changing it restarts the model.
-    var contextChip: AnyView? = nil
+    let modelChips: AnyView?
+    let setTool: (ModelToolAccess, Bool) -> Void
     @FocusState private var composing: Bool
     @StateObject private var dropTarget = DropTarget()
     private var importing: Bool { dropTarget.receiving || chat.importingAttachments }
@@ -206,6 +205,7 @@ struct NativeChatView: View {
     }
     private var workspace: Bool { chat.mode == .workspace }
     private var needsFolder: Bool { workspace && chat.folder == nil }
+    private var canRead: Bool { workspace && !needsFolder && chat.supportsTools && ModelToolAccess.readEnabled(chat.modelID) }
 
     var body: some View {
         Group {
@@ -236,7 +236,7 @@ struct NativeChatView: View {
     private var folderContext: some View {
         let displayPath = chat.savedFolderPath.map { ($0 as NSString).abbreviatingWithTildeInPath } ?? "Folder unavailable"
         let folderName = chat.savedFolderPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Folder unavailable"
-        let modeText = needsFolder ? "Access unavailable" : chat.allowsFileCreation ? "Review each new file" : "Read only"
+        let modeText = needsFolder ? "Access unavailable" : !chat.supportsTools ? "No file tools" : !canRead ? "Reading off" : chat.allowsFileCreation ? "Review each new file" : "Read only"
         let modeTint: Color = needsFolder ? .orange : chat.allowsFileCreation ? .accentColor : .secondary
         return HStack(spacing: 10) {
             IconTile(symbol: needsFolder ? "folder.badge.questionmark" : "folder", color: .accentColor, size: 30, corner: 7)
@@ -264,7 +264,12 @@ struct NativeChatView: View {
             Spacer(minLength: 5)
             Menu("Access") {
                 if !needsFolder {
-                    Toggle("Allow new file requests", isOn: Binding(get: { chat.allowsFileCreation }, set: chat.setFileCreation))
+                    Toggle("Fetch public URLs", isOn: Binding(get: { ModelToolAccess.fetchEnabled(chat.modelID) }, set: { setTool(.fetch, $0) }))
+                    Toggle("Read Workspace files", isOn: Binding(get: { canRead }, set: { setTool(.read, $0) }))
+                        .disabled(!chat.supportsTools)
+                    Toggle("Request a new file", isOn: Binding(get: { chat.allowsFileCreation }, set: { setTool(.fileRequests, $0) }))
+                        .disabled(!canRead)
+                    Divider()
                     if let path = chat.savedFolderPath {
                         Button("Reveal in Finder") {
                             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
@@ -290,27 +295,14 @@ struct NativeChatView: View {
                             .font(.title2.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
                             .accessibilityAddTraits(.isHeader)
                         Text(verbatim: workspace
-                             ? (needsFolder ? "Choose one folder for \(chat.modelName) to read when you send a message. The model can’t change your existing files." : "Ask for an overview or point the model to a specific file. Reads appear in the conversation.")
+                             ? (needsFolder ? "Choose a folder to use in Workspace." : !chat.supportsTools ? "This model’s chat template doesn’t support file tools. You can still attach files." : canRead ? "Ask for an overview or point the model to a specific file. Reads appear in the conversation." : "File reading is off. Use Access to allow this model to read Workspace files.")
                              : "Ask a question or bring text to work on. \(chat.modelName) runs on this Mac and has no access to your folders.")
                             .font(.body).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
-                    if let model, model.contextTokens != nil || model.isMLX || model.isSplash || model.hasVision {
-                        HStack(spacing: 6) {
-                            if let contextChip { contextChip }
-                            else if let tokens = model.contextTokens {
-                                metaChip("memorychip", "\(ContextPreference.formatTokens(tokens)) context")
-                            }
-                            if model.isSplash { metaChip("bolt.fill", "Splash") }
-                            else if model.isMLX { metaChip("bolt.horizontal", "MLX") }
-                            if model.hasVision { metaChip("eye", "Vision") }
-                            if model.benchmark?.agentReadiness?.rating == "Agent Ready" {
-                                metaChip("checkmark.seal.fill", "Agent Ready")
-                            }
-                        }.padding(.top, 2)
-                    }
+                    modelChips?.padding(.top, 2)
                     Text("⌘N New chat · ⇧⌘H History · / Slash commands")
                         .font(.caption2).foregroundStyle(.tertiary).padding(.top, 2)
-                    if workspace && !needsFolder && chat.draft.isEmpty && chat.attachments.isEmpty {
+                    if canRead && chat.draft.isEmpty && chat.attachments.isEmpty {
                         HStack(spacing: 8) {
                             starter("Folder overview", draft: "Give me an overview of this folder.")
                             starter("Find a file", draft: "Help me find the file that ")
@@ -321,16 +313,6 @@ struct NativeChatView: View {
                 .frame(maxWidth: .infinity, minHeight: area.size.height, alignment: .center)
             }.scrollContentBackground(.hidden)
         }
-    }
-
-    private func metaChip(_ symbol: String, _ text: String) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: symbol).font(.caption2).accessibilityHidden(true)
-            Text(verbatim: text)
-        }
-        .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
-        .padding(.horizontal, 7).padding(.vertical, 2.5).pillSurface()
-        .fixedSize()
     }
 
     private func starter(_ title: String, draft: String) -> some View {
@@ -539,6 +521,7 @@ struct NativeChatView: View {
         let token = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard token.hasPrefix("/"), !token.contains(" ") else { return [] }
         return Self.commands.filter {
+            ($0.name != "/research" || ModelToolAccess.fetchEnabled(chat.modelID)) &&
             ($0.name != "/parallel" || chat.supportsParallelDrafts) && $0.name.hasPrefix(token) && $0.name != token
         }
     }
@@ -784,11 +767,11 @@ struct NativeChatView: View {
 struct ReportedCapabilities: View {
     private final class Report: ObservableObject { @Published var value = "Reading…" }
     @StateObject private var report = Report()
-    let port: Int
+    let port: Int, workerPID: Int
 
     var body: some View {
         LabeledContent("Reported by server", value: report.value)
-            .task(id: port) {
+            .task(id: [port, workerPID]) {
                 report.value = "Reading…"
                 let caps = try? await LocalChatAPI(port: port).capabilities()
                 guard !Task.isCancelled else { return }

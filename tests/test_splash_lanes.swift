@@ -3,6 +3,8 @@ import Foundation
 // Standalone: compile alongside SplashCapacity.swift, SplashChat.swift and SplashLifecycle.swift.
 // Stand-ins for the engine and its package, so the worker's own admission runs without a model.
 struct SplashPackage {
+    let hasVision = false
+    static let visionCompanion = (destination: "vision/mmproj.gguf", bytes: 0)
     let root: URL
     init(validating model: URL) throws { root = model.appendingPathExtension("splash") }
 }

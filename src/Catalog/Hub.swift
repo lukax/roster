@@ -1073,25 +1073,46 @@ enum Hub {
             && control("splash-install-supported").0
     }
 
+    struct SplashStatus {
+        let targetInstalled, currentDraft, hasVision: Bool
+
+        init(_ variant: SplashPackage.Variant) {
+            targetInstalled = Hub.alreadyInstalled(Hub.splashRevision(variant), paths: [variant.path])
+            let package = try? SplashPackage(validating: Hub.splashTarget(variant))
+            currentDraft = package?.currentDraft == true
+            hasVision = package?.hasVision == true
+        }
+
+        func companionBytes(vision: Bool) -> Int64 {
+            (currentDraft ? 0 : Hub.splashExtraBytes) + (vision && !hasVision ? SplashPackage.visionCompanion.bytes : 0)
+        }
+    }
+
     /// Register the ordinary GGUF before the optional companion transfer. An interrupted
     /// acceleration install leaves a usable model, and Resume never re-downloads the shards.
-    static func installWithSplash(_ revision: HubRevision, paths: [String], configuration: URLSessionConfiguration,
+    static func installWithSplash(_ revision: HubRevision, paths: [String], vision: Bool = false, configuration: URLSessionConfiguration,
                                   progress: @escaping @Sendable (Transfer) -> Void) async throws -> URL {
         guard let variant = splashVariant(revision), paths.contains(variant.path),
               Set(paths).count == paths.count, !paths.contains(variant.folder + variant.second) else { throw HubError("Invalid Splash selection.") }
-        let first = variant.path, targetBytes = splashTargetBytes(variant)
+        let first = variant.path, pinned = splashRevision(variant), status = SplashStatus(variant)
+        let targetBytes = status.targetInstalled ? 0 : splashTargetBytes(variant)
         let other = paths.filter { $0 != first }
         let others = other.isEmpty ? [] : try selection(revision, paths: other).files
-        let extra = targetBytes + splashExtraBytes
-        var total = extra
+        let extra = status.companionBytes(vision: vision)
+        var total = targetBytes + extra
         for file in others {
             let (sum, overflow) = total.addingReportingOverflow(file.bytes)
             guard !overflow else { throw HubError("This selection is too large.") }
             total = sum
         }
         let combined = total
-        let root = try await install(splashRevision(variant), paths: [first], configuration: configuration) {
-            progress(Transfer(file: $0.file, received: $0.received, total: combined))
+        let root: URL
+        if status.targetInstalled {
+            root = try selection(pinned, paths: [first]).root
+        } else {
+            root = try await install(pinned, paths: [first], configuration: configuration) {
+                progress(Transfer(file: $0.file, received: $0.received, total: combined))
+            }
         }
         if !other.isEmpty {
             _ = try await install(revision, paths: other, configuration: configuration) {
@@ -1099,41 +1120,60 @@ enum Hub {
             }
         }
         let model = root.appendingPathComponent(first)
-        if (try? SplashPackage(validating: model).currentDraft) == true { return root }
+        if extra == 0 { return root }
         guard supportsSplashInstall(variant) else {
             throw HubError("Model installed for llama.cpp. Splash is no longer available for this model on this Mac.")
         }
         // Keep resumable assets out of the model tree and external folder scans.
-        let inputs = root.appendingPathComponent(stageName).appendingPathComponent("splash-inputs")
+        let staging = root.appendingPathComponent(stageName)
+        try directory(staging)
+        let inputs = staging.appendingPathComponent("splash-inputs")
         try directory(inputs)
         let lock = try openDirectory(inputs)
         defer { try? lock.close() }
         guard flock(lock.fileDescriptor, LOCK_EX | LOCK_NB) == 0 else { throw HubError("Another download is preparing Splash for this model.") }
-        if (try? SplashPackage(validating: model).currentDraft) == true { return root }
-        let companions = SplashPackage.companions
-        // A partial download from a previous draft must not be resumed against different bytes.
+        let package = try? SplashPackage(validating: model)
+        let needsDraft = package?.currentDraft != true
+        let needsVision = vision && package?.hasVision != true
+        guard needsDraft || needsVision else { return root }
+        let companions = SplashPackage.companions, projector = SplashPackage.visionCompanion
         let draft = inputs.appendingPathComponent(companions[0].revision)
-        try directory(draft)
+        let visionRoot = inputs.appendingPathComponent(projector.revision)
+        let projectorURL = needsVision ? visionRoot.appendingPathComponent(projector.path) : nil
+        var disposable: [URL] = []
         do {
-            let files = companions.map { HubFile(path: $0.path, bytes: $0.bytes) }
-            try await fetch(files, repo: try repoParts(companions[0].repo), sha: companions[0].revision, root: draft,
-                            configuration: configuration) {
-                progress(Transfer(file: "Splash draft · \($0.file)", received: combined - splashExtraBytes + $0.received, total: combined))
+            if needsDraft {
+                try directory(draft)
+                let files = companions.map { HubFile(path: $0.path, bytes: $0.bytes) }
+                try await fetch(files, repo: try repoParts(companions[0].repo), sha: companions[0].revision, root: draft,
+                                configuration: configuration) {
+                    progress(Transfer(file: "Splash draft · \($0.file)", received: combined - extra + $0.received, total: combined))
+                }
+                disposable += files.map { draft.appendingPathComponent($0.path) }
             }
+            if let projectorURL {
+                try directory(visionRoot)
+                try await fetch([HubFile(path: projector.path, bytes: projector.bytes)], repo: try repoParts(projector.repo),
+                                sha: projector.revision, root: visionRoot, configuration: configuration) {
+                    progress(Transfer(file: "Splash vision · \($0.file)", received: combined - projector.bytes + $0.received, total: combined))
+                }
+                disposable.append(projectorURL)
+            }
+            try Task.checkCancellation()
             progress(Transfer(file: "Verifying and preparing Splash…", received: combined, total: combined))
             do {
-                try SplashPackage.prepare(model: model, draft: draft, tokenizer: inputs.appendingPathComponent("tokenizer"))
+                try SplashPackage.prepare(model: model, draft: needsDraft ? draft : package!.draft,
+                                          tokenizer: inputs.appendingPathComponent("tokenizer"), projector: projectorURL)
             } catch let mismatch as SplashPackage.DigestMismatch {
                 // Retry only the corrupt, disposable companion. Never remove a user's
                 // base weights or re-download good inputs after cancellation/disk errors.
-                if files.contains(where: { draft.appendingPathComponent($0.path).path == mismatch.file.path }) {
+                if disposable.contains(where: { $0.path == mismatch.file.path }) {
                     try FileManager.default.removeItem(at: mismatch.file)
                 }
                 throw mismatch
             }
-            // Delete only the two disposable, verified companion inputs. Never remove
-            // the lock directory while another process could acquire its inode.
-            for file in files { try? FileManager.default.removeItem(at: draft.appendingPathComponent(file.path)) }
+            // Never remove the lock directory while another process could acquire its inode.
+            for file in disposable { try? FileManager.default.removeItem(at: file) }
         } catch {
             try Task.checkCancellation()
             throw HubError("Model installed for llama.cpp. Splash setup did not finish: \(error.localizedDescription)")
@@ -1467,7 +1507,7 @@ enum Hub {
                 throw HubError("The adjacent Splash package cannot be verified. Move it aside before removing this model.")
             }
             packageRoot = package.root
-            for name in (Array(variant.assets.keys) + ["model.json"]).sorted() {
+            for name in package.artifactPaths.sorted() {
                 let url = package.root.appendingPathComponent(name)
                 let parent = (name as NSString).deletingLastPathComponent
                 let group = variant.directoryName + (parent.isEmpty ? "" : "/" + parent)
@@ -1593,7 +1633,7 @@ enum Hub {
             if let package = plan.packageRoot {
                 // Leave newly arrived data alone. Only remove original directories
                 // that are now empty and still match our open handles.
-                for url in ["target", "draft", "tokenizer"].map({ package.appendingPathComponent($0) }) + [package] {
+                for url in ["target", "draft", "tokenizer", "vision"].map({ package.appendingPathComponent($0) }) + [package] {
                     guard let parent = sources[url.deletingLastPathComponent().path],
                           let dir = sources[url.path] else { continue }
                     var a = stat(), b = stat()

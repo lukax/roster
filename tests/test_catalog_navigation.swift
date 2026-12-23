@@ -346,8 +346,18 @@ import Vision
         precondition(catalog.installingSplash && catalog.reviewRevisions(catalog.revision!) == [SplashPackage.uncensored.revision])
         let review = await snapshot("splash-install")
         let text = review.map(\.string).joined(separator: " ")
-        precondition(text.contains("Include Splash acceleration") && text.contains("220263cd") && text.contains("25 to 36 GiB"), text)
-        press("Include Splash acceleration", in: review)
+        // Vision OCR can transcribe the en dash as a hyphen.
+        precondition(text.contains("Include Splash acceleration") && text.contains("220263cd") &&
+                     text.range(of: #"25\s*[-–]\s*36 GiB"#, options: .regularExpression) != nil, text)
+        precondition(!catalog.includeVision)
+        press("Include vision projector", in: review)
+        await until("Vision opt-in didn't update the review") { catalog.includeVision }
+        let visionBytes = Hub.splashTargetBytes(SplashPackage.uncensored) + Hub.splashExtraBytes + SplashPackage.visionCompanion.bytes
+        precondition(catalog.summary.contains(SizeText.bytes(visionBytes)))
+        let visionReview = await snapshot("splash-vision")
+        let reviewed = visionReview.map(\.string).joined(separator: " ")
+        precondition(reviewed.range(of: #"28\s*[-–]\s*39 GiB"#, options: .regularExpression) != nil, reviewed)
+        press("Include Splash acceleration", in: visionReview)
         await until("Splash opt-out didn't change the reviewed revision") { !catalog.installingSplash }
         precondition(catalog.reviewRevisions(catalog.revision!) == [catalog.revision!.sha])
         precondition(Downloads.shared.items.map(\.id) == queued, "Opening or editing a review must never start a transfer")

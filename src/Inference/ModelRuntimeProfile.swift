@@ -77,15 +77,15 @@ extension SplashContextPreference {
     static let qualifiedBudgetMiB = 52 * 1024
 
     // Never reduce the user's window to make the optional rotation fit.
-    static func automaticLanes(for tokens: Int, budgetGiB: Double) -> Int {
-        Double(reservationMiB(for: tokens, lanes: rotationLanes)) <= budgetGiB * 1024
+    static func automaticLanes(for tokens: Int, budgetGiB: Double, vision: Bool = false) -> Int {
+        Double(reservationMiB(for: tokens, lanes: rotationLanes, vision: vision)) <= budgetGiB * 1024
             ? rotationLanes : ParallelSlotsPreference.splashDefault
     }
 
     /// Automatic: the largest window up to 64K whose reservation fits the model
     /// budget, so coding agents fit by default. 4K is the smallest window offered.
-    static func automatic(budgetGiB: Double, lanes: Int) -> Int {
-        options.last { $0 <= automaticCeiling && Double(reservationMiB(for: $0, lanes: lanes)) <= budgetGiB * 1024 } ?? minimumTokens
+    static func automatic(budgetGiB: Double, lanes: Int, vision: Bool = false) -> Int {
+        options.last { $0 <= automaticCeiling && Double(reservationMiB(for: $0, lanes: lanes, vision: vision)) <= budgetGiB * 1024 } ?? minimumTokens
     }
 
     /// An explicit window, or nil for Automatic.
@@ -262,9 +262,12 @@ struct NextStartProfile {
               let slots = Int(parts[3]),
               ParallelSlotsPreference.options.contains(slots) || (backend == .splash && slots == SplashContextPreference.rotationLanes),
               pool.isMultiple(of: slots) else { return nil }
+        let draft = files[files.startIndex + 1], projector = files[files.startIndex + 2]
         switch backend {
         case .splash:
-            guard SplashContextPreference.options.contains(pool), mib >= SplashContextPreference.reservationMiB(for: pool, lanes: slots),
+            guard SplashContextPreference.options.contains(pool),
+                  projector == "-" || projector == target + ".splash/vision/mmproj.gguf",
+                  mib >= SplashContextPreference.reservationMiB(for: pool, lanes: slots, vision: projector != "-"),
                   parts[4] == "bf16", files.last == target + ".splash" else { return nil }
         case .cpu: guard slots == 1, parts[4] == "f16" else { return nil }
         case .metal, .mlx:
@@ -275,7 +278,6 @@ struct NextStartProfile {
         self.backend = backend; reservedMiB = mib; self.slots = slots
         // llama.cpp divides its pool among the slots; every Splash lane may hold the whole window.
         context = backend == .splash ? pool : pool / slots; kv = parts[4].uppercased(); speculation = strategy
-        let draft = files[files.startIndex + 1], projector = files[files.startIndex + 2]
         draftPath = draft == "-" ? nil : String(draft)
         projectorPath = projector == "-" ? nil : String(projector)
         packagePath = backend == .splash ? files.last.map(String.init) : nil
@@ -433,7 +435,7 @@ enum SlotCachePreference: Equatable, Sendable {
     }
 }
 
-enum SpeculativePreference: String, CaseIterable, Equatable, Hashable, Sendable, Identifiable {
+enum SpeculativePreference: String, CaseIterable, Equatable, Hashable, Sendable, Identifiable, Codable {
     case auto = "auto"
     case mtpK2 = "mtp-k2"
     case mtpK1 = "mtp-k1"
@@ -450,12 +452,18 @@ enum SpeculativePreference: String, CaseIterable, Equatable, Hashable, Sendable,
         case .mtpK2: return "MTP (k=2 · balanced)"
         case .mtpK1: return "MTP (k=1 · prose)"
         case .dflash2P04: return "DFlash2 (p-min 0.4)"
-        case .dflash2Code: return "Qwen4 code (DFlash2 · 7)"
+        case .dflash2Code: return "DFlash2 (code · 7)"
         case .dflash2Prob: return "DFlash2 (probabilistic)"
         case .ngramOnly: return "N-gram only"
         case .off: return "Off"
         }
     }
+
+    var requiresDFlash2: Bool {
+        self == .dflash2P04 || self == .dflash2Code || self == .dflash2Prob
+    }
+
+    var usesPair: Bool { self == .auto || requiresDFlash2 }
 
     static func read(id: String, controlRoot: URL) -> Self {
         guard let line = SafeProfileFile.readLine(subdirectory: "spec", id: id, controlRoot: controlRoot),
@@ -465,6 +473,36 @@ enum SpeculativePreference: String, CaseIterable, Equatable, Hashable, Sendable,
 
     static func write(_ value: Self, id: String, controlRoot: URL) throws {
         try SafeProfileFile.writeLine(value == .auto ? nil : value.rawValue, subdirectory: "spec", id: id, controlRoot: controlRoot)
+    }
+}
+
+// One admission inspection of the target and the installed candidates. Only
+// explicit draft presets depend on the pairing; target-only modes ignore it.
+struct SpeculationOptions: Codable, Sendable {
+    struct Draft: Codable, Sendable {
+        let path: String
+        let bytes: Int64
+        let specialized: Bool
+        let presets: [SpeculativePreference]
+    }
+
+    let path: String
+    let targetModes: [SpeculativePreference]
+    var drafts: [String: Draft] = [:]
+
+    func modes(pairedWith id: String) -> [SpeculativePreference] {
+        let pair = drafts[id]
+        return SpeculativePreference.allCases.filter { mode in
+            if mode == .auto && !id.isEmpty && pair == nil { return false }
+            return targetModes.contains(mode) || pair?.presets.contains(mode) == true
+        }
+    }
+
+    // Changing or removing a draft must not leave an incompatible explicit
+    // preset behind. Selecting a draft while in a target-only mode activates it.
+    func mode(afterPairing id: String, current: SpeculativePreference) -> SpeculativePreference {
+        if id.isEmpty { return current.requiresDFlash2 ? .auto : current }
+        return drafts[id]?.presets.contains(current) == true ? current : .auto
     }
 }
 

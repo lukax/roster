@@ -6,9 +6,14 @@ struct ChatFailure: LocalizedError {
     var errorDescription: String? { message }
 }
 
-// Frozen when the user sends a turn; enabling proposals never upgrades a
-// request that already went out with only read tools.
-enum ChatTools { case none, fetchOnly, readOnly, fileProposals }
+// Frozen at submission. A later opt-in never upgrades a live turn.
+struct ChatTools: OptionSet {
+    let rawValue: UInt8
+    static let none: ChatTools = []
+    static let fetch = ChatTools(rawValue: 1 << 0)
+    static let read = ChatTools(rawValue: 1 << 1)
+    static let create = ChatTools(rawValue: 1 << 2)
+}
 
 struct ChatToolCall {
     struct Function { fileprivate(set) var name = "", arguments = "" }
@@ -148,7 +153,7 @@ private struct ChatStreamReply {
             for part in choice.delta?.tool_calls ?? [] {
                 guard (0..<8).contains(part.index) else { throw ChatFailure("The model exceeded the limit of 8 tool calls.") }
                 // JSON escaping can take six bytes per byte of decoded text.
-                try tools[part.index, default: ChatToolCall()].append(part, argumentLimit: capabilities == .fileProposals ? 64 * 1024 : 8192)
+                try tools[part.index, default: ChatToolCall()].append(part, argumentLimit: capabilities.contains(.create) ? 64 * 1024 : 8192)
             }
             finishReason = choice.finish_reason
         }
@@ -267,10 +272,13 @@ final class LocalChatAPI {
     }
 
     func capabilities() async throws -> [String] {
-        struct Models: Decodable { struct Entry: Decodable { let capabilities: [String] }; let models: [Entry] }
+        struct Models: Decodable {
+            struct Entry: Decodable { let capabilities: [String]? }
+            let models, data: [Entry]?
+        }
         let bytes = try await open("v1/models")
-        let body = try await collect(bytes)
-        return (try? JSONDecoder().decode(Models.self, from: body))?.models.first?.capabilities ?? []
+        let response = try JSONDecoder().decode(Models.self, from: await collect(bytes))
+        return response.models?.first?.capabilities ?? response.data?.first?.capabilities ?? []
     }
     func supportsVision() async throws -> Bool {
         // /v1/models capabilities can be overridden by the user. /props describes
@@ -302,16 +310,13 @@ final class LocalChatAPI {
     }
     private static let fetchTool = tool("fetch_url", "Fetch the UTF-8 text of a public https URL. Private, local, and metadata addresses are denied and never fetched.",
                                         properties: ["url": ["type": "string", "description": "Public https:// URL"]], required: ["url"])
-    private static let tools = [
+    private static let readTools = [
         tool("list_directory", "List entries in an approved workspace directory.", "Relative directory path; use . for the root."),
-        tool("read_file", "Read UTF-8 text, including source code, inside the approved workspace (up to 32 KiB per file).", "Relative file path from the workspace root."),
-        fetchTool
+        tool("read_file", "Read UTF-8 text, including source code, inside the approved workspace (up to 32 KiB per file).", "Relative file path from the workspace root.")
     ]
-    private static let proposalTools = tools + [
-        tool("create_text_file", "Propose a new text file for the user's review. Never replaces a file. Only a separate user approval creates it.",
-             "One visible, non-sensitive .txt or .md filename directly in the approved folder. No subdirectories.",
-             content: ["type": "string", "maxLength": 8192, "description": "Exact UTF-8 text to create (up to 8192 UTF-8 bytes)."])
-    ]
+    private static let proposalTool = tool("create_text_file", "Propose a new text file for the user's review. Never replaces a file. Only a separate user approval creates it.",
+                                         "One visible, non-sensitive .txt or .md filename directly in the approved folder. No subdirectories.",
+                                         content: ["type": "string", "maxLength": 8192, "description": "Exact UTF-8 text to create (up to 8192 UTF-8 bytes)."])
 
     func complete(model: String, messages: [[String: Any]], tools: ChatTools, into output: ChatTextBuffer) async throws -> [ChatToolCall] {
         var payload: [String: Any] = ["model": model, "messages": messages, "max_tokens": 1536, "stream": true, "timings_per_token": true]
@@ -320,11 +325,11 @@ final class LocalChatAPI {
         if fitToolResults && messages.contains(where: { $0["role"] as? String == "tool" }) {
             payload["roster_fit_tool_results"] = true
         }
-        switch tools {
-        case .none: break
-        case .fetchOnly: payload["tools"] = [Self.fetchTool]
-        case .readOnly: payload["tools"] = Self.tools
-        case .fileProposals: payload["tools"] = Self.proposalTools
+        if !tools.isEmpty {
+            var schemas = tools.contains(.read) ? Self.readTools : []
+            if tools.contains(.fetch) { schemas.append(Self.fetchTool) }
+            if tools.contains(.create) { schemas.append(Self.proposalTool) }
+            payload["tools"] = schemas
         }
         let bytes = try await open("v1/chat/completions", body: JSONSerialization.data(withJSONObject: payload))
         defer { bytes.task.cancel() }

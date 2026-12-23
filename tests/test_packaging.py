@@ -35,6 +35,12 @@ class OfflinePackaging(unittest.TestCase):
     def bundle(self):
         return self.shell('-x', 'packaging/bundle-runtime.sh', self.work / 'Roster.app', self.work, 'offline')
 
+    def test_requested_spotlight_build_rejects_ad_hoc_before_install(self):
+        result = self.shell('-c', 'CODESIGN_IDENTITY=- exec ./install.sh --spotlight --offline --no-open')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Apple Team ID', result.stderr)
+        self.assertFalse((self.home / 'Applications/Roster.app').exists())
+
     def test_missing_and_corrupt_archive_never_fall_back_to_a_build_or_download(self):
         archive = self.cache / f'llama-{RELEASE}-bin-macos-arm64.tar.gz'
         for corrupt in (False, True):

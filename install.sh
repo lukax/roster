@@ -1,17 +1,19 @@
 #!/bin/sh
 set -eu
-usage() { echo "Usage: $0 [--offline] [--reuse-installed-runtime] [--package-only|--no-open] [--allow-upstream]
+usage() { echo "Usage: $0 [--spotlight] [--offline] [--reuse-installed-runtime] [--package-only|--no-open] [--allow-upstream]
        $0 --restore /path/to/trusted.zip [--no-open] [--allow-upstream]" >&2; exit 2; }
 mode=install
 network=online
 reuse=no
 downgrade=no
+spotlight=no
 restore=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     install) ;;
     --package-only|--no-open) [ "$mode" = install ] || usage; mode=$1;;
     --offline) network=offline;;
+    --spotlight) spotlight=yes;;
     --reuse-installed-runtime) reuse=yes;;
     --allow-upstream) downgrade=yes;;
     --restore) [ "$#" -ge 2 ] && [ -z "$restore" ] && [ -n "$2" ] || usage
@@ -20,9 +22,23 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
-[ -z "$restore" ] || { [ "$reuse" = no ] && [ "$mode" != --package-only ]; } || usage
+[ -z "$restore" ] || { [ "$reuse" = no ] && [ "$spotlight" = no ] && [ "$mode" != --package-only ]; } || usage
 cd "$(dirname "$0")"
 . ./packaging/runtime.sh
+# Never silently install an ad-hoc build when native Spotlight actions were requested.
+if [ "$spotlight" = yes ]; then
+  if [ -z "${CODESIGN_IDENTITY:-}" ]; then
+    identities=$(/usr/bin/security find-identity -v -p codesigning |
+      awk '/"(Apple Development|Developer ID Application): / {print $2}')
+    case "$identities" in
+      '') fail 'Spotlight actions need an Apple signing identity. In Xcode → Settings → Accounts → Manage Certificates, add Apple Development. Run ./install.sh without --spotlight for Services only.';;
+      *'
+'*) fail 'Multiple signing identities. Choose one from security find-identity -v -p codesigning and run CODESIGN_IDENTITY="<identity hash>" ./install.sh --spotlight.';;
+    esac
+    export CODESIGN_IDENTITY="$identities"
+  fi
+  [ "$CODESIGN_IDENTITY" != - ] || fail 'Spotlight actions require an Apple Team ID, not an ad-hoc signature.'
+fi
 dist="$(pwd -P)/dist"
 destination=$installed_app
 if [ -n "$restore" ]; then
@@ -76,7 +92,7 @@ if [ "$reuse" = no ]; then
   /bin/sh packaging/bundle-splash.sh "$app" "$work" "$network"
 fi
 app_srcs=$(app_sources)
-xcrun swiftc -target "arm64-apple-macosx$minimum" -swift-version 5 -O $app_srcs -o "$app/Contents/MacOS/LocalModels"
+/bin/sh packaging/build-app.sh "$app" "$work" "$minimum" $app_srcs
 /usr/bin/plutil -create xml1 "$app/Contents/Info.plist"
 p="$app/Contents/Info.plist"
 /usr/bin/plutil -insert CFBundleIdentifier -string local.roster.model-controls "$p"
@@ -92,6 +108,20 @@ if [ "$reuse" = no ]; then
 fi
 /usr/bin/plutil -insert CFBundlePackageType -string APPL "$p"
 /usr/bin/plutil -insert LSUIElement -bool YES "$p"
+/usr/bin/plutil -insert NSServices -json '[{
+  "NSMenuItem":{"default":"Open Quick Ask in Roster"}, "NSMessage":"rosterQuickAsk",
+  "NSPortName":"Roster", "NSRequiredContext":{}
+}]' "$p"
+for action in Ask Explain Summarize Translate Rewrite; do
+  key=$(printf '%s' "$action" | tr '[:upper:]' '[:lower:]')
+  title="$action Text"
+  if [ "$action" = Ask ]; then title="Ask Roster"; fi
+  /usr/bin/plutil -insert NSServices.0 -json "{
+    \"NSMenuItem\":{\"default\":\"Roster/$title\"}, \"NSMessage\":\"rosterSelection\",
+    \"NSPortName\":\"Roster\", \"NSUserData\":\"$key\",
+    \"NSSendTypes\":[\"public.utf8-plain-text\"], \"NSRequiredContext\":{}
+  }" "$p"
+done
 /usr/bin/plutil -insert LSMinimumSystemVersion -string "$minimum" "$p"
 # Source checkouts compare against their nearest shipped release rather than a fixed 1.0.
 version=${APP_VERSION:-}
@@ -106,6 +136,13 @@ for location in DesktopFolder DocumentsFolder DownloadsFolder RemovableVolumes; 
   /usr/bin/plutil -insert "NS${location}UsageDescription" -string 'Roster needs access to the location you selected for local files or model scanning.' "$p"
 done
 /usr/bin/codesign --force --options runtime $timestamp --sign "${CODESIGN_IDENTITY:--}" "$app"
+if [ "${CODESIGN_IDENTITY:--}" != - ]; then
+  /usr/bin/codesign --verify --strict -R='anchor apple generic and certificate leaf[subject.OU] exists' "$app" &&
+    /usr/bin/codesign -dv "$app" 2>&1 | /usr/bin/grep -Eq '^TeamIdentifier=[A-Z0-9]{10}$' ||
+    fail 'The signed app has no verified Apple Team ID for Spotlight actions.'
+else
+  echo 'Ad-hoc build: use Services → Open Quick Ask in Roster. For native Spotlight and Shortcuts actions, build with --spotlight.'
+fi
 # Verify the ZIP after extraction, not just the bundle before compression.
 /usr/bin/ditto -c -k --norsrc --keepParent "$app" "$work/archive.zip"
 rm -rf "$app"

@@ -14,6 +14,13 @@ Priority order (value ÷ risk). Items requiring product decision or major change
 - [ ] Overlay memory-budget and login panels as separate routes vs PresentationKit — no change unless a second entry point appears.
 
 ## Done
+- [x] Round 72: Derive available features from verified launches, template properties and GGUF metadata, independently of aliases and tool permissions.
+- [x] Round 71: No-selection Quick Ask Service and explicit team signing for native Spotlight actions.
+- [x] Round 70: Opt-in Qwen4 Splash vision, package upgrades, memory admission, local image requests and live color checks.
+- [x] Round 69: Draft Question in Roster from Spotlight and Shortcuts, with review before sending.
+- [x] Round 68: Shared model controls, consistent preference switches and enforced per-model chat tools with session-only file requests.
+- [x] Round 67: Quick Ask and custom shortcuts, selected-text Services, App Intents for Shortcuts and Spotlight.
+- [x] Round 66: Opt-in Computer Use with local Guide, reviewed Act, optional window screenshots and macOS permission recovery.
 - [x] Round 65: Automatic Splash request rotation with live memory admission, two-slot fallback and fixed concurrency overrides.
 - [x] Workload-aware Add model recommendations: plan for chat or coding context, prefer a suitable installed model, and separate measured speed and revision-specific quality from download size.
 - [x] Round 46: Panel-wide UI/UX pass — `panelColumn` wide-layout cap, icon/count section headings, `PanelEmptyState`, compact dashboard toolbar/rows, chat starters and folder header, consolidated history actions, catalog recommendation cards and review heading, settings Auto reset, and centered confirmation cards. Verified with install, check-panel screens, harness UI stages and the architecture gate; the omp-link contract is failing from an uncommitted test change outside this round.

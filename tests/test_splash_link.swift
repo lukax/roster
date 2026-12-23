@@ -75,6 +75,32 @@ import Foundation
         // more than any socket buffer holds: every engine write succeeds and another request is served.
         let failed = Flag(), inbox = SplashInbox(link) { failed.raise() }
         expect(try inbox.open() == 1 && inbox.open() == 2)
+        // Only the cache misses are requested, and each reply carries its own span index.
+        let asks = frame(0x10b) {
+            $0.integer(UInt64(2)); $0.integer(UInt32(2)); $0.integer(UInt32(1)); $0.integer(UInt32(3))
+        }
+        expect(engineWrite(stdout, asks))
+        let ask = try collect(inbox, 2, 1)[0]
+        expect(ask.kind == 0x10b)
+        var replies = [Int]()
+        try SplashWire.respondToPixels(ask.body, imageCount: 4) { Data(repeating: UInt8($0), count: 3072) } send: { h, rgb in
+            expect(h.count == 28 && h.field(UInt16.self, 6) == 8 && h.u64(8) == 3084 && h.u64(16) == 2)
+            expect(h.u32(24) == Int(rgb[0]))
+            replies.append(h.u32(24))
+        }
+        expect(replies == [1, 3])
+        replies.removeAll()
+        try SplashWire.respondToPixels(ask.body, imageCount: 4) { $0 == 1 ? Data(count: 3072) : nil } send: { h, _ in
+            replies.append(h.u32(24))
+        }
+        expect(replies == [1], "A cancelled request sent more images")
+        for last: UInt8 in [0, 1, 4] {
+            var invalid = ask.body; invalid[16] = last
+            expect(fails {
+                try SplashWire.respondToPixels(invalid, imageCount: 4, pixels: { _ in fatalError("Invalid pixel request") },
+                                               send: { _, _ in fatalError("Invalid pixel reply") })
+            } == SplashEngineError.frame.localizedDescription)
+        }
         let flood = 50_000
         let wrote = Flag()
         let engine = background {

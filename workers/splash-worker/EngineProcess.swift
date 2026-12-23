@@ -10,21 +10,21 @@ final class SplashChild: @unchecked Sendable {
     private var pid: pid_t
     private let home: URL
 
-    init(root: URL, context: Int, lanes: Int) throws {
+    init(root: URL, context: Int, lanes: Int, hasVision: Bool) throws {
         let executable = try Self.sealedEngine()
         let budget: String
+        let outside = UInt64(SplashContextPreference.outsideEngineMiB(vision: hasVision))
+        let minimum = UInt64(SplashContextPreference.reservationMiB(for: context, lanes: lanes, vision: hasVision))
         if let reservation = ProcessInfo.processInfo.environment["ROSTER_RESERVATION_MIB"] {
             // The reservation covers this process too; the engine's cap is what remains.
-            let outside = UInt64(SplashContextPreference.outsideEngineMiB)
             guard let mib = UInt64(reservation), mib > outside, mib <= UInt64.max >> 20,
-                  lanes != SplashContextPreference.rotationLanes ||
-                    mib >= UInt64(SplashContextPreference.reservationMiB(for: context, lanes: lanes)) else {
+                  (!hasVision && lanes != SplashContextPreference.rotationLanes) || mib >= minimum else {
                 throw SplashEngineError.invalid("Invalid Roster memory reservation.")
             }
             budget = String((mib - outside) << 20)
         } else if lanes == SplashContextPreference.rotationLanes {
             throw SplashEngineError.invalid("Splash rotation requires an admitted memory reservation.")
-        } else { budget = "auto" }
+        } else { budget = hasVision ? String((minimum - outside) << 20) : "auto" }
         let fm = FileManager.default
         home = fm.temporaryDirectory.appendingPathComponent("roster-splash-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])

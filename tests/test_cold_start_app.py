@@ -15,6 +15,8 @@ import tempfile
 import time
 import urllib.request
 
+from test_lifecycle import profile_gguf
+
 
 def exercise(app, weights, denied_reason=None):
     with tempfile.TemporaryDirectory(prefix='roster-cold-', dir=Path.home()) as tmp:
@@ -29,8 +31,8 @@ def exercise(app, weights, denied_reason=None):
         label = 'local.roster.' + mid
         (registry / (key + '.json')).write_text(json.dumps({'name': model.stem, 'path': str(model), 'sizes': [model.stat().st_size]}))
         # Even an installed, cheap GGUF sidecar is not a default for coding clients.
-        draft = model.with_name('dflash2-fixture.gguf')
-        shutil.copyfile(weights, draft)
+        draft = model.with_name('renamed-helper.gguf')
+        draft.write_bytes(profile_gguf('dflash2'))
         draft_key = hashlib.sha256(os.fsencode(draft)).hexdigest()
         (registry / (draft_key + '.json')).write_text(json.dumps({'path': str(draft), 'sizes': [draft.stat().st_size]}))
         with socket.socket() as reservation:

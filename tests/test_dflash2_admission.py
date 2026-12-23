@@ -61,6 +61,57 @@ class DFlash2Admission(unittest.TestCase):
             self.assertTrue(result.stdout.startswith('blocked '), result.stdout)
         return result.stdout.splitlines()[0]
 
+    def options(self, *candidates):
+        return json.loads(self.call('--speculation-options', ' '.join(candidates)))
+
+    def test_options_follow_target_heads_and_validated_pair_not_the_file_name(self):
+        options = self.options(A, B, 'hub-missing')
+        self.assertEqual(set(options['drafts']), {B})
+        self.assertEqual(set(options['targetModes']), {'auto', 'off', 'ngram-only', 'mtp-k1', 'mtp-k2'})
+        self.assertEqual(set(options['drafts'][B]['presets']), {'dflash2-p04', 'dflash2-code', 'dflash2-prob'})
+        self.assertEqual(options['drafts'][B]['bytes'], (self.hub / (B + '.gguf')).stat().st_size)
+
+        # A chat GGUF in a file named for a helper remains a target. Its
+        # unfamiliar architecture still has verifiable tokenizer and KV data.
+        self.pair.unlink()
+        self.install(A, profile_gguf('new_arch'))
+        renamed = self.hub / 'Qwen4-DFlash2-MTP.gguf'
+        (self.hub / (A + '.gguf')).rename(renamed)
+        (self.control / 'installed' / (A[4:] + '.json')).write_text(json.dumps({'path': str(renamed)}))
+        self.assertEqual(self.call('--profile').split()[-1], 'ngram-simple')
+        options = self.options(B)
+        self.assertEqual(set(options['targetModes']), {'auto', 'off', 'ngram-only'})
+        self.assertEqual(set(options['drafts'][B]['presets']), {'dflash2-p04', 'dflash2-prob'})
+
+    def test_options_only_offer_admissible_pairs_and_presets(self):
+        self.pair.unlink()
+        simple, mismatch, unsized, missing, duplicate = (f'hub-aaaa{i}' for i in range(5))
+        self.install(simple, profile_gguf('new_arch'))
+        self.install(mismatch, profile_gguf('dflash2', token=b'y'))
+        self.install(unsized, profile_gguf('new_arch', heads=0))
+        self.install(missing, profile_gguf('dflash2'))
+        (self.hub / (missing + '.gguf')).unlink()
+        (self.control / 'installed' / (duplicate[4:] + '.json')).write_text(json.dumps({'path': str(self.hub / (A + '.gguf'))}))
+        self.install(B, profile_gguf('dflash', extra_uint32={**self.draft, 'block_size': 4}))
+        drafts = self.options(simple, mismatch, unsized, missing, duplicate, B)['drafts']
+        self.assertEqual(set(drafts), {simple, B})
+        self.assertFalse(drafts[simple]['specialized'])
+        self.assertEqual(drafts[simple]['presets'], [])
+        self.assertEqual(set(drafts[B]['presets']), {'dflash2-p04', 'dflash2-prob'})
+        self.assertFalse(self.pair.exists())
+        # The picker is advice only: changing the file still blocks the real start.
+        self.pair.write_text(simple)
+        self.install(simple, profile_gguf('new_arch', token=b'y'))
+        self.assertIn('tokenizers', self.call('--preflight', blocked=True))
+
+    def test_unreadable_metadata_cannot_enable_model_specific_modes(self):
+        self.pair.unlink()
+        self.install(A, struct.pack('<4sIQQ', b'GGUF', 3, 1, 0) + bytes(128))
+        options = self.options(B)
+        self.assertEqual(options['drafts'], {})
+        self.assertEqual(set(options['targetModes']), {'auto', 'off', 'ngram-only'})
+        self.assertEqual(self.call('--context-info').split()[-1], 'fixed')
+
     def test_specialized_drafter_is_not_a_standalone_chat_model(self):
         for architecture in ['dflash', 'dflash2', 'eagle3', 'dspark']:
             with self.subTest(architecture=architecture):
@@ -68,7 +119,11 @@ class DFlash2Admission(unittest.TestCase):
                 result = subprocess.run([self.helper, '--preflight', B], env=self.env, capture_output=True, text=True, timeout=5)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn('draft helper', result.stdout)
+                profile = subprocess.run([self.helper, '--profile', B], env=self.env, capture_output=True, text=True, timeout=5)
+                self.assertEqual(profile.returncode, 1)
+                self.assertTrue(profile.stdout.startswith('draft-only '), profile.stdout)
                 self.assertEqual(self.call('--profile').split()[5], B)
+                self.assertTrue(self.options(B)['drafts'][B]['specialized'])
 
     def test_replay_is_per_slot_not_per_context_token(self):
         # 30 recurrent layers, conv=8192; k=2048, v=4096, gate+beta=64; one 8192-wide PLE row.

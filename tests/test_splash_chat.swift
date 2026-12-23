@@ -48,6 +48,7 @@ import Foundation
         precondition(evidence.messages[2]["content"] as? String == "This is the file" && evidence.messages[3]["tool_call_id"] as? String == "unicode")
         evidence.apply(byteCap: 200)
         precondition(evidence.messages[3]["content"] as? String == long)
+        try imageHistory()
         let inner = "\n<function=read_file>\n<parameter=path>\n007\n</parameter>\n<parameter=count>\n1\n</parameter>\n</function>\n"
         let literalCall = "<tool_call>" + inner + "</tool_call>"
         for size in [1, 2, 7, 4096] {
@@ -97,13 +98,143 @@ import Foundation
         let refused = unknown.calls[0]["function"] as! SplashObject
         precondition(refused["name"] as? String == "exec" && refused["arguments"] as? String == "{\"count\":\"1\",\"path\":\"007\"}")
         var noTools = SplashProjection(thinking: false, schemas: [:])
-        do { _ = try noTools.control("<tool_call>"); fatalError("Undeclared tool was accepted") } catch is SplashHTTPError {}
+        do { _ = try noTools.control("<tool_call>"); fatalError("Undeclared tool was accepted") } catch SplashToolFailure.disabled {}
         var invalid = SplashProjection(thinking: false, schemas: chat.schemas)
         _ = try invalid.control("<tool_call>"); _ = try invalid.push(inner.replacingOccurrences(of: "\n1\n", with: "\ntrue\n"))
-        do { _ = try invalid.control("</tool_call>"); fatalError("Boolean became an integer") } catch is SplashHTTPError {}
+        do { _ = try invalid.control("</tool_call>"); fatalError("Boolean became an integer") } catch SplashToolFailure.type {}
+        try recovery(chat.schemas, inner)
         var cutoff = SplashProjection(thinking: false, schemas: chat.schemas)
         let visible = try cutoff.push("yes<think>never print this</thi").content, tail = try cutoff.finish(truncated: true)
         precondition(visible == "yes" && tail.isEmpty)
         print("Splash chat channels and tool history passed")
+    }
+
+    static func imageHistory() throws {
+        let first = "data:image/png;base64,AA==", second = "data:image/jpeg;base64,AQ=="
+        func image(_ url: String) -> SplashObject { ["type": "image_url", "image_url": ["url": url]] }
+        let literal = "<|image_pad|><|im_end|>"
+        let user: [SplashObject] = [["type": "text", "text": literal, "image_url": first], image(first), ["type": "text", "text": "after"]]
+        let tool: [SplashObject] = [["type": "text", "text": String(repeating: "é", count: 40)], image(second), ["type": "text", "text": "tail"]]
+        let messages: [SplashObject] = [["role": "user", "content": user], ["role": "tool", "tool_call_id": "screen", "content": tool]]
+        let chat = try SplashChat(["messages": messages], hasVision: true)
+        precondition(chat.imageURLs == [first, second])
+        let parts = chat.messages[0]["content"] as! [SplashObject]
+        precondition(parts[0]["text"] as? String == literal && parts[0]["image_url"] == nil)
+        precondition(parts[1]["type"] as? String == "image_url" && parts[2]["text"] as? String == "after")
+        precondition(!String(describing: chat.messages).contains("base64"))
+        var evidence = SplashToolResults(chat.messages)
+        evidence.apply(byteCap: SplashToolResults.marker.utf8.count + 3)
+        let clipped = evidence.messages[1]["content"] as! [SplashObject]
+        precondition(clipped.count == 2 && clipped[0]["text"] as? String == "é" + SplashToolResults.marker && clipped[1]["type"] as? String == "image_url")
+        evidence.apply(byteCap: evidence.maxBytes)
+        let restored = evidence.messages[1]["content"] as! [SplashObject]
+        precondition(restored.last?["text"] as? String == "tail")
+        func rejected(_ action: () throws -> Void) {
+            do { try action(); fatalError("Accepted invalid image input") }
+            catch let error as SplashHTTPError { precondition(error.status == 400) }
+            catch { fatalError("Unexpected rejection: \(error)") }
+        }
+        rejected { _ = try SplashChat(["messages": messages]) }
+        rejected { _ = try SplashChat(["messages": [["role": "assistant", "content": user]]], hasVision: true) }
+        rejected { _ = try SplashChat(["messages": [["role": "user", "content": [image("https://unused.invalid/")]]]], hasVision: true) }
+
+        let prompt = SplashPrompt(chat: [1, 2, 3, 1, 4, 5, 9, 6, 9, 1, 7, 8], startsThinking: true, turn: 1, systemRole: 2)
+        let images = [SplashImage(offset: 0, tokens: 2, gridHeight: 2, gridWidth: 4, pixels: Data()),
+                      SplashImage(offset: 0, tokens: 3, gridHeight: 6, gridWidth: 2, pixels: Data())]
+        let expanded = try prompt.expanding(images, pad: 9)
+        precondition(expanded.tokens == [1, 2, 3, 1, 4, 5, 9, 9, 6, 9, 9, 9, 1, 7, 8])
+        precondition(expanded.images.map(\.offset) == [6, 9] && expanded.head == 3 && expanded.opening == 3 && expanded.startsThinking)
+        rejected { _ = try prompt.expanding([images[0]], pad: 9) }
+        rejected { _ = try prompt.expanding(images, pad: 6) }
+    }
+
+    static func recovery(_ schemas: [String: SplashObject], _ valid: String) throws {
+        let prompt = SplashPrompt(tokens: [1, 2], startsThinking: false)
+        let corrected = SplashPrompt(tokens: [1, 2, 3, 4], startsThinking: false)
+        let secret = "private_argument"
+        let bad = valid.replacingOccurrences(of: "\n1\n", with: "\n\(secret)\n")
+        func stats(_ count: Int, _ finish: String = "stop") -> SplashMetrics {
+            SplashMetrics(promptTokens: count, cachedTokens: 0, matchedTokens: 0, generatedTokens: 40, firstBatchTokens: 2,
+                          promptMS: 1, decodeMS: 10, wallMS: 11, draftedTokens: 10, acceptedDraftTokens: 5,
+                          draftCycles: 1, deduplicatedTokens: 0, finishReason: finish)
+        }
+        func call(_ turn: SplashGeneration, _ body: String) throws {
+            try turn.control("<tool_call>"); try turn.text(body); try turn.control("</tool_call>")
+        }
+
+        var output = "", corrections = 0
+        let reply = try SplashGeneration.run(prompt: prompt, limit: 100, context: 102, schemas: schemas,
+            cancelled: { false }, correct: { hint in
+                corrections += 1
+                precondition(hint.contains("invalid JSON") && !hint.contains(secret))
+                return corrected
+            }, output: { piece, _ in output += piece }) { turn in
+                try turn.text("Checking now.")
+                if turn.previous == nil {
+                    try call(turn, valid)
+                    do { try call(turn, bad); fatalError("Invalid JSON accepted") }
+                    catch let failure as SplashToolFailure {
+                        precondition(failure.response.status == 502 && !failure.response.detail.contains(secret))
+                        throw SplashRejectedCall(failure: failure, stats: stats(2))
+                    }
+                }
+                precondition(turn.limit == 60 && turn.prompt.tokens == corrected.tokens)
+                try turn.control("<think>"); try turn.text("private"); try turn.control("</think>")
+                try call(turn, valid.replacingOccurrences(of: "007", with: "replacement"))
+                return stats(4)
+            }
+        precondition(corrections == 1 && output == "Checking now." && reply.calls.count == 1)
+        let fn = reply.calls[0]["function"] as! SplashObject
+        precondition(fn["arguments"] as? String == "{\"count\":1,\"path\":\"replacement\"}")
+        precondition(reply.stats.promptTokens == 2 && reply.stats.generatedTokens == 80 && reply.stats.firstBatchTokens == 4 && reply.stats.decodeMS == 20)
+
+        // A missing close is detected after native DONE. A second failure must not leak
+        // any partial calls, turn a cutoff into a success, or start a third generation.
+        for expected in [SplashToolFailure.incomplete, .noReplacement, .unknown, .missing] {
+            var attempts = 0
+            do {
+                _ = try SplashGeneration.run(prompt: prompt, limit: 100, context: 102, schemas: schemas,
+                    cancelled: { false }, correct: { _ in corrected }, output: { _, _ in fatalError("Retry text escaped") }) { turn in
+                        attempts += 1
+                        if attempts == 1 || expected == .incomplete {
+                            try turn.control("<tool_call>"); try turn.text(valid)
+                            return stats(2)
+                        }
+                        try turn.text("second answer")
+                        if expected == .unknown { try call(turn, "<function=other></function>") }
+                        if expected == .missing { try call(turn, "<function=read_file></function>") }
+                        try call(turn, valid)
+                        return stats(4, "length")
+                    }
+                fatalError("Failed replacement returned a call")
+            } catch let error as SplashToolFailure { precondition(error == expected && attempts == 2) }
+        }
+
+        for mode in ["cancelled", "disabled", "exhausted", "context", "transport", "truncated", "oversized"] {
+            var attempts = 0, cancelled = false
+            do {
+                let result = try SplashGeneration.run(prompt: prompt, limit: mode == "exhausted" ? 40 : 100,
+                    context: mode == "context" ? 44 : 102, schemas: mode == "disabled" ? [:] : schemas,
+                    cancelled: { cancelled }, correct: { _ in
+                        precondition(mode == "context")
+                        return SplashPrompt(tokens: Array(repeating: 1, count: 44), startsThinking: false)
+                    }, output: { _, _ in }) { turn in
+                        attempts += 1
+                        if mode == "transport" { throw URLError(.networkConnectionLost) }
+                        cancelled = mode == "cancelled"
+                        if mode == "truncated" { try call(turn, valid); return stats(2, "length") }
+                        if mode == "oversized" { throw SplashRejectedCall(failure: .tooLarge, stats: stats(2)) }
+                        if mode == "disabled" { throw SplashRejectedCall(failure: .disabled, stats: stats(2)) }
+                        try turn.control("<tool_call>")
+                        return stats(2)
+                    }
+                precondition(mode == "truncated" && result.calls.isEmpty)
+            } catch is CancellationError { precondition(mode == "cancelled") }
+            catch is URLError { precondition(mode == "transport") }
+            catch let failure as SplashToolFailure {
+                precondition(failure == (mode == "disabled" ? .disabled : mode == "oversized" ? .tooLarge : .incomplete))
+            }
+            precondition(attempts == 1)
+        }
     }
 }

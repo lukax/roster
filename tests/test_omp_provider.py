@@ -4,6 +4,7 @@ One real omp session, the shipped extension and controller, and local HTTP liste
 All router preferences, launchd registrations and worker listeners use isolated fixtures.
 """
 import asyncio
+import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import itertools
 import json
@@ -22,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OMP = shutil.which('omp')
 HUB = 'hub-cafe1234' + 'a' * 56
 HUB_PICKER_ID = 'Importer-Long-Context-cafe1234'
+PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
 
 
 class Daemon(BaseHTTPRequestHandler):
@@ -32,7 +34,7 @@ class Daemon(BaseHTTPRequestHandler):
         if self.path == '/health':
             body = {'status': 'ok'}
         elif self.path == '/props':
-            body = {'is_sleeping': self.server.sleeping}
+            body = {'is_sleeping': self.server.sleeping, **self.server.props}
         elif self.path == '/v1/models':
             if self.server.metadata is None:
                 return self.send_error(503)
@@ -84,6 +86,7 @@ class OmpProvider(unittest.IsolatedAsyncioTestCase):
         server = ThreadingHTTPServer(('127.0.0.1', 0), Daemon)
         server.metadata = [advertised(name, context)]
         server.sleeping = sleeping
+        server.props = {}
         server.gets = []
         server.chats = []
         server.replies = []
@@ -128,6 +131,7 @@ fi''')
         self.table = home / 'jobs'
         self.qwen = self.daemon('Qwen small.gguf', 8192)
         self.hub = self.daemon('Importer/Long-Context', 131072, sleeping=True)
+        self.hub.props = {'chat_template_caps': {'supports_thinking': True}}
         self.other = self.daemon('Replacement', 32768)
         self.other.metadata = None
         self.jobs(qwen=self.qwen, **{HUB: self.hub, 'deepseek-flash': self.other})
@@ -195,10 +199,13 @@ fi''')
         except asyncio.TimeoutError:
             self.fail(f'omp timed out during {kind} {args}: {self.stderr.read_text()[-2000:]}')
 
-    async def models(self):
+    async def roster_models(self):
         response = await self.request('get_available_models')
-        return {m['id']: (m['name'], m['contextWindow'], m['maxTokens'])
-                for m in response['models'] if m['provider'] == 'roster'}
+        return {m['id']: m for m in response['models'] if m['provider'] == 'roster'}
+
+    async def models(self):
+        return {key: (m['name'], m['contextWindow'], m['maxTokens'])
+                for key, m in (await self.roster_models()).items()}
 
     async def refresh(self, level='info'):
         notice = await self.request('prompt', message='/roster', until=lambda f, _:
@@ -206,9 +213,101 @@ fi''')
         self.assertEqual(notice['notifyType'], level, notice['message'])
         return notice['message']
 
-    async def prompt(self, text):
+    async def prompt(self, text, **kwargs):
         return await self.request('prompt', message=text, until=lambda f, k:
-                                  f['type'] == 'prompt_result' and f.get('id') == k)
+                                  f['type'] == 'prompt_result' and f.get('id') == k, **kwargs)
+
+    async def send_image(self, worker):
+        image = dict(type='image', mimeType='image/png', data=PNG)
+        result = await self.prompt('Describe this pixel.', images=[image])
+        self.assertEqual(result['status'], 'completed', result)
+        contents = [m['content'] for m in worker.chats[-1]['messages'] if m['role'] == 'user']
+        images = [part['image_url']['url'] for part in contents[-1] if part['type'] == 'image_url']
+        self.assertEqual(len(images), 1)
+        # omp may resize and re-encode the fixture as WebP before the provider sees it.
+        if images[0].startswith('data:image/webp;base64,'):
+            data = base64.b64decode(images[0].split(',', 1)[1], validate=True)
+            self.assertEqual(data[:4], b'RIFF')
+            self.assertEqual(data[8:12], b'WEBP')
+            self.assertEqual(int.from_bytes(data[4:8], 'little'), len(data) - 8)
+        else:
+            self.assertEqual(images[0], 'data:image/png;base64,' + PNG)
+
+    def assert_plain_request(self, body):
+        self.assertFalse({'enable_thinking', 'preserve_thinking', 'reasoning_effort', 'reasoning', 'thinking',
+                          'reasoning_budget_tokens', 'thinking_budget_tokens', 'chat_template_kwargs'} & body.keys())
+        for message in body['messages']:
+            self.assertFalse({'reasoning_content', 'reasoning'} & message.keys())
+            if isinstance(message.get('content'), list):
+                self.assertNotIn('image_url', [part['type'] for part in message['content']])
+
+    async def test_router_capabilities_are_per_row_and_independent_of_aliases(self):
+        router = self.daemon('Unified', 8192)
+        router.metadata = [
+            dict(advertised('deepseek', 32768), roster_name='Same name', capabilities=['completion'],
+                 roster_capabilities={'vision': True, 'thinking': True}),
+            dict(advertised('qwen', 32768), roster_name='Same name', capabilities=['multimodal', 'thinking'],
+                 roster_capabilities={'vision': False}),
+            dict(advertised('legacy', 32768), roster_name='Qwen4', capabilities=['multimodal', 'thinking']),
+        ]
+        await self.start_host(tools='', router=router)
+        models = await self.roster_models()
+        self.assertEqual(models['deepseek']['input'], ['text', 'image'])
+        self.assertTrue(models['deepseek']['reasoning'])
+        for key in ('qwen', 'legacy'):
+            self.assertEqual(models[key]['input'], ['text'])
+            self.assertFalse(models[key]['reasoning'])
+        await self.request('set_model', provider='roster', modelId='deepseek')
+        await self.request('set_thinking_level', level='high')
+        router.reasoning = 'Private prior reasoning.'
+        await self.send_image(router)
+        self.assertIs(router.chats[-1]['chat_template_kwargs']['enable_thinking'], True)
+        router.metadata[0]['roster_capabilities']['vision'] = False
+        failure = await self.prompt('Do not replay the image to a downgraded route.')
+        self.assertEqual(failure['status'], 'error', failure)
+        self.assertIn('/roster', failure['error']['message'])
+        self.assertEqual(len(router.chats), 1)
+        await self.request('set_model', provider='roster', modelId='qwen')
+        self.assertEqual((await self.prompt('Use the text model.'))['status'], 'completed')
+        self.assert_plain_request(router.chats[-1])
+        self.assertNotIn('Private prior reasoning.', str(router.chats[-1]['messages']))
+        self.assertEqual(set(router.gets), {'/v1/models'})
+
+    async def test_direct_features_follow_loaded_props_not_advertising(self):
+        await self.start_host(tools='')
+        template = '{%- if enable_thinking is defined and enable_thinking -%}...{% endif %}'
+        self.qwen.metadata[0].update(capabilities=['multimodal', 'thinking'],
+                                     roster_capabilities={'vision': True, 'thinking': True})
+        self.qwen.props = dict(modalities={'vision': False}, chat_template_caps={'supports_thinking': False},
+                               chat_template=template)
+        self.hub.metadata[0]['capabilities'] = ['completion']
+        self.hub.props = dict(modalities={'vision': True}, chat_template=template)
+        await self.refresh()
+        models = await self.roster_models()
+        self.assertEqual(models['qwen']['input'], ['text'])
+        self.assertFalse(models['qwen']['reasoning'])
+        self.assertEqual(models[HUB_PICKER_ID]['input'], ['text', 'image'])
+        self.assertTrue(models[HUB_PICKER_ID]['reasoning'])
+        await self.request('set_model', provider='roster', modelId='qwen')
+        self.assertEqual((await self.prompt('Plain text.'))['status'], 'completed')
+        self.assert_plain_request(self.qwen.chats[-1])
+        await self.request('set_model', provider='roster', modelId=HUB_PICKER_ID)
+        await self.request('set_thinking_level', level='high')
+        await self.send_image(self.hub)
+        self.assertIs(self.hub.chats[-1]['enable_thinking'], True)
+        self.hub.props = dict(modalities={'vision': 'true'}, chat_template_caps={'supports_reasoning_effort': True},
+                              chat_template='enable_thinking {# {{ enable_thinking }} #} {{ not_enable_thinking }}')
+        self.qwen.props = dict(modalities={'vision': True}, chat_template_caps={'supports_thinking': False})
+        failure = await self.prompt('Do not send stale capabilities.')
+        self.assertEqual(failure['status'], 'error', failure)
+        self.assertIn('/roster', failure['error']['message'])
+        self.assertEqual(len(self.hub.chats), 1)
+        await self.refresh()
+        models = await self.roster_models()
+        self.assertEqual(models[HUB_PICKER_ID]['input'], ['text'])
+        self.assertFalse(models[HUB_PICKER_ID]['reasoning'])
+        self.assertEqual(models['qwen']['input'], ['text', 'image'])
+        self.assertFalse(models['qwen']['reasoning'])
 
     async def test_installed_models_on_configured_router(self):
         router = self.daemon('Unified', 8192)
@@ -298,7 +397,8 @@ fi''')
 
     async def test_drifting_thinking_restarts_once_without_poisoning_history(self):
         router = self.daemon('Unified', 524288)
-        router.metadata = [dict(advertised(HUB, 524288), roster_name='Qwen4', roster_backend='splash', roster_status='ready')]
+        router.metadata = [dict(advertised(HUB, 524288), roster_name='Local model', roster_status='ready',
+                                roster_capabilities={'vision': False, 'thinking': True})]
         await self.start_host(tools='', router=router, through_cli=True)
         await self.request('set_thinking_level', level='high')
         loop = self.drifting_reasoning()

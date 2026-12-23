@@ -82,10 +82,11 @@ submitted_value() {
         exe=1
         if (argv[1]=="/usr/bin/env") for (exe=2; exe<=n && argv[exe] ~ /^[A-Za-z_][A-Za-z_0-9]*=/; exe++) {}
         backend=(argv[exe] ~ /\/splash-worker$/ ? "splash" : argv[exe] ~ /\/mlx-worker$/ ? "mlx" : "default")
-        ctx=slots=0
+        ctx=slots=vision=0
         budget=(backend=="default" ? "default" : "-")
         for (i=1; i<n; i++) {
           if (argv[i]=="--ctx-size") ctx=argv[i+1]
+          if (argv[i]=="--mmproj") vision=1
           if (backend!="mlx" && argv[i]=="--parallel") slots=argv[i+1]
           if (backend=="default" && argv[i]=="--reasoning-budget" && argv[i+1] ~ /^(-1|0|[1-9][0-9]*)$/ &&
               argv[i+1]+0<=2147483647) budget=argv[i+1]
@@ -102,7 +103,7 @@ submitted_value() {
         if (++count>1 || value !~ /^[1-9][0-9]*$/ || value+0>65535) exit 1
       }
       if (count==1) {
-        if (field=="endpoint") print value+0,window,backend,budget
+        if (field=="endpoint") print value+0,window,backend,budget,vision
         else if (field=="idle-generation") print value+0,token
         else print value+0
         exit
@@ -112,7 +113,7 @@ submitted_value() {
       if (service==deepseek && argv[1]=="/bin/sh" && argv[2] ~ /^\/.*\/deepseek\/run\.sh$/ &&
           argv[3]=="--worker" && argv[4] ~ /^\/.*\/llama-server$/ && argv[5] ~ /^\/.*\/DeepSeek-V4-Flash-0731$/ &&
           (n==5 || (n==7 && argv[6]=="--capabilities" && length(argv[7])))) {
-        if (field=="endpoint") print 8088,window,"default","default"; else print 8088; exit
+        if (field=="endpoint") print 8088,window,"default","default",0; else print 8088; exit
       }
       exit 1
     }'
@@ -212,12 +213,12 @@ EOF
 }
 
 status() {
-  worker=-; actual=0; slot_ctx=0; registered_backend=default; submitted_budget=-; state='unknown (cannot read launchd)'
+  worker=-; actual=0; slot_ctx=0; registered_backend=default; submitted_budget=-; submitted_vision=0; state='unknown (cannot read launchd)'
   snapshot || return
   pid=$(lookup_pid "$label")
   if [ -z "$pid" ]; then state=stopped; return; fi
   endpoint=$(submitted_value "$label" endpoint) || { state='unknown (cannot verify endpoint)'; return; }
-  read -r actual slot_ctx registered_backend submitted_budget <<EOF
+  read -r actual slot_ctx registered_backend submitted_budget submitted_vision <<EOF
 $endpoint
 EOF
   if [ "$pid" = - ]; then
@@ -320,12 +321,17 @@ splash_charge() {
   residents=$1
   if [ "$residents" = 8 ]; then residents=32; fi
   splash_min_mib=$(((23234 + (ctx * 165 + 8191) / 8192 + 825 + 512 + (residents - 1) * 320 + 512 + 1023) / 1024 * 1024))
+  if [ "$mmproj_file" != - ]; then splash_min_mib=$((splash_min_mib + 3072)); fi
 }
 
 capture_profile() {
   [ "$#" != 0 ] || set -- --profile "$id"
   profile=$("$helpers/model-admission" "$@") || {
-    case "$profile" in 'blocked '*) verdict=$profile;; *) verdict='blocked Cannot verify installed model record and weights.';; esac
+    case "$profile" in
+      'draft-only '*) draft_only=1; verdict="blocked ${profile#draft-only }";;
+      'blocked '*) verdict=$profile;;
+      *) verdict='blocked Cannot verify installed model record and weights.';;
+    esac
     return 1
   }
   # Only the first line is numeric/enumerated fields; each subsequent line
@@ -375,8 +381,9 @@ EOF
       *) return 1;;
     esac
     [ "$reservation" -ge "$splash_min_mib" ] &&
-      [ "$draft_id:$draft_weights:$mmproj_file:$yarn:$spec_hint" = "none:-:-:none:" ] &&
-      [ "$splash_package" = "$weights.splash" ] || return 1
+      [ "$draft_id:$draft_weights:$yarn:$spec_hint" = "none:-:none:" ] &&
+      [ "$splash_package" = "$weights.splash" ] &&
+      { [ "$mmproj_file" = - ] || [ "$mmproj_file" = "$splash_package/vision/mmproj.gguf" ]; } || return 1
     # Before evicting or submitting any job, verify all signed runtime resources.
     if [ -n "${action:-}" ]; then
       verdict=$("$helpers/model-admission" --verify-splash-runtime) || {
@@ -725,6 +732,7 @@ submit_job() {
     esac
     if [ "$mode_kind" = splash ]; then
       set -- "$helpers/splash-worker" --model "$weights" --package "$splash_package" --alias "$alias" --host 127.0.0.1 --port "$port" --ctx-size "$ctx" --parallel "$slots"
+      if [ "$mmproj_file" != - ]; then set -- "$@" --mmproj "$mmproj_file"; fi
     elif [ "$mode_kind" = mlx ]; then
       case "$cache_type" in
         q4) kv_bits=4;;
@@ -931,6 +939,9 @@ if [ "$#" -gt 0 ]; then
       if [ "$#" = 3 ]; then
         select_model "$2" && mutate switch "$3"; exit $?
       fi;;
+    speculation-options)
+      [ "$#" = 3 ] && select_model "$2" || { echo 'Unknown model or invalid arguments.' >&2; exit 2; }
+      runtime_available >/dev/null 2>&1 && "$helpers/model-admission" --speculation-options "$id" "$3"; exit $?;;
     set-port|restart-port)
       [ "$#" = 3 ] && select_model "$2" || { echo 'Unknown model or invalid arguments.' >&2; exit 2; }
       [ "$3" = auto ] || valid_port "$3" || { echo 'Use Automatic or a decimal port from 1024 to 65535.'; exit 2; }
@@ -945,8 +956,8 @@ if [ "$#" -gt 0 ]; then
     inspect-library-kv)
       status
       mode=$(read_port "$control/ports" auto) || mode=invalid
-      printf 'worker=%s\nport=%s\nmode=%s\ncontext=%s\nbackend=%s\nbudget=%s\nstate=%s\n' \
-        "$worker" "$actual" "$mode" "$slot_ctx" "$registered_backend" "$submitted_budget" "$state";;
+      printf 'worker=%s\nport=%s\nmode=%s\ncontext=%s\nbackend=%s\nbudget=%s\nvision=%s\nstate=%s\n' \
+        "$worker" "$actual" "$mode" "$slot_ctx" "$registered_backend" "$submitted_budget" "$submitted_vision" "$state";;
     endpoint) status; printf '%s %s\n' "$actual" "$state";;
     next-profile)
       if runtime_available && capture_profile; then printf '%s\n' "$profile"
@@ -969,7 +980,9 @@ if [ "$#" -gt 0 ]; then
     plan-library-kv)
       profile_slot=0
       plan
-      printf 'context=%s\nbackend=%s\nslots=%s\nplan=%s\n' "$profile_slot" "${mode_kind:-default}" "${slots:-}" "$verdict";;
+      vision=0
+      if [ "$profile_slot" -gt 0 ] && [ "${mmproj_file:--}" != - ]; then vision=1; fi
+      printf 'context=%s\nbackend=%s\nslots=%s\nvision=%s\ndraft=%s\nplan=%s\n' "$profile_slot" "${mode_kind:-default}" "${slots:-}" "$vision" "${draft_only:-0}" "$verdict";;
     start|start-anyway|restart|switch|switch-sleeping|stop) mutate "$1";;
     trial) [ "$id" = deepseek41-coder ] || exit 2; mutate trial;;
     *) exit 2;;

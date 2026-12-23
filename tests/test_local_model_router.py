@@ -42,6 +42,11 @@ class Worker(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
+        if self.path == '/props' and self.server.model:
+            first = self.server.model['id'] == 'wire-a'
+            return self.send_json(200, {'modalities': {'vision': first},
+                                        'chat_template': '{% if enable_thinking %}' if first else '{{ messages }}',
+                                        'chat_template_caps': {'supports_tools': first, 'supports_tool_calls': first}})
         if self.path != '/v1/models': return self.send_error(404)
         if self.server.model is None:
             self.server.loading_probe.set()
@@ -371,11 +376,12 @@ def check_http(port, first, second, loading):
     listing = fetch(port, '/v1/models')
     assert listing['object'] == 'list'
     rows = sorted(listing['data'], key=lambda row: row['id'])
-    assert rows == [dict(first.model, id='fixture-a', roster_name='Writer', roster_status='ready'),
-                    dict(second.model, id='fixture-b', roster_name='fixture-a', roster_status='ready'),
+    rich, plain = (dict(vision=value, thinking=value, tools=value) for value in (True, False))
+    assert rows == [dict(first.model, id='fixture-a', roster_name='Writer', roster_status='ready', roster_capabilities=rich),
+                    dict(second.model, id='fixture-b', roster_name='fixture-a', roster_status='ready', roster_capabilities=plain),
                     {'id': 'roster/code', 'object': 'model', 'owned_by': 'roster', 'roster_role': 'code',
                      'roster_target': 'fixture-a', 'roster_name': 'Writer', 'roster_status': 'ready',
-                     'meta': first.model['meta']}], rows
+                     'meta': first.model['meta'], 'roster_capabilities': rich}], rows
 
     # A public ID wins even when it is the other worker's display alias.
     body = chat('fixture-a', 'réponds', temperature=0.25, max_tokens=32)
@@ -466,6 +472,7 @@ def check_lazy_start(port, proc, home, second):
     assert 'roster_start_plan' not in catalog['fixture-a']
     for name in ('fixture-b', 'roster/fast'):
         assert catalog[name]['roster_backend'] == 'splash' and catalog[name]['roster_parallel_slots'] == 1
+        assert catalog[name]['roster_capabilities'] == dict(vision=True, thinking=True, tools=True)
     assert fetch(port, '/health')['models'] == 1
     for model in ('unknown', 'Writer'):  # "Writer" names both a cold and a ready installation.
         assert fetch(port, CHAT, chat(model, 'q'), 404)['error']['message']
@@ -503,6 +510,8 @@ def check_lazy_start(port, proc, home, second):
     assert running['fixture-b']['meta']['n_ctx'] == 8192
     # A running Splash model reports its own lane count, and so does a role that points at it.
     assert running['fixture-b']['roster_parallel_slots'] == running['roster/fast']['roster_parallel_slots'] == 2
+    for name in ('fixture-b', 'roster/fast'):
+        assert running[name]['roster_capabilities'] == dict(vision=False, thinking=False, tools=False)
 
     abandoned = HTTPConnection(HOST, port, timeout=3)
     try:

@@ -47,6 +47,7 @@ final class LocalModelRouter: ObservableObject {
         var status: String = "stopped"
         var isMLX: Bool = false
         var isSplash: Bool = false
+        var hasVision: Bool = false
         var decodeTokPerSec: Double? = nil
         var startPlan: String? = nil
     }
@@ -76,6 +77,7 @@ final class LocalModelRouter: ObservableObject {
         let wireID: String
         let context: Int?
         let advertised: [String: Any]
+        var capabilities = ModelCapabilities()
 
         init?(data: Data, id: String) {
             guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -95,7 +97,12 @@ final class LocalModelRouter: ObservableObject {
             var body = payload
             body["model"] = wireID
             if let budget, path == "/v1/chat/completions" || path == "/v1/completions" {
-                LocalModelRouter.applyThinkingHeadroom(&body, budget: budget)
+                if budget == .off && capabilities.thinking == false {
+                    // A numeric server budget doesn't imply an enable_thinking template switch.
+                    body["reasoning_budget_tokens"] = 0
+                } else {
+                    LocalModelRouter.applyThinkingHeadroom(&body, budget: budget)
+                }
             }
             return body
         }
@@ -126,6 +133,7 @@ final class LocalModelRouter: ObservableObject {
     private var cacheBustTracker = CacheBustTracker()
     private var startups: [String: Startup] = [:]
     @Published private var metadata: [Worker: ModelInfo] = [:]
+    var didDiscoverWorker: (() -> Void)?
     private var probes: [Worker: Task<Void, Never>] = [:]
     private var probeQueue: [Worker] = []
     private var listener: NWListener?
@@ -318,21 +326,38 @@ final class LocalModelRouter: ObservableObject {
                 defer { session.invalidateAndCancel() }
                 let url = URL(string: "http://127.0.0.1:\(worker.port)/v1/models")!
                 let data = try? await LoopbackHTTP.data(from: url, session: session, limit: 128 * 1024)
+                var info = data.flatMap { ModelInfo(data: $0, id: worker.id) }
+                // /props is cached during sleep. Failure must not make a valid
+                // OpenAI worker undiscoverable or promote its advertised overrides.
+                if info != nil, !Task.isCancelled,
+                   let properties = try? await LoopbackHTTP.data(from: URL(string: "/props", relativeTo: url)!, session: session, limit: 512 * 1024) {
+                    info?.capabilities = .reported(by: properties)
+                }
                 guard !Task.isCancelled, let self else { return }
                 self.probes.removeValue(forKey: worker)
-                if let data, let info = ModelInfo(data: data, id: worker.id) { self.metadata[worker] = info }
+                if let info {
+                    self.metadata[worker] = info
+                    self.didDiscoverWorker?()
+                }
                 self.startProbes()
             }
         }
     }
 
     func context(for worker: Worker) -> Int? { metadata[worker]?.context }
+    func capabilities(for worker: Worker) -> ModelCapabilities? { metadata[worker]?.capabilities }
+
+    private func capabilities(id: String, info: ModelInfo?) -> ModelCapabilities {
+        let live = info?.capabilities ?? ModelCapabilities()
+        guard let model = installed[id] else { return live }
+        return live.resolvingUnknowns(from: .launch(vision: model.hasVision, mlx: model.isMLX, splash: model.isSplash))
+    }
 
     func snippet(for worker: Worker, client: ClientSnippet) -> String? {
         guard let info = metadata[worker], let context = info.context else { return nil }
         return client.render(modelID: running ? worker.id : info.wireID,
                              baseURL: running ? baseURLString : "http://127.0.0.1:\(worker.port)/v1",
-                             contextTokens: context)
+                             contextTokens: context, capabilities: capabilities(id: worker.id, info: info))
     }
 
     // Both discovery surfaces use the same catalog. Planned slot sizes are for
@@ -352,8 +377,10 @@ final class LocalModelRouter: ObservableObject {
     func openCodeProvider() -> [String: Any]? {
         guard running else { return nil }
         var models: [String: [String: Any]] = [:]
-        forEachListedModel { id, name, context, _, _ in
-            if let context { models[id] = ClientSnippet.openCodeModel(name: name, context: context) }
+        forEachListedModel { id, name, context, info, _ in
+            if let context {
+                models[id] = ClientSnippet.openCodeModel(name: name, context: context, capabilities: capabilities(id: id, info: info))
+            }
         }
         guard !models.isEmpty else { return nil }
         return ClientSnippet.openCodeProvider(baseURL: baseURLString, models: models)
@@ -651,6 +678,7 @@ final class LocalModelRouter: ObservableObject {
                 var row = info?.advertised ?? ["id": id, "object": "model", "owned_by": "roster"]
                 row["roster_name"] = name
                 row["roster_status"] = status
+                row["roster_capabilities"] = capabilities(id: id, info: info).discovery
                 if status == "stopped", let plan = installed[id]?.startPlan { row["roster_start_plan"] = plan }
                 if installed[id]?.isMLX == true { row["roster_backend"] = "mlx" }
                 if installed[id]?.isSplash == true {
@@ -680,10 +708,7 @@ final class LocalModelRouter: ObservableObject {
                 if let status = target["roster_status"] { roleRow["roster_status"] = status }
                 if let plan = target["roster_start_plan"] { roleRow["roster_start_plan"] = plan }
                 if let meta = target["meta"] { roleRow["meta"] = meta }
-                if target["roster_backend"] as? String == "splash" {
-                    roleRow["roster_backend"] = "splash"
-                    roleRow["roster_parallel_slots"] = target["roster_parallel_slots"] ?? 1
-                }
+                for key in ["roster_capabilities", "roster_backend", "roster_parallel_slots"] { roleRow[key] = target[key] }
                 rows.append(roleRow)
             }
             sendJSON(to: client, status: 200, object: ["object": "list", "data": rows])

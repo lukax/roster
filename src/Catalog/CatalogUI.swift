@@ -186,16 +186,25 @@ final class CatalogModel: ObservableObject {
     @Published var filter = "" {
         didSet { updateVisibleFiles() }
     }
-    @Published var confirming = false
+    @Published var confirming = false {
+        didSet {
+            if confirming {
+                splashStatus = splashVariant.map(Hub.SplashStatus.init)
+                includeVision = splashStatus?.hasVision == true
+            }
+        }
+    }
     /// The reviewed build this listing offers, once this Mac is known to support it.
     @Published private(set) var splashVariant: SplashPackage.Variant?
     @Published var includeSplash = true
+    @Published var includeVision = false
+    private(set) var splashStatus: Hub.SplashStatus?
     var offersSplash: Bool { splashVariant.map { chosen.contains($0.path) } == true }
     var installingSplash: Bool { offersSplash && includeSplash }
     /// The pinned download that replaces this listed file when Splash is included.
     func splashBytes(_ file: HubFile) -> Int64? {
         guard installingSplash, let splashVariant, file.path == splashVariant.path else { return nil }
-        return Hub.splashTargetBytes(splashVariant)
+        return splashStatus?.targetInstalled == true ? 0 : Hub.splashTargetBytes(splashVariant)
     }
     func reviewRevisions(_ revision: HubRevision) -> [String] {
         guard installingSplash, let pinned = splashVariant?.revision else { return [revision.sha] }
@@ -471,7 +480,7 @@ final class CatalogModel: ObservableObject {
         let count = chosen.count
         let bytes: Int64
         if confirming, let file = modelFiles.first(where: { splashBytes($0) != nil }), let pinned = splashBytes(file) {
-            bytes = totalBytes - file.bytes + pinned + Hub.splashExtraBytes
+            bytes = totalBytes - file.bytes + pinned + (splashStatus?.companionBytes(vision: includeVision) ?? 0)
         } else { bytes = totalBytes }
         return "\(count) \(count == 1 ? "file" : "files") · \(SizeText.bytes(bytes))"
     }
@@ -481,7 +490,7 @@ final class CatalogModel: ObservableObject {
         confirming = false
         let paths = modelFiles.compactMap { chosen.contains($0.path) ? $0.path : nil }
         destination = nil
-        let source: Downloads.Source = installingSplash ? .splash(revision, paths) : .catalog(revision, paths)
+        let source: Downloads.Source = installingSplash ? .splash(revision, paths, vision: includeVision) : .catalog(revision, paths)
         inspectedDownload = Downloads.shared.start(source) { [weak self] url in
             if self?.revision?.sha == revision.sha && self?.revision?.repo == revision.repo { self?.destination = url }
             self?.onInstall()
@@ -794,7 +803,7 @@ struct CatalogBrowser: View {
             .onAppear { interaction.searchFocusRequest += 1 }
             .background {
                 Button("") { interaction.searchFocusRequest += 1 }
-                    .keyboardShortcut("k", modifiers: .command)
+                    .keyboardShortcut("f", modifiers: .command)
                     .hidden()
             }
             .padding(.horizontal, 14).padding(.vertical, 10)
@@ -913,8 +922,8 @@ struct CatalogBrowser: View {
 
     private func splashReservationRange(lanes: Int) -> String {
         let windows = SplashContextPreference.options
-        let low = SplashContextPreference.reservationMiB(for: windows.first!, lanes: lanes) / 1024
-        let high = SplashContextPreference.reservationMiB(for: windows.last!, lanes: lanes) / 1024
+        let low = SplashContextPreference.reservationMiB(for: windows.first!, lanes: lanes, vision: model.includeVision) / 1024
+        let high = SplashContextPreference.reservationMiB(for: windows.last!, lanes: lanes, vision: model.includeVision) / 1024
         return "\(low)–\(high) GiB"
     }
 
@@ -940,8 +949,17 @@ struct CatalogBrowser: View {
                     if model.offersSplash, let variant = model.splashVariant {
                         VStack(alignment: .leading, spacing: 4) {
                             Toggle("Include Splash acceleration", isOn: $model.includeSplash)
-                            Text("Uses the verified IQ4_XS revision \(variant.revision.prefix(8)) and a \(SizeText.bytes(Hub.splashExtraBytes)) draft. Text only. Auto rotates up to \(SplashContextPreference.rotationResidents) streams in groups of \(SplashContextPreference.rotationLanes), or uses \(ParallelSlotsPreference.splashDefault) slots when memory is tight. Context defaults to the largest window up to 64K that fits the budget. Choose up to 512K or fix the slot count in Model settings. Turn off to install the listed revision for llama.cpp.")
+                            Text("Uses the verified IQ4_XS revision \(variant.revision.prefix(8)) and a \(SizeText.bytes(Hub.splashExtraBytes)) draft. Auto rotates up to \(SplashContextPreference.rotationResidents) streams in groups of \(SplashContextPreference.rotationLanes), or uses \(ParallelSlotsPreference.splashDefault) slots when memory is tight. Context defaults to the largest window up to 64K that fits the budget. Choose up to 512K or fix the slot count in Model Controls. Turn off to install the listed revision for llama.cpp.")
                                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            if model.installingSplash {
+                                if model.splashStatus?.hasVision == true {
+                                    Label("Vision projector installed", systemImage: "eye")
+                                } else {
+                                    Toggle("Include vision projector", isOn: $model.includeVision)
+                                    Text("Enables images in Splash with the verified Qwen4 projector from \(SplashPackage.visionCompanion.repo) (\(SizeText.bytes(SplashPackage.visionCompanion.bytes))). Reserves 3 GiB more memory.")
+                                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
                         }.padding(9).rowSurface()
                     }
                     VStack(alignment: .leading, spacing: 3) {
@@ -961,7 +979,7 @@ struct CatalogBrowser: View {
                                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                                     Text(verbatim: file.path).font(.callout).textSelection(.enabled)
                                     Spacer(minLength: 0)
-                                    Text(SizeText.bytes(model.splashBytes(file) ?? file.bytes)).font(.caption.monospacedDigit())
+                                    Text(model.splashBytes(file) == 0 ? "Installed" : SizeText.bytes(model.splashBytes(file) ?? file.bytes)).font(.caption.monospacedDigit())
                                         .foregroundStyle(.secondary).fixedSize()
                                 }
                                 if model.splashBytes(file) != nil {
@@ -1120,14 +1138,7 @@ private extension Downloads.Item {
                             .help("Speculative draft model — pair it under a target model’s settings")
                     }
                     if let projector {
-                        HStack(spacing: 3) {
-                            Image(systemName: "eye")
-                            Text("Vision")
-                        }
-                        .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
-                        .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface()
-                        .fixedSize()
-                        .help("Includes vision projector: \(projector.path) (\(SizeText.bytes(projector.bytes)))")
+                        VisionIndicator(detail: "Includes vision projector: \(projector.path) (\(SizeText.bytes(projector.bytes)))")
                     }
                     Spacer(minLength: 0)
                     Text(size).font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()

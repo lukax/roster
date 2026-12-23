@@ -1,7 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-enum PanelAction { case chat(Int), selectChat(String), workspace(Int), revokeFolder(String), copy(Int), start(String), confirmStart(String), stop(String), restart(String), setPort(String, Int?), log(Int), explain(Int), modelSettings(String), addModel, addModelURL(URL), reviewRepository(String, RepositorySearch), settings, deleteModel(String), removeFolderSource(String) }
+enum PanelAction { case chat(Int), selectChat(String), workspace(Int), setTool(String, ModelToolAccess, Bool), revokeFolder(String), copy(Int), start(String), confirmStart(String), stop(String), restart(String), setPort(String, Int?), log(Int), explain(Int), modelSettings(String), addModel, addModelURL(URL), reviewRepository(String, RepositorySearch), settings, deleteModel(String), removeFolderSource(String) }
 
 struct PanelModel: Identifiable {
     let id: String, name: String, state: String, port: Int
@@ -25,7 +25,8 @@ struct PanelModel: Identifiable {
     var benchmark: ModelBenchmarkResult? = nil
     var contextTokens: Int? = nil
     var plannedContextTokens: Int? = nil
-    var hasVision = false
+    var capabilities = ModelCapabilities()
+    var hasVision: Bool { capabilities.vision == true }
     var isMLX = false
     var isSplash = false
     var submittedReasoningBudget: ReasoningBudget? = nil
@@ -51,39 +52,24 @@ struct PanelModel: Identifiable {
     }
 
     static func quantHelp(_ quant: String) -> String {
-        let q = quant.uppercased()
-        if q == "BF16" || q == "F16" || q == "F32" {
-            return "Full-precision weights (\(quant)): maximum accuracy, highest memory usage and slowest speed."
+        switch quant.uppercased() {
+        case "BF16", "FP16", "F16": return "16-bit floating point"
+        case "F32": return "32-bit floating point"
+        case "MXFP4", "NVFP4": return "4-bit floating point"
+        default:
+            if let bits = quant.first(where: \.isNumber) {
+                return "\(bits)-bit quantization"
+            }
+            return "Weight quantization"
         }
-        if q.hasPrefix("Q8") || q == "8BIT" {
-            return "8-bit quantization (\(quant)): near-lossless accuracy, uses more memory than 4-bit."
-        }
-        if q.hasPrefix("Q6") || q == "6BIT" {
-            return "6-bit quantization (\(quant)): very high accuracy with moderate memory savings."
-        }
-        if q.hasPrefix("Q5") {
-            return "5-bit quantization (\(quant)): strong accuracy with good memory efficiency."
-        }
-        if q.hasPrefix("Q4") || q.hasPrefix("IQ4") || q.hasPrefix("OQ4") || q == "4BIT" || q == "MXFP4" || q == "NVFP4" {
-            return "4-bit quantization (\(quant)): best balance of speed, quality, and memory on Apple Silicon."
-        }
-        if q.hasPrefix("Q3") || q.hasPrefix("IQ3") || q == "3BIT" {
-            return "3-bit quantization (\(quant)): compact download for tighter memory budgets, slightly lower accuracy."
-        }
-        if q.hasPrefix("Q2") || q.hasPrefix("IQ2") || q.hasPrefix("Q1") || q.hasPrefix("IQ1") || q == "2BIT" {
-            return "Ultra-compressed quantization (\(quant)): smallest footprint with noticeable accuracy trade-offs."
-        }
-        return "Weight quantization (\(quant)): lower bit-width uses less memory and generates faster."
     }
 
     var benchmarkHelp: String? {
         benchmark.map {
-            "Measured speed on this Mac: \($0.shortDecode) (prompt: \(Int($0.prefillTokPerSec.rounded())) tok/s). Re-run anytime in Model settings."
+            "Measured speed on this Mac: \($0.shortDecode) (prompt: \(Int($0.prefillTokPerSec.rounded())) tok/s)."
         }
     }
-    var isDraftHelper: Bool {
-        weightsPath.map(Hub.isDraftSidecar) ?? false
-    }
+    var isDraftHelper = false
     var decision: String { String(plan.prefix { !$0.isWhitespace }) }
     var canRequestStart: Bool {
         !isStarting && !isDraftHelper && stopped && !needsSetup && ["start", "switch", "trial", "start-anyway"].contains(decision)
@@ -95,7 +81,7 @@ struct PanelModel: Identifiable {
         state == "ready" || state == "sleeping" || state == "checking"
     }
     var endpointVerified: Bool { Self.verifiedEndpointState(state) && (1...65535).contains(port) }
-    var offersWorkerWebUI: Bool { endpointVerified && !isSplash }
+    var offersWorkerWebUI: Bool { endpointVerified && (capabilities.webUI ?? (!isSplash && !isMLX)) }
     var chatReadiness: String {
         if isStarting { return "Starting…" }
         if endpointVerified {
@@ -157,6 +143,8 @@ struct PanelModel: Identifiable {
         guard stopped, !needsSetup else { return caption }
         let reason = PlanContract.detail(plan).split(separator: ";", maxSplits: 1).first.map(String.init)
         switch decision {
+        case "start" where !launchPending:
+            return reason.map { "Ready to start · \($0)" } ?? "Ready to start"
         case "start-anyway":
             guard let reason else { return "Low memory" }
             return "Low memory · \(Self.compactMemoryReason(reason) ?? reason)"
@@ -217,6 +205,7 @@ struct Dashboard: View {
     let models: [PanelModel], busy: Bool
     let budget: Double?
     let act: (PanelAction) -> Void
+    var modelPills: ((PanelModel) -> AnyView)?
 
     init(models: [PanelModel], busy: Bool, budget: Double? = nil, search: RepositorySearch? = nil,
          act: @escaping (PanelAction) -> Void) {
@@ -363,7 +352,7 @@ struct Dashboard: View {
             .background {
                 Group {
                     Button("") { hover.searchFocusRequest += 1 }
-                        .keyboardShortcut("k", modifiers: .command)
+                        .keyboardShortcut("f", modifiers: .command)
                     ForEach(Array(visible.prefix(9).enumerated()), id: \.offset) { offset, idx in
                         let model = models[idx]
                         Button("") {
@@ -384,7 +373,7 @@ struct Dashboard: View {
                 .disabled(busy || !m.canRequestStart)
         }
         Divider()
-        Button("Model settings…") { act(.modelSettings(m.id)) }
+        Button("Model Controls…") { act(.modelSettings(m.id)) }
         if let source = m.source {
             Button("Copy model source URL") {
                 NSPasteboard.general.clearContents()
@@ -440,66 +429,15 @@ struct Dashboard: View {
         let showReport = m.stopped && !m.needsSetup && m.decision == "blocked"
         let transitioning = m.isStarting || (m.state == "checking" && !m.endpointVerified)
         let lowMemory = m.stopped && (m.decision == "trial" || m.decision == "start-anyway")
-        let ctxTag = m.contextTokens.map { ContextPreference.formatTokens($0) }
-        let compactBench = m.benchmark?.compactDecode
         let highlighted = hover.modelID == m.id
         let rowContent = HStack(spacing: 10) {
             statusTile(m, i)
             VStack(alignment: .leading, spacing: 3) {
-                // The name keeps its line; at most high-signal pills follow it while specs live quietly below.
-                FlowLayout(spacing: 5, lineSpacing: 3) {
-                    Text(verbatim: m.name).font(.headline).tracking(-0.01)
-                        .lineLimit(compact ? 2 : 1).truncationMode(.middle)
-                        .fixedSize(horizontal: false, vertical: compact)
-                        .help(m.name)
-                    if m.isDraftHelper {
-                        Text("Draft")
-                            .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-                            .padding(.horizontal, 5.5).padding(.vertical, 1.5).pillSurface()
-                            .contentShape(Capsule())
-                            .fixedSize()
-                            .help("Speculative draft helper — cannot run chat alone. Pair it under a target model’s settings → Draft model to speed up generation.")
-                    }
-                    if m.isMLX || m.isSplash {
-                        Text(m.isSplash ? "Splash" : "MLX")
-                            .font(.caption2.weight(.semibold)).foregroundStyle(.primary)
-                            .padding(.horizontal, 6).padding(.vertical, 1.5)
-                            .pillSurface()
-                            .contentShape(Capsule())
-                            .fixedSize()
-                            .help(m.isSplash
-                                  ? "Splash accelerated backend — runs a prepared high-speed Metal package for this model."
-                                  : "Native Apple Silicon MLX backend — runs directly on unified memory with Apple’s MLX framework.")
-                    }
-                    ForEach(m.roles) { role in
-                        Text(role.rawValue)
-                            .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
-                            .padding(.horizontal, 6).padding(.vertical, 1.5).pillSurface()
-                            .contentShape(Capsule())
-                            .fixedSize()
-                            .help("Assigned as your default \(role.rawValue.lowercased()) model (\(role.aliasID)) for connected tools and API clients.")
-                    }
-                    if !compact, let readiness = m.benchmark?.agentReadiness, readiness.rating == "Agent Ready" {
-                        HStack(spacing: 2.5) {
-                            Image(systemName: "checkmark.seal.fill").imageScale(.small)
-                            Text("Agent Ready")
-                        }
-                        .font(.caption2.weight(.semibold)).foregroundStyle(.green)
-                        .padding(.horizontal, 5.5).padding(.vertical, 1.5).tintedPill(.green)
-                        .contentShape(Capsule())
-                        .fixedSize()
-                        .help("Passed tool-call schema and code-edit readiness checks (\(readiness.passedCount)/\(readiness.totalCount)).")
-                    }
-                }
+                Text(verbatim: m.name).font(.headline).tracking(-0.01)
+                    .lineLimit(compact ? 2 : 1).truncationMode(.middle)
+                    .fixedSize(horizontal: false, vertical: compact).help(m.name)
                 if m.endpointVerified {
-                    let parts: [String] = [
-                        m.chatReadiness,
-                        ctxTag.map { "\($0) ctx" },
-                        m.quantTag,
-                        compactBench,
-                        m.hasVision ? "Vision" : nil,
-                        m.routerStats?.cacheHitPercent.map { "cache \($0)%" }
-                    ].compactMap { $0 }
+                    let cache = m.routerStats?.cacheHitPercent.map { " · cache \($0)%" } ?? ""
                     let statsHelp: String = {
                         let base = "localhost:\(m.port)"
                         guard let stats = m.routerStats, stats.requests > 0 else { return base }
@@ -507,11 +445,9 @@ struct Dashboard: View {
                         let repairPart = stats.toolRepairs > 0 ? " · \(stats.toolRepairs) tool repair\(stats.toolRepairs == 1 ? "" : "s")" : ""
                         return "\(base) · \(stats.requests) routed request\(stats.requests == 1 ? "" : "s")\(cachePart)\(repairPart)"
                     }()
-                    Text(verbatim: parts.joined(separator: " · "))
+                    Text(verbatim: "\(m.chatReadiness) · :\(m.port)\(cache)")
                         .font(.caption).monospacedDigit().foregroundStyle(Color.panelDetail)
-                        .lineLimit(1).truncationMode(.tail)
-                        .help(statsHelp)
-                        .accessibilityHidden(true)
+                        .lineLimit(1).help(statsHelp)
                 } else if transitioning {
                     HStack(spacing: 5) {
                         ProgressView().controlSize(.mini).accessibilityHidden(true)
@@ -519,13 +455,9 @@ struct Dashboard: View {
                     }
                 } else if m.stopped {
                     if m.isDraftHelper {
-                        Text("Draft helper · pair in Model settings")
-                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        Text("Pairs with a main model").font(.caption).foregroundStyle(Color.panelDetail).lineLimit(1)
                     } else {
-                        let base = m.rowCaption
-                        let extras = [m.quantTag, compactBench, m.hasVision ? "Vision" : nil].compactMap { $0 }
-                        let detail = ([base] + extras).joined(separator: " · ")
-                        Text(verbatim: detail).font(.caption).monospacedDigit()
+                        Text(verbatim: m.rowCaption).font(.caption).monospacedDigit()
                             .foregroundStyle(lowMemory ? Color.orange : Color.panelDetail)
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -534,7 +466,6 @@ struct Dashboard: View {
                 } else if m.unavailable {
                     Text(verbatim: m.caption).font(.caption).foregroundStyle(.orange).lineLimit(1)
                 }
-                statusLine(m, i)
             }
             Spacer(minLength: 6)
             if m.endpointVerified || canStart || showReport {
@@ -545,14 +476,13 @@ struct Dashboard: View {
                     if !compact { Text(actionLabel).fixedSize() }
                     Image(systemName: "chevron.right").imageScale(.small)
                 }
-                .font(.caption.weight(.medium))
-                .actionPill(highlighted: highlighted)
+                .modelPill(highlighted: highlighted, interactive: true)
                 .help(m.endpointVerified ? "Open chat with \(m.name)"
                       : showReport ? "Why \(m.name) can’t start"
                       : m.decision == "switch" ? "Switch to \(m.name)" : "Start \(m.name)")
                 .accessibilityHidden(true)
             }
-        }.padding(.leading, 10).padding(.vertical, 10)
+        }.padding(.leading, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
         let trailingMenu = Menu {
             rowMenuItems(m)
@@ -566,32 +496,37 @@ struct Dashboard: View {
         .padding(.trailing, 8)
         .help("Model actions for \(m.name)")
         .accessibilityLabel("Actions for \(m.name)")
-        if m.endpointVerified || canStart || showReport || m.isDraftHelper {
+        // Menu and pill clicks must never also trigger the row's Chat or Start action.
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 4) {
-                Button {
-                    if m.isDraftHelper && !m.endpointVerified { act(.modelSettings(m.id)) }
-                    else if showReport { act(.explain(i)) }
-                    else { act(m.endpointVerified ? .chat(i) : .start(m.id)) }
-                } label: {
-                    rowContent.contentShape(Rectangle())
-                }.buttonStyle(.plain)
-                    .accessibilityLabel(m.isDraftHelper && !m.endpointVerified ? "Settings for \(m.name)" : showReport ? "Why \(m.name) can’t start" : m.endpointVerified ? "Chat with \(m.name)" : "\(m.decision == "switch" ? "Switch to" : "Start") \(m.name)")
-                    .accessibilityHint(m.isDraftHelper ? "Draft helper · pair in Model settings" : m.caption)
+                if m.endpointVerified || canStart || showReport || m.isDraftHelper {
+                    Button {
+                        if m.isDraftHelper && !m.endpointVerified { act(.modelSettings(m.id)) }
+                        else if showReport { act(.explain(i)) }
+                        else { act(m.endpointVerified ? .chat(i) : .start(m.id)) }
+                    } label: {
+                        rowContent.contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                        .accessibilityLabel(m.isDraftHelper && !m.endpointVerified ? "Settings for \(m.name)" : showReport ? "Why \(m.name) can’t start" : m.endpointVerified ? "Chat with \(m.name)" : "\(m.decision == "switch" ? "Switch to" : "Start") \(m.name)")
+                        .accessibilityHint(m.isDraftHelper ? "Draft helper · pair in Model Controls" : m.caption)
+                        .onHover { inside in
+                            if inside { hover.modelID = m.id }
+                            else if hover.modelID == m.id { hover.modelID = nil }
+                        }
+                        .onDisappear { if hover.modelID == m.id { hover.modelID = nil } }
+                } else {
+                    rowContent
+                }
                 trailingMenu
             }
-                .accessibilityElement(children: .contain)
-                .hoverSurface(cornerRadius: 10, highlighted: highlighted)
-                .onHover { inside in
-                    if inside { hover.modelID = m.id }
-                    else if hover.modelID == m.id { hover.modelID = nil }
-                }
-                .onDisappear { if hover.modelID == m.id { hover.modelID = nil } }
-        } else {
-            HStack(spacing: 4) {
-                rowContent
-                trailingMenu
-            }.accessibilityElement(children: .contain)
+            Group {
+                modelPills?(m)
+                statusLine(m, i)
+            }.padding(.leading, compact ? 10 : 54).padding(.trailing, 10)
         }
+        .padding(.vertical, 10)
+        .accessibilityElement(children: .contain)
+        .hoverSurface(cornerRadius: 10, highlighted: highlighted)
     }
 
 
@@ -634,14 +569,14 @@ struct Dashboard: View {
                 Image(systemName: "folder.fill").accessibilityHidden(true)
                 Text(verbatim: name.isEmpty ? path : name).lineLimit(1).truncationMode(.middle)
                     .accessibilityLabel("Workspace folder: \(path)")
-                Text(WorkspaceFolder.accessEnabled ? "· Workspace" : "· Access off").fixedSize()
+                Text(WorkspaceFolder.accessEnabled && ModelToolAccess.readEnabled(m.id) ? "· Workspace" : "· Access off").fixedSize()
             }.font(.caption).foregroundStyle(.secondary).help("Configured Workspace folder: \(path)")
         }
         if let warning = m.healthWarning {
             Button { act(.modelSettings(m.id)) } label: {
                 Label(warning, systemImage: "exclamationmark.triangle.fill")
             }.buttonStyle(.link).font(.caption).foregroundStyle(.orange)
-                .help("Open Model settings to review context and thinking budget")
+                .help("Open Model Controls to review context and thinking budget")
         }
         if m.failed {
             Button("Launch failed · Show log") { act(.explain(i)) }.buttonStyle(.link).font(.caption)
@@ -776,6 +711,7 @@ enum LibraryContract {
         let backend: String
         let budget: String
         let state: String
+        var hasVision = false
     }
 
     struct Plan: Equatable {
@@ -783,6 +719,8 @@ enum LibraryContract {
         let backend: String
         let slots: Int?
         let plan: String
+        var hasVision = false
+        var isDraftHelper = false
     }
 
     static func parseKV(_ text: String) -> [String: String] {
@@ -809,7 +747,7 @@ enum LibraryContract {
             slotContext: context,
             backend: fields["backend"] ?? "default",
             budget: fields["budget"] ?? "-",
-            state: state
+            state: state, hasVision: fields["vision"] == "1"
         )
     }
 
@@ -821,7 +759,7 @@ enum LibraryContract {
             slotContext: context,
             backend: fields["backend"] ?? "default",
             slots: fields["slots"].flatMap(Int.init),
-            plan: plan
+            plan: plan, hasVision: fields["vision"] == "1", isDraftHelper: fields["draft"] == "1"
         )
     }
 }

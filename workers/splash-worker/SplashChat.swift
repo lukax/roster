@@ -28,8 +28,15 @@ struct SplashRefusal: Error {
 
 typealias SplashObject = [String: Any]
 
+struct SplashImage {
+    var offset: Int
+    let tokens: Int, gridHeight: Int, gridWidth: Int, pixels: Data
+}
+
 struct SplashPrompt {
-    let tokens: [Int32]; let startsThinking: Bool
+    private(set) var tokens: [Int32]
+    private(set) var images: [SplashImage] = []
+    let startsThinking: Bool
     // What the engine may cache apart from the conversation, as token counts: `head`, the system
     // prompt and tools before the first other message, which other conversations share, and
     // `opening`, the template's reply opening at the end, which the next turn may render otherwise.
@@ -48,18 +55,42 @@ struct SplashPrompt {
         opening = tokens.count - last
         head = systemRole < 0 ? 0 : (0...last).first { tokens[$0] == turn && tokens[$0 + 1] != systemRole } ?? 0
     }
+
+    // EngineBridge enables special tokens only for template literals. Widen those IDs,
+    // not substrings of the rendered text. Neither the system head nor the reply opening
+    // may contain an image, so their lengths survive expansion.
+    func expanding(_ prepared: [SplashImage], pad: Int32) throws -> SplashPrompt {
+        guard !prepared.isEmpty else { return self }
+        let mismatch = SplashHTTPError(400, "Image input does not match the model template")
+        var result = self, cursor = 0
+        result.tokens = []
+        result.tokens.reserveCapacity(tokens.count + prepared.reduce(0) { $0 + $1.tokens - 1 })
+        result.images = prepared
+        for i in prepared.indices {
+            guard let index = tokens[cursor...].firstIndex(of: pad),
+                  index >= head, index < tokens.count - opening else { throw mismatch }
+            result.tokens.append(contentsOf: tokens[cursor..<index])
+            result.images[i].offset = result.tokens.count
+            result.tokens.append(contentsOf: repeatElement(pad, count: prepared[i].tokens))
+            cursor = index + 1
+        }
+        guard !tokens[cursor...].contains(pad) else { throw mismatch }
+        result.tokens.append(contentsOf: tokens[cursor...])
+        return result
+    }
 }
 
 struct SplashChat {
     let messages: [SplashObject]
     let tools: [SplashObject]
     let schemas: [String: SplashObject]
+    let imageURLs: [String]
 
-    init(_ body: SplashObject) throws {
+    init(_ body: SplashObject, hasVision: Bool = false) throws {
         guard let raw = body["messages"] as? [SplashObject], !raw.isEmpty else {
             throw SplashHTTPError(400, "Expected a nonempty messages array")
         }
-        var normalized = [SplashObject]()
+        var normalized = [SplashObject](), urls = [String]()
         for message in raw {
             guard let role = message["role"] as? String, ["system", "developer", "user", "assistant", "tool"].contains(role) else {
                 throw SplashHTTPError(400, "Unsupported message role")
@@ -67,12 +98,32 @@ struct SplashChat {
             var m: SplashObject = ["role": role == "developer" ? "system" : role]
             if let text = message["content"] as? String { m["content"] = text }
             else if let parts = message["content"] as? [SplashObject] {
-                m["content"] = try parts.map { part -> String in
-                    guard part["type"] as? String == "text", let text = part["text"] as? String else {
-                        throw SplashHTTPError(400, "Splash accepts text content only")
+                var text = "", content = [SplashObject]()
+                for part in parts {
+                    switch part["type"] as? String {
+                    case "text":
+                        guard let value = part["text"] as? String else { throw SplashHTTPError(400, "Expected a text part") }
+                        text += value
+                    case "image_url", "input_image":
+                        guard hasVision else { throw SplashHTTPError(400, "This Splash package does not support image input") }
+                        guard role == "user" || role == "tool" else { throw SplashHTTPError(400, "Expected images in user or tool messages") }
+                        let image = part["image_url"]
+                        guard let url = (image as? SplashObject)?["url"] as? String ?? image as? String,
+                              url.hasPrefix("data:image/") else { throw SplashHTTPError(400, "Only base64 image data URLs are supported") }
+                        guard urls.count < 32 else { throw SplashHTTPError(400, "At most 32 images are supported per request") }
+                        if !text.isEmpty { content.append(["type": "text", "text": text]); text = "" }
+                        // Keep only the part's position in the template. Neither the base64 nor
+                        // extra client keys that could trigger template branches belong there.
+                        content.append(["type": "image_url", "image_url": ["index": urls.count]])
+                        urls.append(url)
+                    default: throw SplashHTTPError(400, "Unsupported message content part")
                     }
-                    return text
-                }.joined()
+                }
+                if content.isEmpty { m["content"] = text }
+                else {
+                    if !text.isEmpty { content.append(["type": "text", "text": text]) }
+                    m["content"] = content
+                }
             } else if role == "assistant", message["tool_calls"] != nil, message["content"] == nil || message["content"] is NSNull {
                 m["content"] = ""
             } else { throw SplashHTTPError(400, "Expected text message content") }
@@ -113,6 +164,7 @@ struct SplashChat {
         tools = choice == "none" ? [] : available.tools
         schemas = choice == "none" ? [:] : available.schemas
         messages = normalized
+        imageURLs = urls
     }
 
     static func validName(_ name: String) -> Bool {
@@ -144,30 +196,72 @@ struct SplashChat {
 // The marker is included in the byte ceiling, so truncation never expands a result.
 struct SplashToolResults {
     static let marker = "\n[Tool output truncated for context]"
-    private let results: [(index: Int, text: String)]
+    private let results: [(index: Int, bytes: Int, content: Any)]
     let maxBytes: Int
     var isEmpty: Bool { results.isEmpty }
     private(set) var messages: [SplashObject]
 
     init(_ messages: [SplashObject]) {
         self.messages = messages
-        var results: [(Int, String)] = [], maxBytes = 0
+        var results: [(Int, Int, Any)] = [], maxBytes = 0
         for (index, message) in messages.enumerated() where message["role"] as? String == "tool" {
-            if let text = message["content"] as? String {
-                results.append((index, text)); maxBytes = max(maxBytes, text.utf8.count)
-            }
+            guard let content = message["content"] else { continue }
+            let bytes: Int
+            if let text = content as? String { bytes = text.utf8.count }
+            else if let parts = content as? [SplashObject] {
+                bytes = parts.reduce(0) { $0 + (($1["text"] as? String)?.utf8.count ?? 0) }
+            } else { continue }
+            results.append((index, bytes, content)); maxBytes = max(maxBytes, bytes)
         }
         self.results = results; self.maxBytes = maxBytes
     }
 
     mutating func apply(byteCap: Int) {
-        for (index, text) in results {
-            let bytes = text.utf8
-            if bytes.count <= byteCap { messages[index]["content"] = text; continue }
-            var end = bytes.index(bytes.startIndex, offsetBy: byteCap - Self.marker.utf8.count)
-            while bytes[end] & 0xc0 == 0x80 { bytes.formIndex(before: &end) }
-            messages[index]["content"] = String(decoding: bytes[..<end], as: UTF8.self) + Self.marker
+        for (index, count, content) in results {
+            if count <= byteCap { messages[index]["content"] = content; continue }
+            var remaining = byteCap - Self.marker.utf8.count
+            func clipped(_ text: String) -> String {
+                let bytes = text.utf8
+                if bytes.count <= remaining { remaining -= bytes.count; return text }
+                var end = bytes.index(bytes.startIndex, offsetBy: remaining)
+                while bytes[end] & 0xc0 == 0x80 { bytes.formIndex(before: &end) }
+                remaining = -1
+                return String(decoding: bytes[..<end], as: UTF8.self) + Self.marker
+            }
+            if let text = content as? String { messages[index]["content"] = clipped(text) }
+            else if let parts = content as? [SplashObject] {
+                // One text budget and one marker per result; never trim away an image.
+                messages[index]["content"] = parts.compactMap { part -> SplashObject? in
+                    guard let text = part["text"] as? String else { return part }
+                    return remaining < 0 ? nil : ["type": "text", "text": clipped(text)]
+                }
+            }
         }
+    }
+}
+
+// Only fixed descriptions cross the log, HTTP and retry-prompt boundaries. Never interpolate
+// generated names, arguments or reasoning, even when the call cannot be parsed.
+enum SplashToolFailure: String, Error {
+    case disabled = "tools disabled"
+    case tooMany = "too many calls"
+    case tooLarge = "call too large"
+    case delimiter = "unexpected call delimiter"
+    case reasoning = "reasoning inside call"
+    case incomplete = "unclosed call"
+    case syntax = "invalid function or parameter tags"
+    case name = "invalid function or parameter name"
+    case duplicate = "duplicate parameter"
+    case json = "invalid JSON parameter"
+    case type = "wrong parameter type"
+    case extra = "unexpected parameter"
+    case missing = "missing required parameter"
+    case trailing = "trailing data after function"
+    case noReplacement = "no complete replacement call"
+    case unknown = "replacement tool not offered"
+
+    var response: SplashHTTPError {
+        SplashHTTPError(502, "The model returned an invalid tool call: \(rawValue)")
     }
 }
 
@@ -179,13 +273,15 @@ struct SplashProjection {
     private var opening: String?
     private static let callStart = "\n<function="
     private let schemas: [String: SplashObject]?
+    private let requireOffered: Bool
     private(set) var calls = [SplashObject]()
-    private static let malformed = SplashHTTPError(502, "The model returned an invalid tool call")
     // An agent batches independent reads in one reply. The bound only stops a runaway reply; it is
     // the index range the Messages and Responses adapters accept.
     private static let maxCalls = 128
 
-    init(thinking: Bool, schemas: [String: SplashObject]?) { hidden = thinking ? 1 : 0; self.schemas = schemas }
+    init(thinking: Bool, schemas: [String: SplashObject]?, requireOffered: Bool = false) {
+        hidden = thinking ? 1 : 0; self.schemas = schemas; self.requireOffered = requireOffered
+    }
 
     // A spelled delimiter in ordinary BPE text can NEVER end native private reasoning
     // or create a tool action (e.g. the model is writing code about the chat format).
@@ -196,7 +292,7 @@ struct SplashProjection {
             opening = nil
             guard held.hasPrefix(Self.callStart) else { return ("", "<tool_call>" + held) }
             // The model called a tool without closing its reasoning: the call's opening ends it.
-            guard calls.count < Self.maxCalls else { throw Self.malformed }
+            guard calls.count < Self.maxCalls else { throw SplashToolFailure.tooMany }
             hidden = 0; callBody = ""; try appendCall(held[...]); return ("", "")
         }
         if callBody != nil { try appendCall(piece[...]); return ("", "") }
@@ -231,7 +327,7 @@ struct SplashProjection {
         pending = ""
         switch tag {
         case "<think>":
-            guard callBody == nil else { throw Self.malformed }
+            guard callBody == nil else { throw SplashToolFailure.reasoning }
             hidden += 1
         case "</think>":
             if hidden > 0 { hidden -= 1 } else { literalHidden = max(0, literalHidden - 1) }
@@ -240,9 +336,13 @@ struct SplashProjection {
             guard hidden == 0 && literalHidden == 0 else { break }
             guard let schemas else { return (carry + tag, stray) } // Raw text completion: never execute a call.
             if tag == "<tool_call>" {
-                guard !schemas.isEmpty, callBody == nil, calls.count < Self.maxCalls else { throw Self.malformed }; callBody = ""
+                guard !schemas.isEmpty else { throw SplashToolFailure.disabled }
+                guard callBody == nil else { throw SplashToolFailure.delimiter }
+                guard calls.count < Self.maxCalls else { throw SplashToolFailure.tooMany }
+                callBody = ""
             } else {
-                guard tag == "</tool_call>", let body = callBody, !body.contains("<think>"), !body.contains("</think>") else { throw Self.malformed }
+                guard tag == "</tool_call>", let body = callBody else { throw SplashToolFailure.delimiter }
+                guard !body.contains("<think>"), !body.contains("</think>") else { throw SplashToolFailure.reasoning }
                 calls.append(try parseCall(body)); callBody = nil
             }
         }
@@ -250,45 +350,50 @@ struct SplashProjection {
     }
 
     private mutating func appendCall(_ text: Substring) throws {
-        guard (callBody?.utf8.count ?? 0) + text.utf8.count <= 128 * 1024 else { throw Self.malformed }
+        guard (callBody?.utf8.count ?? 0) + text.utf8.count <= 128 * 1024 else { throw SplashToolFailure.tooLarge }
         callBody?.append(contentsOf: text)
     }
 
     mutating func finish(truncated: Bool) throws -> String {
-        if callBody != nil && !truncated { throw Self.malformed }
+        if callBody != nil && !truncated { throw SplashToolFailure.incomplete }
         return hidden == 0 && literalHidden == 0 && callBody == nil ? pending : ""
     }
 
     private func parseCall(_ text: String) throws -> SplashObject {
         var s = text[...]
         func skipSpace() { s = s.drop(while: { $0.isWhitespace }) }
-        func take(_ tag: String) throws { guard s.hasPrefix(tag) else { throw Self.malformed }; s = s.dropFirst(tag.count) }
+        func take(_ tag: String) throws { guard s.hasPrefix(tag) else { throw SplashToolFailure.syntax }; s = s.dropFirst(tag.count) }
         func name(_ prefix: String) throws -> String {
-            try take(prefix); guard let end = s.firstIndex(of: ">") else { throw Self.malformed }
-            let n = String(s[..<end]); guard SplashChat.validName(n) else { throw Self.malformed }
+            try take(prefix); guard let end = s.firstIndex(of: ">") else { throw SplashToolFailure.syntax }
+            let n = String(s[..<end]); guard SplashChat.validName(n) else { throw SplashToolFailure.name }
             s = s[s.index(after: end)...]; return n
         }
         skipSpace(); let fn = try name("<function=")
         // A call to a tool that was not offered is the client's to refuse: it answers the model with
         // its own error and the turn goes on, where failing the whole reply ends the turn.
+        // A private correction, unlike a normal turn, must actually replace the failed batch.
+        if requireOffered && schemas?[fn] == nil { throw SplashToolFailure.unknown }
         let schema = schemas?[fn] ?? [:]
         let properties = schema["properties"] as? [String: SplashObject] ?? [:]
         var args = SplashObject()
         skipSpace()
         while !s.hasPrefix("</function>") {
             let key = try name("<parameter=")
-            guard args[key] == nil, let end = s.range(of: "</parameter>") else { throw Self.malformed }
+            guard args[key] == nil else { throw SplashToolFailure.duplicate }
+            guard let end = s.range(of: "</parameter>") else { throw SplashToolFailure.syntax }
             var val = s[..<end.lowerBound]
             if val.first == "\n" { val = val.dropFirst() }; if val.last == "\n" { val = val.dropLast() }
             if let t = properties[key]?["type"] as? String, t != "string" {
-                guard let object = try? JSONSerialization.jsonObject(with: Data(val.utf8), options: .fragmentsAllowed), Self.matches(object, type: t) else { throw Self.malformed }
+                guard let object = try? JSONSerialization.jsonObject(with: Data(val.utf8), options: .fragmentsAllowed) else { throw SplashToolFailure.json }
+                guard Self.matches(object, type: t) else { throw SplashToolFailure.type }
                 args[key] = object
             } else { args[key] = String(val) }
-            if properties[key] == nil, schema["additionalProperties"] as? Bool == false { throw Self.malformed }
+            if properties[key] == nil, schema["additionalProperties"] as? Bool == false { throw SplashToolFailure.extra }
             s = s[end.upperBound...]; skipSpace()
         }
         try take("</function>"); skipSpace()
-        guard s.isEmpty, (schema["required"] as? [String] ?? []).allSatisfy({ args[$0] != nil }) else { throw Self.malformed }
+        guard s.isEmpty else { throw SplashToolFailure.trailing }
+        guard (schema["required"] as? [String] ?? []).allSatisfy({ args[$0] != nil }) else { throw SplashToolFailure.missing }
         let data = try JSONSerialization.data(withJSONObject: args, options: [.sortedKeys, .withoutEscapingSlashes])
         return ["type": "function", "id": "call_\(UUID().uuidString)", "function": ["name": fn, "arguments": String(decoding: data, as: UTF8.self)]]
     }

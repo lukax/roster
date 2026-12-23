@@ -76,7 +76,6 @@ private struct VisibleSlotPoller: NSViewRepresentable {
 struct ModelTelemetryRow: View {
     private final class Snapshot: ObservableObject {
         @Published var slots: [SlotTelemetry]?
-        @Published var sampled = false
     }
     @StateObject private var snapshot = Snapshot()
     let name: String?
@@ -87,19 +86,30 @@ struct ModelTelemetryRow: View {
     }
 
     var body: some View {
-        let slots = snapshot.slots ?? []
+        // Keep the passive poller mounted even when the worker has no metrics.
+        VStack(alignment: .leading, spacing: 0) {
+            if let name {
+                Text(verbatim: name).font(.caption.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                if let slots = snapshot.slots { readings(slots).padding(.top, 5) }
+            } else if let slots = snapshot.slots {
+                Divider().padding(.leading, 28)
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "waveform.path.ecg").frame(width: 20).foregroundStyle(.secondary)
+                    readings(slots)
+                }.padding(.vertical, 9)
+            }
+        }
+        .background {
+            VisibleSlotPoller(port: port) { slots in
+                if snapshot.slots != slots { snapshot.slots = slots }
+            }
+        }
+    }
+
+    private func readings(_ slots: [SlotTelemetry]) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            if name != nil || slots.isEmpty {
-                HStack(spacing: 6) {
-                    if let name {
-                        Text(verbatim: name).font(.caption.weight(.medium)).lineLimit(1).truncationMode(.middle)
-                        Spacer(minLength: 4)
-                    }
-                    if slots.isEmpty {
-                        Text(!snapshot.sampled ? "Checking live KV slots…" : snapshot.slots == nil ? "Live slot metrics unavailable" : "Idle · sleeping")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
+            if slots.isEmpty {
+                Text("Idle · sleeping").font(.caption).foregroundStyle(.secondary)
             }
             ForEach(slots) { slot in
                 VStack(alignment: .leading, spacing: 3) {
@@ -116,7 +126,6 @@ struct ModelTelemetryRow: View {
                 }
             }
         }
-        .background { VisibleSlotPoller(port: port) { snapshot.slots = $0; snapshot.sampled = true } }
     }
 }
 

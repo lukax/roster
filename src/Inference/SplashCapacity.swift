@@ -23,12 +23,14 @@ enum SplashContextPreference {
     // A resident request retains recurrent and draft state between dispatches.
     // Charge the measured per-lane envelope even for slots not yet in use.
     static let additionalLaneMiB = 320
-    static let outsideEngineMiB = 512
+    // Vision adds a separate allowance for the projector, Metal vision
+    // workspace and bounded image staging. Only staging is outside the cap.
+    static func outsideEngineMiB(vision: Bool) -> Int { vision ? 768 : 512 }
 
-    static func reservationMiB(for tokens: Int, lanes: Int) -> Int {
+    static func reservationMiB(for tokens: Int, lanes: Int, vision: Bool = false) -> Int {
         let states = residents(lanes: lanes)
         let mib = residentBaseMiB + kvMiB(tokens: tokens) + sidePrefixMiB + runtimeMarginMiB
-            + (states - 1) * additionalLaneMiB + outsideEngineMiB
-        return (mib + 1023) / 1024 * 1024
+            + (states - 1) * additionalLaneMiB + outsideEngineMiB(vision: false)
+        return (mib + 1023) / 1024 * 1024 + (vision ? 3072 : 0)
     }
 }

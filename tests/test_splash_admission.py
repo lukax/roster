@@ -213,6 +213,27 @@ class SplashAdmission(unittest.TestCase):
             self.assertEqual(call('--profile', model_id).splitlines(), four(8192))
             self.assertEqual((control / 'ctx' / model_id).read_text(), '65536 q4\n')
             (control / 'spec' / model_id).unlink()  # llama.cpp would otherwise require a paired draft.
+            # A loose projector cannot authorize a vision launch. Only the sealed
+            # package and its matching receipt can change the admitted profile.
+            vision_path = 'vision/mmproj.gguf'
+            sparse(bundle, vision_path, 899_283_104, vision_path)
+            unavailable()
+            for config in ['config.json', 'tokenizer/config.json']:
+                sparse(bundle, config, 680, config)
+            sparse(bundle, 'model.json', len(descriptor), 'model.json', descriptor.replace(b'"none"', b'"gguf"'))
+            receipt.write_text(json.dumps(stamps))
+            vision = four(8192)
+            vision[0] = f'{splash_reservation_mib(8192, 4) + 3072} splash 8192 4 bf16 none none'
+            vision[3] = str(bundle / vision_path)
+            self.assertEqual(call('--profile', model_id).splitlines(), vision)
+            choice.write_text('llama\n')
+            llama_profile()
+            choice.unlink()
+            (bundle / vision_path).write_bytes(b'changed')
+            unavailable()
+            sparse(bundle, vision_path, 899_283_104, vision_path)
+            receipt.write_text(json.dumps(stamps))
+            self.assertEqual(call('--profile', model_id).splitlines(), vision)
             (bundle / 'draft/config.json').write_bytes(b'changed')
             unavailable()
 

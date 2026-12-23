@@ -177,6 +177,12 @@ class RosterCLITests(unittest.TestCase):
             row('hub-code', roster_decode_tps=40),
         ], 'hub-code')
 
+    def test_coding_prefers_a_tool_capable_worker_over_a_faster_text_template(self):
+        self.assert_default([
+            row('hub-fast', roster_capabilities={'tools': False}, roster_decode_tps=180),
+            row('hub-other', roster_capabilities={'tools': True}, roster_decode_tps=40),
+        ], 'hub-other')
+
     def test_sleeping_coding_model_beats_cold_start(self):
         self.assert_default([
             row('hub-cold', 131072, 'stopped', roster_decode_tps=200),

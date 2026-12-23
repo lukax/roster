@@ -132,7 +132,10 @@ select_model() {
         // Prefer a coding-sized window, then avoid a cold start. Above 64K
         // extra capacity is less useful for a default than measured speed.
         var tps = r.roster_decode_tps;
-        return [ctx >= 32768 ? 1 : 0, availability, Math.min(ctx, 65536),
+        // A coding agent needs tools. Do not penalize older workers whose
+        // template support is unknown, or override an explicit role selection.
+        var noTools = r.roster_capabilities && r.roster_capabilities.tools === false;
+        return [noTools ? 0 : 1, ctx >= 32768 ? 1 : 0, availability, Math.min(ctx, 65536),
                 typeof tps === "number" && isFinite(tps) && tps > 0 ? tps : 0];
       }
       function better(a, b) {

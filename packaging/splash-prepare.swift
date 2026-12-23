@@ -3,10 +3,11 @@ import Foundation
 
 @main struct PrepareSplash {
     static func run(_ args: [String]) throws {
-        guard args.count == 4 else { throw SplashPackage.Failure("usage: prepare-splash.sh FIRST_SHARD DRAFT_DIRECTORY TOKENIZER_DIRECTORY") }
+        guard (4...5).contains(args.count) else { throw SplashPackage.Failure("usage: prepare-splash.sh FIRST_SHARD DRAFT_DIRECTORY TOKENIZER_DIRECTORY [PROJECTOR_GGUF]") }
         let model = URL(fileURLWithPath: args[1]).standardizedFileURL
         try SplashPackage.prepare(model: model, draft: URL(fileURLWithPath: args[2], isDirectory: true),
-                                  tokenizer: URL(fileURLWithPath: args[3], isDirectory: true))
+                                  tokenizer: URL(fileURLWithPath: args[3], isDirectory: true),
+                                  projector: args.count == 5 ? URL(fileURLWithPath: args[4]) : nil)
         print(model.appendingPathExtension("splash").path)
     }
     static func main() async {

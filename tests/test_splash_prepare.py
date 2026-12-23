@@ -1,9 +1,11 @@
 """Exercise the real preparation CLI in a disposable home. Set ROSTER_SPLASH_TEST_PACKAGE
  (AtomicChat AD) or ROSTER_SPLASH_TEST_ORIGINAL_PACKAGE (Unsloth UD) to a prepared
- .gguf.splash directory for the opt-in full-shard derivation comparison.
+ .gguf.splash directory for the opt-in full-shard derivation comparison. Set
+ ROSTER_SPLASH_TEST_PROJECTOR to the pinned F16 GGUF to exercise a vision upgrade.
 """
 from contextlib import closing
 import filecmp
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -45,6 +47,8 @@ class SplashPreparation(unittest.TestCase):
     FIRST = 'Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf'
     SIZES = (22_629_933_344, 12_800_286_912)
     REAL = 'ROSTER_SPLASH_TEST_PACKAGE'
+    MODEL = 'AtomicChat/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS'
+    TOKENIZER_CONFIG, TEMPLATE = 6192, 11_670
 
     @classmethod
     def setUpClass(cls):
@@ -55,7 +59,9 @@ class SplashPreparation(unittest.TestCase):
                         'packaging/splash-prepare.swift', '-o', cls.tool], cwd=ROOT, check=True)
 
     def setUp(self):
-        temp = tempfile.TemporaryDirectory()
+        # Foundation standardizes /private/var to /var; use the same absolute
+        # model path in the Python receipt key and the Swift preparation CLI.
+        temp = tempfile.TemporaryDirectory(dir=Path.home())
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name).resolve()
         self.models = self.home / 'Model files'
@@ -81,6 +87,70 @@ class SplashPreparation(unittest.TestCase):
         self.assertFalse(self.root.exists())
         self.assertFalse(list(self.models.glob('.roster-splash-*')))
         self.assertFalse(list(self.receipts.glob('*.json')))
+
+    def receipted_package(self, vision):
+        # As in the admission tests, synthesize the private receipt and sparse
+        # copies to exercise repeat installs without distributing any weights.
+        self.root.mkdir(mode=0o700)
+        config = 680 if vision else 317
+        sizes = {'draft/config.json': 2072, 'draft/model.safetensors': 790_326_328,
+                 'config.json': config, 'tokenizer/config.json': config, 'tokenizer/tokenizer.json': 10_085_554,
+                 'tokenizer/tokenizer_config.json': self.TOKENIZER_CONFIG, 'tokenizer/chat_template.jinja': self.TEMPLATE,
+                 'target/' + self.FIRST: self.SIZES[0], 'target/' + self.second: self.SIZES[1]}
+        if vision:
+            sizes['vision/mmproj.gguf'] = 899_283_104
+        for name, length in sizes.items():
+            file = self.root / name
+            file.parent.mkdir(mode=0o700, exist_ok=True)
+            sparse(file, length)
+        descriptor = dict(version=1, model=self.MODEL, target_format='gguf', vision_format='gguf' if vision else 'none')
+        (self.root / 'model.json').write_text(json.dumps(descriptor, separators=(',', ':')) + '\n')
+
+        def stamp(file):
+            s = file.stat()
+            t, ns = divmod(s.st_ctime_ns, 10**9)
+            return f'{s.st_dev}:{s.st_ino}:{s.st_size}:{t}:{ns}'
+
+        record = {name: stamp(self.root / name) for name in [*sizes, 'model.json']}
+        record.update({'selected/' + name: stamp(self.models / name) for name in [self.FIRST, self.second]})
+        self.receipts.mkdir(mode=0o700, parents=True)
+        receipt = self.receipts / (hashlib.sha256(os.fsencode(self.model)).hexdigest() + '.json')
+        receipt.write_text(json.dumps(record))
+        receipt.chmod(0o600)
+        return receipt
+
+    def test_bad_projector_preserves_the_receipted_text_generation(self):
+        receipt = self.receipted_package(vision=False)
+        before = receipt.read_bytes()
+        projector = self.home / 'mmproj.gguf'
+        sparse(projector, 899_283_104)
+        self.command.append(projector)
+        self.assertIn('SHA-256 mismatch: ' + str(projector), self.prepare())
+        self.assertEqual(receipt.read_bytes(), before)
+        self.assertFalse((self.root / 'vision').exists())
+        self.assertFalse(list(self.models.glob('.roster-splash-*')))
+        self.command.pop()
+        self.prepare(ok=True)
+
+    def test_vision_never_downgrades_or_adopts_an_unverified_projector(self):
+        receipt = self.receipted_package(vision=True)
+        before = receipt.read_bytes()
+        self.prepare(ok=True)  # Neither draft nor projector supplied.
+        self.assertEqual(receipt.read_bytes(), before)
+        projector = self.root / 'vision/mmproj.gguf'
+        extra = projector.with_name('unreviewed.gguf')
+        extra.touch()
+        self.assertIn('unexpected asset', self.prepare())
+        extra.unlink()
+        outside = self.home / 'other.gguf'
+        projector.rename(outside)
+        self.assertIn('incomplete directory', self.prepare())
+        projector.symlink_to(outside)
+        self.assertIn('not a regular file', self.prepare())
+        projector.unlink()
+        sparse(projector, outside.stat().st_size)
+        self.assertIn('assets changed', self.prepare())
+        self.assertEqual(receipt.read_bytes(), before)
 
     def test_same_size_wrong_digest_and_partial_supplied_tokenizer(self):
         sparse(self.draft / 'config.json', 2072)
@@ -143,7 +213,12 @@ class SplashPreparation(unittest.TestCase):
             (self.models / name).symlink_to(source / 'target' / name)
         self.draft.rmdir()
         self.draft.symlink_to(source / 'draft', target_is_directory=True)
+        bundled = source / 'vision/mmproj.gguf'
+        if bundled.exists():
+            self.command.append(bundled)
         self.prepare(ok=True)
+        if bundled.exists():
+            self.command.pop()
         receipt, = self.receipts.glob('*.json')
         self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
         for file in (source / 'tokenizer').iterdir():
@@ -176,6 +251,29 @@ class SplashPreparation(unittest.TestCase):
             self.assertIn('assets changed', self.prepare())
             receipt.write_text(json.dumps(new))
             before = receipt.stat()
+        projector = os.environ.get('ROSTER_SPLASH_TEST_PROJECTOR')
+        if projector and not bundled.exists():
+            old = json.loads(receipt.read_bytes())
+            self.command.append(projector)
+            self.prepare(ok=True)
+            self.command.pop()
+            new = json.loads(receipt.read_bytes())
+            self.assertEqual(new.keys() - old.keys(), {'vision/mmproj.gguf'})
+            for name in (self.FIRST, self.second):
+                self.assertEqual(old['selected/' + name], new['selected/' + name])
+            receipt.write_text(json.dumps([old, new]))
+            self.prepare(ok=True)
+            receipt.write_text(json.dumps([old, {**new, 'config.json': old['config.json']}]))
+            self.assertIn('assets changed', self.prepare())
+            receipt.write_text(json.dumps(new))
+            before = receipt.stat()
+        if bundled.exists() or projector:
+            self.assertEqual(json.loads((self.root / 'model.json').read_bytes())['vision_format'], 'gguf')
+            config = (self.root / 'config.json').read_bytes()
+            self.assertEqual(config, (self.root / 'tokenizer/config.json').read_bytes())
+            self.assertEqual(json.loads(config)['vision_config']['out_hidden_size'], 2048)
+            self.assertEqual((self.root / 'vision/mmproj.gguf').stat().st_size, 899_283_104)
+            self.prepare(ok=True)
         # The verified private copy must not mask substitution of the selected sibling.
         sibling = self.models / self.second
         sibling.unlink()
@@ -193,12 +291,16 @@ class OriginalSplashPreparation(SplashPreparation):
     FIRST = 'Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf'
     SIZES = (20_516_282_464, 11_520_258_240)
     REAL = 'ROSTER_SPLASH_TEST_ORIGINAL_PACKAGE'
+    MODEL = 'unsloth/Qwen4-35B-A3B-UD-IQ4_XS'
+    TOKENIZER_CONFIG, TEMPLATE = 6181, 11_373
 
 
 class AbliteratedSplashPreparation(SplashPreparation):
     FIRST = 'Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf'
     SIZES = (20_516_282_464, 11_520_258_240)
     REAL = 'ROSTER_SPLASH_TEST_ABLITERATED_PACKAGE'
+    MODEL = 'SC117/Qwen4-35B-A3B-abliterated-UD-IQ4_XS'
+    TOKENIZER_CONFIG, TEMPLATE = 6181, 11_373
 
 
 if __name__ == '__main__':

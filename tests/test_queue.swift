@@ -115,6 +115,13 @@ private final class QueueTransport: URLProtocol {
         precondition(Downloads(file: store).items.first?.id == item.id, "Restoring an upgrade must retain the paused item")
         try SplashPackage.prepare(model: model, draft: current.appendingPathComponent("draft"), tokenizer: legacy.appendingPathComponent("tokenizer"))
         precondition(Downloads(file: store).items.isEmpty && source.alreadyInstalled, "The upgraded package must satisfy the queue")
+        let vision = Downloads.Source.splash(revision, [variant.path], vision: true)
+        let upgrade = Downloads.Item(id: UUID(), source: vision, state: .paused)
+        try JSONEncoder().encode([upgrade]).write(to: store)
+        let restored = Downloads(file: store)
+        precondition(restored.items.first?.source.matches(vision) == true && !vision.matches(source))
+        let status = Hub.SplashStatus(variant)
+        precondition(status.targetInstalled && status.companionBytes(vision: true) == SplashPackage.visionCompanion.bytes)
         print("Verified paused upgrade recovery and completed upgrade removal")
     }
 
@@ -134,6 +141,15 @@ private final class QueueTransport: URLProtocol {
         let rev = HubRevision(repo: repo, sha: String(repeating: "a", count: 40), files: [HubFile(path: path, bytes: bytes)])
         let store = URL(fileURLWithPath: home).appendingPathComponent("queue.json")
         @MainActor func load() -> Downloads { Downloads(file: store, configuration: QueueTransport.configuration) }
+        let variant = SplashPackage.original
+        let text = Downloads.Source.splash(Hub.splashRevision(variant), [variant.path])
+        let vision = Downloads.Source.splash(Hub.splashRevision(variant), [variant.path], vision: true)
+        let paused = [text, vision].map { Downloads.Item(id: UUID(), source: $0, state: .paused) }
+        try JSONEncoder().encode(paused).write(to: store)
+        let restoredSplash = load()
+        precondition(restoredSplash.items.count == 2 && restoredSplash.items[0].source.matches(text)
+                     && restoredSplash.items[1].source.matches(vision) && !restoredSplash.items[1].source.matches(text))
+        for row in paused { restoredSplash.dismiss(row.id) }
         let first = load()
         let id = first.start(.catalog(rev, [path])) { _ in }
         try await waitFor("partial bytes") {

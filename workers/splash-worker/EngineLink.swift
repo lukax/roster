@@ -95,10 +95,33 @@ final class SplashLink: @unchecked Sendable {
 enum SplashWire {
     static let version: UInt16 = 0x8000 | 20
     static let magic: UInt32 = 0x484c5053 // SPLH
-    static func header(_ kind: UInt16, _ size: Int) -> Data {
+    static let maxImages = 1024
+    // A pixel frame writes the original RGB buffer under the same lock, not a second copy.
+    static func header(_ kind: UInt16, _ size: Int, trailingBytes: Int = 0) -> Data {
         var data = Data(capacity: size + 16)
-        data.integer(magic); data.integer(version); data.integer(kind); data.integer(UInt64(size))
+        data.integer(magic); data.integer(version); data.integer(kind); data.integer(UInt64(size + trailingBytes))
         return data
+    }
+    // The engine may ask for a subset on each resume. Validate all indices before replying;
+    // a cancellation between images ends the reply without ever splitting a frame.
+    static func respondToPixels(_ body: Data, imageCount: Int, pixels: (Int) throws -> Data?,
+                                send: (Data, Data) throws -> Void) throws {
+        guard body.count >= 16 else { throw SplashEngineError.frame }
+        let count = body.u32(8)
+        guard count > 0, count <= imageCount, body.count == 12 + 4 * count else { throw SplashEngineError.frame }
+        var previous = -1
+        for i in 0..<count {
+            let index = body.u32(12 + 4 * i)
+            guard index > previous, index < imageCount else { throw SplashEngineError.frame }
+            previous = index
+        }
+        for i in 0..<count {
+            let index = body.u32(12 + 4 * i)
+            guard let rgb = try pixels(index) else { return }
+            var header = Self.header(8, 12, trailingBytes: rgb.count)
+            header.integer(body.u64(0)); header.integer(UInt32(index))
+            try send(header, rgb)
+        }
     }
     static func receive(_ link: SplashLink, until: Double) throws -> (kind: UInt16, body: Data) {
         let h = try link.read(count: 16, until: until)
@@ -116,6 +139,7 @@ enum SplashWire {
         case 0x108: limit = 20...20              // PROMPT_PROGRESS
         case 0x109: limit = 26...(26 + 1024 * 1024) // START_FAILED
         case 0x10a: limit = 8...8                // WARMING
+        case 0x10b: limit = 16...UInt64(12 + 4 * maxImages) // PIXELS_REQUEST
         default: throw SplashEngineError.frame
         }
         guard limit.contains(size) else { throw SplashEngineError.frame }
@@ -149,7 +173,7 @@ final class SplashInbox: @unchecked Sendable {
     private func file(_ frame: Frame) throws {
         let id: UInt64
         switch frame.kind {
-        case 0x101, 0x102, 0x104, 0x108: id = frame.body.u64(0)
+        case 0x101, 0x102, 0x104, 0x108, 0x10b: id = frame.body.u64(0)
         case 0x105:
             let b = frame.body
             guard b.count == 27 + b.u32(19) + b.u32(23), b[1] <= 1 else { throw SplashEngineError.frame }

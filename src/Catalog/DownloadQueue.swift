@@ -6,11 +6,12 @@ import Combine
     enum Source: Codable {
         case starter(String)
         case catalog(HubRevision, [String])
-        case splash(HubRevision, [String])
+        // Older saved jobs omit vision and must resume as text-only.
+        case splash(HubRevision, [String], vision: Bool? = nil)
         var catalogSelection: (HubRevision, [String])? {
             switch self {
             case .starter: return nil
-            case let .catalog(revision, paths), let .splash(revision, paths): return (revision, paths)
+            case let .catalog(revision, paths), let .splash(revision, paths, _): return (revision, paths)
             }
         }
         // A Splash review can mix one pinned target with other variants at the
@@ -24,13 +25,15 @@ import Combine
         var name: String {
             switch self {
             case .starter(let id): return StarterModel.defaults.first { $0.id == id }?.name ?? id
-            case .catalog(let revision, _), .splash(let revision, _): return revision.repo
+            case .catalog(let revision, _), .splash(let revision, _, _): return revision.repo
             }
         }
         func matches(_ other: Source) -> Bool {
             switch (self, other) {
             case let (.starter(a), .starter(b)): return a == b
-            case let (.catalog(a, paths), .catalog(b, otherPaths)), let (.splash(a, paths), .splash(b, otherPaths)):
+            case let (.splash(a, paths, vision), .splash(b, otherPaths, otherVision)):
+                return a.repo == b.repo && a.sha == b.sha && paths == otherPaths && (vision == true) == (otherVision == true)
+            case let (.catalog(a, paths), .catalog(b, otherPaths)):
                 return a.repo == b.repo && a.sha == b.sha && paths == otherPaths
             default: return false
             }
@@ -39,10 +42,11 @@ import Combine
             switch self {
             case .starter(let id): return StarterModel.defaults.first { $0.id == id }?.installed(in: Hub.models) == true
             case .catalog(let revision, let paths): return Hub.alreadyInstalled(revision, paths: paths)
-            case .splash(let revision, _):
-                guard let variant = Hub.splashVariant(revision) else { return false }
+            case .splash(let revision, _, let vision):
+                guard let variant = Hub.splashVariant(revision),
+                      let package = try? SplashPackage(validating: Hub.splashTarget(variant)) else { return false }
                 // An older draft can serve offline but does not complete a requested upgrade.
-                return (try? SplashPackage(validating: Hub.splashTarget(variant)).currentDraft) == true
+                return package.currentDraft && (vision != true || package.hasVision)
                     && installations.allSatisfy { Hub.alreadyInstalled($0.0, paths: $0.1) }
             }
         }
@@ -189,8 +193,9 @@ import Combine
                     url = try await Hub.installStarter(m, configuration: configuration(), progress: update)
                 case .catalog(let revision, let paths):
                     url = try await Hub.install(revision, paths: paths, configuration: configuration(), progress: update)
-                case .splash(let revision, let paths):
-                    url = try await Hub.installWithSplash(revision, paths: paths, configuration: configuration(), progress: update)
+                case .splash(let revision, let paths, let vision):
+                    url = try await Hub.installWithSplash(revision, paths: paths, vision: vision == true,
+                                                          configuration: configuration(), progress: update)
                 }
                 ModelActivity.shared.record("Download finished.", model: label)
                 items.removeAll { $0.id == id }; cachedEntries[id] = nil; callbacks.removeValue(forKey: id)?(url)

@@ -72,10 +72,13 @@ extension View {
         modifier(HoverBezel(cornerRadius: cornerRadius, highlighted: highlighted))
     }
 
-    func actionPill(highlighted: Bool) -> some View {
-        foregroundStyle(highlighted ? Color(nsColor: .windowBackgroundColor) : Color.primary)
-            .padding(.horizontal, 7).padding(.vertical, 3)
+    /// Model metadata uses the same footprint as its interactive counterpart.
+    func modelPill(highlighted: Bool = false, interactive: Bool = false) -> some View {
+        self.font(.caption2.weight(.medium)).monospacedDigit()
+            .foregroundStyle(highlighted ? Color(nsColor: .windowBackgroundColor) : interactive ? .primary : .panelDetail)
+            .padding(.horizontal, 7).frame(height: 20)
             .background(Color.primary.opacity(highlighted ? 1 : 0.07), in: Capsule())
+            .contentShape(Capsule()).fixedSize()
     }
 
     /// Centered reading column for wide popovers. Compact widths still fill the
@@ -544,23 +547,76 @@ struct SettingsToggleStyle: ToggleStyle {
     }
 }
 
-struct PanelSearchField<Field: View>: View {
-    @Binding var text: String
+struct SettingsSwitchRow: View {
+    let title: String, icon: String
+    @Binding var isOn: Bool
+    let detail: String?
+
+    init(_ title: String, icon: String, isOn: Binding<Bool>, detail: String? = nil) {
+        self.title = title
+        self.icon = icon
+        self._isOn = isOn
+        self.detail = detail
+    }
+
+    var body: some View {
+        Toggle(isOn: $isOn) {
+            HStack(spacing: 8) {
+                Image(systemName: icon).frame(width: 20).foregroundStyle(.secondary).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title).font(.callout)
+                    if let detail {
+                        Text(verbatim: detail).font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+        .toggleStyle(SettingsToggleStyle()).padding(.vertical, 8).settingsRowHover()
+    }
+}
+
+struct VisionIndicator: View {
+    let detail: String
+
+    var body: some View {
+        Image(systemName: "eye")
+            .font(.callout).foregroundStyle(.secondary)
+            .frame(width: 20, height: 20).contentShape(Rectangle())
+            .accessibilityLabel("Vision").accessibilityValue(detail)
+            .help("Vision: \(detail)")
+    }
+}
+
+struct PanelInput<Field: View>: View {
+    let symbol: String
+    let clearLabel: String
+    let clear: (() -> Void)?
     @ViewBuilder var field: () -> Field
+
     var body: some View {
         HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass").font(.callout).foregroundStyle(.secondary).accessibilityHidden(true)
+            Image(systemName: symbol).font(.callout).foregroundStyle(.secondary).accessibilityHidden(true)
             field().textFieldStyle(.plain)
-            if !text.isEmpty {
-                Button { text = "" } label: {
+            if let clear {
+                Button(action: clear) {
                     Image(systemName: "xmark.circle.fill")
                         .imageScale(.small)
                         .foregroundStyle(.secondary)
                         .frame(width: 18, height: 18).contentShape(Rectangle())
                 }
-                .buttonStyle(.plain).hoverSurface(cornerRadius: 99).accessibilityLabel("Clear search")
+                .buttonStyle(.plain).hoverSurface(cornerRadius: 99).accessibilityLabel(clearLabel).help(clearLabel)
             }
-        }.padding(.horizontal, 9).padding(.vertical, 6).rowSurface()
+        }.frame(minHeight: 18).padding(.horizontal, 9).padding(.vertical, 6).rowSurface()
+    }
+}
+
+struct PanelSearchField<Field: View>: View {
+    @Binding var text: String
+    @ViewBuilder var field: () -> Field
+    var body: some View {
+        PanelInput(symbol: "magnifyingglass", clearLabel: "Clear search",
+                   clear: text.isEmpty ? nil : { text = "" }, field: field)
             .onExitCommand { if !text.isEmpty { text = "" } }
     }
 }

@@ -10,7 +10,7 @@ app_srcs=$(. ./scripts/sources.sh; app_library_sources)
 out=$(mktemp -d "$HOME/harness-build.XXXXXXXX")
 qhome=$(mktemp -d "$HOME/queue-test.XXXXXXXX")
 trap 'rm -rf "$out" "$qhome"' EXIT
-for t in test_queue test_local_import test_chat_stream test_ranges test_external test_markdown test_components test_catalog_search test_catalog_navigation test_fetch_gate test_activity test_automatic_app_installer test_app_update_download test_app_update_install test_model_delete test_autopilot; do
+for t in test_queue test_local_import test_chat_stream test_hotkeys test_ranges test_external test_markdown test_components test_catalog_search test_catalog_navigation test_fetch_gate test_activity test_automatic_app_installer test_app_update_download test_app_update_install test_model_delete test_autopilot; do
     echo "compiling ${t}…"
     xcrun swiftc -o "$out/$t" $app_srcs "tests/$t.swift"
 done
@@ -18,7 +18,7 @@ xcrun swiftc -o "$out/test-hosted-repair" src/Repair/HostedRepair.swift tests/te
 xcrun swiftc -o "$out/test-runtime-updates" src/Updates/RuntimeUpdates.swift src/Updates/AppRelease.swift tests/test_runtime_updates.swift
 xcrun swiftc -o "$out/test-app-release" src/Updates/RuntimeUpdates.swift src/Updates/AppRelease.swift tests/test_app_release.swift
 xcrun swiftc -o "$out/test-worker-framing" workers/mlx-worker/Sources/MLXWorker/WorkerHTTPFramer.swift tests/test_worker_http_framing.swift
-xcrun swiftc -o "$out/test-splash-chat" workers/splash-worker/SplashChat.swift tests/test_splash_chat.swift
+xcrun swiftc -o "$out/test-splash-chat" workers/splash-worker/SplashChat.swift workers/splash-worker/SplashGeneration.swift tests/test_splash_chat.swift
 xcrun swiftc -o "$out/test-splash-agent-api" workers/splash-worker/SplashChat.swift workers/splash-worker/SplashAgentAPI.swift tests/test_splash_agent_api.swift
 xcrun swiftc -o "$out/test-splash-link" workers/splash-worker/EngineLink.swift tests/test_splash_link.swift
 xcrun swiftc -o "$out/test-splash-lanes" src/Inference/SplashCapacity.swift workers/splash-worker/SplashChat.swift workers/splash-worker/SplashLifecycle.swift tests/test_splash_lanes.swift
@@ -40,6 +40,7 @@ python3 tests/test_doctor.py
 "$out/test_activity"
 "$out/test_fetch_gate"
 "$out/test_autopilot"
+"$out/test_hotkeys"
 "$out/test_markdown"
 "$out/test_components"
 "$out/test_catalog_search"

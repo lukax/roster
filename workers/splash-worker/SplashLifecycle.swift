@@ -4,11 +4,13 @@ struct SplashConfig {
     let model: URL, package: URL, alias: String, port: UInt16, context: Int, idleSeconds: Int
     // The command width is separate from how many histories can remain resident.
     let lanes: Int
+    let initialPackage: SplashPackage
+    var hasVision: Bool { initialPackage.hasVision }
     var residents: Int { SplashContextPreference.residents(lanes: lanes) }
     // Roster's sampling preset, if any. Otherwise the model's GGUF defaults apply.
     let sampling: (temperature: Float, topP: Float, minP: Float, repetitionPenalty: Float)?
     let idleToken = ProcessInfo.processInfo.environment["ROSTER_IDLE_SWITCH_TOKEN"]
-    static let usage = "splash-worker --model FIRST_GGUF --package PREPARED_DIR --alias ID --host 127.0.0.1 --port N --ctx-size N --sleep-idle-seconds N [--parallel 1-4|8] [--temp T --top-p P --min-p M --repeat-penalty R]"
+    static let usage = "splash-worker --model FIRST_GGUF --package PREPARED_DIR [--mmproj PREPARED_DIR/vision/mmproj.gguf] --alias ID --host 127.0.0.1 --port N --ctx-size N --sleep-idle-seconds N [--parallel 1-4|8] [--temp T --top-p P --min-p M --repeat-penalty R]"
 
     init(_ args: [String]) throws {
         let expected = Set(["--model", "--package", "--alias", "--host", "--port", "--ctx-size", "--sleep-idle-seconds"])
@@ -16,7 +18,7 @@ struct SplashConfig {
         var options = [String: String]()
         guard args.count % 2 == 0 else { throw SplashHTTPError(400, Self.usage) }
         for i in stride(from: 0, to: args.count, by: 2) {
-            guard expected.contains(args[i]) || samplers.contains(args[i]) || args[i] == "--parallel",
+            guard expected.contains(args[i]) || samplers.contains(args[i]) || args[i] == "--parallel" || args[i] == "--mmproj",
                   options.updateValue(args[i+1], forKey: args[i]) == nil else { throw SplashHTTPError(400, Self.usage) }
         }
         // The sampling preset comes whole or not at all.
@@ -45,6 +47,15 @@ struct SplashConfig {
               let idle = Int32(options["--sleep-idle-seconds"]!), idle == -1 || idle > 0 else { throw SplashHTTPError(400, Self.usage) }
         model = URL(fileURLWithPath: path); package = URL(fileURLWithPath: dir, isDirectory: true)
         self.alias = alias; self.port = port; context = ctx; idleSeconds = Int(idle)
+        initialPackage = try SplashPackage(validating: model)
+        guard initialPackage.root.standardizedFileURL.path == package.standardizedFileURL.path else {
+            throw SplashHTTPError(400, "Prepared package path does not match the registered shard")
+        }
+        if let projector = options["--mmproj"] {
+            guard hasVision, projector == initialPackage.root.appendingPathComponent(SplashPackage.visionCompanion.destination).path else {
+                throw SplashHTTPError(400, "Splash only accepts the validated package's own vision projector")
+            }
+        }
     }
 }
 
@@ -56,6 +67,7 @@ final class SplashLanes: @unchecked Sendable {
     private var engine: SplashEngine?, active = 0, opening = false, unloading = false, sleeping = false, stopping = false
     private var activity = ContinuousClock.now
     private let config: SplashConfig
+    private var firstLoad = true
     init(_ config: SplashConfig) { self.config = config }
 
     var status: (healthy: Bool, sleeping: Bool) {
@@ -83,9 +95,10 @@ final class SplashLanes: @unchecked Sendable {
             // Requests still on an engine that died end with it; stopping it again is harmless.
             previous?.stop()
             // On wake validate again: the user may have changed a package while its weights were unloaded.
-            let package = try SplashPackage(validating: config.model)
-            guard package.root.standardizedFileURL.path == config.package.standardizedFileURL.path else {
-                throw SplashHTTPError(400, "Prepared package path does not match the registered shard")
+            let package = try firstLoad ? config.initialPackage : SplashPackage(validating: config.model)
+            firstLoad = false
+            guard package.root.standardizedFileURL.path == config.package.standardizedFileURL.path, package.hasVision == config.hasVision else {
+                throw SplashHTTPError(400, "Splash package path or vision support changed; restart the worker")
             }
             loaded = try SplashEngine(package: package, contextSize: config.context, lanes: config.lanes)
         } catch {

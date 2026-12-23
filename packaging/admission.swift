@@ -351,12 +351,12 @@ private func verifySplashRuntime(fullSeal: Bool) throws {
           hash.map({ String(format: "%02x", $0) }).joined() == expected else { throw invalid }
 }
 
-private func splashPackage(_ entry: InstalledEntry, id: String, budget: Double? = nil) throws -> URL {
+private func splashPackage(_ entry: InstalledEntry, id: String, budget: Double? = nil) throws -> SplashPackage {
     guard SplashPackage.variant(for: entry.url) != nil, id.hasPrefix("hub-"), entry.mlx == nil, entry.projector == nil else {
-        throw Unavailable("Splash requires a prepared text-only Qwen4 IQ4_XS model: Unsloth UD, SC117 abliterated UD or AtomicChat AD.")
+        throw Unavailable("Splash requires a prepared Qwen4 IQ4_XS package with no external llama.cpp projector.")
     }
-    let package: URL
-    do { package = try SplashPackage(validating: entry.url).root }
+    let package: SplashPackage
+    do { package = try SplashPackage(validating: entry.url) }
     catch { throw Unavailable("Splash preparation is missing or no longer matches the approved model. Prepare its package again or select llama.cpp.") }
     try checkSplashSupport(budget: budget, fullSeal: false)
     return package
@@ -375,6 +375,56 @@ private func checkSplashSupport(budget: Double? = nil, fullSeal: Bool) throws {
     }
 }
 
+private struct DraftOnly: Error {}
+
+// The picker and the actual launch validate the same installed files, tokenizer
+// and cache geometry. A preview is never authority to skip these checks at start.
+private struct SpeculativeDraft {
+    let entry: InstalledEntry
+    let strategy: SpeculationStrategy
+    let kvBytesPerToken: Double
+    let supportsCodeDraft: Bool
+
+    init(_ id: String, target: InstalledEntry, metadata: GGUFMetadata?) throws {
+        guard id == "qwen" || id.hasPrefix("hub-") else { throw Unavailable("Unsupported draft model.") }
+        let entry = try installed(id, asDraft: true)
+        guard entry.url != target.url,
+              let draft = GGUFMetadata(entry.url, device: entry.sourceDevice, allowLinkedDirectories: id == "qwen", tokenizer: true),
+              let strategy = draft.draftSpecType else {
+            throw Unavailable("Cannot size a speculative draft model. Choose a different draft or turn it off.")
+        }
+        if strategy == .simple && draft.kvBytesPerToken == nil {
+            throw Unavailable("Cannot size an ordinary speculative draft model. Choose a different draft or turn it off.")
+        }
+        guard let metadata,
+              strategy == .simple ? metadata.compatibleTokenizer(with: draft) : metadata.compatibleSpecializedDraftTokenizer(with: draft) else {
+            throw Unavailable("The target and draft must have matching tokenizers.")
+        }
+        self.entry = entry
+        self.strategy = strategy
+        kvBytesPerToken = draft.kvBytesPerToken ?? 0
+        supportsCodeDraft = draft.supportsCodeDraft && draft.kvBytesPerToken != nil
+    }
+
+    func plan(for preference: SpeculativePreference, target: GGUFMetadata?) throws -> (strategy: SpeculationStrategy, replay: Double) {
+        guard preference.requiresDFlash2 else { return (strategy, 0) }
+        guard strategy == .dflash2 else {
+            throw Unavailable("This preset needs DFlash2. Choose a compatible draft in Model settings or switch speculative decoding to Auto.")
+        }
+        if preference == .dflash2Code {
+            guard supportsCodeDraft else {
+                throw Unavailable("The code preset needs a DFlash2 draft with an eight-position or larger trained block and known cache geometry. Choose a compatible draft or switch to Auto.")
+            }
+            guard let target, target.kvBytesPerToken != nil, target.trainedContext != nil,
+                  let replay = target.codeDraftExtraReplayBytesPerSlot else {
+                throw Unavailable("Cannot size the code preset on this target. Select a GGUF with compatible recurrent-state metadata or switch speculative decoding to Auto.")
+            }
+            return (.dflash2Code, replay)
+        }
+        return (preference == .dflash2Prob ? .dflash2Prob : .dflash2, 0)
+    }
+}
+
 private struct LaunchProfile {
     let entry: InstalledEntry
     let info: ModelContextInfo
@@ -383,9 +433,10 @@ private struct LaunchProfile {
     let totalTokens: Int, slots: Int, kvCache: KVCacheQuantization, reservationMiB: Int
     let yarn: (scale: String, origCtx: Int)?
     let speculation: SpeculationStrategy?
-    private var package: URL?
+    private var package: SplashPackage?
+    private(set) var options: SpeculationOptions?
 
-    init(_ id: String, physical: Double, budget: Double, registeredGiB: Double = 0) throws {
+    init(_ id: String, physical: Double, budget: Double, registeredGiB: Double = 0, inspectDrafts: [String]? = nil) throws {
         func size(_ context: ModelContextInfo, slots: Int) throws -> (ModelContextInfo, KVCacheQuantization, Int, Int) {
             var info = context
             let pref = info.allowsOverrides ? ContextPreference.read(id: id, controlRoot: controlRoot) : .auto
@@ -408,13 +459,13 @@ private struct LaunchProfile {
                 package = try? splashPackage(entry, id: id, budget: budget)
             }
         }
-        if package != nil {
+        if let package {
             // Every lane may hold the whole window, so the window is not divided among them.
             let fixed = ParallelSlotsPreference.saved(id: id, controlRoot: controlRoot)
             totalTokens = SplashContextPreference.read(id: id, controlRoot: controlRoot)
-                ?? SplashContextPreference.automatic(budgetGiB: budget, lanes: fixed ?? ParallelSlotsPreference.splashDefault)
-            slots = fixed ?? SplashContextPreference.automaticLanes(for: totalTokens, budgetGiB: budget - registeredGiB)
-            reservationMiB = SplashContextPreference.reservationMiB(for: totalTokens, lanes: slots)
+                ?? SplashContextPreference.automatic(budgetGiB: budget, lanes: fixed ?? ParallelSlotsPreference.splashDefault, vision: package.hasVision)
+            slots = fixed ?? SplashContextPreference.automaticLanes(for: totalTokens, budgetGiB: budget - registeredGiB, vision: package.hasVision)
+            reservationMiB = SplashContextPreference.reservationMiB(for: totalTokens, lanes: slots, vision: package.hasVision)
             info = ModelContextInfo(trainedContext: totalTokens, defaultTokens: totalTokens, kvBytesPerToken: 0,
                                     baseGiB: Double(reservationMiB) / 1024, budgetGiB: budget,
                                     draftKVBytesPerToken: 0, allowsOverrides: false, supportsQuantizedKV: false)
@@ -447,62 +498,31 @@ private struct LaunchProfile {
         }
         let preference = SpeculativePreference.read(id: id, controlRoot: controlRoot)
         let internalMTP = preference == .mtpK1 || preference == .mtpK2
-        let codeDraft = preference == .dflash2Code
-        let needsDFlash2 = codeDraft || preference == .dflash2P04 || preference == .dflash2Prob
         // A saved pairing remains available when returning to Auto. Modes that
         // do not load it must neither validate the file nor reserve its memory.
-        draftID = preference == .off || preference == .ngramOnly || internalMTP ? nil : DraftModelPreference.read(id: id, controlRoot: controlRoot)
-        if needsDFlash2 && draftID == nil {
+        draftID = preference.usesPair ? DraftModelPreference.read(id: id, controlRoot: controlRoot) : nil
+        let inspectTokenizer = draftID != nil || (configurable && inspectDrafts?.isEmpty == false)
+        let meta = GGUFMetadata(entry.url, device: entry.sourceDevice, allowLinkedDirectories: id == "qwen" || id == CoderModel.id,
+                                tokenizer: inspectTokenizer)
+        if let type = meta?.draftSpecType, type != .simple { throw DraftOnly() }
+        if preference.requiresDFlash2 && draftID == nil {
             throw Unavailable("This preset needs a paired DFlash2 draft. Choose one in Model settings or switch speculative decoding to Auto.")
-        }
-        let meta = configurable || id == "deepseek" || id == CoderModel.id
-            ? GGUFMetadata(entry.url, device: entry.sourceDevice, allowLinkedDirectories: id == "qwen" || id == CoderModel.id, tokenizer: draftID != nil) : nil
-        if let type = meta?.draftSpecType, type != "draft-simple" {
-            throw Unavailable("This file is a draft helper, not a chat model. Pair it in the target model’s advanced settings.")
         }
         var auxiliary = entry.projector.map { ModelFootprint.baseGiB(weightBytes: Double($0.bytes)) } ?? 0
         var draftKV = 0.0
         var extraReplayBytesPerSlot = 0.0
         var draftStrategy: SpeculationStrategy?
+        var selectedDraft: SpeculativeDraft?
         if let draftID {
-            guard configurable, draftID == "qwen" || draftID.hasPrefix("hub-") else { throw Unavailable("Unsupported draft model.") }
-            let draft = try installed(draftID, asDraft: true)
-            guard draft.url != entry.url, let draftMeta = GGUFMetadata(draft.url, device: draft.sourceDevice, allowLinkedDirectories: draftID == "qwen", tokenizer: true),
-                  let draftSpec = draftMeta.draftSpecType else {
-                throw Unavailable("Cannot size a speculative draft model. Choose a different draft or turn it off.")
-            }
-            guard !needsDFlash2 || draftSpec == "draft-dflash2" else {
-                throw Unavailable("This preset needs DFlash2. Choose a compatible draft in Model settings or switch speculative decoding to Auto.")
-            }
-            if codeDraft {
-                guard draftMeta.supportsCodeDraft, draftMeta.kvBytesPerToken != nil else {
-                    throw Unavailable("Qwen4 code needs a DFlash2 draft with an eight-position or larger trained block and known cache geometry. Choose a compatible draft or switch to Auto.")
-                }
-                guard let meta, meta.kvBytesPerToken != nil, meta.trainedContext != nil,
-                      let replay = meta.codeDraftExtraReplayBytesPerSlot else {
-                    throw Unavailable("Cannot size Qwen4 code on this target. Select a Qwen4 GGUF with recurrent-state metadata or switch speculative decoding to Auto.")
-                }
-                extraReplayBytesPerSlot = replay
-            }
-            let perToken: Double
-            if draftSpec == "draft-simple" {
-                guard let kv = draftMeta.kvBytesPerToken else {
-                    throw Unavailable("Cannot size an ordinary speculative draft model. Choose a different draft or turn it off.")
-                }
-                guard let meta, meta.compatibleTokenizer(with: draftMeta) else {
-                    throw Unavailable("The target and draft must have matching tokenizers.")
-                }
-                perToken = kv
-            } else {
-                guard let meta, meta.compatibleSpecializedDraftTokenizer(with: draftMeta) else {
-                    throw Unavailable("The target and draft must have matching tokenizers.")
-                }
-                perToken = draftMeta.kvBytesPerToken ?? 0
-            }
-            draftURL = draft.url
-            draftKV = perToken
-            draftStrategy = codeDraft ? .dflash2Code : preference == .dflash2Prob ? .dflash2Prob : SpeculationStrategy(rawValue: draftSpec)
-            auxiliary += ModelFootprint.baseGiB(weightBytes: draft.bytes)
+            guard configurable else { throw Unavailable("Unsupported draft model.") }
+            let draft = try SpeculativeDraft(draftID, target: entry, metadata: meta)
+            let plan = try draft.plan(for: preference, target: meta)
+            selectedDraft = draft
+            draftURL = draft.entry.url
+            draftKV = draft.kvBytesPerToken
+            draftStrategy = plan.strategy
+            extraReplayBytesPerSlot = plan.replay
+            auxiliary += ModelFootprint.baseGiB(weightBytes: draft.entry.bytes)
         } else { draftURL = nil }
         let compact = id.hasPrefix("hub-") && ModelFootprint.compactCandidate(bytes: entry.bytes, physicalGiB: physical)
         let base: Double
@@ -541,6 +561,26 @@ private struct LaunchProfile {
         else if let draftStrategy { speculation = draftStrategy }
         else if hasMTP && preference != .ngramOnly { speculation = preference == .mtpK1 ? .mtp1 : .mtp2 }
         else { speculation = useMetalSpec ? .ngram : nil }
+
+        if let inspectDrafts {
+            var modes: [SpeculativePreference] = [.auto, .off]
+            if useMetalSpec { modes.append(.ngramOnly) }
+            if hasMTP { modes += [.mtpK1, .mtpK2] }
+            var choices = SpeculationOptions(path: entry.url.path, targetModes: modes)
+            if configurable, let meta, meta.draftSpecType == .simple {
+                for candidate in Set(inspectDrafts) where candidate != id {
+                    // Reuse the already validated pairing. Never inspect a candidate
+                    // more than once, even when it offers multiple presets.
+                    let pair = candidate == draftID ? selectedDraft : (try? SpeculativeDraft(candidate, target: entry, metadata: meta))
+                    guard let draft = pair, let bytes = Int64(exactly: draft.entry.bytes) else { continue }
+                    let presets = draft.strategy == .dflash2 ? SpeculativePreference.allCases.filter {
+                        $0.requiresDFlash2 && (try? draft.plan(for: $0, target: meta)) != nil
+                    } : []
+                    choices.drafts[candidate] = .init(path: draft.entry.url.path, bytes: bytes, specialized: draft.strategy != .simple, presets: presets)
+                }
+            }
+            if useMetalSpec || !choices.drafts.isEmpty { options = choices }
+        }
     }
 
     // All paths have been validated to contain no control characters; never emit shell syntax.
@@ -549,7 +589,9 @@ private struct LaunchProfile {
         let mode = package != nil ? "splash" : entry.mlx != nil ? "mlx" : (cpu ? "cpu" : "metal")
         let specField = speculation.map { " \($0.rawValue)" } ?? ""
         let cache = package != nil ? "bf16" : kvCache.rawValue
-        return "\(reservationMiB) \(mode) \(totalTokens) \(slots) \(cache) \(draftID ?? "none") \(yarnField)\(specField)\n\(entry.url.path)\n\(draftURL?.path ?? "-")\n\(entry.projector?.url.path ?? "-")" + (package.map { "\n\($0.path)" } ?? "")
+        let projector = package.flatMap { $0.hasVision ? $0.root.appendingPathComponent(SplashPackage.visionCompanion.destination) : nil }
+            ?? entry.projector?.url
+        return "\(reservationMiB) \(mode) \(totalTokens) \(slots) \(cache) \(draftID ?? "none") \(yarnField)\(specField)\n\(entry.url.path)\n\(draftURL?.path ?? "-")\n\(projector?.path ?? "-")" + (package.map { "\n\($0.root.path)" } ?? "")
     }
 }
 
@@ -569,16 +611,16 @@ private struct GGUFMetadata {
     private var tokenizerFields = [String: SHA256.Digest]()
     private(set) var kvBytesPerToken: Double?
 
-    var draftSpecType: String? {
+    var draftSpecType: SpeculationStrategy? {
         switch architecture {
         case "clip", "llava": return nil
         case "dflash":
             return ((one(".conv_kernel_size") ?? 0) > 0 || (one(".selector_rank") ?? 0) > 0)
-                ? "draft-dflash2" : "draft-dflash"
-        case "dflash2": return "draft-dflash2"
-        case "eagle3": return "draft-eagle3"
-        case "dspark": return "draft-dspark"
-        default: return "draft-simple"
+                ? .dflash2 : .dflash
+        case "dflash2": return .dflash2
+        case "eagle3": return .eagle3
+        case "dspark": return .dspark
+        default: return .simple
         }
     }
     func compatibleTokenizer(with other: Self) -> Bool {
@@ -690,7 +732,7 @@ private struct GGUFMetadata {
     private func one(_ suffix: String) -> Int? { list(suffix).flatMap { $0.count == 1 ? $0[0] : nil } }
 
     var supportsCodeDraft: Bool {
-        draftSpecType == "draft-dflash2" && (one(".block_size") ?? 0) >= 8 &&
+        draftSpecType == .dflash2 && (one(".block_size") ?? 0) >= 8 &&
             [".conv_kernel_size", ".conv_group_size", ".selector_rank", ".selector_top_k"].allSatisfy { (one($0) ?? 0) > 0 }
     }
 
@@ -844,12 +886,15 @@ struct AdmissionMain {
             return
         }
         if (args.count == 2 && ["--profile", "--context-info", "--recommendation-info", "--check-files"].contains(args[0])) ||
-            (args.count >= 2 && args[0] == "--preflight") {
+            (args.count == 3 && args[0] == "--speculation-options") || (args.count >= 2 && args[0] == "--preflight") {
             do {
                 let limits = try hardwareLimits(), budget = ModelFootprint.budgetGiB(physical: limits.physical, metal: limits.metal)
-                let peers = try args.dropFirst(2).reduce(0.0) { try $0 + reservationGiB($1) }
-                let profile = try LaunchProfile(args[1], physical: limits.physical, budget: budget, registeredGiB: peers)
-                if args[0] == "--context-info" || args[0] == "--recommendation-info" {
+                let candidates = args[0] == "--speculation-options" ? args[2].split(separator: " ").map(String.init) : nil
+                let peers = candidates != nil ? 0 : try args.dropFirst(2).reduce(0.0) { try $0 + reservationGiB($1) }
+                let profile = try LaunchProfile(args[1], physical: limits.physical, budget: budget, registeredGiB: peers, inspectDrafts: candidates)
+                if candidates != nil {
+                    print(String(decoding: try JSONEncoder().encode(profile.options), as: UTF8.self))
+                } else if args[0] == "--context-info" || args[0] == "--recommendation-info" {
                     let info = profile.info
                     let mode = info.allowsOverrides ? (info.supportsQuantizedKV ? "adjustable" : "adjustable-f16") : "fixed"
                     let replay = info.extraReplayBytesPerSlot == 0 ? "" : " \(info.extraReplayBytesPerSlot)"
@@ -870,6 +915,10 @@ struct AdmissionMain {
                     }
                     print(args[0] == "--check-files" ? "ok" : profile.manifest)
                 }
+            } catch is DraftOnly {
+                let prefix = args[0] == "--profile" ? "draft-only " : "blocked "
+                print(prefix + "This file is a draft helper, not a chat model. Pair it in the target model’s inference settings.")
+                exit(1)
             } catch let problem as Unavailable { print("blocked " + problem.reason); exit(1) }
             catch { print("blocked Cannot verify installed model record and weights."); exit(1) }
             return

@@ -132,6 +132,20 @@ One app module, no framework or package dependency for the directory layout. `sc
 
 - Round 65: Automatic Splash concurrency rotates up to 32 resident requests through eight-wide Metal batches only when normal pressure, live headroom and registered reservations permit. Otherwise admission checks two slots without shrinking the window or requesting a switch for the optimization. Fixed counts stay fixed. At 64K the reservations are 36 and 27 GiB respectively. The earlier two-lane measurements below describe the compact profile.
 
+- Round 66: Native chat → Computer Use offers local guidance or a single reviewed action in the selected app’s main window. Accessibility and optional single-window images have separate permission checks. Window previews and approvals are not conversation or browser state.
+
+- Round 67: Quick Ask (⌘K) and optional global shortcuts open a reviewed prompt in the popover. macOS Services stages selected text without Accessibility; direct selection uses Accessibility on demand. Send continues general chat without consuming the composer. App Shortcuts expose navigation, running models and isolated local Ask/Summarize completions.
+
+- Round 68: Shared model pills in the library, new chat and Model Controls expose benchmark speed and supported settings. Tools & Access controls public fetching and Workspace reads per model. New-file requests require an open Workspace opt-in and separate approval of each proposed file. Unavailable slot telemetry no longer occupies a server row.
+
+- Round 69: Spotlight and Shortcuts can stage an editable Quick Ask question without sending, replacing an existing draft or claiming ⌘Space.
+
+- Round 70: Optional Qwen4 Splash vision uses a pinned F16 projector inside the verified package. Admission includes 3 GiB for vision. The active badge reflects submitted worker arguments, not a pending package upgrade. The worker sends image spans and local pixels to Splash; text-only packages remain supported.
+
+- Round 71: Services opens Quick Ask without a selection on local builds. Native Spotlight actions ship with Apple team signing; a requested Spotlight install cannot silently fall back to ad-hoc signing.
+
+- Round 72: The launch profile and per-worker properties supply capabilities to chat, Model Controls, roles and clients. The GGUF admission reader identifies draft-only models and compatible speculative modes; names are not evidence of runtime support. Workspace file requests remain session opt-in in both access menus.
+
 ## Offline recovery on this Mac
 
 Keep **both** the trusted `dist/Local Models-this-Mac.zip` and a separate backup of `~/Models` (including `LocalModels/installed` and every model shard). The ZIP contains the app and its inference runtime, not the weights. Protect that backup: it can include chat history.
@@ -231,6 +245,9 @@ The omp plugin also guards against reasoning that cycles through the same lines 
 The native engine now uses upstream SPLH 20 with Roster’s high-bit timing extension. New packages pin Inco DFlash2 `c5a91526`; previously prepared RadixArk packages remain valid offline, and partial transfers are isolated by draft revision. The two checkpoints share a config, not a weight digest or length.
 
 On the 128 GiB M5 Max, two mirrored passes through the signed workers (4K, greedy, uncached, one stream) measured 386.8 → 423.8 → 437.8 sustained decode tok/s on the six fresh scaffolding tasks (old engine, new engine, new engine with Inco). `tests/bench_splash.py --suite fresh --compact` now includes those prompts. On a separate 47,352-token input the three profiles decoded at 258, 284 and 284 tok/s; each reused 45,056 tokens on the follow-up. All passed the same 12 standard and 7 of 12 held-out arithmetic functions; unsupported expressions were not counted as passes. This is not evidence of general quality parity.
+
+### Splash tool-call recovery
+A malformed tool batch gets one correction within the remaining context and output budget. Streamed text stays in place; only complete validated replacement calls reach the client. Diagnostics identify the validation failure without logging generated text or arguments.
 
 ### Qwen4 Uncensored — lookup-heavy workloads
 `bench_splash.py` separates repetitive record generation and whole-module edits from the original fresh prompts. Module edits require the expected syntax tree. Keep adaptive verification: fixed widths and draft pruning did not consistently improve the original single-stream workload.

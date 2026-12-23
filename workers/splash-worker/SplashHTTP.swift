@@ -16,7 +16,7 @@ private struct SplashRequest {
     let limit: Int
     var sampling = SplashSampling()
 
-    init(_ body: SplashObject, path: String, alias: String, defaults: SplashSampling) throws {
+    init(_ body: SplashObject, path: String, alias: String, defaults: SplashSampling, hasVision: Bool) throws {
         sampling.temperature = defaults.temperature; sampling.topP = defaults.topP; sampling.topK = defaults.topK
         sampling.minP = defaults.minP; sampling.repetitionPenalty = defaults.repetitionPenalty
         let chatEndpoint = path != "/v1/completions"
@@ -81,7 +81,7 @@ private struct SplashRequest {
         thinkingBudget = budgets.first
         guard Set(modes).count <= 1 else { throw SplashHTTPError(400, "Conflicting thinking options") }
         thinking = modes.first ?? false
-        if chatEndpoint { chat = try SplashChat(body); prompt = nil }
+        if chatEndpoint { chat = try SplashChat(body, hasVision: hasVision); prompt = nil }
         else {
             guard let p = body["prompt"] as? String, !p.isEmpty, !thinking else { throw SplashHTTPError(400, "Expected a raw text prompt without chat thinking options") }
             chat = nil; prompt = p
@@ -126,6 +126,7 @@ private final class SplashPeer: @unchecked Sendable {
 final class SplashHTTPServer: @unchecked Sendable {
     private let config: SplashConfig, lanes: SplashLanes, listener: NWListener, sampling: SplashSampling
     private let queue = DispatchQueue(label: "local.roster.splash.http")
+    private let vision = SplashVision()
     private var connections = 0 // receive queue only
     init(config: SplashConfig, lanes: SplashLanes, sampling: SplashSampling) throws {
         self.config = config; self.lanes = lanes; self.sampling = sampling
@@ -183,10 +184,13 @@ final class SplashHTTPServer: @unchecked Sendable {
             case ("GET", "/health"):
                 let ok = lanes.status.healthy; try peer.json(ok ? 200 : 503, ["status": ok ? "ok" : "unavailable"])
             case ("GET", "/props"):
-                try peer.json(200, ["is_sleeping": lanes.status.sleeping, "modalities": ["vision": false], "total_slots": config.lanes,
+                try peer.json(200, ["is_sleeping": lanes.status.sleeping, "modalities": ["vision": config.hasVision], "total_slots": config.lanes,
+                                    "ui": false, "chat_template_caps": ["supports_tools": true, "supports_tool_calls": true, "supports_thinking": true],
                                     "default_generation_settings": ["n_ctx": config.context]])
             case ("GET", "/v1/models"):
-                let row: SplashObject = ["id": config.alias, "object": "model", "owned_by": "roster", "capabilities": ["completion", "chat", "tools"], "meta": ["n_ctx": config.context, "total_slots": config.lanes]]
+                var capabilities = ["completion", "chat", "tools"]
+                if config.hasVision { capabilities.append("vision") }
+                let row: SplashObject = ["id": config.alias, "object": "model", "owned_by": "roster", "capabilities": capabilities, "meta": ["n_ctx": config.context, "total_slots": config.lanes]]
                 try peer.json(200, ["object": "list", "data": [row], "models": [row]])
             case ("POST", "/roster/shutdown-if-sleeping"):
                 guard let token = config.idleToken, !token.isEmpty, head.headers["x-roster-idle-token"] == token else { throw SplashHTTPError(403, "Invalid idle token") }
@@ -196,13 +200,23 @@ final class SplashHTTPServer: @unchecked Sendable {
                 adapter = SplashAgentAPI(path: head.path)
                 guard adapter != nil || head.path == "/v1/chat/completions" || head.path == "/v1/completions" else { throw SplashHTTPError(404, "Unsupported endpoint") }
                 guard let obj = try? JSONSerialization.jsonObject(with: body) as? SplashObject else { throw SplashHTTPError(400, "Expected a JSON object") }
-                let req = try SplashRequest(adapter?.normalize(obj) ?? obj, path: head.path, alias: config.alias, defaults: sampling)
-                try lanes.perform { try generate($0, req, peer, adapter) }
+                let req = try SplashRequest(adapter?.normalize(obj) ?? obj, path: head.path, alias: config.alias, defaults: sampling, hasVision: config.hasVision)
+                try lanes.perform { engine in
+                    try vision.withImages(req.chat?.imageURLs ?? [], cancelled: { peer.cancelled }) { images in
+                        try generate(engine, req, peer, adapter, images)
+                    }
+                }
             default: throw SplashHTTPError(404, "Unsupported endpoint")
             }
         } catch {
             guard !peer.cancelled else { return }
-            let err = error as? SplashHTTPError ?? (error as? SplashRefusal)?.response ?? SplashHTTPError(503, "Splash inference failed")
+            let err: SplashHTTPError
+            if let failure = error as? SplashToolFailure {
+                fputs("splash-worker: invalid tool call: \(failure.rawValue); rejected\n", stderr)
+                err = failure.response
+            } else {
+                err = error as? SplashHTTPError ?? (error as? SplashRefusal)?.response ?? SplashHTTPError(503, "Splash inference failed")
+            }
             guard peer.streaming else {
                 try? peer.json(err.status, ["error": ["message": err.detail, "code": err.status]]); return
             }
@@ -212,16 +226,20 @@ final class SplashHTTPServer: @unchecked Sendable {
         }
     }
 
-    private func generate(_ engine: SplashEngine, _ request: SplashRequest, _ peer: SplashPeer, _ adapter: SplashAgentAPI?) throws {
+    private func generate(_ engine: SplashEngine, _ request: SplashRequest, _ peer: SplashPeer, _ adapter: SplashAgentAPI?, _ images: [SplashImage]) throws {
         guard !peer.cancelled else { throw CancellationError() }
         let prompt: SplashPrompt
         var toolResultByteCap: Int?
+        // Fit, count, generate and correct the same expanded prompt. Each render can
+        // move the images, but never needs to decode their pixels again.
+        func render(_ messages: [SplashObject], thinking: Bool? = nil) throws -> SplashPrompt {
+            guard !peer.cancelled else { throw CancellationError() }
+            let template: SplashPrompt
+            do { template = try engine.prepare(messages: messages, tools: request.chat?.tools ?? [], thinking: thinking ?? request.thinking, preserveThinking: request.preserveThinking) }
+            catch { throw SplashHTTPError(400, "Chat history is incompatible with the model template") }
+            return try template.expanding(images, pad: engine.imagePad)
+        }
         if let chat = request.chat {
-            func render(_ messages: [SplashObject]) throws -> SplashPrompt {
-                guard !peer.cancelled else { throw CancellationError() }
-                do { return try engine.prepare(messages: messages, tools: chat.tools, thinking: request.thinking, preserveThinking: request.preserveThinking) }
-                catch { throw SplashHTTPError(400, "Chat history is incompatible with the model template") }
-            }
             var fitted = try render(chat.messages)
             let budget = config.context - min(request.limit, config.context / 2)
             if request.fitToolResults, fitted.tokens.count > budget {
@@ -271,13 +289,12 @@ final class SplashHTTPServer: @unchecked Sendable {
             if let adapter { for (name, event) in try adapter.chunk(frame) { try peer.event(event, name: name) } }
             else { try peer.event(frame) }
         }
-        var projection = SplashProjection(thinking: startsThinking, schemas: request.chat?.schemas), content = "", thoughts = ""
-        var lastProgress: UInt64?, firstBatch: Int?
+        var content = "", thoughts = ""
         // A streaming reply is committed, with 200 and its opening events, only once the engine has
         // taken the request or has held it a second without a verdict. A request the engine refuses
         // at once, as one its memory cannot hold, is answered with an ordinary HTTP error instead.
         func begin() throws {
-            guard request.stream else { return }
+            guard request.stream, !peer.streaming else { return }
             try peer.startStream()
             if let adapter { for (name, event) in adapter.start(id: id, model: config.alias, promptTokens: tokens.count) { try peer.event(event, name: name) } }
             try emit(envelope([choice(nil, role: true)]))
@@ -289,24 +306,36 @@ final class SplashHTTPServer: @unchecked Sendable {
             if request.stream { try emit(envelope([choice(piece, reasoning: reasoning)])) }
             else if reasoning { thoughts += piece } else { content += piece }
         }
-        let stats = try engine.generate(prompt, maxTokens: maxTokens, sampling: request.sampling, thinking: thinking, cachePrompt: request.cachePrompt, cancelled: { peer.cancelled }, onAccepted: begin, onProgress: { n, micros in
-            if firstBatch == nil { firstBatch = n }
-            let decoded = n - firstBatch!
-            guard request.stream, request.liveTimings, decoded > 0, micros > 0, lastProgress.map({ micros >= $0 && micros - $0 >= 100_000 }) ?? true else { return }
-            lastProgress = micros; var chunk = envelope([])
-            chunk["timings"] = ["predicted_n": n, "predicted_per_second": Double(decoded) * 1_000_000 / Double(micros)] as SplashObject
-            try emit(chunk)
-        }, onControl: {
-            let piece = try projection.control($0)
-            try output(piece.reasoning, reasoning: true); try output(piece.content)
-        }, onText: {
-            let piece = try projection.push($0)
-            try output(piece.reasoning, reasoning: true); try output(piece.content)
-        })
-        let truncated = stats.finishReason == "length"
-        try output(projection.finish(truncated: truncated))
-        // Never give an executable structured call for a truncated assistant turn.
-        let calls = truncated ? [] : projection.calls
+        let (stats, calls) = try SplashGeneration.run(prompt: prompt, limit: maxTokens, context: config.context,
+            schemas: request.chat?.schemas, cancelled: { peer.cancelled }, correct: { correction in
+                // Reuse the exact fitted history. Do not reintroduce oversized tool results or
+                // feed rejected model output back as a user instruction.
+                var messages = request.chat?.messages ?? []
+                if let cap = toolResultByteCap {
+                    var evidence = SplashToolResults(messages)
+                    evidence.apply(byteCap: cap)
+                    messages = evidence.messages
+                }
+                messages.append(["role": "user", "content": correction])
+                return try render(messages, thinking: false)
+            }, output: output) { turn in
+                var lastProgress: UInt64?, firstBatch: Int?
+                let prior = turn.previous
+                return try engine.generate(turn.prompt, images: turn.prompt.images, maxTokens: turn.limit, sampling: request.sampling,
+                    thinking: prior == nil ? thinking : nil, cachePrompt: request.cachePrompt,
+                    cancelled: { peer.cancelled }, onAccepted: begin, onProgress: { n, micros in
+                        if firstBatch == nil { firstBatch = n }
+                        guard request.stream, request.liveTimings, n > firstBatch!, micros > 0,
+                              lastProgress.map({ micros >= $0 && micros - $0 >= 100_000 }) ?? true else { return }
+                        lastProgress = micros
+                        let total = (prior?.generatedTokens ?? 0) + n
+                        let decoded = total - (prior?.firstBatchTokens ?? 0) - firstBatch!
+                        let elapsed = (prior?.decodeMS ?? 0) + Double(micros) / 1000
+                        var chunk = envelope([])
+                        chunk["timings"] = ["predicted_n": total, "predicted_per_second": Double(decoded) * 1000 / elapsed] as SplashObject
+                        try emit(chunk)
+                    }, onControl: turn.control, onText: turn.text)
+            }
         let reason = calls.isEmpty ? stats.finishReason : "tool_calls"
         let usage = ["prompt_tokens": stats.promptTokens, "completion_tokens": stats.generatedTokens, "total_tokens": stats.promptTokens + stats.generatedTokens]
         var timings: SplashObject = ["prompt_n": stats.promptTokens, "cache_n": stats.cachedTokens, "cache_kv_n": stats.matchedTokens, "predicted_n": stats.generatedTokens,

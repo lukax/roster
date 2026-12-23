@@ -34,6 +34,10 @@ import Foundation
         let models = provider["models"] as! [String: [String: Any]]
         precondition(Set(models.keys) == [first.id, second.id], "Only verified workers should be offered")
         precondition(models[first.id]?["name"] as? String == "Writer")
+        precondition((models[first.id]?["modalities"] as? [String: [String]])?["input"] == ["text", "image"])
+        precondition(models[second.id]?["attachment"] == nil && models[second.id]?["tool_call"] as? Bool == false)
+        let plain = router.snippet(for: second.worker, client: .omp)!
+        precondition(!plain.contains("enable_thinking") && !plain.contains("image"))
         precondition((models[first.id]?["limit"] as? [String: Int])?["context"] == 14745)
         precondition((provider["options"] as? [String: String])?["baseURL"] == router.baseURLString)
         let config = router.snippet(for: first.worker, client: .openCode)!
@@ -67,7 +71,7 @@ import Foundation
                 router.updateRoleAliases(["roster/code": first.id, "roster/fast": second.id])
                 router.updateInstalled([
                     .init(id: first.id, name: first.alias, context: 4096),
-                    .init(id: second.id, name: "Cold Writer", context: 4096, isSplash: true, startPlan: "start"),
+                    .init(id: second.id, name: "Cold Writer", context: 4096, isSplash: true, hasVision: true, startPlan: "start"),
                     .init(id: "denied", name: first.alias, context: 2048, startPlan: "blocked"),
                     .init(id: "abandoned", name: "Abandoned", context: 2048),
                     .init(id: "no-worker", name: "No worker", context: 2048),

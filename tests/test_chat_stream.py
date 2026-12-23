@@ -19,7 +19,7 @@ class Stream(BaseHTTPRequestHandler):
             return
         if self.path != '/v1/models': return self.send_error(404)
         self.send_response(200); self.end_headers()
-        self.wfile.write(b'{"data":[{"id":"fixture"}]}')
+        self.wfile.write(b'{"data":[{"id":"fixture","capabilities":["chat","tools"]}]}')
 
     def do_POST(self):
         payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
@@ -49,6 +49,55 @@ class Stream(BaseHTTPRequestHandler):
             while not (self.server.home / (label or question)).exists():
                 if monotonic() > limit: raise TimeoutError('UI never observed the provisional answer')
                 sleep(.005)
+
+        if question == 'template-without-tools':
+            event({'content': 'No tools offered.'}); finish(); return
+        if question.startswith('access-'):
+            # Send real, valid calls even when not advertised. Loopback is denied
+            # locally by FetchGate if the disabled fetch ever reaches it.
+            read = ('read_file', {'path': 'shared.txt'})
+            create = ('create_text_file', {'path': 'access.md', 'content': 'For review'})
+            calls = {
+                'access-fetch-off': [('fetch_url', {'url': 'https://127.0.0.1/'}), read],
+                'access-review': [create],
+                'access-peer': [read],
+                'access-read-off': [('list_directory', {'path': '.'}), read, create],
+                'access-restored': [read],
+            }.get(question)
+            if calls and messages[-1]['role'] == 'user':
+                event({'tool_calls': [{'index': i, 'id': name, 'type': 'function',
+                                       'function': {'name': name, 'arguments': json.dumps(args)}}
+                                      for i, (name, args) in enumerate(calls)]})
+                finish('tool_calls')
+            else:
+                event({'content': 'Answered ' + question}); finish()
+            return
+
+        if question.startswith('Attached document: Selected text'):
+            event({'content': 'Quick result.'}); finish()
+            return
+        if question.startswith('automation-'):
+            if question == 'automation-tool':
+                event({'tool_calls': [{'index': 0, 'id': 'unsafe', 'type': 'function', 'function': {'name': 'fetch_url', 'arguments': '{}'}}]})
+                finish('tool_calls')
+            elif question == 'automation-incomplete':
+                event({'content': 'partial'})
+            else:
+                event({'reasoning_content': 'hidden'})
+                event({'content': '<thi'})
+                event({'content': 'nk>hidden</think>'})
+                if question != 'automation-empty':
+                    event({'content': 'Visible '}); event({'content': 'answer.'})
+                finish()
+            return
+
+        if question.startswith('Window data:'):
+            event({'reasoning_content': 'hidden'}, timings={'predicted_n': 17, 'predicted_per_second': 32.0})
+            if question.endswith('computer-guide'):
+                release('computer-timing')
+            event({'content': '{"guidance":"Find the search field.","action":"fill","target":1,"text":"Café"}'})
+            finish()
+            return
 
         if 'chat-parallel-' in question:
             tag = next((f'chat-parallel-{case}' for case in ('success', 'failure')
@@ -153,8 +202,62 @@ def is_research(payload):
 
 
 def check_requests(requests):
+    plain = [p for q, p in requests if q == 'template-without-tools']
+    assert len(plain) == 1 and 'tools' not in plain[0] and 'No external tools' in plain[0]['messages'][0]['content']
+    requests = [(q, p) for q, p in requests if q != 'template-without-tools']
     # Assert on the main thread: an HTTP handler assertion must not masquerade as
     # the expected client-side protocol error.
+    folder = {'read_file', 'list_directory'}
+    expected = {
+        'access-general': set(),
+        'access-fetch-off': folder,
+        'access-review': folder | {'create_text_file'},
+        'access-neither': set(),
+        'access-peer': folder | {'fetch_url'},
+        'access-read-off': {'fetch_url'},
+        'access-restored': folder | {'fetch_url'},
+    }
+    access = [(q, p) for q, p in requests if q.startswith('access-')]
+    assert {q for q, _ in access} == expected.keys()  # No planner call for disabled /research.
+    results = {}
+    for q, payload in access:
+        assert {t['function']['name'] for t in payload.get('tools', [])} == expected[q], (q, payload)
+        if not expected[q]:
+            assert 'tools' not in payload and 'tool_choice' not in payload
+        messages = payload['messages']
+        if messages[-1]['role'] == 'tool':
+            results[q] = {m['tool_call_id']: m['content'] for m in messages if m['role'] == 'tool'}
+    for q in ('access-fetch-off', 'access-peer', 'access-restored'):
+        assert results[q]['read_file'] == 'for both models', (q, results[q])
+    blocked = results['access-fetch-off']['fetch_url']
+    assert blocked.startswith('Error:') and '127.0.0.1' not in blocked, blocked
+    denied = results['access-read-off']
+    assert all(denied[name].startswith('Error:') for name in folder), denied
+    assert denied['create_text_file'].startswith('Rejected'), denied
+    requests = [(q, p) for q, p in requests if not q.startswith('access-')]
+
+    quick = [(q, p) for q, p in requests if q.startswith(('Attached document: Selected text', 'automation-'))]
+    assert len(quick) == 6 and quick[0][0].startswith('Attached document: Selected text\n\n/research https://example.com\n  Café \n\nExplain')
+    assert [q for q, _ in quick[1:]] == ['automation-ask', 'automation-summary', 'automation-tool', 'automation-empty', 'automation-incomplete']
+    for question, payload in quick:
+        assert 'tools' not in payload and 'tool_choice' not in payload and payload['model'] == 'fixture'
+        assert [m['role'] for m in payload['messages']] == ['system', 'user']
+        assert 'unsent private' not in json.dumps(payload)
+        if question.startswith('automation-'):
+            assert ('summarize' in payload['messages'][0]['content'].lower()) == (question == 'automation-summary')
+    requests = [(q, p) for q, p in requests if not q.startswith(('Attached document: Selected text', 'automation-'))]
+    computer = [(q, p) for q, p in requests if q.startswith('Window data:')]
+    assert [q.split('User request: ')[-1] for q, _ in computer] == ['computer-guide', 'computer-decline', 'computer-fill', 'computer-revoke', 'computer-close']
+    for q, p in computer:
+        assert 'tools' not in p and 'tool_choice' not in p and p['model'] == 'fixture'
+        assert [m['role'] for m in p['messages']] == ['system', 'user']
+        assert 'unsent private' not in json.dumps(p) and 'Search albums' in q
+        content = p['messages'][-1]['content']
+        if q.endswith('computer-guide'):
+            assert len(content) == 2 and content[1]['image_url']['url'].startswith('data:image/jpeg;base64,/9j/')
+        else:
+            assert isinstance(content, str) and 'data:image' not in content
+    requests = [(q, p) for q, p in requests if not q.startswith('Window data:')]
     parallel = [(q, p) for q, p in requests if 'chat-parallel-' in q]
     assert len(parallel) == 4, [q for q, _ in parallel]  # No calls for invalid or general.
     for case in ('success', 'failure'):

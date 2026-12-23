@@ -54,6 +54,15 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private enum ChatLanding { case firstReady, model(String) }
     private var landing: ChatLanding?
     private let pasteboard: NSPasteboard
+    private let quickAsk = QuickAskDraft()
+    private var previousApp: NSRunningApplication?
+    private var panelKeys: Any?
+    private var automationRequests = 0
+    private lazy var services = RosterServices { [weak self] in
+        guard let self else { throw CancellationError() }
+        try self.openQuickAsk()
+        return self.quickAsk
+    }
     init(pasteboard: NSPasteboard) { self.pasteboard = pasteboard; super.init() }
     private var expanded = UserDefaults.standard.bool(forKey: "panelExpanded")
     private static let customW = "panelCustomWidth", customH = "panelCustomHeight"
@@ -71,6 +80,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
     private var workspace: Session?
+    private var computerUse: ComputerUse?
     private var models = [LocalModel](), states = [String]()
     // UI states may be invalidated eagerly. Only compare actual inspections for activity.
     private var inspectedStates = [String]()
@@ -166,7 +176,9 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             LocalModelRouter.autopilotModeKey: AutopilotMode.localOnly.rawValue
         ])
         ModelActivity.shared.record("Roster started.")
-        GlobalHotkey.shared.onTrigger = { [weak self] in self?.showPanel() }
+        LocalModelRouter.shared.didDiscoverWorker = { [weak self] in self?.render() }
+        GlobalHotkey.shared.onTrigger = { [weak self] in self?.summonQuickAsk() }
+        GlobalHotkey.shared.onSelection = { [weak self] in self?.summonQuickAsk(selection: true) }
         GlobalHotkey.shared.applySaved()
         RuntimeUpdates.shared.onAvailable = { [weak self] build in
             self?.announceUpdate("Runtime update available", "llama.cpp b\(build) is available. See Settings → Local services → llama.cpp server.")
@@ -190,6 +202,31 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         item.button?.target = self; item.button?.action = #selector(showPanel)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         panel.delegate = self
+        // The multiline AppKit field otherwise consumes Escape and arrow keys
+        // before SwiftUI can route them to the command palette.
+        panelKeys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.panel.isShown, let window = self.host?.view.window,
+                  (event.window ?? NSApp.keyWindow) === window, self.filePicker == nil,
+                  GlobalHotkey.shared.recording == nil else { return event }
+            let flags = event.modifierFlags.intersection([.command, .control, .shift, .option])
+            // App-local, before any route's field editor can consume the shortcut.
+            if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "k" {
+                if !event.isARepeat {
+                    if self.notice != nil { self.toast("Finish the open review before using Quick Ask.") }
+                    else if self.route == .quickAsk { self.back() }
+                    else { self.summonQuickAsk() }
+                }
+                return nil
+            }
+            guard self.route == .quickAsk, self.notice == nil, flags.isEmpty,
+                  (window.firstResponder as? NSTextView)?.hasMarkedText() != true else { return event }
+            if event.keyCode == 53 { self.quickCommand(.dismiss); return nil }
+            guard !self.quickAsk.hasContent, event.keyCode == 125 || event.keyCode == 126 else { return event }
+            let step = event.keyCode == 125 ? 1 : -1, count = QuickAskView.choices.count
+            let current = self.quickAsk.highlight ?? (step > 0 ? -1 : 0)
+            self.quickAsk.highlight = (current + step + count) % count
+            return nil
+        }
         #if PANEL_TEST
         // --panel opens before the harness runs. Terminal focus must not dismiss its Workspace.
         panel.behavior = .applicationDefined
@@ -205,6 +242,8 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         else if arguments.contains("--panel") { showPanel() }
         else if first { showPanel() }
         UserDefaults.standard.set(true, forKey: "didCheckStarterModels")
+        // AppKit may deliver a pending Service as soon as the provider is registered.
+        NSApp.servicesProvider = services
     }
     private var idleForUpdate: Bool {
         !panel.isShown && filePicker == nil && RunLoop.current.currentMode != .eventTracking &&
@@ -212,7 +251,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         !ToolInventory.shared.checking && !RepairSession.shared.working && !RepairSession.shared.awaitingBrowserCode &&
         !Downloads.shared.blocksUpdateRestart && !ModelBenchmark.isMeasuring &&
         !LocalModelRouter.shared.hasActiveClients && !sharedWebChat.blocksUpdateRestart &&
-        pendingContextReloads.isEmpty &&
+        pendingContextReloads.isEmpty && !quickAsk.hasContent && automationRequests == 0 &&
         workspace?.chat.blocksUpdateRestart != true && !conversations.values.contains { $0.chat.blocksUpdateRestart }
     }
 
@@ -272,6 +311,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         Downloads.shared.save()
         LocalModelRouter.shared.stop()
         GlobalHotkey.shared.unregister()
+        if let panelKeys { NSEvent.removeMonitor(panelKeys) }
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showPanel(); return true
@@ -379,9 +419,10 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         notice = nil
         banner = nil
         if route != page {
-            // Every header reaches Settings: keep one entry so Back returns to the caller.
-            if page == .settings {
-                path.removeAll { $0 == .settings }
+            // Panel-wide shortcuts can revisit a page from deeper in the stack.
+            // Keep one entry and preserve the caller for Back.
+            if page == .settings || page == .quickAsk {
+                path.removeAll { $0 == page }
                 // Removing it can leave the same page twice in a row; Back must always move.
                 path = path.reduce(into: []) { if $0.last != $1 { $0.append($1) } }
             }
@@ -402,14 +443,18 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         else if route == .catalog && setup.pending != nil { setup.cancelReview() }
         else if path.count > 1 {
             if route == .workspace { workspace?.chat.stopInteraction() }
+            if route == .computerUse { endComputerUse() }
             path.removeLast()
         }
         render()
     }
     func popoverDidClose(_ notification: Notification) {
+        previousApp = nil
+        computerUse?.close()
+        if computerUse?.enabled == false { computerUse = nil }
         if routedReview != nil { notice = nil }
         filePicker?.cancel(nil)
-        if route == .workspace { workspace?.chat.stopInteraction() }
+        if path.contains(.workspace) { workspace?.chat.stopInteraction() }
         if route != .repair || !RepairSession.shared.awaitingBrowserCode { RepairSession.shared.disconnect() }
     }
     @objc private func showPanel() {
@@ -417,6 +462,12 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if NSApp.currentEvent?.type == .rightMouseUp { showContextMenu(); return }
         if panel.isShown { panel.performClose(nil); return }
         if pendingServiceLanding { selectLocalServices(); presentPanel(); return }
+        if let computerUse, computerUse.returningFromSettings {
+            landing = nil
+            computerUse.checkAccess()
+            presentPanel()
+            return
+        }
         if route == .repair && RepairSession.shared.awaitingBrowserCode {
             // Headless PKCE: the user left to sign in. Keep only the pending challenge and preview.
             landing = nil
@@ -426,6 +477,129 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         presentPanel()
     }
+    private func ensureNavigationAvailable() throws {
+        guard exitIntent == nil, notice == nil, filePicker == nil, workspace?.chat.pendingReview == nil,
+              !RepairSession.shared.awaitingBrowserCode else {
+            throw ChatFailure("Finish the open review in Roster first.")
+        }
+    }
+
+    func openModelLibrary() throws {
+        try ensureNavigationAvailable()
+        landing = nil
+        path = [.dashboard]
+        if panel.isShown { render() } else { presentPanel() }
+    }
+
+    func openQuickAsk(question: String? = nil) throws {
+        try ensureNavigationAvailable()
+        if let question { try quickAsk.stage(question: question) }
+        quickAsk.error = nil
+        quickAsk.needsAccessibility = false
+        quickAsk.highlight = nil
+        quickAsk.focusRequest += 1
+        if !panel.isShown { path = [.dashboard] }
+        navigate(.quickAsk)
+        host?.view.window?.makeKey()
+    }
+
+    @objc private func menuQuickAsk() { summonQuickAsk() }
+
+    private func summonQuickAsk(selection: Bool = false) {
+        if !selection, panel.isShown, route == .quickAsk, notice == nil {
+            quickCommand(.dismiss)
+            return
+        }
+        do {
+            let app = NSWorkspace.shared.frontmostApplication
+            try openQuickAsk()
+            if selection { readSelection(in: app, action: .ask) }
+        } catch {
+            if route == .quickAsk { quickAsk.error = error.localizedDescription }
+            else if panel.isShown { toast(error.localizedDescription) }
+            else { presentPanel() }
+        }
+    }
+
+    private func readSelection(in app: NSRunningApplication?, action: TextAction) {
+        quickAsk.needsAccessibility = !ComputerPermission.accessibility.granted
+        do { try quickAsk.stage(QuickText.selection(in: app), action: action) }
+        catch { quickAsk.error = error.localizedDescription }
+    }
+
+    private func quickCommand(_ command: QuickAskView.Command) {
+        guard route == .quickAsk, notice == nil else { return }
+        do {
+            switch command {
+            case .dismiss:
+                let app = previousApp
+                panel.performClose(nil)
+                if let app, !app.isTerminated { app.activate(options: []) }
+            case .library: try openModelLibrary()
+            case .selection: readSelection(in: previousApp, action: .explain)
+            case .clipboard:
+                quickAsk.needsAccessibility = false
+                try quickAsk.stage(QuickText(pasteboard.string(forType: .string), label: "Clipboard text"), action: .summarize)
+            case .send, .window:
+                guard let i = activeIndex, canRunModelControls() else {
+                    throw ChatFailure("Start a model in the library, then return with ⌘K.")
+                }
+                let model = models[i], chat = generalChat(for: model)
+                if command == .send {
+                    guard chat.sendQuickAsk(quickAsk.question, source: quickAsk.source) else {
+                        throw ChatFailure("Wait for the current reply or finish editing in chat before sending.")
+                    }
+                    quickAsk.clear()
+                }
+                perform(.chat(i))
+                if command == .window { navigate(.computerUse) }
+            }
+        } catch { quickAsk.error = error.localizedDescription }
+    }
+
+    private func waitForInventory() async throws {
+        let deadline = ContinuousClock.now + .seconds(15)
+        while !didAutoStart || ToolInventory.shared.checking {
+            try Task.checkCancellation()
+            guard exitIntent == nil, ContinuousClock.now < deadline else {
+                throw ChatFailure("Roster is still checking local models. Try again shortly.")
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        guard exitIntent == nil, ToolInventory.shared.healthy, !registrationCheckFailed else {
+            throw ChatFailure("Check local services in Roster before running this shortcut.")
+        }
+    }
+
+    func automationModels() async throws -> [String] {
+        try await waitForInventory()
+        return models.indices.filter { PanelModel.verifiedEndpointState(states[$0]) }.map { displayName(for: models[$0]) }
+    }
+
+    func automationAnswer(_ text: String, summarize: Bool) async throws -> String {
+        automationRequests += 1
+        defer { automationRequests -= 1 }
+        try await waitForInventory()
+        guard let index = activeIndex else { throw ChatFailure("Start a model in Roster before running this shortcut.") }
+        let model = models[index]
+        // Reinspect at the point of use instead of sending shortcut input to a cached port.
+        let verified = await withCheckedContinuation { continuation in
+            queue.async {
+                let (ok, result) = control("inspect-library-kv", model)
+                let inspection = ok ? LibraryContract.parseInspection(result) : nil
+                continuation.resume(returning: inspection?.workerPID == model.workerPID && inspection?.port == model.port &&
+                    PanelModel.verifiedEndpointState(inspection?.state ?? ""))
+            }
+        }
+        try Task.checkCancellation()
+        guard verified, exitIntent == nil, ToolInventory.shared.healthy, !ToolInventory.shared.checking,
+              let i = models.firstIndex(where: { $0.id == model.id && $0.workerPID == model.workerPID && $0.port == model.port }),
+              PanelModel.verifiedEndpointState(states[i]) else {
+            throw ChatFailure("The local model changed. Check Roster and try again.")
+        }
+        return try await LocalAutomation.answer(text, summarize: summarize, api: LocalChatAPI(port: model.port))
+    }
+
     private func chooseScanFolder() {
         guard filePicker == nil, route == .catalog, !catalog.scanningFolders, canRunModelControls() else { return }
         let picker = NSOpenPanel()
@@ -462,6 +636,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard exitIntent == nil else { return }
         guard let button = item.button else { return }
         settings = Self.readSettings(); render(); refresh()
+        if let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() { previousApp = app }
         NSApp.activate()
         panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         clampPanel()
@@ -485,6 +660,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func showContextMenu() {
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "Roster", action: nil, keyEquivalent: ""))
+        menu.addItem(withTitle: "Quick Ask…", action: #selector(menuQuickAsk), keyEquivalent: "k").target = self
         for (i, m) in models.enumerated() where PanelModel.verifiedEndpointState(states[i]) {
             let chat = NSMenuItem(title: "Chat with \(m.name)", action: #selector(menuChat(_:)), keyEquivalent: "")
             chat.target = self; chat.representedObject = m.id
@@ -563,6 +739,31 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                           height: min(465, max(1, available.height - 148))))
     }
 
+    @discardableResult private func generalChat(for model: LocalModel) -> ChatSession {
+        if let session = conversations[model.id] { return session.chat }
+        let chat = ChatSession(port: model.port, modelID: model.id, modelName: model.name, mode: .general, isSplash: model.isSplash)
+        conversations[model.id] = (model.id, model.port, model.workerPID, chat)
+        return chat
+    }
+
+    private func endComputerUse() {
+        computerUse?.setEnabled(false)
+        computerUse = nil
+    }
+
+    private func configureComputerUse(_ id: String, enabled: Bool) {
+        guard route == .modelSettings(id), notice == nil else { return }
+        if enabled {
+            guard let i = models.firstIndex(where: { $0.id == id }), PanelModel.verifiedEndpointState(states[i]) else { return }
+            let session = ComputerUse(chat: generalChat(for: models[i]))
+            session.setEnabled(true)
+            computerUse = session
+        } else {
+            endComputerUse()
+        }
+        render()
+    }
+
     private func render() {
         guard exitIntent == nil else { return }
         // A worker can be replaced between two polls without ever changing its port.
@@ -584,7 +785,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.landing = nil
                 let m = models[target]
                 preferredModel = m.id
-                if conversations[m.id] == nil { conversations[m.id] = (m.id, m.port, m.workerPID, ChatSession(port: m.port, modelID: m.id, modelName: m.name, mode: .general, isSplash: m.isSplash)) }
+                generalChat(for: m)
                 path = [.dashboard, .chat(id: m.id, name: m.name, port: m.port)]
             }
         }
@@ -602,16 +803,24 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let controlRoot = root.appendingPathComponent("LocalModels")
         let roleAssignments = ModelRole.allAssignments(controlRoot: controlRoot)
         let rows = zip(models, states).map { model, state in
-            let pinnedRoles = ModelRole.allCases.filter { roleAssignments[$0.aliasID] == model.id }
+            let worker = LocalModelRouter.Worker(id: model.id, port: model.port, pid: model.workerPID)
+            let launch = ModelCapabilities.launch(vision: model.hasVision, mlx: model.isMLX, splash: model.isSplash)
+            let features = LocalModelRouter.shared.capabilities(for: worker)?.resolvingUnknowns(from: launch) ?? launch
+            let pinnedRoles = ModelRole.allCases.filter {
+                roleAssignments[$0.aliasID] == model.id && !model.isDraftHelper && ($0 != .vision || features.vision == true)
+            }
+            conversations[model.id]?.chat.updateCapabilities(features)
+            if workspace?.id == model.id { workspace?.chat.updateCapabilities(features) }
             return PanelModel(id: model.id, name: displayName(for: model),
                        state: state, port: model.port, workerPID: model.workerPID, originalName: model.name, logURL: root.appendingPathComponent(model.logPath),
                        portMode: model.portMode, launchPending: submittingLaunchID == model.id || (state == "stopped" && submitted[model.id] != nil),
                        needsSetup: model.needsSetup, plan: humanizePlan(model.plan),
                        sharedFolderPath: WorkspaceFolder.configuredPath(modelID: model.id), source: model.source, weightsPath: model.weightsPath, sourceRoot: model.sourceRoot, healthWarning: model.healthWarning,
-                       benchmark: model.benchmark, contextTokens: LocalModelRouter.shared.context(for: .init(id: model.id, port: model.port, pid: model.workerPID)),
+                       benchmark: model.benchmark, contextTokens: LocalModelRouter.shared.context(for: worker),
                        plannedContextTokens: state == "stopped" && model.slotContext > 0 ? model.slotContext : nil,
-                       hasVision: model.hasVision, isMLX: model.isMLX, isSplash: model.isSplash, submittedReasoningBudget: model.submittedReasoningBudget,
-                       roles: pinnedRoles, routerStats: LocalModelRouter.shared.stats(for: model.id, isSplash: model.isSplash))
+                       capabilities: features, isMLX: model.isMLX, isSplash: model.isSplash, submittedReasoningBudget: model.submittedReasoningBudget,
+                       roles: pinnedRoles, routerStats: LocalModelRouter.shared.stats(for: model.id, isSplash: model.isSplash),
+                       isDraftHelper: model.isDraftHelper)
         }
         let routerRoutes = rows.filter { !$0.isDraftHelper && $0.endpointVerified && $0.workerPID > 0 }.map { m in
             LocalModelRouter.Route(worker: .init(id: m.id, port: m.port, pid: m.workerPID),
@@ -620,13 +829,15 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                                    sleeping: m.state == "sleeping", isSplash: m.isSplash)
         }
         LocalModelRouter.shared.updateRoutes(routerRoutes)
-        LocalModelRouter.shared.updateRoleAliases(roleAssignments)
+        LocalModelRouter.shared.updateRoleAliases(roleAssignments.filter { alias, id in
+            rows.contains { $0.id == id && $0.roles.contains { $0.aliasID == alias } }
+        })
         let installed: [LocalModelRouter.Installed] = ToolInventory.shared.healthy ? zip(rows, models).compactMap { row, model in
             guard !row.needsSetup, !row.isDraftHelper, row.stopped || row.endpointVerified || row.state == "checking" || row.state.hasPrefix("queued/loading") else { return nil }
             let context = row.contextTokens ?? model.slotContext
             guard (2...Int(Int32.max)).contains(context) else { return nil }
             let status = row.state == "sleeping" ? "sleep" : row.stopped ? "stopped" : row.state == "ready" ? "ready" : "loading"
-            return .init(id: row.id, name: row.name, context: context, status: status, isMLX: row.isMLX, isSplash: row.isSplash,
+            return .init(id: row.id, name: row.name, context: context, status: status, isMLX: row.isMLX, isSplash: row.isSplash, hasVision: model.hasVision,
                          decodeTokPerSec: row.benchmark?.decodeTokPerSec, startPlan: row.stopped ? row.decision : nil)
         } : []
         LocalModelRouter.shared.updateInstalled(installed) { [weak self] id in
@@ -662,6 +873,14 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             default: historyChat = nil
             }
         } else { historyChat = nil }
+        if let computerUse, notice != nil || computerUse.chat.invalidated ||
+            (route != .computerUse && route != .modelSettings(computerUse.chat.modelID)) {
+            endComputerUse()
+        } else if computerUse == nil, route == .computerUse, notice == nil,
+                  case .chat(let id, _, let port) = path.dropLast().last,
+                  let session = conversations[id], session.port == port {
+            computerUse = ComputerUse(chat: session.chat)
+        }
         let content = ModelPanel(route: route, dashboard: dashboard, guide: guide, focusLocalServices: focusLocalServices, catalog: catalog, workspace: workspace?.chat, localChat: localChat, historyChat: historyChat, settingsOrigin: settingsOrigin, settings: Self.readSettings, changed: changed, notice: notice, banner: banner, back: { [weak self] in self?.back() }, confirm: { [weak self] in
             let action = self?.notice?.action; self?.notice = nil; action?(); self?.render()
         }, expanded: expanded, size: size, capsDirectory: root.appendingPathComponent("LocalModels/caps"), capsRestart: { [weak self] id in self?.restartModel(id) }, applySettingsRestart: { [weak self] id in self?.restartForSettingChange(id) }, toggleSize: { [weak self] in
@@ -703,7 +922,12 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
             })
             self.render()
-        }, openActivity: { [weak self] in self?.navigate(.activity) }, openHistory: { [weak self] in self?.navigate(.history) }, lastControlFailure: lastControlFailure, review: { [weak self] notice in self?.notice = notice; self?.render() }, onBenchmark: { [weak self] id, result in self?.applyBenchmarkResult(result, for: id) })
+        }, openActivity: { [weak self] in self?.navigate(.activity) }, openHistory: { [weak self] in self?.navigate(.history) },
+        computerUse: computerUse, openComputerUse: { [weak self] in self?.navigate(.computerUse) },
+        configureComputerUse: { [weak self] id, enabled in self?.configureComputerUse(id, enabled: enabled) },
+        quickAsk: quickAsk, quickModel: index.map { rows[$0] }, openQuickAsk: { [weak self] in self?.summonQuickAsk() },
+        quickCommand: { [weak self] in self?.quickCommand($0) },
+        lastControlFailure: lastControlFailure, review: { [weak self] notice in self?.notice = notice; self?.render() }, onBenchmark: { [weak self] id, result in self?.applyBenchmarkResult(result, for: id) })
         if let host { host.rootView = content }
         else { let controller = NSHostingController(rootView: content); host = controller; panel.contentViewController = controller }
         // Popover size is applied when closed (next open) or by the explicit expand/resize
@@ -731,7 +955,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let controlRoot = root.appendingPathComponent("LocalModels")
         for (idx, model) in models.enumerated() where idx < states.count {
             guard states[idx] == "ready", !model.needsSetup,
-                  let path = model.weightsPath, !Hub.isDraftSidecar(path),
+                  model.weightsPath != nil, !model.isDraftHelper,
                   model.benchmark == nil, !autoBenchmarkedIDs.contains(model.id) else { continue }
             if conversations[model.id]?.chat.status != nil { continue }
             if workspace?.id == model.id && workspace?.chat.status != nil { continue }
@@ -907,9 +1131,39 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         switch action {
         case .start, .confirmStart, .restart, .stop, .setPort, .selectChat, .chat, .workspace, .copy, .explain, .addModel, .addModelURL, .reviewRepository, .deleteModel, .removeFolderSource:
             guard canRunModelControls() else { return }
-        case .revokeFolder, .log, .settings, .modelSettings: break
+        case .revokeFolder, .setTool, .log, .settings, .modelSettings: break
         }
         switch action {
+        case let .setTool(id, tool, enabled):
+            guard let i = models.firstIndex(where: { $0.id == id }) else { return }
+            switch tool {
+            case .fetch:
+                ModelToolAccess.setFetchEnabled(enabled, for: id)
+            case .read:
+                guard WorkspaceFolder.accessEnabled else { return }
+                ModelToolAccess.setReadEnabled(enabled, for: id)
+            case .fileRequests:
+                if workspace?.id == id, path.contains(.workspace) {
+                    workspace?.chat.setFileCreation(enabled)
+                } else if enabled, ModelToolAccess.readEnabled(id), let folder = WorkspaceFolder.configuredPath(modelID: id) {
+                    let pid = models[i].workerPID
+                    notice = PanelNotice(title: "Open Workspace for \(displayName(for: models[i]))?",
+                        detail: "\(folder)\n\nAllow new .txt or .md file requests for this session only. Review each destination and its contents before creating anything.",
+                        button: "Open Workspace", action: { [weak self] in
+                            guard let self, !self.busy, let current = self.models.firstIndex(where: { $0.id == id && $0.workerPID == pid }),
+                                  WorkspaceFolder.configuredPath(modelID: id) == folder, ModelToolAccess.readEnabled(id) else { return }
+                            self.perform(.workspace(current))
+                            if self.route == .workspace, self.workspace?.id == id, self.workspace?.chat.folder?.path == folder {
+                                self.workspace?.chat.setFileCreation(true)
+                            }
+                        })
+                }
+                render()
+                return
+            }
+            conversations[id]?.chat.toolAccessChanged()
+            if workspace?.id == id { workspace?.chat.toolAccessChanged() }
+            render()
         case .revokeFolder(let id):
             guard let model = models.first(where: { $0.id == id }), let folder = WorkspaceFolder.configuredPath(modelID: id) else { return }
             notice = PanelNotice(title: "Remove \(model.name)’s folder access?", detail: "\(folder)\n\nThis removes only this model’s saved Workspace permission.", button: "Remove access", action: { [weak self] in
@@ -941,7 +1195,6 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 closeWorkspace()
                 let chat = ChatSession(port: model.port, modelID: model.id, modelName: model.name, mode: .workspace,
                                        isSplash: model.isSplash)
-                chat.setFileCreation(true)
                 workspace = (model.id, model.port, model.workerPID, chat)
             }
             navigate(.workspace)
@@ -1083,6 +1336,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 DispatchQueue.main.async {
                     Downloads.shared.finishRemoval()
                     UserDefaults.standard.removeObject(forKey: PanelModel.aliasKey(id))
+                    ModelToolAccess.forget(id)
                     if UserDefaults.standard.string(forKey: Self.autoStartKey) == id {
                         UserDefaults.standard.removeObject(forKey: Self.autoStartKey)
                     }
@@ -1332,6 +1586,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 m.portMode = info.portMode
                 m.slotContext = info.slotContext
                 m.isSplash = info.backend == "splash"
+                m.hasVision = info.hasVision
                 if info.port > 0 { m.isMLX = info.backend == "mlx" }
                 switch info.budget {
                 case "default": m.submittedReasoningBudget = .runtimeDefault
@@ -1350,6 +1605,8 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                         m.slotContext = planned.slotContext
                         plannedSlots = planned.slots
                         m.isSplash = planned.slotContext > 0 && planned.backend == "splash"
+                        m.hasVision = planned.hasVision
+                        m.isDraftHelper = planned.isDraftHelper
                         m.plan = planned.plan
                     } else { m.plan = "blocked Could not verify the launch profile." }
                 }
@@ -1359,7 +1616,9 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     if !records.isEmpty {
                         if PanelModel.verifiedEndpointState(state), let worker = ModelBenchmark.Worker.inspect(id: m.id, path: path, port: port, pid: m.workerPID) {
                             m.benchmark = records.first { $0.matches(worker.config) }
-                        } else if m.isSplash, let plannedSlots, let artifact = Hub.benchmarkIdentity(path: path, mlx: false) {
+                        } else if m.isSplash, let plannedSlots,
+                                  let artifact = Hub.benchmarkIdentity(path: path, mlx: false,
+                                      projector: m.hasVision ? path + ".splash/" + SplashPackage.visionCompanion.destination : nil) {
                             let config = ModelBenchmarkResult.Config(modelID: m.id, artifact: artifact, backend: "splash",
                                 contextTokens: m.slotContext, kvCache: "bf16", parallelSlots: plannedSlots,
                                 draftPath: path + ".splash", mtp: false, generation: nil)

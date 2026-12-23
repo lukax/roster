@@ -11,13 +11,21 @@ struct SplashPackage {
     /// tables in its first shard's metadata; every other pin is a length and SHA-256.
     struct Variant {
         let model, repo, revision, folder, first, second: String
-        let assets: [String: Asset]
+        private(set) var assets: [String: Asset]
         let vocab, added, merges, templateStart: Int
         let bos: String?
         var path: String { folder + first }
         var directoryName: String { first + ".splash" }
+        var withVision: Variant {
+            var result = self
+            result.assets[SplashPackage.visionCompanion.destination] = SplashPackage.visionWeights
+            result.assets["config.json"] = SplashPackage.visionConfig
+            result.assets["tokenizer/config.json"] = SplashPackage.visionConfig
+            return result
+        }
         var descriptor: Data {
-            Data("{\"version\":1,\"model\":\"\(model)\",\"target_format\":\"gguf\",\"vision_format\":\"none\"}\n".utf8)
+            let format = assets[SplashPackage.visionCompanion.destination] == nil ? "none" : "gguf"
+            return Data("{\"version\":1,\"model\":\"\(model)\",\"target_format\":\"gguf\",\"vision_format\":\"\(format)\"}\n".utf8)
         }
         init(model: String, repo: String, revision: String, folder: String, first: String, shards: (Asset, Asset),
              tokenizerConfig: Asset, template: Asset, vocab: Int, added: Int, merges: Int, templateStart: Int, bos: String?) {
@@ -31,6 +39,8 @@ struct SplashPackage {
         }
     }
     private static let textConfig: Asset = (317, "941881caf66e530923ac061ec6e6a52f2c7283a0e8ffaf1d3fb8f65f695c1494")
+    private static let visionConfig: Asset = (680, "c1e02db743240be4c43e8ac57d62b25ee5a58743cd3dbe117882346892e3a653")
+    private static let visionWeights: Asset = (899_283_104, "2cbab98319622627295d8bc182e79e504e5417c868633119fe1c0037561f1855")
     // Both reviewed DFlash2 drafts use the same config and tensor geometry. Accept the
     // original pin for offline preparation and installed receipts, never an arbitrary draft.
     private static let radixArk: Asset = (790_326_352, "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d")
@@ -89,7 +99,10 @@ struct SplashPackage {
     static func contains(_ url: URL) -> Bool {
         url.standardizedFileURL.pathComponents.contains(where: isPackageDirectory)
     }
-    // Everything else comes from the two verified GGUF shards, including the tokenizer.
+    // The optional base Qwen4 tower is identical across these quantizations.
+    static let visionCompanion: Companion = (uncensored.repo, uncensored.revision, "mmproj-Qwen4-35B-A3B-F16.gguf",
+                                              "vision/mmproj.gguf", visionWeights.bytes)
+    // Text preparation only needs the draft in addition to the two GGUF shards.
     static let companions: [Companion] = ["config.json", "model.safetensors"].map { name in
         let destination = "draft/" + name
         return ("incoai/Qwen4-35B-A3B-DFlash2", "c5a9152602aa9af9165e518f1df3aa09688217fe",
@@ -99,6 +112,9 @@ struct SplashPackage {
     let target: URL
     let draft: URL
     private let stamps: [String: String]
+
+    var hasVision: Bool { stamps[Self.visionCompanion.destination] != nil }
+    var artifactPaths: [String] { stamps.keys.filter { !$0.hasPrefix("selected/") } }
 
     var currentDraft: Bool {
         (try? Self.inspect(root.appendingPathComponent(Self.draftWeights)).st_size) == Self.shared[Self.draftWeights]!.bytes
@@ -140,12 +156,17 @@ struct SplashPackage {
         }
     }
     static func inventory(root: URL, model: URL) throws -> [String: String] {
-        let variant = try variant(of: model)
+        let base = try variant(of: model)
+        try privateDirectory(root)
+        var info = stat()
+        let vision = lstat(root.appendingPathComponent("vision").path, &info) == 0
+        guard vision || errno == ENOENT else { throw Failure("cannot inspect vision directory") }
+        let variant = vision ? base.withVision : base
         let first = variant.first, second = variant.second, assets = variant.assets, descriptor = variant.descriptor
         let names = Array(assets.keys) + ["model.json"]
-        for prefix in ["", "target/", "draft/", "tokenizer/"] {
+        for prefix in ["", "target/", "draft/", "tokenizer/", "vision/"] where vision || prefix != "vision/" {
             let dir = prefix.isEmpty ? root : root.appendingPathComponent(String(prefix.dropLast()))
-            try privateDirectory(dir)
+            if !prefix.isEmpty { try privateDirectory(dir) }
             var expected = Set(names.filter { $0.hasPrefix(prefix) }.compactMap { $0.dropFirst(prefix.count).split(separator: "/").first.map(String.init) })
             guard let stream = opendir(dir.path) else { throw Failure("cannot inspect " + dir.path) }
             defer { closedir(stream) }
@@ -187,7 +208,7 @@ struct SplashPackage {
               s.st_mode & 0o077 == 0, (1...16384).contains(s.st_size),
               let data = try handle.read(upToCount: 16385), data.count == s.st_size else { throw Failure("invalid receipt") }
         stamps = try Self.inventory(root: root, model: model)
-        // A draft upgrade may have stopped on either side of the atomic directory swap.
+        // An upgrade may have stopped on either side of the atomic directory swap.
         // Match one entire signed-off inventory; never mix stamps from the two.
         let decoder = JSONDecoder()
         if let record = try? decoder.decode([String: String].self, from: data) {
@@ -212,12 +233,16 @@ struct SplashPackage {
         }
     }
 
-    private static func writeNew<D: DataProtocol>(_ bytes: D, to file: URL) throws {
+    @discardableResult
+    private static func writeNew<D: DataProtocol>(_ bytes: D, to file: URL) throws -> String {
         let fd = open(file.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw Failure("cannot create " + file.path) }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         try handle.write(contentsOf: bytes)
+        var stored = stat()
+        guard fstat(fd, &stored) == 0 else { throw Failure("cannot inspect " + file.path) }
         try handle.close()
+        return stamp(stored)
     }
 
     // Keep only data from upstream snapshots, never links, ACLs or executable bits.
@@ -230,8 +255,8 @@ struct SplashPackage {
         return count == 0 || (count == provenance.count && names.elementsEqual(provenance))
     }
 
-    @discardableResult
-    private static func persist(_ source: URL, to destination: URL, asset primary: Asset, alternate: Asset? = nil) throws -> String {
+    private static func persist(_ source: URL, to destination: URL, asset primary: Asset, alternate: Asset? = nil,
+                                verifiedStamp: String? = nil) throws -> (source: String, stored: String) {
         try Task.checkCancellation()
         let fd = open(source.resolvingSymlinksInPath().path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { throw Failure("cannot read " + source.path) }
@@ -247,6 +272,19 @@ struct SplashPackage {
         guard out >= 0 else { throw Failure("cannot open " + destination.path) }
         defer { close(out) }
         guard fchmod(out, 0o600) == 0 else { throw Failure("cannot set private permissions") }
+        let signature = stamp(before)
+        func result() throws -> (source: String, stored: String) {
+            var stored = stat()
+            guard signature == (try fileStamp(source.resolvingSymlinksInPath())),
+                  fstat(out, &stored) == 0, stored.st_size == asset.bytes else { throw Failure("source changed: " + source.path) }
+            return (signature, stamp(stored))
+        }
+        // An APFS clone of an already receipted package file keeps the verified
+        // bytes. Never take that shortcut for new inputs or a streaming copy.
+        if let verifiedStamp {
+            guard signature == verifiedStamp else { throw Failure("package changed during upgrade") }
+            if clone { return try result() }
+        }
         var sha = SHA256()
         var buffer = [UInt8](repeating: 0, count: min(Int(asset.bytes), 4 << 20))
         // Hash the APFS snapshot, or stream and hash the same bytes on a non-cloning
@@ -272,9 +310,7 @@ struct SplashPackage {
             }
         }
         guard hex(sha.finalize()) == asset.sha256 else { throw DigestMismatch(file: source) }
-        let signature = stamp(before)
-        guard signature == (try fileStamp(source.resolvingSymlinksInPath())) else { throw Failure("source changed: " + source.path) }
-        return signature
+        return try result()
     }
 
     private static func withReceiptLock(_ receipt: URL, publish: () throws -> Void) throws {
@@ -295,13 +331,25 @@ struct SplashPackage {
         guard rename(temporary.path, receipt.path) == 0 else { throw Failure("cannot publish receipt") }
     }
 
-    /// Only a repeat preparation with the new draft can upgrade an intact legacy package.
-    /// Swap a directory, not individual files: one generation stays complete and its files'
-    /// stamps survive the rename. No GGUF copy or network access on worker start.
+    // Called under the receipt lock after validating the old generation. A crash
+    // before or after the swap leaves one complete, authorized inventory. Once the
+    // swap commits, compacting the transition receipt is only housekeeping.
+    private func swap(_ stage: URL, with directory: URL, updated: [String: String], receipt: URL) throws {
+        let encoder = JSONEncoder()
+        let final = try encoder.encode(updated)
+        try Self.publishReceipt(encoder.encode([stamps, updated]), to: receipt)
+        guard renamex_np(stage.path, directory.path, UInt32(RENAME_SWAP)) == 0 else { throw Failure("cannot swap " + directory.path) }
+        try? Self.publishReceipt(final, to: receipt)
+    }
+
+    private func needsDraftUpgrade(from source: URL) -> Bool {
+        !currentDraft && (try? Self.inspect(source.appendingPathComponent("model.safetensors").resolvingSymlinksInPath()).st_size)
+            == Self.shared[Self.draftWeights]!.bytes
+    }
+
+    /// A draft-only upgrade need not restage the GGUFs or change their stamps.
     private func upgradeDraft(model: URL, source: URL) throws {
-        guard !currentDraft,
-              (try? Self.inspect(source.appendingPathComponent("model.safetensors").resolvingSymlinksInPath()).st_size)
-                == Self.shared[Self.draftWeights]!.bytes else { return }
+        guard needsDraftUpgrade(from: source) else { return }
         let stage = root.deletingLastPathComponent().appendingPathComponent(".roster-splash-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer {
@@ -311,96 +359,136 @@ struct SplashPackage {
         var updated = stamps
         for item in Self.companions {
             let file = stage.appendingPathComponent(item.path)
-            try Self.persist(source.appendingPathComponent(item.path), to: file, asset: Self.shared[item.destination]!)
-            updated[item.destination] = try Self.fileStamp(file, bytes: item.bytes)
+            updated[item.destination] = try Self.persist(source.appendingPathComponent(item.path), to: file,
+                                                         asset: Self.shared[item.destination]!).stored
         }
         let receipt = Self.receipt(model)
         try Self.withReceiptLock(receipt) {
             let existing = try Self(validating: model)
             if existing.currentDraft { return }
             guard existing.stamps == stamps else { throw Failure("package changed during draft upgrade") }
-            try Self.publishReceipt(JSONEncoder().encode([stamps, updated]), to: receipt)
-            guard renamex_np(stage.path, draft.path, UInt32(RENAME_SWAP)) == 0 else { throw Failure("cannot swap draft directories") }
-            try Self.publishReceipt(JSONEncoder().encode(updated), to: receipt)
+            try swap(stage, with: draft, updated: updated, receipt: receipt)
         }
     }
 
     /// Synchronous; call from the install task off the main actor. An absent/empty
     /// tokenizer directory means derive it; a supplied one must match *all* pins.
-    static func prepare(model: URL, draft: URL, tokenizer: URL) throws {
+    static func prepare(model: URL, draft: URL, tokenizer: URL, projector: URL? = nil) throws {
         try Task.checkCancellation()
         let model = model.standardizedFileURL
-        let variant = try variant(of: model)
-        let first = variant.first, second = variant.second, assets = variant.assets
+        let base = try variant(of: model)
         let root = model.appendingPathExtension("splash")
-        if let package = try existingPackage(model: model, root: root) {
+        let package = try existingPackage(model: model, root: root)
+        if let package, projector == nil || package.hasVision {
             return try package.upgradeDraft(model: model, source: draft)
         }
+        let variant = projector == nil ? base : base.withVision
+        let assets = variant.assets
         let fm = FileManager.default
         let parent = model.deletingLastPathComponent()
-        for name in [first, second] {
+        for name in [variant.first, variant.second] {
             _ = try fileStamp(parent.appendingPathComponent(name).resolvingSymlinksInPath(), bytes: assets["target/" + name]!.bytes)
         }
         let stage = parent.appendingPathComponent(".roster-splash-" + UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: stage) }
-        for child in ["target", "draft", "tokenizer"] {
+        for child in ["target", "draft", "tokenizer", "vision"] where child != "vision" || projector != nil {
             try fm.createDirectory(at: stage.appendingPathComponent(child), withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         }
+        var verified: [String: String] = [:]
+        if let projector {
+            let path = visionCompanion.destination
+            verified[path] = try persist(projector, to: stage.appendingPathComponent(path), asset: visionWeights).stored
+        }
+
+        // Adding vision is one whole-package swap, including a newer draft if
+        // supplied. Reuse the trusted private copies even if the original inputs
+        // (other than the selected weights) are no longer available.
         let supplied: Bool
-        do { supplied = try !fm.contentsOfDirectory(atPath: tokenizer.path).isEmpty }
-        catch CocoaError.fileReadNoSuchFile { supplied = false }
+        if package != nil { supplied = true }
+        else {
+            do { supplied = try !fm.contentsOfDirectory(atPath: tokenizer.path).isEmpty }
+            catch CocoaError.fileReadNoSuchFile { supplied = false }
+        }
         if supplied {
             for (path, asset) in assets where path.hasPrefix("tokenizer/") {
-                try persist(tokenizer.appendingPathComponent(String(path.dropFirst("tokenizer/".count))),
-                            to: stage.appendingPathComponent(path), asset: asset)
+                if package != nil && path == "tokenizer/config.json" { continue }
+                let source = package?.root.appendingPathComponent(path) ?? tokenizer.appendingPathComponent(String(path.dropFirst("tokenizer/".count)))
+                let destination = stage.appendingPathComponent(path)
+                // A supplied text tokenizer is also valid for the same model's
+                // tower. Replace only its verified text configuration below.
+                let config = path == "tokenizer/config.json" && projector != nil
+                verified[path] = try persist(source, to: destination, asset: asset, alternate: config ? textConfig : nil,
+                                             verifiedStamp: package?.stamps[path]).stored
+                if config, try inspect(destination).st_size == textConfig.bytes {
+                    try fm.removeItem(at: destination)
+                    verified.removeValue(forKey: path)
+                }
             }
         }
-        for companion in companions {
-            try persist(draft.appendingPathComponent(companion.path), to: stage.appendingPathComponent(companion.destination),
-                        asset: assets[companion.destination]!, alternate: companion.destination == draftWeights ? radixArk : nil)
+        let reuseDraft = package.map { !$0.needsDraftUpgrade(from: draft) } ?? false
+        for item in companions {
+            let path = item.destination
+            let source = reuseDraft ? root.appendingPathComponent(path) : draft.appendingPathComponent(item.path)
+            verified[path] = try persist(source, to: stage.appendingPathComponent(path), asset: assets[path]!,
+                                         alternate: path == draftWeights ? radixArk : nil,
+                                         verifiedStamp: reuseDraft ? package?.stamps[path] : nil).stored
         }
-        var selected: [String: String] = [:]
-        for name in [first, second] {
+        for name in [variant.first, variant.second] {
             let path = "target/" + name
-            selected["selected/" + name] = try persist(parent.appendingPathComponent(name), to: stage.appendingPathComponent(path), asset: assets[path]!)
+            let source = package?.root.appendingPathComponent(path) ?? parent.appendingPathComponent(name)
+            let copy = try persist(source, to: stage.appendingPathComponent(path), asset: assets[path]!, verifiedStamp: package?.stamps[path])
+            verified[path] = copy.stored
+            verified["selected/" + name] = package?.stamps["selected/" + name] ?? copy.source
         }
-        if !supplied { try deriveTokenizer(in: stage, variant) }
-        try writeNew(Data(contentsOf: stage.appendingPathComponent("tokenizer/config.json")), to: stage.appendingPathComponent("config.json"))
-        try writeNew(variant.descriptor, to: stage.appendingPathComponent("model.json"))
-        let inventory = try inventory(root: stage, model: model)
-        guard selected.allSatisfy({ inventory[$0.key] == $0.value }) else { throw Failure("selected shards changed") }
+        if !supplied { try deriveTokenizer(in: stage, variant, verified: &verified) }
+        let config = try modelConfig(vision: projector != nil)
+        if verified["tokenizer/config.json"] == nil {
+            verified["tokenizer/config.json"] = try writeNew(config, to: stage.appendingPathComponent("tokenizer/config.json"))
+        }
+        verified["config.json"] = try writeNew(config, to: stage.appendingPathComponent("config.json"))
+        verified["model.json"] = try writeNew(variant.descriptor, to: stage.appendingPathComponent("model.json"))
 
         let receipt = receipt(model), receipts = receipt.deletingLastPathComponent()
         try fm.createDirectory(at: receipts, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        // Publish the receipt first: if the process dies in this window, there
-        // is no unreceipted root blocking retry.
         try withReceiptLock(receipt) {
-            if try existingPackage(model: model, root: root) != nil { return }
-            try publishReceipt(JSONEncoder().encode(inventory), to: receipt)
-            guard renamex_np(stage.path, root.path, UInt32(RENAME_EXCL)) == 0 else { throw Failure("cannot publish " + root.path) }
+            let existing = try existingPackage(model: model, root: root)
+            if let existing, existing.stamps != package?.stamps {
+                guard projector == nil || existing.hasVision else { throw Failure("package changed during preparation; try again") }
+                return
+            }
+            guard existing?.stamps == package?.stamps else { throw Failure("package removed during preparation") }
+            guard try inventory(root: stage, model: model) == verified else { throw Failure("assets changed during preparation") }
+            if let package {
+                try package.swap(stage, with: root, updated: verified, receipt: receipt)
+            } else {
+                // Publish the receipt first so a crash cannot leave an unreceipted root.
+                try publishReceipt(JSONEncoder().encode(verified), to: receipt)
+                guard renamex_np(stage.path, root.path, UInt32(RENAME_EXCL)) == 0 else { throw Failure("cannot publish " + root.path) }
+            }
         }
     }
 
-    // Splash 1.7.8's install/gguf.py: gpt2/qwen4, ByteLevel BPE with ignore_merges.
-    // No upstream tokenizer.json is byte-equivalent. Read just the indexed metadata
-    // from the already SHA-verified first shard; the offsets and the text profile
-    // belong to each variant's immutable GGUF, not to a general-purpose GGUF parser.
-    private static func deriveTokenizer(in stage: URL, _ variant: Variant) throws {
-        let assets = variant.assets
-        let target = try FileHandle(forReadingFrom: stage.appendingPathComponent("target/" + variant.first))
-        defer { try? target.close() }
-        let templatePath = "tokenizer/chat_template.jinja"
-        let templateStart = variant.templateStart, end = templateStart + Int(assets[templatePath]!.bytes)
-        guard let header = try target.read(upToCount: end), header.count == end else { throw Failure("truncated tokenizer metadata") }
-        func store<D: DataProtocol>(_ bytes: D, _ path: String) throws {
-            let asset = assets[path]!
-            guard bytes.count == Int(asset.bytes), hex(SHA256.hash(data: bytes)) == asset.sha256 else {
-                throw Failure("derived tokenizer mismatch: " + path)
-            }
-            try writeNew(bytes, to: stage.appendingPathComponent(path))
-        }
-        try store(header[templateStart..<end], templatePath)
+    // install/gguf.py model_config and vision_config for the pinned Qwen4
+    // target and qwen3vl_merger tower, serialized with models.json_bytes.
+    private static func modelConfig(vision: Bool) throws -> Data {
+        let tower = """
+        ,
+          "vision_config": {
+            "deepstack_visual_indexes": [],
+            "depth": 27,
+            "hidden_act": "gelu_pytorch_tanh",
+            "hidden_size": 1152,
+            "in_channels": 3,
+            "intermediate_size": 4304,
+            "num_heads": 16,
+            "num_position_embeddings": 2304,
+            "out_hidden_size": 2048,
+            "patch_size": 16,
+            "spatial_merge_size": 2,
+            "temporal_patch_size": 2
+          }
+        """
         let config = """
         {
           "model_type": "qwen4_exp",
@@ -414,11 +502,37 @@ struct SplashPackage {
             "num_hidden_layers": 40,
             "num_key_value_heads": 2,
             "vocab_size": 248320
-          }
+          }\(vision ? tower : "")
         }
 
         """
-        try store(Data(config.utf8), "tokenizer/config.json")
+        let asset = vision ? visionConfig : textConfig
+        let data = Data(config.utf8)
+        guard data.count == asset.bytes, hex(SHA256.hash(data: data)) == asset.sha256 else {
+            throw Failure("derived configuration mismatch")
+        }
+        return data
+    }
+
+    // Splash 1.7.8's install/gguf.py: gpt2/qwen4, ByteLevel BPE with ignore_merges.
+    // No upstream tokenizer.json is byte-equivalent. Read just the indexed metadata
+    // from the already SHA-verified first shard; the offsets and the text profile
+    // belong to each variant's immutable GGUF, not to a general-purpose GGUF parser.
+    private static func deriveTokenizer(in stage: URL, _ variant: Variant, verified: inout [String: String]) throws {
+        let assets = variant.assets
+        let target = try FileHandle(forReadingFrom: stage.appendingPathComponent("target/" + variant.first))
+        defer { try? target.close() }
+        let templatePath = "tokenizer/chat_template.jinja"
+        let templateStart = variant.templateStart, end = templateStart + Int(assets[templatePath]!.bytes)
+        guard let header = try target.read(upToCount: end), header.count == end else { throw Failure("truncated tokenizer metadata") }
+        func store<D: DataProtocol>(_ bytes: D, _ path: String) throws {
+            let asset = assets[path]!
+            guard bytes.count == Int(asset.bytes), hex(SHA256.hash(data: bytes)) == asset.sha256 else {
+                throw Failure("derived tokenizer mismatch: " + path)
+            }
+            verified[path] = try writeNew(bytes, to: stage.appendingPathComponent(path))
+        }
+        try store(header[templateStart..<end], templatePath)
         try header.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             let bytes = raw.bindMemory(to: UInt8.self)
             // GGUF strings have a little-endian UInt64 length followed by UTF-8.

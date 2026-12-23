@@ -38,7 +38,6 @@ struct StarterGuide: View {
     @AppStorage("modelIdleMinutes") private var idleMinutes = 15
     @AppStorage(LocalModelRouter.enabledKey) private var unifiedRouter = true
     @AppStorage(LocalModelRouter.toolRepairKey) private var toolRepair = true
-    @ObservedObject private var hotkey = GlobalHotkey.shared
     @ObservedObject private var router = LocalModelRouter.shared
     @ObservedObject private var repairSession = RepairSession.shared
     let models: [PanelModel]
@@ -59,11 +58,11 @@ struct StarterGuide: View {
             let term = search.text.trimmingCharacters(in: .whitespacesAndNewlines)
             let matches: (String) -> Bool = { term.isEmpty || $0.localizedCaseInsensitiveContains(term) }
             let runtimeMatch = matches("Auto updates llama.cpp runtime installed build latest stable check now automatic checks Roster app updates GitHub releases")
-            let prefs = matches("Preferences GPU memory budget Panel transparency appearance opacity backdrop glass Workspace folder access Auto-start last model Sleep idle models Open at login Global shortcut Unified API router Tool-call JSON repair")
+            let prefs = matches("Preferences GPU memory budget Panel transparency appearance opacity backdrop glass Workspace folder access Auto-start last model Sleep idle models Open at login Global shortcuts hotkey Quick Ask Ask About Selection selected text Services Accessibility Unified API router Tool-call JSON repair")
             let autopilotMatch = matches("Autopilot Hybrid routing Local Only Local-First Shield cloud escalation Anthropic OpenAI API key savings ledger")
             let connectionMatch = matches("Model connections omp plugin Connect OpenCode Claude Code Codex roster CLI role aliases deep")
-            let services = runtimeMatch || connectionMatch || matches("Local services Repair assistant Model API Web UI server Component checks External llama.cpp servers") || LocalComponent.allCases.contains { matches($0.title) }
-            let listed = models.filter { matches("Model settings") || $0.matchesFilter(term) }.sorted { $0.endpointVerified && !$1.endpointVerified }
+            let services = runtimeMatch || connectionMatch || matches("Local services Repair assistant Model API Web UI server Component checks Native MLX worker External llama.cpp servers") || LocalComponent.allCases.contains { matches($0.title) }
+            let listed = models.filter { matches("Model Controls") || $0.matchesFilter(term) }.sorted { $0.endpointVerified && !$1.endpointVerified }
             VStack(alignment: .leading, spacing: 16) {
                 PanelSearchField(text: $search.text)
                     .focused($filterFocused).onAppear { filterFocused = true }
@@ -74,16 +73,19 @@ struct StarterGuide: View {
                     Divider()
                     PanelTransparencyRow()
                     Divider()
-                    Toggle(isOn: Binding(get: { WorkspaceFolder.accessEnabled }, set: {
-                        WorkspaceFolder.accessEnabled = $0
-                        changed()
-                    })) { preferenceLabel("Workspace folder access", icon: "folder.badge.gearshape") }
-                    .toggleStyle(SettingsToggleStyle()).padding(.vertical, 8).settingsRowHover()
+                    SettingsSwitchRow("Workspace folder access", icon: "folder.badge.gearshape", isOn: Binding(
+                        get: { WorkspaceFolder.accessEnabled },
+                        set: {
+                            WorkspaceFolder.accessEnabled = $0
+                            changed()
+                        }
+                    ))
                     .help("Allow Workspace to read its shared folder and propose new files for your review. Turning this off closes the open Workspace without forgetting saved folders.")
                     Divider()
-                    Toggle(isOn: Binding(get: { autoStartID != nil }, set: { autoStartID = $0 ? "last" : nil })) {
-                        preferenceLabel("Auto-start last model", icon: "play.circle")
-                    }.toggleStyle(SettingsToggleStyle()).padding(.vertical, 8).settingsRowHover().help("Start the last used model when the app opens.")
+                    SettingsSwitchRow("Auto-start last model", icon: "play.circle", isOn: Binding(
+                        get: { autoStartID != nil }, set: { autoStartID = $0 ? "last" : nil }
+                    ))
+                    .help("Start the last used model when the app opens.")
                     Divider()
                     PanelPreferences(kind: .login, current: settings, changed: changed)
                     Divider()
@@ -97,17 +99,7 @@ struct StarterGuide: View {
                         }.labelsHidden().fixedSize()
                     }.padding(.vertical, 8).settingsRowHover().help("Release model memory after inactivity. A message wakes the model. Changes apply on the next model start.")
                     Divider()
-                    HStack(spacing: 8) {
-                        Image(systemName: "command").frame(width: 20).foregroundStyle(.secondary).accessibilityHidden(true)
-                        Text("Global shortcut")
-                        Spacer()
-                        Picker("Global shortcut", selection: Binding(get: { hotkey.current }, set: hotkey.apply)) {
-                            ForEach(HotkeyPreset.allCases) { preset in
-                                Text(preset.label).tag(preset)
-                            }
-                        }.labelsHidden().fixedSize()
-                    }.padding(.vertical, 8).settingsRowHover().help("Toggle Roster from any app without Accessibility permissions.")
-                    if let failure = hotkey.failure { Text(failure).font(.caption).foregroundStyle(.orange) }
+                    GlobalShortcutsRow()
                     Divider()
                     UnifiedRouterRow(enabled: Binding(get: { unifiedRouter }, set: { enabled in
                         unifiedRouter = enabled
@@ -115,9 +107,7 @@ struct StarterGuide: View {
                     }), router: router, changed: changed)
                     if unifiedRouter {
                         Divider()
-                        Toggle(isOn: $toolRepair) {
-                            preferenceLabel("Tool-call JSON repair", icon: "wrench.and.screwdriver")
-                        }.toggleStyle(SettingsToggleStyle()).padding(.vertical, 8).settingsRowHover()
+                        SettingsSwitchRow("Tool-call JSON repair", icon: "wrench.and.screwdriver", isOn: $toolRepair)
                             .help("Normalize minor malformed tool-call JSON and leaked <tool_call> tags in non-streaming router responses.")
                     }
                 }.font(.callout).settingsGroup()
@@ -128,8 +118,8 @@ struct StarterGuide: View {
                     AutopilotSettingsSection(router: router)
                 }
 
-                if !listed.isEmpty || matches("Model settings") {
-                    PanelSection("Model settings", symbol: "cpu") {
+                if !listed.isEmpty || matches("Model Controls") {
+                    PanelSection("Model Controls", symbol: "cpu") {
                         if listed.isEmpty {
                             Text("No models in the library.").font(.callout).foregroundStyle(.secondary)
                                 .padding(12).frame(maxWidth: .infinity, alignment: .leading).rowSurface()
@@ -153,24 +143,22 @@ struct StarterGuide: View {
                 PanelSection("Local services", symbol: "wrench.and.screwdriver") {
                 VStack(alignment: .leading, spacing: 0) {
                     ServiceRow("Roster app", status: rosterAppRow.status, icon: "macwindow", color: rosterAppRow.color) {
-                        RosterAppUpdateDetails(
-                            appUpdates: appUpdates,
-                            runtimeUpdates: updates,
-                            installer: installer,
-                            autoUpdates: $autoUpdates
-                        )
+                        rosterAppUpdateDetails
                     }
                     Divider()
                     component(.server)
                     Divider()
                     let hasMLX = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/mlx-worker").path
                     let mlxReady = FileManager.default.isExecutableFile(atPath: hasMLX)
-                    ServiceRow("Native MLX worker", status: mlxReady ? "Ready" : "Not bundled", icon: "bolt.horizontal", color: mlxReady ? .green : .secondary) {
-                        Text(mlxReady
-                             ? "Signed native mlx-swift worker is bundled for Apple Silicon MLX models."
-                             : "Optional native MLX worker is not bundled in this build. Run packaging/build-mlx-worker.sh to include it.")
+                    let showChecks = !term.isEmpty && matches("Component checks")
+                    if !mlxReady || showChecks || (!term.isEmpty && matches("Native MLX worker")) {
+                        ServiceRow("Native MLX worker", status: mlxReady ? "Ready" : "Not bundled", icon: "bolt.horizontal", color: mlxReady ? .green : .secondary) {
+                            Text(mlxReady
+                                 ? "Signed native mlx-swift worker is bundled for Apple Silicon MLX models."
+                                 : "Optional native MLX worker is not bundled in this build. Run packaging/build-mlx-worker.sh to include it.")
+                        }
+                        Divider()
                     }
-                    Divider()
                     ServiceRow("Model connections", status: api.rawValue, icon: "cable.connector", color: api == .serving ? .green : api == .failed || api == .missingRuntime ? .red : .secondary, revealForSearch: !term.isEmpty && connectionMatch) {
                         Text(api.detail)
                         ForEach(models.filter { PanelModel.registered($0.state) }) { model in
@@ -205,13 +193,15 @@ struct StarterGuide: View {
                         RoleAliasesEditor(models: models, changed: changed)
                     }
                     Divider()
-                    ServiceRow("External llama.cpp servers", status: externalSummary, icon: "network", color: .secondary) {
-                        Text(verbatim: externalServers).font(.caption.monospaced()).textSelection(.enabled)
-                        Text("Servers under your account, managed outside this app. Roster won’t stop or restart them.")
+                    if externalServers != "None detected" || (!term.isEmpty && matches("External llama.cpp servers")) {
+                        ServiceRow("External llama.cpp servers", status: externalSummary, icon: "network", color: .secondary) {
+                            Text(verbatim: externalServers).font(.caption.monospaced()).textSelection(.enabled)
+                            Text("Servers under your account, managed outside this app. Roster won’t stop or restart them.")
+                        }
+                        Divider()
                     }
-                    Divider()
                     ForEach(LocalComponent.allCases, id: \.self) { item in
-                        if item != .server {
+                        if item != .server && (inventory.result(for: item).state == .failed || showChecks || (!term.isEmpty && matches(item.title))) {
                             component(item)
                             Divider()
                         }
@@ -225,14 +215,33 @@ struct StarterGuide: View {
             }.panelColumn().padding(16)
                 .background {
                     Button("") { filterFocused = true }
-                        .keyboardShortcut("k", modifiers: .command)
+                        .keyboardShortcut("f", modifiers: .command)
                         .hidden()
                 }
     }
-    private func preferenceLabel(_ title: String, icon: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon).frame(width: 20).foregroundStyle(.secondary).accessibilityHidden(true)
-            Text(title)
+
+    private func automaticUpdatesRow(_ title: String) -> some View {
+        SettingsSwitchRow(title, icon: "arrow.triangle.2.circlepath", isOn: Binding(
+            get: { autoUpdates },
+            set: {
+                AutoUpdates.set($0, in: .standard, runtime: updates, app: appUpdates)
+                installer.consider($0 ? appUpdates.availableBuild : nil)
+            }
+        ), detail: "Checks Roster and llama.cpp daily. Roster updates automatically when idle. llama.cpp updates are notifications only.")
+        .foregroundStyle(.primary)
+        .help("Roster restarts when idle to install verified app updates. Running models stay online.")
+    }
+
+    private var rosterAppUpdateDetails: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ReleaseDetails(updates: appUpdates, installedLabel: "Installed version", latestLabel: "Latest release",
+                           format: { $0.description })
+            if let status = installer.status {
+                Label(status, systemImage: "arrow.down.circle")
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+            Divider()
+            automaticUpdatesRow("Auto updates")
         }
     }
 
@@ -243,6 +252,7 @@ struct StarterGuide: View {
         VStack(alignment: .leading, spacing: 0) {
             if item == .server {
                 ServiceRow(item.title, status: status, icon: item.icon, color: update == nil ? check.state.color : .orange) {
+                    automaticUpdatesRow("Automatic checks")
                     ReleaseDetails(updates: updates, installedLabel: "Installed build", latestLabel: "Latest stable build", format: { "b\($0)" })
                 }
             } else {
@@ -291,6 +301,80 @@ struct StarterGuide: View {
                 Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary).accessibilityHidden(true)
             }.padding(.vertical, 8).settingsRowHover()
         }.buttonStyle(.plain).accessibilityLabel("\(name): \(value)")
+    }
+}
+
+private struct GlobalShortcutsRow: View {
+    @ObservedObject private var hotkey = GlobalHotkey.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SettingsSwitchRow("Global shortcuts", icon: "command",
+                              isOn: Binding(get: { hotkey.enabled }, set: hotkey.setEnabled))
+                .help("Turn off both shortcuts without forgetting their keys.")
+            if hotkey.enabled { choices.padding(.bottom, 8) }
+        }
+        .onDisappear { hotkey.cancelRecording() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in hotkey.cancelRecording() }
+    }
+
+    private var choices: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(GlobalHotkey.Action.allCases, id: \.self) { action in
+                let shortcut = hotkey.shortcut(for: action)
+                let label = shortcut?.label ?? "Off"
+                let failure = hotkey.failures[action]
+                let controls = HStack(spacing: 6) {
+                    if hotkey.recording == action {
+                        Text("Press keys…").foregroundStyle(.secondary)
+                        Button("Cancel") { hotkey.cancelRecording() }
+                            .accessibilityLabel("Cancel recording for \(action.title)")
+                    } else {
+                        Text(label).foregroundStyle(.secondary)
+                        if shortcut == nil {
+                            Button("Use \(action.suggestion.label)") { hotkey.apply(action.suggestion, to: action) }
+                                .accessibilityLabel("Use \(action.suggestion.label) for \(action.title)")
+                        }
+                        Button("Record…") { hotkey.startRecording(action) }
+                            .accessibilityLabel("Record global shortcut for \(action.title)")
+                            .accessibilityValue(label)
+                            .accessibilityHint("Press two modifiers and a typing key, or a modifier and Space. Escape cancels.")
+                        if shortcut != nil || failure != nil {
+                            Button("Clear") { hotkey.apply(nil, to: action) }
+                                .accessibilityLabel("Clear shortcut for \(action.title)")
+                        }
+                    }
+                }.controlSize(.small).fixedSize()
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        Text(action.title).fixedSize()
+                        Spacer(minLength: 0)
+                        controls
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(action.title)
+                        controls
+                    }
+                }
+                if let failure { Text(failure).font(.caption).foregroundStyle(.orange) }
+            }
+            if hotkey.recording != nil {
+                Text("Press two modifiers and a letter, number or symbol, or press ⌃, ⌥ or ⌘ with Space. Esc cancels.")
+                    .font(.caption)
+            } else {
+                if #available(macOS 26, *) {
+                    if Bundle.main.url(forResource: "Metadata", withExtension: "appintents") != nil {
+                        Text("In Spotlight (⌘Space), choose “Draft Question in Roster” to review before sending or “Ask Roster” for a direct answer.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Text("Use Services → Open Quick Ask in Roster without selecting text. Native Spotlight actions require an Apple team-signed build.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Text("Reading selected text by shortcut requires Accessibility. Without it, use Services → Ask Roster.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
     }
 }
 
@@ -382,35 +466,6 @@ private struct UnifiedRouterRow: View {
                 }
             }
         }.help(help)
-    }
-}
-
-private struct RosterAppUpdateDetails: View {
-    @ObservedObject var appUpdates: AppUpdates
-    @ObservedObject var runtimeUpdates: RuntimeUpdates
-    @ObservedObject var installer: AutomaticAppInstaller
-    @Binding var autoUpdates: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ReleaseDetails(updates: appUpdates, installedLabel: "Installed version", latestLabel: "Latest release",
-                           format: { $0.description }, showAutomaticStatus: false)
-            if let status = installer.status {
-                Label(status, systemImage: "arrow.down.circle")
-                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-            }
-            Divider()
-            VStack(alignment: .leading, spacing: 3) {
-                Toggle(isOn: Binding(get: { autoUpdates }, set: {
-                    AutoUpdates.set($0, in: .standard, runtime: runtimeUpdates, app: appUpdates)
-                    installer.consider($0 ? appUpdates.availableBuild : nil)
-                })) { Text("Auto updates").font(.callout).foregroundStyle(.primary) }
-                    .toggleStyle(SettingsToggleStyle())
-                    .help("Roster restarts when idle to install verified app updates. Standalone llama.cpp updates are notifications only.")
-                Text("Checks daily and restarts Roster when idle. Running models stay online.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-        }
     }
 }
 
@@ -577,11 +632,12 @@ private struct RoleAliasesEditor: View {
     }
 
     var body: some View {
-        let installed = models.filter { !$0.needsSetup }
+        let installed = models.filter { !$0.needsSetup && !$0.isDraftHelper }
         VStack(alignment: .leading, spacing: 6) {
             Text("Role aliases").fontWeight(.medium).foregroundStyle(.primary)
             Text("Pin installed models to stable router IDs (roster/code, roster/fast, roster/deep, roster/vision).")
             ForEach(ModelRole.allCases) { role in
+                let candidates = role == .vision ? installed.filter(\.hasVision) : installed
                 HStack(spacing: 8) {
                     Text(role.aliasID).font(.caption.monospaced()).foregroundStyle(.primary)
                     Spacer(minLength: 4)
@@ -590,7 +646,10 @@ private struct RoleAliasesEditor: View {
                         set: { update(role, to: $0) }
                     )) {
                         Text("Unassigned").tag("")
-                        ForEach(installed) { model in
+                        if let id = state.assignments[role], !id.isEmpty, !candidates.contains(where: { $0.id == id }) {
+                            Text("Unavailable").tag(id)
+                        }
+                        ForEach(candidates) { model in
                             Text(verbatim: model.name).tag(model.id)
                         }
                     }.labelsHidden().frame(maxWidth: 180, alignment: .trailing)

@@ -1,4 +1,27 @@
+import CryptoKit
 import Foundation
+
+private extension SplashImage {
+    func valid(in prompt: [Int32], after end: Int, pad: Int32) -> Bool {
+        guard (2...16_384).contains(gridHeight), (2...16_384).contains(gridWidth),
+              gridHeight.isMultiple(of: 2), gridWidth.isMultiple(of: 2),
+              gridHeight * gridWidth <= 16_384, tokens == gridHeight * gridWidth / 4,
+              pixels.count == tokens * 32 * 32 * 3,
+              offset >= end, offset <= prompt.count - tokens else { return false }
+        return prompt[offset..<(offset + tokens)].allSatisfy { $0 == pad }
+    }
+
+    func appendSpan(to frame: inout Data) {
+        frame.integer(UInt32(offset)); frame.integer(UInt32(tokens))
+        frame.integer(UInt32(gridHeight)); frame.integer(UInt32(gridWidth))
+        // Qwen's cache identity is the first 128 bits of SHA256(LE grid dimensions || RGB).
+        var digest = SHA256()
+        digest.update(data: frame.suffix(8))
+        digest.update(data: pixels)
+        frame.integer(UInt64(0)) // No padding: content height and width are both zero.
+        digest.finalize().withUnsafeBytes { frame.append(contentsOf: $0.prefix(16)) }
+    }
+}
 
 struct SplashSampling {
     var temperature: Float = 0
@@ -15,14 +38,6 @@ struct SplashSampling {
 /// replies inside their reasoning, with no answer and no tool call. Where a call may follow, a call's
 /// opening closes the block too.
 struct SplashThinking { let budget: Int; let mayCallTools: Bool }
-struct SplashMetrics {
-    // `cachedTokens` is where the request resumed; `matchedTokens` the prompt's cached KV, which
-    // reaches further when the state to resume there had been evicted.
-    let promptTokens, cachedTokens, matchedTokens, generatedTokens, firstBatchTokens: Int
-    let promptMS, decodeMS, wallMS: Double
-    let draftedTokens, acceptedDraftTokens, draftCycles, deduplicatedTokens: Int
-    let finishReason: String
-}
 
 private final class SplashTokenizer {
     let handle: OpaquePointer
@@ -127,6 +142,8 @@ final class SplashEngine: @unchecked Sendable {
     private let inbox: SplashInbox
     private let writing = NSLock()
     let contextSize: Int
+    let hasVision: Bool
+    let imagePad: Int32
     var samplingDefaults: SplashSampling { tokenizer.samplingDefaults }
     private var stops = Set<Int32>()
     private let residents: Int
@@ -136,7 +153,14 @@ final class SplashEngine: @unchecked Sendable {
         self.contextSize = contextSize
         residents = SplashContextPreference.residents(lanes: lanes)
         tokenizer = try SplashTokenizer(package.target)
-        let child = try SplashChild(root: package.root, context: contextSize, lanes: lanes)
+        hasVision = package.hasVision
+        imagePad = hasVision ? splash_single_special(tokenizer.handle, "<|image_pad|>") : -1
+        if hasVision {
+            guard imagePad >= 0, imagePad < tokenizer.count else {
+                throw SplashEngineError.invalid("Missing image pad token in the Splash vision vocabulary.")
+            }
+        }
+        let child = try SplashChild(root: package.root, context: contextSize, lanes: lanes, hasVision: hasVision)
         self.child = child
         let deadline = SplashLink.now + 300
         while true {
@@ -150,9 +174,9 @@ final class SplashEngine: @unchecked Sendable {
                 throw SplashEngineError.transport("Splash could not start (kind \(data[0]), required bytes \(data.u64(2)), budget bytes \(data.u64(10))).")
             }
             guard kind == 0x100, data.u32(0) == residents, data.u32(4) == contextSize,
-                  data[8] == 0, data.u32(9) == tokenizer.count, data.u32(13) > 0,
+                  data[8] == (hasVision ? 1 : 0), data.u32(9) == tokenizer.count, data.u32(13) > 0,
                   data.u32(17) > 0, data.count == 21 + 4 * data.u32(17) else {
-                throw SplashEngineError.transport("Splash READY did not confirm the exact text-only model, context and lanes.")
+                throw SplashEngineError.transport("Splash READY did not confirm the model, vision support, context and lanes.")
             }
             for i in 0..<data.u32(17) {
                 let stop = data.u32(21 + 4 * i)
@@ -167,9 +191,13 @@ final class SplashEngine: @unchecked Sendable {
 
     /// One whole frame at a time, from whichever request's thread. The engine reads its input on
     /// a thread of its own, so a write waits only on an engine that has stopped serving.
-    private func send(_ frame: Data, within seconds: Double) throws {
+    private func send(_ frame: Data, pixels: Data? = nil, within seconds: Double) throws {
         writing.lock(); defer { writing.unlock() }
-        do { try child.link.write(frame, until: SplashLink.now + seconds) }
+        let deadline = SplashLink.now + seconds
+        do {
+            try child.link.write(frame, until: deadline)
+            if let pixels { try child.link.write(pixels, until: deadline) }
+        }
         catch { child.stop(); throw error } // a partial frame desynchronizes every request
     }
 
@@ -194,7 +222,7 @@ final class SplashEngine: @unchecked Sendable {
     /// `onAccepted` runs once, before any text: when the engine starts the request, or has held it
     /// `verdictSeconds` without refusing it. A request the engine refuses sooner never reaches it.
     static let verdictSeconds = 1.0
-    func generate(_ prompt: SplashPrompt, maxTokens: Int, sampling s: SplashSampling, thinking: SplashThinking? = nil, cachePrompt: Bool = true,
+    func generate(_ prompt: SplashPrompt, images: [SplashImage] = [], maxTokens: Int, sampling s: SplashSampling, thinking: SplashThinking? = nil, cachePrompt: Bool = true,
                   cancelled: () -> Bool, onAccepted: (() throws -> Void)? = nil, onProgress: ((Int, UInt64) throws -> Void)? = nil,
                   onControl: ((String) throws -> Void)? = nil,
                   onText: (String) throws -> Void) throws -> SplashMetrics {
@@ -204,6 +232,16 @@ final class SplashEngine: @unchecked Sendable {
               thinking.map({ (1...maxTokens).contains($0.budget) }) ?? true,
               tokens.allSatisfy({ $0 >= 0 && $0 < tokenizer.count }) else {
             throw SplashEngineError.invalid("Invalid token IDs or request exceeds the Splash context.")
+        }
+        guard images.isEmpty || (hasVision && images.count <= SplashWire.maxImages) else {
+            throw SplashEngineError.invalid("This Splash package cannot serve the requested images.")
+        }
+        var end = 0
+        for image in images {
+            guard image.valid(in: tokens, after: end, pad: imagePad) else {
+                throw SplashEngineError.invalid("Invalid Splash image span or RGB grid.")
+            }
+            end = image.offset + image.tokens
         }
         guard s.temperature.isFinite, s.temperature == 0 || s.temperature >= Float.leastNormalMagnitude,
               s.topP > 0, s.topP <= 1, (0...1).contains(s.minP), UInt32(exactly: s.topK) != nil,
@@ -217,10 +255,10 @@ final class SplashEngine: @unchecked Sendable {
         defer { inbox.close(id); if !terminal { child.stop() } }
         let timeout: UInt64 = 3_600_000_000
         let deadline = SplashLink.now + Double(timeout) / 1e6
-        var frame = SplashWire.header(1, 122 + 4 * (tokens.count + (thinking == nil ? 0 : 1)))
+        var frame = SplashWire.header(1, 122 + 4 * (tokens.count + (thinking == nil ? 0 : 1)) + 40 * images.count)
         frame.integer(id); frame.integer(UInt8(1)); frame.integer(UInt8(0)) // normal priority, unconstrained
         frame.integer(UInt64(Date().timeIntervalSince1970 * 1e6) + timeout); frame.integer(timeout)
-        frame.integer(UInt32(maxTokens)); frame.integer(UInt32(tokens.count)); frame.integer(UInt32(0)) // no images
+        frame.integer(UInt32(maxTokens)); frame.integer(UInt32(tokens.count)); frame.integer(UInt32(images.count))
         frame.integer(s.temperature.bitPattern); frame.integer(s.topP.bitPattern); frame.integer(UInt32(s.topK))
         for value in [s.presencePenalty, s.frequencyPenalty, s.repetitionPenalty, s.minP] { frame.integer(value.bitPattern) }
         // Flags: return prefill progress, and strict thinking for a reply that starts in reasoning.
@@ -233,6 +271,7 @@ final class SplashEngine: @unchecked Sendable {
         frame.integer(UInt32(prompt.head))
         frame.integer(UInt32(0)) // No self-opening thinking tokens: Qwen4's template opens the block.
         tokens.withUnsafeBytes { frame.append(contentsOf: $0) } // arm64 macOS is little-endian
+        for image in images { image.appendSpan(to: &frame) }
         if thinking != nil { frame.integer(UInt32(tokenizer.endThink)) }
 
         try send(frame, within: 120)
@@ -270,6 +309,13 @@ final class SplashEngine: @unchecked Sendable {
                     terminal = true
                     throw callbackError ?? SplashRefusal(code: String(decoding: b[27..<(27 + b.u32(19))], as: UTF8.self), retryable: b[1] == 1,
                                                          promptTokens: tokens.count, fitsTokens: b[14] == 0 ? 0 : b.u32(15))
+                case 0x10b: // Start or resume needs only the images it could not restore.
+                    try SplashWire.respondToPixels(b, imageCount: images.count) { index in
+                        try cancelIfAsked()
+                        return cancel.sent == nil ? images[index].pixels : nil
+                    } send: { header, pixels in
+                        try send(header, pixels: pixels, within: 120)
+                    }
                 case 0x101:
                     guard cached == nil, b.u32(8) < residents, b.u32(12) <= b.u32(16), b.u32(16) <= tokens.count,
                           b[20] <= 2, b[21] <= 1, b[22] <= 3 else { throw SplashEngineError.frame }
@@ -313,13 +359,18 @@ final class SplashEngine: @unchecked Sendable {
                           cached != nil || (cancel.sent != nil && reason == 2 && emitted == 0),
                           b.u32(50) <= b.u32(46), b.u32(54) <= b.u32(46), b.u32(58) == 0 else { throw SplashEngineError.frame }
                     terminal = true
-                    if let callbackError { throw callbackError }
-                    guard reason != 2, cancel.sent == nil else { throw SplashEngineError.cancelled }
-                    try decoder.emit(final: true, onText)
-                    return SplashMetrics(promptTokens: tokens.count, cachedTokens: cached ?? 0, matchedTokens: matched, generatedTokens: emitted, firstBatchTokens: firstBatch,
-                                         promptMS: Double(b.u64(18)) / 1000, decodeMS: Double(b.u64(26)) / 1000, wallMS: Double(b.u64(34)) / 1000,
-                                         draftedTokens: b.u32(46), acceptedDraftTokens: b.u32(50), draftCycles: b.u32(54), deduplicatedTokens: b.u32(42),
-                                         finishReason: reason == 0 ? "stop" : "length")
+                    let stats = SplashMetrics(promptTokens: tokens.count, cachedTokens: cached ?? 0, matchedTokens: matched, generatedTokens: emitted, firstBatchTokens: firstBatch,
+                                              promptMS: Double(b.u64(18)) / 1000, decodeMS: Double(b.u64(26)) / 1000, wallMS: Double(b.u64(34)) / 1000,
+                                              draftedTokens: b.u32(46), acceptedDraftTokens: b.u32(50), draftCycles: b.u32(54), deduplicatedTokens: b.u32(42),
+                                              finishReason: reason == 0 ? "stop" : "length")
+                    do {
+                        if let callbackError { throw callbackError }
+                        guard reason != 2, cancel.sent == nil else { throw SplashEngineError.cancelled }
+                        try decoder.emit(final: true, onText)
+                    } catch let failure as SplashToolFailure {
+                        throw SplashRejectedCall(failure: failure, stats: stats)
+                    }
+                    return stats
                 default: throw SplashEngineError.frame
                 }
             }

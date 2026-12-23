@@ -5,17 +5,11 @@ import SwiftUI
 @MainActor struct ReleaseDetails<Version: Comparable & Codable>: View {
     @ObservedObject var updates: ReleaseUpdates<Version>
     let installedLabel: String, latestLabel: String, format: (Version) -> String
-    var showAutomaticStatus: Bool = true
 
     var body: some View {
         let hasUpdate = updates.availableBuild != nil
         VStack(alignment: .leading, spacing: 8) {
             VStack(alignment: .leading, spacing: 5) {
-                if showAutomaticStatus {
-                    LabeledContent("Automatic checks") {
-                        Text(updates.automatic ? "On · daily" : "Off").foregroundStyle(.secondary)
-                    }
-                }
                 LabeledContent(installedLabel) {
                     Text(verbatim: updates.installed.map(format) ?? "Unknown")
                         .monospacedDigit().foregroundStyle(.secondary)
@@ -228,8 +222,19 @@ struct PanelPreferences: View {
                 }.font(.callout)
             } else if kind == .login {
                 VStack(alignment: .leading, spacing: 4) {
-                    login(current()).padding(.vertical, 8).settingsRowHover()
-                    if form.loginError { Text(form.message).font(.caption).textSelection(.enabled).padding(.bottom, 8) }
+                    let status = current()
+                    SettingsSwitchRow("Open at login", icon: "person.crop.circle", isOn: Binding(
+                        get: { status.login == "On" },
+                        set: { enable in
+                            form.loginError = false
+                            apply(.login(enable: enable))
+                        }
+                    ))
+                    if form.loginError {
+                        Button("Open Login Items in System Settings") { SMAppService.openSystemSettingsLoginItems() }
+                            .buttonStyle(.link).padding(.vertical, 8).settingsRowHover()
+                        Text(form.message).font(.caption).textSelection(.enabled).padding(.bottom, 8)
+                    }
                 }
             } else {
                 caps()
@@ -282,21 +287,6 @@ struct PanelPreferences: View {
                 Text("Current limit unavailable.").font(.caption).foregroundStyle(.secondary)
             }
             if !form.message.isEmpty { Text(form.message).font(.caption).textSelection(.enabled) }
-        }
-    }
-
-    @ViewBuilder private func login(_ status: SettingsStatus) -> some View {
-        Toggle(isOn: Binding(get: { status.login == "On" }, set: { enable in
-            form.loginError = false
-            apply(.login(enable: enable))
-        })) {
-            HStack(spacing: 8) {
-                Image(systemName: "person.crop.circle").frame(width: 20).foregroundStyle(.secondary).accessibilityHidden(true)
-                Text("Open at login")
-            }
-        }.toggleStyle(SettingsToggleStyle())
-        if form.loginError {
-            Button("Open Login Items in System Settings") { SMAppService.openSystemSettingsLoginItems() }.buttonStyle(.link)
         }
     }
 

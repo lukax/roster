@@ -26,19 +26,34 @@ enum ClientSnippet: String, CaseIterable, Identifiable {
         return (context, min(32_768, max(1, context / 2)))
     }
 
-    static func openCodeModel(name: String, context: Int) -> [String: Any] {
+    static func openCodeModel(name: String, context: Int, capabilities: ModelCapabilities) -> [String: Any] {
         let limits = limits(context)
-        return ["name": name, "limit": ["context": limits.context, "output": limits.output]]
+        var model: [String: Any] = ["name": name, "limit": ["context": limits.context, "output": limits.output]]
+        if capabilities.vision == true {
+            model["attachment"] = true
+            model["modalities"] = ["input": ["text", "image"], "output": ["text"]]
+        }
+        model["tool_call"] = capabilities.tools
+        return model
     }
 
     static func openCodeProvider(baseURL: String, models: [String: [String: Any]]) -> [String: Any] {
         ["npm": "@ai-sdk/openai-compatible", "options": ["baseURL": baseURL, "apiKey": "roster-local"], "models": models]
     }
 
-    func render(modelID: String, baseURL: String, contextTokens: Int) -> String {
+    func render(modelID: String, baseURL: String, contextTokens: Int, capabilities: ModelCapabilities = .init()) -> String {
         switch self {
         case .omp:
             let (safeContext, maxTokens) = Self.limits(contextTokens)
+            let input = capabilities.vision == true ? "[text, image]" : "[text]"
+            // Copied configs intentionally request short non-thinking replies.
+            let thinking = capabilities.thinking == true ? """
+
+                    compat:
+                      extraBody:
+                        enable_thinking: false
+                        chat_template_kwargs: { enable_thinking: false }
+            """ : ""
             return """
             # ~/.omp/agent/models.yml
             providers:
@@ -49,17 +64,14 @@ enum ClientSnippet: String, CaseIterable, Identifiable {
                 api: openai-completions
                 models:
                   - id: \(json(modelID))
-                    reasoning: false
-                    compat:
-                      extraBody:
-                        enable_thinking: false
-                        chat_template_kwargs: { enable_thinking: false }
+                    input: \(input)
+                    reasoning: false\(thinking)
                     contextWindow: \(safeContext)
                     maxTokens: \(maxTokens)
             # Recommended: omp config set compaction.summaryMaxTokens \(safeContext * 2 / 5)
             """
         case .openCode:
-            let model = Self.openCodeModel(name: modelID, context: contextTokens)
+            let model = Self.openCodeModel(name: modelID, context: contextTokens, capabilities: capabilities)
             let provider = Self.openCodeProvider(baseURL: baseURL, models: [modelID: model])
             let data = try! JSONSerialization.data(withJSONObject: ["provider": ["roster": provider]],
                                                    options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
