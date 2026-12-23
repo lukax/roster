@@ -125,7 +125,7 @@ import Combine
         }
     }
     func entryIDs(for item: Item) -> Set<String> {
-        guard item.source.catalogSelection != nil else { return [] }
+        if case .starter(let id) = item.source { return [id] }
         if let entries = cachedEntries[item.id] { return entries }
         let entries = item.source.installations.reduce(into: Set<String>()) {
             $0.formUnion(Hub.selectedEntryIDs($1.0, paths: $1.1))
@@ -138,10 +138,7 @@ import Combine
     // may include this installed quant alongside other files not installed yet.
     private var removing: String?
     var blocksUpdateRestart: Bool { !tasks.isEmpty || removing != nil }
-    private func includes(_ item: Item, modelID: String) -> Bool {
-        item.source.matches(.starter(modelID)) || entryIDs(for: item).contains(modelID)
-    }
-    func hasDownload(for modelID: String) -> Bool { items.contains { includes($0, modelID: modelID) } }
+    func hasDownload(for modelID: String) -> Bool { items.contains { entryIDs(for: $0).contains(modelID) } }
     func reserveRemoval(_ id: String) -> Bool {
         guard removing == nil, !hasDownload(for: id) else { return false }
         removing = id; return true
@@ -158,7 +155,7 @@ import Combine
     func resume(_ id: UUID) { begin(id, resumed: true) }
     private func begin(_ id: UUID, resumed: Bool) {
         guard tasks[id] == nil, let i = items.firstIndex(where: { $0.id == id }) else { return }
-        if let removing, includes(items[i], modelID: removing) {
+        if let removing, entryIDs(for: items[i]).contains(removing) {
             items[i].state = .failed
             items[i].error = "Model removal is in progress. Retry this download when removal finishes."
             persist(userAction: true); return

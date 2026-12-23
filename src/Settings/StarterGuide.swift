@@ -37,7 +37,6 @@ struct StarterGuide: View {
     @AppStorage("autoStartModel") private var autoStartID: String?
     @AppStorage("modelIdleMinutes") private var idleMinutes = 15
     @AppStorage(LocalModelRouter.enabledKey) private var unifiedRouter = true
-    @AppStorage(LocalModelRouter.toolRepairKey) private var toolRepair = true
     @ObservedObject private var router = LocalModelRouter.shared
     @ObservedObject private var repairSession = RepairSession.shared
     let models: [PanelModel]
@@ -52,182 +51,209 @@ struct StarterGuide: View {
     private final class Search: ObservableObject { @Published var text = "" }
     @StateObject private var search = Search()
     @FocusState private var filterFocused: Bool
-    var body: some View {
-            let runtime = StarterSetup.hasRuntime
-            let api = APISetup(models: models, runtime: runtime)
-            let term = search.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            let matches: (String) -> Bool = { term.isEmpty || $0.localizedCaseInsensitiveContains(term) }
-            let runtimeMatch = matches("Auto updates llama.cpp runtime installed build latest stable check now automatic checks Roster app updates GitHub releases")
-            let prefs = matches("Preferences GPU memory budget Panel transparency appearance opacity backdrop glass Workspace folder access Auto-start last model Sleep idle models Open at login Global shortcuts hotkey Quick Ask Ask About Selection selected text Services Accessibility Unified API router Tool-call JSON repair")
-            let autopilotMatch = matches("Autopilot Hybrid routing Local Only Local-First Shield cloud escalation Anthropic OpenAI API key savings ledger")
-            let connectionMatch = matches("Model connections omp plugin Connect OpenCode Claude Code Codex roster CLI role aliases deep")
-            let services = runtimeMatch || connectionMatch || matches("Local services Repair assistant Model API Web UI server Component checks Native MLX worker External llama.cpp servers") || LocalComponent.allCases.contains { matches($0.title) }
-            let listed = models.filter { matches("Model Controls") || $0.matchesFilter(term) }.sorted { $0.endpointVerified && !$1.endpointVerified }
-            VStack(alignment: .leading, spacing: 16) {
-                PanelSearchField(text: $search.text)
-                    .focused($filterFocused).onAppear { filterFocused = true }
-                if prefs {
-                PanelSection("Preferences", symbol: "slider.horizontal.3") {
-                VStack(alignment: .leading, spacing: 0) {
-                    PanelPreferences(kind: .memory, current: settings, changed: changed)
-                    Divider()
-                    PanelTransparencyRow()
-                    Divider()
-                    SettingsSwitchRow("Workspace folder access", icon: "folder.badge.gearshape", isOn: Binding(
-                        get: { WorkspaceFolder.accessEnabled },
-                        set: {
-                            WorkspaceFolder.accessEnabled = $0
-                            changed()
-                        }
-                    ))
-                    .help("Allow Workspace to read its shared folder and propose new files for your review. Turning this off closes the open Workspace without forgetting saved folders.")
-                    Divider()
-                    SettingsSwitchRow("Auto-start last model", icon: "play.circle", isOn: Binding(
-                        get: { autoStartID != nil }, set: { autoStartID = $0 ? "last" : nil }
-                    ))
-                    .help("Start the last used model when the app opens.")
-                    Divider()
-                    PanelPreferences(kind: .login, current: settings, changed: changed)
-                    Divider()
-                    HStack(spacing: 8) {
-                        Image(systemName: "moon").frame(width: 20).foregroundStyle(.secondary).accessibilityHidden(true)
-                        Text("Sleep idle models")
-                        Spacer()
-                        Picker("Sleep idle models", selection: $idleMinutes) {
-                            Text("Never").tag(0)
-                            ForEach([5, 15, 30, 60], id: \.self) { Text("\($0) min").tag($0) }
-                        }.labelsHidden().fixedSize()
-                    }.padding(.vertical, 8).settingsRowHover().help("Release model memory after inactivity. A message wakes the model. Changes apply on the next model start.")
-                    Divider()
-                    GlobalShortcutsRow()
-                    Divider()
-                    UnifiedRouterRow(enabled: Binding(get: { unifiedRouter }, set: { enabled in
-                        unifiedRouter = enabled
-                        changed()
-                    }), router: router, changed: changed)
-                    if unifiedRouter {
-                        Divider()
-                        SettingsSwitchRow("Tool-call JSON repair", icon: "wrench.and.screwdriver", isOn: $toolRepair)
-                            .help("Normalize minor malformed tool-call JSON and leaked <tool_call> tags in non-streaming router responses.")
-                    }
-                }.font(.callout).settingsGroup()
-                }
-                }
-
-                if autopilotMatch {
-                    AutopilotSettingsSection(router: router)
-                }
-
-                if !listed.isEmpty || matches("Model Controls") {
-                    PanelSection("Model Controls", symbol: "cpu") {
-                        if listed.isEmpty {
-                            Text("No models in the library.").font(.callout).foregroundStyle(.secondary)
-                                .padding(12).frame(maxWidth: .infinity, alignment: .leading).rowSurface()
-                        } else {
-                            VStack(spacing: 0) {
-                                ForEach(listed) { model in
-                                    setting(model.name, value: model.endpointVerified ? model.chatReadiness : "",
-                                            icon: model.icon, dot: model.endpointVerified ? model.tint : nil) { openModel(model.id) }
-                                    if model.id != listed.last?.id { Divider() }
-                                }
-                            }.font(.callout).settingsGroup()
-                        }
-                    }
-                } else if !prefs && !services && !autopilotMatch {
-                    PanelEmptyState(symbol: "magnifyingglass", title: "No matching settings",
-                                    detail: "Try a shorter term such as “memory”, “models” or “connection”.") {
-                        Button("Clear search") { search.text = "" }.buttonStyle(.bordered).controlSize(.small)
-                    }.rowSurface()
-                }
-                if services {
-                PanelSection("Local services", symbol: "wrench.and.screwdriver") {
-                VStack(alignment: .leading, spacing: 0) {
-                    ServiceRow("Roster app", status: rosterAppRow.status, icon: "macwindow", color: rosterAppRow.color) {
-                        rosterAppUpdateDetails
-                    }
-                    Divider()
-                    component(.server)
-                    Divider()
-                    let hasMLX = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/mlx-worker").path
-                    let mlxReady = FileManager.default.isExecutableFile(atPath: hasMLX)
-                    let showChecks = !term.isEmpty && matches("Component checks")
-                    if !mlxReady || showChecks || (!term.isEmpty && matches("Native MLX worker")) {
-                        ServiceRow("Native MLX worker", status: mlxReady ? "Ready" : "Not bundled", icon: "bolt.horizontal", color: mlxReady ? .green : .secondary) {
-                            Text(mlxReady
-                                 ? "Signed native mlx-swift worker is bundled for Apple Silicon MLX models."
-                                 : "Optional native MLX worker is not bundled in this build. Run packaging/build-mlx-worker.sh to include it.")
-                        }
-                        Divider()
-                    }
-                    ServiceRow("Model connections", status: api.rawValue, icon: "cable.connector", color: api == .serving ? .green : api == .failed || api == .missingRuntime ? .red : .secondary, revealForSearch: !term.isEmpty && connectionMatch) {
-                        Text(api.detail)
-                        ForEach(models.filter { PanelModel.registered($0.state) }) { model in
-                            let url = model.endpointVerified ? URL(string: "http://127.0.0.1:\(model.port)/") : nil
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(model.name + " · " + model.caption).fontWeight(.medium)
-                                if let url {
-                                    Text(verbatim: url.appendingPathComponent("v1").absoluteString)
-                                        .font(.caption.monospaced()).textSelection(.enabled)
-                                }
-                                HStack {
-                                    if let url, model.offersWorkerWebUI { Link("Open Web UI", destination: url) }
-                                    Button("Restart server…") { restart(model.id) }
-                                        .disabled(busy || model.needsSetup)
-                                }.controlSize(.small)
-                            }
-                        }
-                        Divider()
-                        HStack(spacing: 8) {
-                            Button(ompConnection.busy ? "Checking omp…" : "Set up omp plugin") { ompConnection.setUp(manual: true) }
-                                .controlSize(.small).disabled(ompConnection.busy || !inventory.healthy)
-                            Text("omp plugin: \(ompConnection.statusLabel)").font(.caption).foregroundStyle(.secondary)
-                        }
-                        if !ompConnection.busy && !ompConnection.message.isEmpty {
-                            Text(ompConnection.message).textSelection(.enabled)
-                        }
-                        Divider()
-                        OpenCodeConnectionRow(router: router, routerEnabled: unifiedRouter)
-                        Divider()
-                        RosterCLIConnectionRow()
-                        Divider()
-                        RoleAliasesEditor(models: models, changed: changed)
-                    }
-                    Divider()
-                    if externalServers != "None detected" || (!term.isEmpty && matches("External llama.cpp servers")) {
-                        ServiceRow("External llama.cpp servers", status: externalSummary, icon: "network", color: .secondary) {
-                            Text(verbatim: externalServers).font(.caption.monospaced()).textSelection(.enabled)
-                            Text("Servers under your account, managed outside this app. Roster won’t stop or restart them.")
-                        }
-                        Divider()
-                    }
-                    ForEach(LocalComponent.allCases, id: \.self) { item in
-                        if item != .server && (inventory.result(for: item).state == .failed || showChecks || (!term.isEmpty && matches(item.title))) {
-                            component(item)
-                            Divider()
-                        }
-                    }
-                    setting("Repair assistant", value: repairSession.ready ? "Ready" : "Not connected", icon: "stethoscope", action: repair)
-                        .font(.callout)
-                }.settingsGroup()
-                }.id("local-services")
-                }
-
-            }.panelColumn().padding(16)
-                .background {
-                    Button("") { filterFocused = true }
-                        .keyboardShortcut("f", modifiers: .command)
-                        .hidden()
-                }
+    private enum Preference: String, CaseIterable {
+        case memory = "Custom GPU memory budget memory limit apply administrator approval"
+        case transparency = "Panel transparency level reset transparency appearance opacity backdrop glass"
+        case workspace = "Workspace folder access"
+        case autoStart = "Auto-start last model"
+        case login = "Open at login"
+        case sleep = "Sleep idle models inactivity"
+        case shortcuts = "Global shortcuts hotkeys Quick Ask Ask About Selection selected text Services Accessibility Spotlight record clear conflict"
+        case router = "Unified API router status router port reset port retry endpoint copy router URL copy URL tool-call JSON repair tool call JSON repair"
     }
 
-    private func automaticUpdatesRow(_ title: String) -> some View {
-        SettingsSwitchRow(title, icon: "arrow.triangle.2.circlepath", isOn: Binding(
+    private enum Service: String, CaseIterable {
+        case updates = "Auto updates automatic updates automatic checks Roster app updates installed version latest release GitHub releases llama.cpp runtime updates llama.cpp server updates installed build latest stable build check now"
+        case connections = "Model connections integrations model API open Web UI restart server Set up omp plugin Connect OpenCode Claude Code Codex install roster CLI remove CLI link role aliases code fast deep vision"
+        case external = "External llama.cpp servers"
+        case checks = "Component checks diagnostics refresh check again copy report recovery copy offline restore command copy reinstall instructions Native MLX worker"
+        case repair = "Repair assistant"
+    }
+
+    var body: some View {
+        let term = search.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let searching = !term.isEmpty
+        let matches: (String) -> Bool = { !searching || $0.localizedCaseInsensitiveContains(term) }
+        let preferences = matches("Preferences") ? Preference.allCases : Preference.allCases.filter { matches($0.rawValue) }
+        let autopilotMatch = matches("Autopilot Hybrid routing Local Only Local-First Shield cloud escalation Anthropic OpenAI API key savings ledger reset stats")
+        let allServices = matches("Local services")
+        let services = Service.allCases.filter { service in
+            if service == .external && externalServers == "None detected" {
+                return searching && matches(service.rawValue)
+            }
+            if allServices || matches(service.rawValue) { return true }
+            return service == .checks && LocalComponent.allCases.contains { $0 != .server && matches($0.title) }
+        }
+        let listed = models.filter { matches("Model Controls") || $0.matchesFilter(term) }.sorted { $0.endpointVerified && !$1.endpointVerified }
+        VStack(alignment: .leading, spacing: 16) {
+            PanelSearchField(text: $search.text)
+                .focused($filterFocused).onAppear { filterFocused = true }
+            if !preferences.isEmpty {
+                PanelSection("Preferences", symbol: "slider.horizontal.3") {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(preferences, id: \.self) { item in
+                            if item != preferences.first { Divider().padding(.leading, 28) }
+                            preference(item, revealForSearch: searching && matches(item.rawValue))
+                        }
+                    }.font(.callout).settingsGroup()
+                }
+            }
+            if autopilotMatch {
+                AutopilotSettingsSection(router: router, revealForSearch: searching && matches("cloud escalation Anthropic OpenAI API key"))
+            }
+
+            if !listed.isEmpty || matches("Model Controls") {
+                PanelSection("Model Controls", symbol: "cpu") {
+                    if listed.isEmpty {
+                        Text("No models in the library.").font(.callout).foregroundStyle(.secondary)
+                            .padding(12).frame(maxWidth: .infinity, alignment: .leading).rowSurface()
+                    } else {
+                        VStack(spacing: 0) {
+                            ForEach(listed) { model in
+                                setting(model.name, value: model.endpointVerified ? model.chatReadiness : "",
+                                        icon: model.icon, dot: model.endpointVerified ? model.tint : nil) { openModel(model.id) }
+                                if model.id != listed.last?.id { Divider().padding(.leading, 28) }
+                            }
+                        }.font(.callout).settingsGroup()
+                    }
+                }
+            } else if preferences.isEmpty && services.isEmpty && !autopilotMatch {
+                PanelEmptyState(symbol: "magnifyingglass", title: "No matching settings",
+                                detail: "Try a shorter term such as “memory”, “models” or “connection”.") {
+                    Button("Clear search") { search.text = "" }.buttonStyle(.bordered).controlSize(.small)
+                }.rowSurface()
+            }
+            if !services.isEmpty {
+                PanelSection("Local services", symbol: "wrench.and.screwdriver") {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(services, id: \.self) { item in
+                            if item != services.first { Divider().padding(.leading, 28) }
+                            let reveal = searching && (!allServices || matches(item.rawValue))
+                            switch item {
+                            case .updates:
+                                automaticUpdatesRow
+                                Divider().padding(.leading, 28)
+                                ServiceRow("Roster app", status: rosterAppRow.status, icon: "macwindow",
+                                           color: rosterAppRow.color, revealForSearch: reveal) {
+                                    rosterAppUpdateDetails
+                                }
+                                Divider().padding(.leading, 28)
+                                component(.server, showReleases: true, revealForSearch: reveal)
+                            case .connections:
+                                connections(revealForSearch: reveal)
+                            case .external:
+                                ServiceRow("External llama.cpp servers", status: externalSummary, icon: "network",
+                                           color: .secondary, revealForSearch: reveal) {
+                                    Text(verbatim: externalServers).font(.caption.monospaced()).textSelection(.enabled)
+                                    Text("Servers under your account, managed outside this app. Roster won’t stop or restart them.")
+                                }
+                            case .checks:
+                                componentChecks(includeServer: !services.contains(.updates), revealForSearch: reveal)
+                            case .repair:
+                                setting("Repair assistant", value: repairSession.ready ? "Ready" : "Not connected",
+                                        icon: "stethoscope", action: repair)
+                            }
+                        }
+                    }.font(.callout).settingsGroup()
+                }.id("local-services")
+            }
+        }.panelColumn().padding(16)
+            .background {
+                Button("") { filterFocused = true }
+                    .keyboardShortcut("f", modifiers: .command)
+                    .hidden()
+            }
+    }
+
+    @ViewBuilder private func preference(_ item: Preference, revealForSearch: Bool) -> some View {
+        switch item {
+        case .memory:
+            PanelPreferences(kind: .memory, current: settings, changed: changed, revealForSearch: revealForSearch)
+        case .transparency:
+            PanelTransparencyRow(revealForSearch: revealForSearch)
+        case .workspace:
+            SettingsSwitchRow("Workspace folder access", icon: "folder.badge.gearshape", isOn: Binding(
+                get: { WorkspaceFolder.accessEnabled },
+                set: {
+                    WorkspaceFolder.accessEnabled = $0
+                    changed()
+                }
+            ))
+            .help("Allow Workspace to read its shared folder and propose new files for your review. Turning this off closes the open Workspace without forgetting saved folders.")
+        case .autoStart:
+            SettingsSwitchRow("Auto-start last model", icon: "play.circle", isOn: Binding(
+                get: { autoStartID != nil }, set: { autoStartID = $0 ? "last" : nil }
+            ))
+            .help("Start the last used model when the app opens.")
+        case .login:
+            PanelPreferences(kind: .login, current: settings, changed: changed)
+        case .sleep:
+            HStack(spacing: 8) {
+                Image(systemName: "moon").frame(width: 20).foregroundStyle(.secondary).accessibilityHidden(true)
+                Text("Sleep idle models")
+                Spacer()
+                Picker("Sleep idle models", selection: $idleMinutes) {
+                    Text("Never").tag(0)
+                    ForEach([5, 15, 30, 60], id: \.self) { Text("\($0) min").tag($0) }
+                }.labelsHidden().controlSize(.small).fixedSize()
+            }.padding(.vertical, 8).settingsRowHover().help("Release model memory after inactivity. A message wakes the model. Changes apply on the next model start.")
+        case .shortcuts:
+            GlobalShortcutsRow(revealForSearch: revealForSearch)
+        case .router:
+            UnifiedRouterRow(enabled: Binding(get: { unifiedRouter }, set: { enabled in
+                unifiedRouter = enabled
+                changed()
+            }), router: router, revealForSearch: revealForSearch, changed: changed)
+        }
+    }
+
+    private func connections(revealForSearch: Bool) -> some View {
+        let api = APISetup(models: models, runtime: StarterSetup.hasRuntime)
+        return ServiceRow("Model connections", status: api.rawValue, icon: "cable.connector",
+                          color: api == .serving ? .green : api == .failed || api == .missingRuntime ? .red : .secondary,
+                          revealForSearch: revealForSearch) {
+            Text(api.detail)
+            ForEach(models.filter { PanelModel.registered($0.state) }) { model in
+                let url = model.endpointVerified ? URL(string: "http://127.0.0.1:\(model.port)/") : nil
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(model.name + " · " + model.caption).fontWeight(.medium)
+                    if let url {
+                        Text(verbatim: url.appendingPathComponent("v1").absoluteString)
+                            .font(.caption.monospaced()).textSelection(.enabled)
+                    }
+                    HStack {
+                        if let url, model.offersWorkerWebUI { Link("Open Web UI", destination: url) }
+                        Button("Restart server…") { restart(model.id) }
+                            .disabled(busy || model.needsSetup)
+                    }.controlSize(.small)
+                }
+            }
+            Divider()
+            HStack(spacing: 8) {
+                Button(ompConnection.busy ? "Checking omp…" : "Set up omp plugin") { ompConnection.setUp(manual: true) }
+                    .controlSize(.small).disabled(ompConnection.busy || !inventory.healthy)
+                Text("omp plugin: \(ompConnection.statusLabel)").font(.caption).foregroundStyle(.secondary)
+            }
+            if !ompConnection.busy && !ompConnection.message.isEmpty {
+                Text(ompConnection.message).textSelection(.enabled)
+            }
+            Divider()
+            OpenCodeConnectionRow(router: router, routerEnabled: unifiedRouter)
+            Divider()
+            RosterCLIConnectionRow()
+            Divider()
+            RoleAliasesEditor(models: models, changed: changed)
+        }
+    }
+
+    private var automaticUpdatesRow: some View {
+        SettingsSwitchRow("Auto updates", icon: "arrow.triangle.2.circlepath", isOn: Binding(
             get: { autoUpdates },
             set: {
                 AutoUpdates.set($0, in: .standard, runtime: updates, app: appUpdates)
                 installer.consider($0 ? appUpdates.availableBuild : nil)
             }
-        ), detail: "Checks Roster and llama.cpp daily. Roster updates automatically when idle. llama.cpp updates are notifications only.")
+        ), detail: "Checks daily. Roster installs app updates when idle. For llama.cpp, Roster only notifies you.")
         .foregroundStyle(.primary)
         .help("Roster restarts when idle to install verified app updates. Running models stay online.")
     }
@@ -240,28 +266,75 @@ struct StarterGuide: View {
                 Label(status, systemImage: "arrow.down.circle")
                     .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             }
-            Divider()
-            automaticUpdatesRow("Auto updates")
         }
     }
 
-    @ViewBuilder private func component(_ item: LocalComponent) -> some View {
+    private func componentChecks(includeServer: Bool, revealForSearch: Bool) -> some View {
+        let failed = LocalComponent.allCases.filter { inventory.result(for: $0).state == .failed }
+        let summary = inventory.checking ? "Checking…" : !failed.isEmpty ? "\(failed.count) failed" :
+            inventory.healthy ? "Ready" : "Not checked"
+        let worker = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/mlx-worker")
+        let mlxReady = FileManager.default.isExecutableFile(atPath: worker.path)
+        return VStack(alignment: .leading, spacing: 0) {
+            ServiceRow("Component checks", status: summary, icon: "checklist",
+                       color: !failed.isEmpty ? .red : inventory.healthy ? .green : .secondary,
+                       revealForSearch: revealForSearch) {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(LocalComponent.allCases, id: \.self) { item in
+                        if (item != .server || includeServer) && !failed.contains(item) {
+                            component(item)
+                            Divider().padding(.leading, 28)
+                        }
+                    }
+                    if mlxReady { mlxWorker(ready: true, revealForSearch: revealForSearch) }
+                    if inventory.hasKit { ComponentRecoveryButton(hasKit: true).controlSize(.small) }
+                }.foregroundStyle(.primary)
+            }
+            ForEach(failed, id: \.self) { item in
+                if item != .server || includeServer {
+                    Divider().padding(.leading, 28)
+                    component(item)
+                }
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) { ComponentCheckButtons(inventory: inventory) }
+                if !failed.isEmpty { ComponentRecoveryButton(hasKit: false) }
+            }.controlSize(.small).padding(.leading, 28).padding(.bottom, 8)
+            if !mlxReady {
+                Divider().padding(.leading, 28)
+                mlxWorker(ready: false, revealForSearch: revealForSearch)
+            }
+        }
+    }
+
+    private func mlxWorker(ready: Bool, revealForSearch: Bool) -> some View {
+        ServiceRow("Native MLX worker", status: ready ? "Ready" : "Not bundled",
+                   icon: "bolt.horizontal", color: ready ? .green : .secondary,
+                   revealForSearch: revealForSearch) {
+            Text(ready
+                 ? "Signed native mlx-swift worker is bundled for Apple Silicon MLX models."
+                 : "Optional native MLX worker is not bundled in this build. Run packaging/build-mlx-worker.sh to include it.")
+        }
+    }
+
+    private func component(_ item: LocalComponent, showReleases: Bool = false, revealForSearch: Bool = false) -> some View {
         let check = inventory.result(for: item)
-        let update = item == .server && check.state == .ready ? updates.availableBuild : nil
+        let update = showReleases && check.state == .ready ? updates.availableBuild : nil
         let status = inventory.checking ? "Checking…" : update.map { "Update available · b\($0)" } ?? check.state.rawValue
-        VStack(alignment: .leading, spacing: 0) {
-            if item == .server {
-                ServiceRow(item.title, status: status, icon: item.icon, color: update == nil ? check.state.color : .orange) {
-                    automaticUpdatesRow("Automatic checks")
+        return VStack(alignment: .leading, spacing: 0) {
+            if showReleases {
+                ServiceRow(item.title, status: status, icon: item.icon, color: update == nil ? check.state.color : .orange,
+                           revealForSearch: revealForSearch) {
                     ReleaseDetails(updates: updates, installedLabel: "Installed build", latestLabel: "Latest stable build", format: { "b\($0)" })
                 }
             } else {
                 ServiceLabel(title: item.title, status: status, icon: item.icon, color: check.state.color)
                     .accessibilityElement(children: .combine)
             }
-            if check.state == .failed {
+            if check.state == .failed || (!showReleases && check.state == .notChecked && inventory.hasChecked) {
                 Text(verbatim: check.detail)
-                    .font(.caption).foregroundStyle(.secondary).padding(.leading, 28).padding(.bottom, 8)
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled).padding(.leading, 28).padding(.bottom, 8)
             }
         }
         .contentShape(Rectangle())
@@ -306,57 +379,76 @@ struct StarterGuide: View {
 
 private struct GlobalShortcutsRow: View {
     @ObservedObject private var hotkey = GlobalHotkey.shared
+    let revealForSearch: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             SettingsSwitchRow("Global shortcuts", icon: "command",
                               isOn: Binding(get: { hotkey.enabled }, set: hotkey.setEnabled))
                 .help("Turn off both shortcuts without forgetting their keys.")
-            if hotkey.enabled { choices.padding(.bottom, 8) }
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(GlobalHotkey.Action.allCases, id: \.self) { action in
+                    Divider()
+                    assignment(action).padding(.vertical, 8)
+                }
+                if hotkey.enabled || revealForSearch {
+                    instructions.padding(.bottom, 8)
+                }
+            }.padding(.leading, 28)
         }
         .onDisappear { hotkey.cancelRecording() }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in hotkey.cancelRecording() }
     }
 
-    private var choices: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(GlobalHotkey.Action.allCases, id: \.self) { action in
-                let shortcut = hotkey.shortcut(for: action)
-                let label = shortcut?.label ?? "Off"
-                let failure = hotkey.failures[action]
-                let controls = HStack(spacing: 6) {
+    private func assignment(_ action: GlobalHotkey.Action) -> some View {
+        let active = hotkey.shortcut(for: action)
+        let saved = active ?? hotkey.savedShortcut(for: action)
+        let label = saved?.label ?? "Not set"
+        let failure = hotkey.failures[action]
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text(action.title)
+                Spacer(minLength: 0)
+                if active != nil { StatusDot(color: .green, size: 6) }
+                Text(saved == nil ? label : active != nil ? "Active · \(label)" : "Saved · \(label)")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize()
+            }.accessibilityElement(children: .combine)
+            if hotkey.enabled || revealForSearch {
+                HStack(spacing: 6) {
                     if hotkey.recording == action {
                         Text("Press keys…").foregroundStyle(.secondary)
                         Button("Cancel") { hotkey.cancelRecording() }
                             .accessibilityLabel("Cancel recording for \(action.title)")
                     } else {
-                        Text(label).foregroundStyle(.secondary)
-                        if shortcut == nil {
+                        if saved == nil {
                             Button("Use \(action.suggestion.label)") { hotkey.apply(action.suggestion, to: action) }
                                 .accessibilityLabel("Use \(action.suggestion.label) for \(action.title)")
+                        } else if hotkey.enabled && active == nil {
+                            Button("Retry") { hotkey.apply(saved, to: action) }
+                                .accessibilityLabel("Retry shortcut for \(action.title)")
                         }
                         Button("Record…") { hotkey.startRecording(action) }
                             .accessibilityLabel("Record global shortcut for \(action.title)")
                             .accessibilityValue(label)
                             .accessibilityHint("Press two modifiers and a typing key, or a modifier and Space. Escape cancels.")
-                        if shortcut != nil || failure != nil {
+                        if saved != nil || failure != nil {
                             Button("Clear") { hotkey.apply(nil, to: action) }
                                 .accessibilityLabel("Clear shortcut for \(action.title)")
                         }
                     }
-                }.controlSize(.small).fixedSize()
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 6) {
-                        Text(action.title).fixedSize()
-                        Spacer(minLength: 0)
-                        controls
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(action.title)
-                        controls
-                    }
-                }
-                if let failure { Text(failure).font(.caption).foregroundStyle(.orange) }
+                }.controlSize(.small).disabled(!hotkey.enabled)
+            }
+            if let failure {
+                Text(failure).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var instructions: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !hotkey.enabled {
+                Text("Turn on Global shortcuts to use or change these keys.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             if hotkey.recording != nil {
                 Text("Press two modifiers and a letter, number or symbol, or press ⌃, ⌥ or ⌘ with Space. Esc cancels.")
@@ -379,93 +471,133 @@ private struct GlobalShortcutsRow: View {
 }
 
 private struct UnifiedRouterRow: View {
-    private final class CopyState: ObservableObject {
+    private final class Form: ObservableObject {
         @Published var copied = false
-        @Published var editingPort = false
-        @Published var portText = ""
+        @Published var draft: String?
         @Published var portError = ""
     }
-    @StateObject private var copyState = CopyState()
+    @StateObject private var form = Form()
+    @AppStorage(LocalModelRouter.toolRepairKey) private var toolRepair = true
     @Binding var enabled: Bool
     @ObservedObject var router: LocalModelRouter
+    let revealForSearch: Bool
     let changed: () -> Void
 
-    private var help: String {
-        let detail = enabled ? (router.running ? router.baseURLString : (router.lastError ?? "Starting router…")) : "Only accessible on this Mac."
-        return "List installed models at one local API address. Browsing does not load a model; the first completion request can start it after a memory check. \(detail)"
-    }
-
-    private func applyPort() {
-        let trimmed = copyState.portText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let value = Int(trimmed), (1024...65535).contains(value) else {
-            copyState.portError = "Enter a port from 1024 to 65535."
-            return
-        }
-        UserDefaults.standard.set(value, forKey: LocalModelRouter.portKey)
-        copyState.portError = ""
-        copyState.editingPort = false
-        changed()
+    private var status: (label: String, color: Color) {
+        if !enabled { return ("Off", .secondary) }
+        if router.running { return ("Running", .green) }
+        if router.lastError != nil { return ("Failed", .red) }
+        return ("Starting…", .orange)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            SettingsSwitchRow("Unified API router", icon: "arrow.triangle.branch", isOn: $enabled)
+                .help("List installed models at one address on this Mac. The first completion request can start a model after a memory check.")
+            if enabled || revealForSearch {
+                VStack(alignment: .leading, spacing: 0) {
+                    Divider()
+                    HStack(spacing: 8) {
+                        Text("Status")
+                        Spacer(minLength: 4)
+                        StatusDot(color: status.color, size: 6)
+                        Text(status.label).foregroundStyle(.secondary)
+                        if enabled && router.lastError != nil {
+                            Button("Retry", action: changed)
+                                .help("Try starting the router again on port \(String(router.port)).")
+                        }
+                    }.padding(.vertical, 8)
+                    if !enabled {
+                        Text("Turn on Unified API router to use these settings.")
+                            .font(.caption).foregroundStyle(.secondary).padding(.bottom, 8)
+                    } else if let error = router.lastError {
+                        Text(verbatim: error).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true).padding(.bottom, 8)
+                    }
+                    Divider()
+                    portEditor.padding(.vertical, 8).disabled(!enabled)
+                    Divider()
+                    endpoint.padding(.vertical, 8)
+                    Divider()
+                    Toggle("Tool-call JSON repair", isOn: $toolRepair)
+                        .toggleStyle(SettingsToggleStyle()).padding(.vertical, 8).settingsRowHover()
+                        .disabled(!enabled).opacity(enabled ? 1 : 0.5)
+                        .help("Normalize minor malformed tool-call JSON and leaked <tool_call> tags in non-streaming router responses.")
+                }.controlSize(.small).padding(.leading, 28)
+            }
+        }.onChange(of: enabled) { _, _ in cancelEdit() }
+    }
+
+    private var endpoint: some View {
+        VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    Image(systemName: "arrow.triangle.branch").frame(width: 20).foregroundStyle(.secondary)
-                    Text("Unified API router").lineLimit(1)
-                    Spacer(minLength: 0)
-                }.contentShape(Rectangle()).onTapGesture { enabled.toggle() }.accessibilityHidden(true)
-                if enabled {
-                    StatusDot(color: router.running ? .green : .orange, size: 6)
-                    Button(":\(router.port)") {
-                        copyState.portText = "\(router.port)"
-                        copyState.portError = ""
-                        copyState.editingPort.toggle()
-                    }
-                    .buttonStyle(.borderless).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    .help("Change unified router port")
-                    if router.running {
-                        Button {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(router.baseURLString, forType: .string)
-                            copyState.copied = true
-                        } label: {
-                            Image(systemName: copyState.copied ? "checkmark" : "doc.on.doc")
-                                .contentTransition(.symbolEffect(.replace))
-                        }
-                        .buttonStyle(.borderless).controlSize(.small)
-                        .accessibilityLabel("Copy router URL").help("Copy \(router.baseURLString)")
-                        .task(id: copyState.copied) {
-                            guard copyState.copied else { return }
-                            try? await Task.sleep(for: .seconds(1.5))
-                            copyState.copied = false
-                        }
-                    }
+                Text("Endpoint")
+                Spacer(minLength: 4)
+                Button(form.copied ? "Copied" : "Copy URL") {
+                    NSPasteboard.general.clearContents()
+                    form.copied = NSPasteboard.general.setString(router.baseURLString, forType: .string)
                 }
-                Toggle("Unified API router", isOn: $enabled)
-                    .labelsHidden().toggleStyle(.switch).controlSize(.small).accessibilityHint(help)
-            }.padding(.vertical, 8).settingsRowHover()
-            if enabled && copyState.editingPort {
-                HStack(spacing: 6) {
-                    TextField("11435", text: $copyState.portText)
-                        .textFieldStyle(.roundedBorder).frame(width: 76).font(.caption.monospacedDigit())
-                        .onSubmit(applyPort)
+                .disabled(!enabled || !router.running)
+                .accessibilityLabel(form.copied ? "Router URL copied" : "Copy router URL")
+                .help("Copy \(router.baseURLString)")
+            }
+            Text(verbatim: router.baseURLString)
+                .font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+        }
+        .task(id: form.copied) {
+            guard form.copied else { return }
+            try? await Task.sleep(for: .seconds(1.5))
+            form.copied = false
+        }
+    }
+
+    private var portEditor: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("Port")
+                Spacer(minLength: 4)
+                TextField("Port", text: Binding(
+                    get: { form.draft ?? String(router.port) },
+                    set: { form.draft = $0; form.portError = "" }
+                )).textFieldStyle(.roundedBorder).frame(width: 68).monospacedDigit()
+                    .accessibilityLabel("Unified router port")
+                    .help("Choose a local port from 1024 to 65535.")
+                    .onSubmit(applyPort)
+                Button("Reset") {
+                    UserDefaults.standard.removeObject(forKey: LocalModelRouter.portKey)
+                    cancelEdit()
+                    changed()
+                }.disabled(router.port == LocalModelRouter.defaultPort)
+                    .help("Restore port \(String(LocalModelRouter.defaultPort)).")
+            }
+            if form.draft != nil {
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+                    Button("Cancel", action: cancelEdit)
                     Button("Apply", action: applyPort).buttonStyle(.borderedProminent)
-                    if router.port != LocalModelRouter.defaultPort {
-                        Button("Reset") {
-                            UserDefaults.standard.removeObject(forKey: LocalModelRouter.portKey)
-                            copyState.portError = ""
-                            copyState.editingPort = false
-                            changed()
-                        }
-                    }
-                    Button("Cancel") { copyState.editingPort = false }
-                }.controlSize(.small).padding(.leading, 28).padding(.bottom, 8)
-                if !copyState.portError.isEmpty {
-                    Text(copyState.portError).font(.caption).foregroundStyle(.orange).padding(.leading, 28).padding(.bottom, 8)
+                        .help("Restart the router on this port.")
                 }
             }
-        }.help(help)
+            if !form.portError.isEmpty {
+                Text(form.portError).font(.caption).foregroundStyle(.orange)
+            }
+        }
+    }
+
+    private func cancelEdit() {
+        form.portError = ""
+        form.draft = nil
+    }
+
+    private func applyPort() {
+        guard let trimmed = form.draft?.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+        guard let value = Int(trimmed), (1024...65535).contains(value) else {
+            form.portError = "Enter a port from 1024 to 65535."
+            return
+        }
+        UserDefaults.standard.set(value, forKey: LocalModelRouter.portKey)
+        cancelEdit()
+        changed()
     }
 }
 
@@ -509,7 +641,7 @@ struct ServiceRow<Detail: View>: View {
                 VStack(alignment: .leading, spacing: 6, content: detail)
                     .font(.caption).foregroundStyle(.secondary).padding(.leading, 28).padding(.top, 4).padding(.bottom, 10)
             }
-        }.animation(.easeOut(duration: 0.15), value: expansion.open)
+        }.animation(revealForSearch ? nil : .easeOut(duration: 0.15), value: expansion.open)
         .onChange(of: revealForSearch, initial: true) { _, reveal in
             if reveal { expansion.open = true }
         }
@@ -665,6 +797,7 @@ private struct RoleAliasesEditor: View {
 
 private struct AutopilotSettingsSection: View {
     @ObservedObject var router: LocalModelRouter
+    let revealForSearch: Bool
     @AppStorage(LocalModelRouter.cloudAnthropicModelKey) private var anthropicModel = CloudUpstream.anthropic.defaultModel
     @AppStorage(LocalModelRouter.cloudOpenAIModelKey) private var openAIModel = CloudUpstream.openai.defaultModel
 
@@ -681,8 +814,12 @@ private struct AutopilotSettingsSection: View {
                 Text(router.autopilotMode.subtitle)
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                if router.autopilotMode.usesCloud {
+                if router.autopilotMode.usesCloud || revealForSearch {
                     Divider()
+                    if !router.autopilotMode.usesCloud {
+                        Text("Choose a routing mode that uses the cloud to edit these settings.")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Cloud escalation targets").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                         HStack(spacing: 8) {
@@ -704,7 +841,7 @@ private struct AutopilotSettingsSection: View {
                             Text("OpenAI key").font(.caption).frame(width: 82, alignment: .leading)
                             SecureField("Optional sk-…", text: $router.openAISessionKey).textFieldStyle(.roundedBorder).font(.caption)
                         }
-                    }
+                    }.disabled(!router.autopilotMode.usesCloud)
                 }
                 if router.ledger.totalRequests > 0 {
                     Divider()

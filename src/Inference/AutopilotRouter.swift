@@ -208,20 +208,77 @@ enum TierClassifier {
         }
         return (false, payload)
     }
+}
 
-    /// Coarse byte-length heuristic used solely for pre-flight context-cliff escalation checks.
-    static func estimatedInputTokens(path: String, payload: [String: Any]) -> Int {
+/// Request evidence for automatic local selection, not reported usage or a tokenizer.
+/// Inspect message/content blocks only: a tool schema or argument named "image" is not media.
+struct LocalWorkload: Sendable {
+    private(set) var needsVision = false
+    private(set) var needsTools = false
+    private(set) var unsupportedMedia = false
+    private(set) var inputTokens = 0
+    let outputLimit: Int
+    let thinkingEnabled: Bool?
+
+    func nearContextLimit(_ context: Int) -> Bool {
+        context > 0 && inputTokens > context * 92 / 100
+    }
+
+    init(_ payload: [String: Any]) {
+        let limit = (payload["n_predict"] as? Int) ?? (payload["max_completion_tokens"] as? Int)
+            ?? (payload["max_output_tokens"] as? Int) ?? (payload["max_tokens"] as? Int)
+        outputLimit = max(0, limit ?? 0)
+        thinkingEnabled = (payload["chat_template_kwargs"] as? [String: Any])?["enable_thinking"] as? Bool
+            ?? payload["enable_thinking"] as? Bool
+        let choice = (payload["tool_choice"] as? String) ?? (payload["tool_choice"] as? [String: Any])?["type"] as? String
+        needsTools = choice == "required" || choice == "any" || choice == "function" || choice == "tool" ||
+            (choice != "none" && (payload["tools"] as? [Any])?.isEmpty == false) ||
+            payload["function_call"] is [String: Any] ||
+            ((payload["function_call"] as? String) != "none" && (payload["functions"] as? [Any])?.isEmpty == false)
+        unsupportedMedia = (payload["modalities"] as? [String])?.contains(where: { $0 != "text" }) == true
+
         var bytes = 0
-        for key in ["system", "tools", "messages", "input", "prompt"] {
-            if let value = payload[key], JSONSerialization.isValidJSONObject(value),
-               let data = try? JSONSerialization.data(withJSONObject: value) {
-                bytes += data.count
-            } else if let text = payload[key] as? String {
-                bytes += text.utf8.count
+        for key in ["messages", "input", "system", "instructions", "prompt", "tools", "functions"] {
+            if let value = payload[key] {
+                bytes += measure(value, inspectBlocks: key == "messages" || key == "input")
             }
         }
-        _ = path
-        return bytes / 4
+        inputTokens = bytes / 4
+    }
+
+    // Coarse text-size heuristic. Never charge an image's base64 transport bytes as prompt
+    // text: doing so would turn ordinary screenshots into Local-First context escalations.
+    private mutating func measure(_ value: Any, inspectBlocks: Bool) -> Int {
+        if let text = value as? String { return text.utf8.count }
+        if let list = value as? [Any] {
+            var bytes = 2
+            for item in list { bytes += measure(item, inspectBlocks: inspectBlocks) + 1 }
+            return bytes
+        }
+        guard let object = value as? [String: Any] else { return 1 }
+        if inspectBlocks {
+            switch object["type"] as? String {
+            case "image", "image_url", "input_image":
+                needsVision = true
+                return 0
+            case "audio", "input_audio", "video", "video_url", "input_video", "document", "file", "input_file":
+                unsupportedMedia = true
+                return 0
+            case "tool_use", "tool_result", "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output":
+                needsTools = true
+            default: break
+            }
+            let role = object["role"] as? String
+            if role == "tool" || role == "function" || (object["tool_calls"] as? [Any])?.isEmpty == false ||
+                object["function_call"] is [String: Any] {
+                needsTools = true
+            }
+        }
+        var bytes = 2
+        for (key, item) in object {
+            bytes += key.utf8.count + 4 + measure(item, inspectBlocks: inspectBlocks && (key == "content" || key == "output"))
+        }
+        return bytes
     }
 }
 

@@ -222,23 +222,37 @@ struct ComponentCheck {
 struct ComponentActions: View {
     let item: LocalComponent
     @ObservedObject var inventory: ToolInventory
+
+    var body: some View {
+        ComponentCheckButtons(inventory: inventory)
+        if inventory.result(for: item).state == .failed || (item == .recovery && inventory.hasKit) {
+            Divider()
+            ComponentRecoveryButton(hasKit: inventory.hasKit && item == .recovery)
+        }
+    }
+}
+
+struct ComponentCheckButtons: View {
+    @ObservedObject var inventory: ToolInventory
+
+    var body: some View {
+        Button("Check again", action: inventory.check)
+            .disabled(inventory.checking).help("Refresh all local component checks.")
+        Button("Copy report") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(inventory.report, forType: .string)
+        }.disabled(!inventory.hasChecked).help("Copy the latest local component report.")
+    }
+}
+
+struct ComponentRecoveryButton: View {
+    let hasKit: Bool
     private static let restoreCommand = "\"$HOME/Library/Application Support/Local Models/Recovery/restore.command\""
 
     var body: some View {
-        Button("Check again", action: inventory.check).disabled(inventory.checking)
-        Button("Copy report") { copy(inventory.report) }.disabled(!inventory.hasChecked)
-        if item == .recovery && inventory.hasKit {
-            Divider()
-            Button("Copy offline restore command") { copy(Self.restoreCommand) }
-                .help("Stop your models and quit Roster before running the command. Your weights stay in place.")
-        } else if item != .recovery && inventory.result(for: item).state == .failed {
-            Divider()
-            Button("Copy reinstall instructions") { copy(ToolInventory.restoreAdvice) }
-        }
-    }
-
-    private func copy(_ text: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        Button(hasKit ? "Copy offline restore command" : "Copy reinstall instructions") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(hasKit ? Self.restoreCommand : ToolInventory.restoreAdvice, forType: .string)
+        }.help("Stop your models and quit Roster before replacing the app. Your weights stay in place.")
     }
 }

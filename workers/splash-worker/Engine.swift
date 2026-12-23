@@ -148,12 +148,12 @@ final class SplashEngine: @unchecked Sendable {
     private var stops = Set<Int32>()
     private let residents: Int
 
-    init(package: SplashPackage, contextSize: Int, lanes: Int) throws {
+    init(package: SplashPackage, contextSize: Int, lanes: Int, hasVision: Bool) throws {
         guard (1...1_048_576).contains(contextSize) else { throw SplashEngineError.invalid("Invalid Splash context size.") }
         self.contextSize = contextSize
         residents = SplashContextPreference.residents(lanes: lanes)
         tokenizer = try SplashTokenizer(package.target)
-        hasVision = package.hasVision
+        self.hasVision = hasVision
         imagePad = hasVision ? splash_single_special(tokenizer.handle, "<|image_pad|>") : -1
         if hasVision {
             guard imagePad >= 0, imagePad < tokenizer.count else {

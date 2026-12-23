@@ -50,6 +50,13 @@ class Stream(BaseHTTPRequestHandler):
                 if monotonic() > limit: raise TimeoutError('UI never observed the provisional answer')
                 sleep(.005)
 
+        if question.startswith('adaptive:'):
+            event({'reasoning': 'private reasoning', 'reasoning_content': 'private reasoning'})
+            event({'content': '<thi'})
+            event({'content': 'nk>private reasoning</th'})
+            event({'content': 'ink>Visible answer.'})
+            finish()
+            return
         if question == 'template-without-tools':
             event({'content': 'No tools offered.'}); finish(); return
         if question.startswith('access-'):
@@ -202,6 +209,40 @@ def is_research(payload):
 
 
 def check_requests(requests):
+    for _, payload in requests:
+        assert not {'temperature', 'top_p', 'top_k', 'min_p', 'repeat_penalty', 'reasoning_effort'} & payload.keys()
+        assert payload['max_tokens'] > 0 and payload['stream'] and payload['timings_per_token']
+        assert 'private reasoning' not in json.dumps(payload['messages'])
+
+    def thinking(payload, enabled):
+        assert payload['enable_thinking'] is enabled and payload['chat_template_kwargs']['enable_thinking'] is enabled
+        if enabled:
+            assert 0 < payload['reasoning_budget_tokens'] <= payload['max_tokens'] // 2
+        else:
+            assert payload['reasoning_budget_tokens'] == 0
+
+    adaptive = {q.split()[0].split(':')[1]: p for q, p in requests if q.startswith('adaptive:')}
+    for case in ('unknown', 'unsupported'):
+        assert not {'enable_thinking', 'chat_template_kwargs', 'reasoning_budget_tokens'} & adaptive[case].keys()
+    assert adaptive['unknown']['max_tokens'] <= 2048
+    ordinary = adaptive['ordinary']['max_tokens']
+    thinking(adaptive['ordinary'], False)
+    for case in ('development', 'reason', 'small'):
+        thinking(adaptive[case], True)
+    coding = adaptive['development']
+    assert ordinary < coding['max_tokens'] <= 32768 // 2
+    assert adaptive['reason']['reasoning_budget_tokens'] > coding['reasoning_budget_tokens']
+    # Per-slot context must not be divided by the slot count a second time.
+    assert 1024 // 4 < adaptive['small']['max_tokens'] <= 1024 // 2
+    switch = adaptive['switch']
+    assert switch['chat_template_kwargs']['enable_thinking'] and switch['enable_thinking']
+    assert 'reasoning_budget_tokens' not in switch and switch['max_tokens'] <= 4096 // 2
+    thinking(adaptive['disabled'], False)
+    manual = adaptive['manual']
+    assert manual['enable_thinking'] and manual['reasoning_budget_tokens'] == 3072 < manual['max_tokens']
+    assert adaptive['unlimited']['enable_thinking'] and adaptive['unlimited']['reasoning_budget_tokens'] == -1
+    requests = [(q, p) for q, p in requests if not q.startswith('adaptive:')]
+
     plain = [p for q, p in requests if q == 'template-without-tools']
     assert len(plain) == 1 and 'tools' not in plain[0] and 'No external tools' in plain[0]['messages'][0]['content']
     requests = [(q, p) for q, p in requests if q != 'template-without-tools']
@@ -240,6 +281,8 @@ def check_requests(requests):
     assert len(quick) == 6 and quick[0][0].startswith('Attached document: Selected text\n\n/research https://example.com\n  Café \n\nExplain')
     assert [q for q, _ in quick[1:]] == ['automation-ask', 'automation-summary', 'automation-tool', 'automation-empty', 'automation-incomplete']
     for question, payload in quick:
+        thinking(payload, False)
+        assert payload['max_tokens'] < ordinary
         assert 'tools' not in payload and 'tool_choice' not in payload and payload['model'] == 'fixture'
         assert [m['role'] for m in payload['messages']] == ['system', 'user']
         assert 'unsent private' not in json.dumps(payload)
@@ -249,6 +292,8 @@ def check_requests(requests):
     computer = [(q, p) for q, p in requests if q.startswith('Window data:')]
     assert [q.split('User request: ')[-1] for q, _ in computer] == ['computer-guide', 'computer-decline', 'computer-fill', 'computer-revoke', 'computer-close']
     for q, p in computer:
+        thinking(p, False)
+        assert p['max_tokens'] < ordinary
         assert 'tools' not in p and 'tool_choice' not in p and p['model'] == 'fixture'
         assert [m['role'] for m in p['messages']] == ['system', 'user']
         assert 'unsent private' not in json.dumps(p) and 'Search albums' in q
@@ -268,6 +313,8 @@ def check_requests(requests):
         workers = [p for q, p in parallel if q == contract]
         assert len(workers) == 2 and {parallel_assignment(p) for p in workers} == {'doubled', 'squared'}, workers
         for p in workers:
+            thinking(p, True)
+            assert ordinary < p['max_tokens'] < coding['max_tokens']
             assert [m['role'] for m in p['messages']] == ['system', 'user']
             assert 'tools' not in p and 'tool_choice' not in p
     requests = [(q, p) for q, p in requests if 'chat-parallel-' not in q]
@@ -276,6 +323,7 @@ def check_requests(requests):
     assert set(media) == {'attachments-browser-before-send', 'attachments-vision', 'attachments-followup', 'attachments-restored', 'attachments-ocr'}
     before = media['attachments-browser-before-send']['messages']
     assert all(isinstance(m['content'], str) and 'diagram.png' not in m['content'] for m in before)
+    assert media['attachments-vision']['max_tokens'] > media['attachments-browser-before-send']['max_tokens']
     parts = media['attachments-vision']['messages'][-1]['content']
     assert any('invoice.pdf' in p.get('text', '') and '47' in p['text'] for p in parts)
     from base64 import b64decode
@@ -296,6 +344,10 @@ def check_requests(requests):
     workspace = [p for q, p in requests if not q.startswith('general-') and not is_research(p)]
     prompts = {m['content'] for p in workspace for m in p['messages'] if m['role'] == 'system'}
     assert prompts
+    for q, p in requests:
+        if q == 'tool':
+            thinking(p, True)
+            assert p['max_tokens'] == coding['max_tokens']
     for payload in workspace:
         q = next(m['content'] for m in reversed(payload['messages']) if m['role'] == 'user')
         tools = {'list_directory', 'read_file', 'fetch_url'}
@@ -320,6 +372,9 @@ def check_requests(requests):
     # credentials, fragments and duplicates never reach the gate, and the answer
     # prompt reports each denied address as unavailable.
     assert len(research) == 2, [p['messages'][-1]['content'] for p in research]
+    thinking(research[0], False)
+    thinking(research[1], True)
+    assert research[0]['max_tokens'] < ordinary < research[1]['max_tokens']
     for payload in research:
         assert 'tools' not in payload and 'tool_choice' not in payload
     answer = research[1]['messages'][-1]['content']

@@ -562,7 +562,7 @@ enum Hub {
     }
 
     private static func download(_ file: HubFile, _ dest: URL, stage: FileHandle, name: String, saved: Int64,
-                                 request: URLRequest, configuration: URLSessionConfiguration,
+                                 projector: Bool, request: URLRequest, configuration: URLSessionConfiguration,
                                  update: @escaping @Sendable (Int64) -> Void) async throws {
         let stageFD = stage.fileDescriptor
         let fd = openat(stageFD, name, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
@@ -591,6 +591,16 @@ enum Hub {
         } onCancel: { cancellation.cancel() }
 
         try Task.checkCancellation()
+        // Reject a mislabeled response before publishing it. A full-size bad
+        // partial would otherwise be reused forever on Retry.
+        if projector {
+            try handle.seek(toOffset: 0)
+            guard GGUFMagic.fileBytes(fd, expectedBytes: file.bytes, parts: 1, sourceDevice: opened.st_dev) != nil,
+                  try GGUF.isLocalEntrypoint(handle, bytes: file.bytes, parts: 1, projector: true) else {
+                try handle.truncate(atOffset: 0)
+                throw HubError("Invalid multimodal projector: \(file.path)")
+            }
+        }
         try handle.synchronize()
         var current = stat()
         guard fstatat(stageFD, name, &current, AT_SYMLINK_NOFOLLOW) == 0, current.st_ino == opened.st_ino,
@@ -625,6 +635,7 @@ enum Hub {
 
     private struct Selection {
         let repo: [String], root: URL, files: [HubFile]
+        let projectors: Set<String>
         let entries: [(file: HubFile, sizes: [Int64], projector: HubFile?, backend: String?)]
     }
 
@@ -636,19 +647,22 @@ enum Hub {
         var projectors = [String: [HubFile]]()
 
         func projector(for path: String) -> HubFile? {
-            guard !projectors.isEmpty, let key = ModelProjector.family(path, projector: false),
-                  let matches = projectors[key], matches.count == 1, !unusable.contains(matches[0].path) else { return nil }
+            guard !projectors.isEmpty, names.contains(path), !unusable.contains(path), !Hub.isDraftSidecar(path),
+                  let key = ModelProjector.family(path, projector: false),
+                  let matches = projectors[key], matches.count == 1, matches[0].bytes > 0,
+                  !unusable.contains(matches[0].path) else { return nil }
             return matches[0]
         }
 
         init(_ revision: HubRevision) {
             for file in revision.files {
+                // An unknown size does not disambiguate two possible matches.
+                if let key = ModelProjector.family(file.path, projector: true), (try? Hub.validate(file.path)) != nil {
+                    projectors[key, default: []].append(file)
+                }
                 guard names.insert(file.path).inserted, file.bytes >= 0 else {
                     unusable.insert(file.path)
                     continue
-                }
-                if file.bytes > 0, let key = ModelProjector.family(file.path, projector: true), (try? Hub.validate(file.path)) != nil {
-                    projectors[key, default: []].append(file)
                 }
                 do {
                     if let piece = try Hub.shard(file.path) {
@@ -714,9 +728,9 @@ enum Hub {
         return (picked, sortedSizes, total)
     }
 
-    // Each choice is an entrypoint path with the size of its whole download. Only
-    // the original revision carries per-file metadata for admission and transfer.
-    static func modelFiles(_ revision: HubRevision) -> [HubFile] {
+    // Sizes cover required files only. Collect optional companions in the same
+    // pass for the catalog, without re-indexing a large revision for each row.
+    static func modelFiles(_ revision: HubRevision, onPair: ((String, HubFile) -> Void)? = nil) -> [HubFile] {
         let index = RevisionIndex(revision)
         var familySizes = [String: Int64]()
         for family in index.families.keys {
@@ -739,9 +753,8 @@ enum Hub {
                 guard let bytes = familySizes[file.path] else { continue }
                 weights = bytes
             } else { weights = file.bytes }
-            let (bytes, tooLarge) = weights.addingReportingOverflow(index.projector(for: file.path)?.bytes ?? 0)
-            guard !tooLarge else { continue }
-            let choice = HubFile(path: file.path, bytes: bytes)
+            if let onPair, let projector = index.projector(for: file.path) { onPair(file.path, projector) }
+            let choice = HubFile(path: file.path, bytes: weights)
             let (sum, overflow) = total.addingReportingOverflow(choice.bytes)
             guard !overflow else { return [] }
             total = sum
@@ -760,10 +773,12 @@ enum Hub {
         if paths == ["config.json"], let mlx = mlxRepoFiles(revision),
            !revision.files.contains(where: { $0.path.lowercased().hasSuffix(".gguf") }) {
             let entry = (HubFile(path: "config.json", bytes: mlx.totalBytes), mlx.safetensorsSizes, nil as HubFile?, "mlx" as String?)
-            return Selection(repo: repo, root: root, files: mlx.files, entries: [entry])
+            return Selection(repo: repo, root: root, files: mlx.files, projectors: [], entries: [entry])
         }
         let index = RevisionIndex(revision)
-        var wanted = paths.isEmpty ? index.names : Set(paths)
+        // Queue paths are the reviewed selection, including each opted-in
+        // projector once. A model-only checkpoint never implies consent.
+        var wanted = Set(paths)
         guard wanted.isSubset(of: index.names), !wanted.isEmpty else { throw HubError("No matching files at the selected revision.") }
         guard wanted.isDisjoint(with: index.unusable) else { throw HubError("Invalid metadata for a selected file.") }
         var sizes = [String: [Int64]]()
@@ -772,19 +787,24 @@ enum Hub {
             sizes[members[0].path] = members.map(\.bytes)
             wanted.formUnion(members.map(\.path))
         }
-        for path in wanted {
-            if let file = index.projector(for: path) { wanted.insert(file.path) }
-        }
         let files = revision.files.filter { wanted.contains($0.path) }
+        var auxiliaries = Set<String>()
+        var paired = Set<String>()
         var entries = [(file: HubFile, sizes: [Int64], projector: HubFile?, backend: String?)]()
         for file in files {
             let components = try validate(file.path)
             guard components[0].caseInsensitiveCompare(stageName) != .orderedSame else { throw HubError("Reserved installation path: \(file.path)") }
-            guard let name = components.last, isModelName(name) else { continue }
+            guard let name = components.last, isModelName(name) else {
+                auxiliaries.insert(file.path)
+                continue
+            }
             if let piece = index.shards[file.path], piece.index != 1 { continue }
-            entries.append((file, sizes[file.path] ?? [file.bytes], index.projector(for: file.path), nil))
+            let projector = index.projector(for: file.path).flatMap { wanted.contains($0.path) ? $0 : nil }
+            if let projector { paired.insert(projector.path) }
+            entries.append((file, sizes[file.path] ?? [file.bytes], projector, nil))
         }
-        return Selection(repo: repo, root: root, files: files, entries: entries)
+        guard auxiliaries == paired else { throw HubError("Choose model weights and only their matching vision projectors.") }
+        return Selection(repo: repo, root: root, files: files, projectors: paired, entries: entries)
     }
 
     private static func registryKey(for url: URL) -> String {
@@ -1064,7 +1084,7 @@ enum Hub {
             guard revision.repo == variant.repo,
                   let selection = try? selection(revision, paths: [variant.path]),
                   selection.entries.count == 1, let entry = selection.entries.first else { return false }
-            return entry.projector == nil && entry.sizes == splashRevision(variant).files.map(\.bytes)
+            return pairedProjector(for: variant.path, in: revision) == nil && entry.sizes == splashRevision(variant).files.map(\.bytes)
         }
     }
     static func supportsSplashInstall(_ variant: SplashPackage.Variant) -> Bool {
@@ -1212,7 +1232,14 @@ enum Hub {
         try directory(root)
         for component in ["Hub"] + plan.repo + [revision.sha] { root.appendPathComponent(component, isDirectory: true); try directory(root) }
         try await fetch(plan.files, repo: plan.repo, sha: revision.sha, root: root, namespace: revision.files,
-                        configuration: configuration, progress: progress)
+                        projectors: plan.projectors, configuration: configuration, progress: progress)
+        // Share the publication lock across quantizations. Trash takes it
+        // exclusively before its final ownership check, never during transfer.
+        let publication = plan.projectors.isEmpty ? nil : try openDirectory(models)
+        defer { try? publication?.close() }
+        if let publication, flock(publication.fileDescriptor, LOCK_SH | LOCK_NB) != 0 {
+            throw HubError("Model removal is in progress. Retry the installation when it finishes.")
+        }
         for (file, sizes, projector, backend) in plan.entries {
             if backend == "mlx" {
                 guard installedEntry(root.path, sizes: sizes, backend: "mlx") else {
@@ -1230,7 +1257,7 @@ enum Hub {
             }
             guard installedEntry(url.path, sizes: sizes) else { throw HubError("Invalid or incomplete GGUF shard set: \(url.path)") }
             let proj = projector.map { root.appendingPathComponent($0.path) }
-            if let proj, let projector, !ModelProjector.valid(proj, expectedBytes: projector.bytes) {
+            if let proj, let projector, !ModelProjector.matches(proj, model: url) || !ModelProjector.valid(proj, expectedBytes: projector.bytes) {
                 throw HubError("Invalid multimodal projector: \(projector.path)")
             }
             try register(url, name: "\(revision.repo) · \(file.path) (\(revision.sha.prefix(8)))", sizes: sizes,
@@ -1240,7 +1267,7 @@ enum Hub {
     }
 
     static func fetch(_ files: [HubFile], repo: [String], sha: String, root: URL,
-                      namespace: [HubFile]? = nil, configuration: URLSessionConfiguration = .ephemeral,
+                      namespace: [HubFile]? = nil, projectors: Set<String> = [], configuration: URLSessionConfiguration = .ephemeral,
                       progress: @escaping @Sendable (Transfer) -> Void) async throws {
         let staging = root.appendingPathComponent(stageName, isDirectory: true)
         try directory(staging)
@@ -1319,7 +1346,8 @@ enum Hub {
             let file = entry.file, prefix = "\(entry.index + 1)/\(files.count) · \(file.path)", baseline = complete - entry.saved
             let req = try request(repo + ["resolve", sha] + file.path.components(separatedBy: "/"), token: auth)
             progress(Transfer(file: prefix, received: complete, total: total))
-            try await download(file, entry.dest, stage: stage, name: entry.name, saved: entry.saved, request: req, configuration: configuration) {
+            try await download(file, entry.dest, stage: stage, name: entry.name, saved: entry.saved,
+                               projector: projectors.contains(file.path), request: req, configuration: configuration) {
                 progress(Transfer(file: prefix, received: baseline + $0, total: selectionBytes))
             }
             complete = baseline + file.bytes
@@ -1416,15 +1444,7 @@ enum Hub {
             files += family
         }
         if let projector { files.append(URL(fileURLWithPath: projector)) }
-        var hash = SHA256()
-        for file in files {
-            var s = stat()
-            guard lstat(file.path, &s) == 0, s.st_mode & S_IFMT == S_IFREG else { return nil }
-            let change = s.st_ctimespec
-            if let started, Double(change.tv_sec) + Double(change.tv_nsec) / 1e9 >= started { return nil }
-            hash.update(data: Data("\(file.path)\0\(s.st_dev):\(s.st_ino):\(s.st_size):\(change.tv_sec):\(change.tv_nsec)\n".utf8))
-        }
-        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+        return MeasuredStrategy.artifact(files, unchangedSince: started)
     }
 
     private static func managedWeights(_ id: String, path: String?, root: URL) throws -> (files: [URL], folder: URL, receipt: URL?) {
@@ -1450,7 +1470,7 @@ enum Hub {
                 defer { try? handle.close() }
                 var names: [String] = []
                 try directoryNames(handle.fileDescriptor) { name in
-                    guard let name, !name.hasPrefix(".") else { return }
+                    guard let name, !name.hasPrefix("."), !name.lowercased().hasSuffix(".gguf") else { return }
                     names.append(name)
                 }
                 let files = names.sorted().map { dirURL.appendingPathComponent($0, isDirectory: false) }
@@ -1459,6 +1479,7 @@ enum Hub {
                 }
                 return (files, dirURL, receipt)
             }
+            guard !entry.lastPathComponent.lowercased().contains("mmproj") else { throw HubError("Invalid model entry file.") }
             let files = try weightFamily(entry)
             guard record.sizes == nil || record.sizes?.count == files.count else { throw HubError("Invalid model shard record.") }
             return (files, entry.deletingLastPathComponent(), receipt)
@@ -1477,6 +1498,30 @@ enum Hub {
         } catch let error as POSIXError where error.code == .ENOENT { return nil }
     }
 
+    // Quantizations may share a projector. Leave it in place if either its
+    // identity or exclusive ownership is uncertain, including a damaged receipt.
+    private static func unsharedProjector(for model: URL, receipt: URL) throws -> URL? {
+        guard let record = decodedEntry(at: receipt), record.path == model.path, record.sourceRoot == nil,
+              let path = record.mmprojPath, ModelFolderGrant.clean(path), let bytes = record.mmprojBytes else { return nil }
+        let file = URL(fileURLWithPath: path, isDirectory: false)
+        guard ModelProjector.matches(file, model: model), ModelProjector.valid(file, expectedBytes: bytes) else { return nil }
+        let directory = receipt.deletingLastPathComponent()
+        let handle = try openDirectory(directory)
+        defer { try? handle.close() }
+        var shared = false
+        try directoryNames(handle.fileDescriptor) { name in
+            guard !shared else { return }
+            guard let name else { shared = true; return }
+            guard name.hasSuffix(".json"), name != receipt.lastPathComponent else { return }
+            guard let other = decodedEntry(at: directory.appendingPathComponent(name, isDirectory: false)) else {
+                shared = true
+                return
+            }
+            shared = other.mmprojPath?.caseInsensitiveCompare(path) == .orderedSame
+        }
+        return shared ? nil : file
+    }
+
     private static let draftSidecarRegex = #/(?:^|[._-])(dflash2?|eagle3|dspark)(?:$|[._-])/#
 
     static func isDraftSidecar(_ path: String) -> Bool {
@@ -1488,7 +1533,12 @@ enum Hub {
         guard sourceRoot == nil else { throw HubError("Folder-indexed models are not deleted from disk. Remove the scanned folder instead.") }
         let weights = try managedWeights(id, path: weightsPath, root: root)
         var items: [RemovalFile] = [], total: Int64 = 0
-        for url in weights.files {
+        var files = weights.files
+        if let receipt = weights.receipt, let model = files.first, model.pathExtension.lowercased() == "gguf",
+           let projector = try unsharedProjector(for: model, receipt: receipt) {
+            files.append(projector)
+        }
+        for url in files {
             guard let file = try removalFile(url, group: "Weights", name: url.lastPathComponent) else { continue }
             let (sum, overflow) = total.addingReportingOverflow(file.bytes)
             guard !overflow else { throw HubError("Invalid model size.") }
@@ -1524,7 +1574,7 @@ enum Hub {
             try sidecar(receipt, "receipt.json")
             try sidecar(receipt.deletingLastPathComponent().appendingPathComponent("local.roster.\(id).log"), "server.log")
         } else { try sidecar(weights.folder.appendingPathComponent("server.log"), "server.log") }
-        for setting in ["ports", "caps", "ctx", "splash-ctx", "reasoning", "sampling", "parallel", "draft", "slotcache", "mmproj", "spec", "backend"] {
+        for setting in ["ports", "caps", "ctx", "splash-ctx", "reasoning", "sampling", "parallel", "draft", "slotcache", "mmproj", "vision", "spec", "backend"] {
             try sidecar(control.appendingPathComponent("\(setting)/\(id)", isDirectory: false), setting)
         }
         try sidecar(control.appendingPathComponent("benchmarks/\(id).json", isDirectory: false), "benchmark.json")
@@ -1573,6 +1623,9 @@ enum Hub {
         }
         try verify()
         try drain(lock)
+        guard flock(root.fileDescriptor, LOCK_EX | LOCK_NB) == 0 else {
+            throw HubError("A vision projector is being registered. Review model removal again.")
+        }
         try verify()
         try trashGroup(plan, moveToTrash: moveToTrash)
     }

@@ -1,0 +1,23 @@
+--- a/runtime/model/ModelDescriptor.mm
++++ b/runtime/model/ModelDescriptor.mm
+@@ -17,6 +17,7 @@
+ #include <cctype>
+ #include <cmath>
+ #include <cstdint>
++#include <cstdlib>
+ #include <initializer_list>
+ #include <numeric>
+ #include <optional>
+@@ -1623,7 +1624,11 @@
+     requireNumbers(record, "assembly", "model record", {{"version", 1}});
+     std::string name = requireString(record, @"model", "model name");
+     const std::string targetFormat = requireString(record, @"target_format", "target format");
+-    const std::string visionFormat = requireString(record, @"vision_format", "vision format");
++    std::string visionFormat = requireString(record, @"vision_format", "vision format");
++    // Resolve text-only before resource planning, tower loading and READY.
++    // Never enable an unprepared tower or rewrite the installed package.
++    if (visionFormat == "gguf" && std::getenv("ROSTER_SPLASH_TEXT_ONLY"))
++      visionFormat = "none";
+     NSDictionary *config = readObject(root / "config.json", "upstream model config");
+     // Every family decodes with its DFlash2 draft, in draft/.
+     if (!std::filesystem::exists(root / "draft"))

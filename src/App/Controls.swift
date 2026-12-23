@@ -16,7 +16,10 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private lazy var catalog = CatalogModel(onInstall: { [weak self] in self?.refresh() },
                                             requestScanFolder: { [weak self] in self?.chooseScanFolder() })
     private lazy var setup = StarterSetup(root: root, onInstall: { [weak self] in self?.refresh() })
-    private var path: [PanelRoute] = [.dashboard]
+    private var historyVisit = 0
+    private var path: [PanelRoute] = [.dashboard] {
+        didSet { if oldValue.last == .history && route != .history { historyVisit += 1 } }
+    }
     private var route: PanelRoute { path.last ?? .dashboard }
     private var notice: PanelNotice? { willSet { routedReview = nil } }
     // Only the awaiting inference task can act on an approval. Closing or
@@ -255,8 +258,17 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         workspace?.chat.blocksUpdateRestart != true && !conversations.values.contains { $0.chat.blocksUpdateRestart }
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        guard panel.isShown else { return }
+        if let computerUse {
+            if computerUse.returningFromSettings { computerUse.checkAccess() }
+            else { computerUse.refreshPermissions() }
+        } else if restoreComputerUse() { render() }
+    }
+
     @objc private func periodicRefresh() {
         guard exitIntent == nil else { return }
+        if panel.isShown { computerUse?.refreshPermissions() }
         if AutomaticAppInstaller.shared.shouldRestart(enabled: AppUpdates.shared.automatic, idle: idleForUpdate) {
             exitIntent = .requestedRestart
             NSApp.terminate(nil)
@@ -449,6 +461,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         render()
     }
     func popoverDidClose(_ notification: Notification) {
+        if route == .history { historyVisit += 1 }
         previousApp = nil
         computerUse?.close()
         if computerUse?.enabled == false { computerUse = nil }
@@ -597,7 +610,16 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
               PanelModel.verifiedEndpointState(states[i]) else {
             throw ChatFailure("The local model changed. Check Roster and try again.")
         }
-        return try await LocalAutomation.answer(text, summarize: summarize, api: LocalChatAPI(port: model.port))
+        return try await LocalAutomation.answer(text, summarize: summarize,
+                                                api: LocalChatAPI(port: model.port, capabilities: capabilities(for: models[i])))
+    }
+
+    private func capabilities(for model: LocalModel) -> ModelCapabilities {
+        let worker = LocalModelRouter.Worker(id: model.id, port: model.port, pid: model.workerPID)
+        var launch = ModelCapabilities.launch(vision: model.hasVision, mlx: model.isMLX, splash: model.isSplash)
+        launch.contextTokens = LocalModelRouter.shared.context(for: worker) ?? (model.slotContext > 0 ? model.slotContext : nil)
+        launch.reasoningBudget = model.submittedReasoningBudget
+        return LocalModelRouter.shared.capabilities(for: worker)?.resolvingUnknowns(from: launch) ?? launch
     }
 
     private func chooseScanFolder() {
@@ -747,8 +769,17 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func endComputerUse() {
-        computerUse?.setEnabled(false)
+        computerUse?.end()
         computerUse = nil
+    }
+
+    @discardableResult private func restoreComputerUse() -> Bool {
+        guard computerUse == nil, notice == nil, case .modelSettings(let id) = route,
+              !ModelToolAccess.computerUseDisabled(id),
+              let i = models.firstIndex(where: { $0.id == id }), PanelModel.verifiedEndpointState(states[i]),
+              ComputerPermission.accessibility.granted else { return false }
+        computerUse = ComputerUse(chat: generalChat(for: models[i]))
+        return true
     }
 
     private func configureComputerUse(_ id: String, enabled: Bool) {
@@ -759,7 +790,8 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             session.setEnabled(true)
             computerUse = session
         } else {
-            endComputerUse()
+            computerUse?.setEnabled(false)
+            computerUse = nil
         }
         render()
     }
@@ -803,9 +835,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let controlRoot = root.appendingPathComponent("LocalModels")
         let roleAssignments = ModelRole.allAssignments(controlRoot: controlRoot)
         let rows = zip(models, states).map { model, state in
-            let worker = LocalModelRouter.Worker(id: model.id, port: model.port, pid: model.workerPID)
-            let launch = ModelCapabilities.launch(vision: model.hasVision, mlx: model.isMLX, splash: model.isSplash)
-            let features = LocalModelRouter.shared.capabilities(for: worker)?.resolvingUnknowns(from: launch) ?? launch
+            let features = capabilities(for: model)
             let pinnedRoles = ModelRole.allCases.filter {
                 roleAssignments[$0.aliasID] == model.id && !model.isDraftHelper && ($0 != .vision || features.vision == true)
             }
@@ -816,7 +846,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                        portMode: model.portMode, launchPending: submittingLaunchID == model.id || (state == "stopped" && submitted[model.id] != nil),
                        needsSetup: model.needsSetup, plan: humanizePlan(model.plan),
                        sharedFolderPath: WorkspaceFolder.configuredPath(modelID: model.id), source: model.source, weightsPath: model.weightsPath, sourceRoot: model.sourceRoot, healthWarning: model.healthWarning,
-                       benchmark: model.benchmark, contextTokens: LocalModelRouter.shared.context(for: worker),
+                       benchmark: model.benchmark, contextTokens: state == "stopped" ? nil : features.contextTokens,
                        plannedContextTokens: state == "stopped" && model.slotContext > 0 ? model.slotContext : nil,
                        capabilities: features, isMLX: model.isMLX, isSplash: model.isSplash, submittedReasoningBudget: model.submittedReasoningBudget,
                        roles: pinnedRoles, routerStats: LocalModelRouter.shared.stats(for: model.id, isSplash: model.isSplash),
@@ -838,7 +868,8 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             guard (2...Int(Int32.max)).contains(context) else { return nil }
             let status = row.state == "sleeping" ? "sleep" : row.stopped ? "stopped" : row.state == "ready" ? "ready" : "loading"
             return .init(id: row.id, name: row.name, context: context, status: status, isMLX: row.isMLX, isSplash: row.isSplash, hasVision: model.hasVision,
-                         decodeTokPerSec: row.benchmark?.decodeTokPerSec, startPlan: row.stopped ? row.decision : nil)
+                         decodeTokPerSec: row.benchmark?.decodeTokPerSec, startPlan: row.stopped ? row.decision : nil,
+                         toolCallValid: row.benchmark?.agentReadiness?.toolCallValid, prefillTokPerSec: row.benchmark?.prefillTokPerSec)
         } : []
         LocalModelRouter.shared.updateInstalled(installed) { [weak self] id in
             guard let self else { throw CancellationError() }
@@ -881,9 +912,23 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                   let session = conversations[id], session.port == port {
             computerUse = ComputerUse(chat: session.chat)
         }
-        let content = ModelPanel(route: route, dashboard: dashboard, guide: guide, focusLocalServices: focusLocalServices, catalog: catalog, workspace: workspace?.chat, localChat: localChat, historyChat: historyChat, settingsOrigin: settingsOrigin, settings: Self.readSettings, changed: changed, notice: notice, banner: banner, back: { [weak self] in self?.back() }, confirm: { [weak self] in
+        if panel.isShown { restoreComputerUse() }
+        // Confirmation replaces the History view. Its async restore may only
+        // return from the same visit, never dismiss a newer page or notice.
+        let visit = route == .history && notice == nil ? historyVisit : nil
+        let content = ModelPanel(route: route, dashboard: dashboard, guide: guide, focusLocalServices: focusLocalServices, catalog: catalog, workspace: workspace?.chat, localChat: localChat, historyChat: historyChat, settingsOrigin: settingsOrigin, settings: Self.readSettings, changed: changed, notice: notice, banner: banner, back: { [weak self] in
+            guard let self else { return }
+            if let visit {
+                guard self.historyVisit == visit, self.panel.isShown, self.notice == nil else { return }
+            }
+            self.back()
+        }, confirm: { [weak self] in
             let action = self?.notice?.action; self?.notice = nil; action?(); self?.render()
-        }, expanded: expanded, size: size, capsDirectory: root.appendingPathComponent("LocalModels/caps"), capsRestart: { [weak self] id in self?.restartModel(id) }, applySettingsRestart: { [weak self] id in self?.restartForSettingChange(id) }, toggleSize: { [weak self] in
+        }, expanded: expanded, size: size, capsDirectory: root.appendingPathComponent("LocalModels/caps"), capsRestart: { [weak self] id in self?.restartModel(id) }, applySettingsRestart: { [weak self] id in self?.restartForSettingChange(id) },
+        switchForBenchmark: { [weak self] model, splash in
+            guard let self else { throw CancellationError() }
+            return try await self.switchForBenchmark(model, splash: splash)
+        }, toggleSize: { [weak self] in
             guard let self else { return }
             // The grip size survives Expand/Restore: collapse returns to it.
             self.expanded.toggle(); UserDefaults.standard.set(self.expanded, forKey: "panelExpanded")
@@ -942,8 +987,10 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         #endif
     }
+    private var benchmarkRevision = 0
     private func applyBenchmarkResult(_ result: ModelBenchmarkResult, for id: String) {
         if let idx = models.firstIndex(where: { $0.id == id }) {
+            benchmarkRevision += 1
             models[idx].benchmark = result
             render()
         }
@@ -959,10 +1006,8 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                   model.benchmark == nil, !autoBenchmarkedIDs.contains(model.id) else { continue }
             if conversations[model.id]?.chat.status != nil { continue }
             if workspace?.id == model.id && workspace?.chat.status != nil { continue }
-            guard ModelBenchmarkResult.load(id: model.id, controlRoot: controlRoot).isEmpty else {
-                autoBenchmarkedIDs.insert(model.id)
-                continue
-            }
+            // Refresh already matched the full running configuration. Stale
+            // measurements from another runtime must not suppress this check.
             autoBenchmarkedIDs.insert(model.id)
             let id = model.id, pid = model.workerPID
             Task { @MainActor [weak self] in
@@ -977,7 +1022,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 let panelModel = PanelModel(id: current.id, name: self.displayName(for: current),
                                             state: self.states[curIdx], port: current.port,
                                             workerPID: current.workerPID, weightsPath: current.weightsPath,
-                                            isMLX: current.isMLX, isSplash: current.isSplash)
+                                            capabilities: self.capabilities(for: current), isMLX: current.isMLX, isSplash: current.isSplash)
                 do {
                     let result = try await ModelBenchmark.run(model: panelModel)
                     try ModelBenchmarkResult.save(result, id: id, controlRoot: controlRoot)
@@ -1064,6 +1109,30 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         )
         mutate(model, verb: portMode == nil ? "restart" : "restart-port", openChat: false, argument: portMode)
         if panel.isShown { toast("Applying \(label) — restarting \(displayName(for: model))…") }
+    }
+
+    private func switchForBenchmark(_ previous: PanelModel, splash: Bool) async throws -> PanelModel {
+        let id = previous.id
+        guard !busy, let i = models.firstIndex(where: { $0.id == id }),
+              models[i].workerPID == previous.workerPID, PanelModel.verifiedEndpointState(states[i]) else {
+            throw ChatFailure("The worker changed or is busy. Select Auto again when it’s ready.")
+        }
+        autoBenchmarkedIDs.insert(id)
+        restartForSettingChange(id, label: "backend")
+        let deadline = ContinuousClock.now.advanced(by: .seconds(150))
+        while ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(400))
+            guard let index = models.firstIndex(where: { $0.id == id }) else { break }
+            if !busy && pendingContextReloads[id] == nil {
+                let current = models[index]
+                guard PanelModel.verifiedEndpointState(states[index]), current.workerPID != previous.workerPID,
+                      current.isSplash == splash, current.weightsPath == previous.weightsPath else { break }
+                return PanelModel(id: id, name: previous.name, state: states[index], port: current.port,
+                                  workerPID: current.workerPID, weightsPath: current.weightsPath,
+                                  capabilities: capabilities(for: current), isMLX: false, isSplash: splash)
+            }
+        }
+        throw ChatFailure("Couldn’t verify the new backend. Check Activity before trying again.")
     }
 
     private func restorePendingContextReloads() -> String? {
@@ -1570,6 +1639,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if filePicker == nil { catalog.refreshModelFolders() }
         guard !busy && !refreshing else { return }; refreshing = true
         let scanExternal = route == .settings && panel.isShown
+        let measuredAtStart = benchmarkRevision
         queue.async {
             let external = scanExternal ? control("external") : nil
             let observed = external.map { ok, text in ok ? (text.isEmpty ? "None detected" : text) : "Detection unavailable" }
@@ -1619,9 +1689,11 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                         } else if m.isSplash, let plannedSlots,
                                   let artifact = Hub.benchmarkIdentity(path: path, mlx: false,
                                       projector: m.hasVision ? path + ".splash/" + SplashPackage.visionCompanion.destination : nil) {
-                            let config = ModelBenchmarkResult.Config(modelID: m.id, artifact: artifact, backend: "splash",
+                            var config = ModelBenchmarkResult.Config(modelID: m.id, artifact: artifact, backend: "splash",
                                 contextTokens: m.slotContext, kvCache: "bf16", parallelSlots: plannedSlots,
                                 draftPath: path + ".splash", mtp: false, generation: nil)
+                            config.resolveSettings(controlRoot: controlRoot, publisher: records.contains { $0.config?.sampling != nil }
+                                ? ModelBenchmarkResult.Config.publisherDefaults(id: m.id) : nil)
                             m.benchmark = records.first { $0.matches(config) }
                         }
                     }
@@ -1637,6 +1709,9 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             DispatchQueue.main.async {
                 self.refreshing = false
                 guard !self.busy, ToolInventory.shared.healthy && !ToolInventory.shared.checking else { return }
+                // A long wake or profile inspection can finish after a benchmark.
+                // Reinspect rather than publishing the previous worker's receipt.
+                guard measuredAtStart == self.benchmarkRevision else { self.refresh(); return }
                 let initial = !self.didAutoStart
                 self.didAutoStart = true
                 let latest = Self.readSettings()

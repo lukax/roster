@@ -5,7 +5,7 @@ struct SplashConfig {
     // The command width is separate from how many histories can remain resident.
     let lanes: Int
     let initialPackage: SplashPackage
-    var hasVision: Bool { initialPackage.hasVision }
+    let hasVision: Bool
     var residents: Int { SplashContextPreference.residents(lanes: lanes) }
     // Roster's sampling preset, if any. Otherwise the model's GGUF defaults apply.
     let sampling: (temperature: Float, topP: Float, minP: Float, repetitionPenalty: Float)?
@@ -52,10 +52,11 @@ struct SplashConfig {
             throw SplashHTTPError(400, "Prepared package path does not match the registered shard")
         }
         if let projector = options["--mmproj"] {
-            guard hasVision, projector == initialPackage.root.appendingPathComponent(SplashPackage.visionCompanion.destination).path else {
+            guard initialPackage.hasVision, projector == initialPackage.root.appendingPathComponent(SplashPackage.visionCompanion.destination).path else {
                 throw SplashHTTPError(400, "Splash only accepts the validated package's own vision projector")
             }
         }
+        hasVision = options["--mmproj"] != nil
     }
 }
 
@@ -97,10 +98,10 @@ final class SplashLanes: @unchecked Sendable {
             // On wake validate again: the user may have changed a package while its weights were unloaded.
             let package = try firstLoad ? config.initialPackage : SplashPackage(validating: config.model)
             firstLoad = false
-            guard package.root.standardizedFileURL.path == config.package.standardizedFileURL.path, package.hasVision == config.hasVision else {
+            guard package.root.standardizedFileURL.path == config.package.standardizedFileURL.path, package.hasVision == config.initialPackage.hasVision else {
                 throw SplashHTTPError(400, "Splash package path or vision support changed; restart the worker")
             }
-            loaded = try SplashEngine(package: package, contextSize: config.context, lanes: config.lanes)
+            loaded = try SplashEngine(package: package, contextSize: config.context, lanes: config.lanes, hasVision: config.hasVision)
         } catch {
             condition.lock(); opening = false; condition.broadcast(); condition.unlock()
             throw error

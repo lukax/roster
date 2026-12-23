@@ -225,19 +225,44 @@ private func hubEntry(_ key: String, asDraft: Bool) throws -> InstalledEntry {
         }
         return Double(bytes)
     }
+    var total = 0.0
+    try visitFamily(entry) { file, index, count in
+        total += try memberBytes(file, index: index, count: count)
+    }
+    return InstalledEntry(url: entry, bytes: total, sourceDevice: device, projector: projector)
+}
+
+private func visitFamily(_ entry: URL, _ visit: (URL, Int, Int) throws -> Void) throws {
     let name = entry.lastPathComponent as NSString
     guard let m = splitName.firstMatch(in: name as String, range: NSRange(location: 0, length: name.length)) else {
-        return InstalledEntry(url: entry, bytes: try memberBytes(entry, index: 0, count: 1), sourceDevice: device, projector: projector)
+        return try visit(entry, 0, 1)
     }
     let number = name.substring(with: m.range(at: 2)), suffix = name.substring(with: m.range(at: 3))
     guard Int(number) == 1, let n = Int(name.substring(with: m.range(at: 4))), (1...65535).contains(n), number.count <= 8 else { throw Unavailable("Invalid GGUF shard entry.") }
     let prefix = name.substring(with: m.range(at: 1)), directory = entry.deletingLastPathComponent()
-    var total = 0.0
     for i in 1...n {
         let digits = String(i), padded = String(repeating: "0", count: max(0, number.count - digits.count)) + digits
-        total += try memberBytes(directory.appendingPathComponent(prefix + padded + suffix), index: i - 1, count: n)
+        try visit(directory.appendingPathComponent(prefix + padded + suffix), i - 1, n)
     }
-    return InstalledEntry(url: entry, bytes: total, sourceDevice: device, projector: projector)
+}
+
+private extension MeasuredStrategy {
+    static func preferred(id: String, path: String, context: Int, slots: Int, kv: KVCacheQuantization,
+                          projector: String?, controlRoot: URL, hasMTP: Bool,
+                          publisher: @autoclosure () -> String) -> SpeculationStrategy? {
+        let records = ModelBenchmarkResult.load(id: id, controlRoot: controlRoot)
+        guard records.count >= 2 else { return nil }
+        var files = [URL]()
+        do { try visitFamily(URL(fileURLWithPath: path)) { file, _, _ in files.append(file) } }
+        catch { return nil }
+        if let projector { files.append(URL(fileURLWithPath: projector)) }
+        guard let artifact = artifact(files) else { return nil }
+        var target = ModelBenchmarkResult.Config(modelID: id, artifact: artifact, backend: "metal", contextTokens: context,
+                                                 kvCache: kv.rawValue, parallelSlots: slots, draftPath: nil, mtp: hasMTP)
+        let defaults = publisher()
+        target.resolveSettings(controlRoot: controlRoot, publisher: defaults == "default" ? nil : defaults)
+        return winner(in: records, matching: target, hasMTP: hasMTP)
+    }
 }
 
 private let baseContext = 8192
@@ -264,6 +289,31 @@ private func installed(_ id: String, asDraft: Bool = false) throws -> InstalledE
         }
     }
     return InstalledEntry(url: models.appendingPathComponent(files[0].0), bytes: files.reduce(0) { $0 + Double($1.1) }, sourceDevice: nil)
+}
+
+// Only a declared distribution is actionable. Missing filters are neutral,
+// never inferred from the name, architecture, or a family preset.
+private func samplingLine(temp: Double, topP: Double, minP: Double?, repeatPenalty: Double?) -> String {
+    let minP = minP ?? 0, repeatPenalty = repeatPenalty ?? 1
+    guard SamplingPreset.valid(temp, topP, minP, repeatPenalty) else { return "default" }
+    let locale = Locale(identifier: "en_US_POSIX")
+    func decimal(_ value: Double) -> String {
+        var text = String(format: "%.6f", locale: locale, value == 0 ? 0 : value)
+        while text.hasSuffix("0") && text.count > 4 { text.removeLast() }
+        return text
+    }
+    return "\(decimal(temp)) \(decimal(topP)) \(decimal(minP)) \(decimal(repeatPenalty))"
+}
+
+private func publisherSamplingDefaults(id: String) -> String {
+    guard let entry = try? installed(id) else { return "default" }
+    if entry.mlx != nil {
+        guard let config = MLXMetadata.generationConfig(directory: entry.url, device: entry.sourceDevice),
+              config.do_sample != false else { return "default" }
+        return samplingLine(temp: config.temperature, topP: config.top_p, minP: config.min_p, repeatPenalty: config.repetition_penalty)
+    }
+    return GGUFMetadata(entry.url, device: entry.sourceDevice, allowLinkedDirectories: id == "qwen" || id == CoderModel.id)?
+        .publisherSamplingDefaults ?? "default"
 }
 
 // Pinned starters use a fixed window. The DeepSeek flash shard carries a 1M
@@ -434,19 +484,19 @@ private struct LaunchProfile {
     let yarn: (scale: String, origCtx: Int)?
     let speculation: SpeculationStrategy?
     private var package: SplashPackage?
+    private let visionEnabled: Bool
     private(set) var options: SpeculationOptions?
 
     init(_ id: String, physical: Double, budget: Double, registeredGiB: Double = 0, inspectDrafts: [String]? = nil) throws {
-        func size(_ context: ModelContextInfo, slots: Int) throws -> (ModelContextInfo, KVCacheQuantization, Int, Int) {
+        func size(_ context: ModelContextInfo, slots: Int, pref: ContextPreference) throws -> (ModelContextInfo, KVCacheQuantization, Int, Int) {
             var info = context
-            let pref = info.allowsOverrides ? ContextPreference.read(id: id, controlRoot: controlRoot) : .auto
             let automatic = info.estimate(for: .auto, parallel: slots)
             info.defaultTokens = automatic.tokens
             let estimate = pref == .auto ? automatic : info.estimate(for: pref, parallel: slots)
             guard let reservation = Int(exactly: ceil(estimate.totalGiB * 1024)), reservation > 0 else {
                 throw Unavailable("Invalid model memory estimate.")
             }
-            return (info, info.effectiveCache(for: pref), estimate.tokens * slots, reservation)
+            return (info, estimate.cache, estimate.tokens * slots, reservation)
         }
         let entry = try installed(id)
         self.entry = entry
@@ -456,22 +506,35 @@ private struct LaunchProfile {
         case .splash: package = try splashPackage(entry, id: id, budget: budget)
         case .automatic:
             if SplashPackage.variant(for: entry.url) != nil {
-                package = try? splashPackage(entry, id: id, budget: budget)
+                func identity() -> String? {
+                    var files = [URL]()
+                    do { try visitFamily(entry.url) { file, _, _ in files.append(file) } }
+                    catch { return nil }
+                    return MeasuredStrategy.artifact(files)
+                }
+                if !SplashPreference.measuredLlama(id: id, controlRoot: controlRoot, artifact: identity()) {
+                    package = try? splashPackage(entry, id: id, budget: budget)
+                }
             }
         }
         if let package {
-            // Every lane may hold the whole window, so the window is not divided among them.
+            // Keep the requested window and fixed slot count ahead of optional vision.
             let fixed = ParallelSlotsPreference.saved(id: id, controlRoot: controlRoot)
+            let minimumLanes = fixed ?? ParallelSlotsPreference.splashDefault
             totalTokens = SplashContextPreference.read(id: id, controlRoot: controlRoot)
-                ?? SplashContextPreference.automatic(budgetGiB: budget, lanes: fixed ?? ParallelSlotsPreference.splashDefault, vision: package.hasVision)
-            slots = fixed ?? SplashContextPreference.automaticLanes(for: totalTokens, budgetGiB: budget - registeredGiB, vision: package.hasVision)
-            reservationMiB = SplashContextPreference.reservationMiB(for: totalTokens, lanes: slots, vision: package.hasVision)
+                ?? SplashContextPreference.automatic(budgetGiB: budget, lanes: minimumLanes)
+            let remaining = budget - registeredGiB
+            let withVision = SplashContextPreference.reservationMiB(for: totalTokens, lanes: minimumLanes, vision: true)
+            visionEnabled = package.hasVision && Double(withVision) <= remaining * 1024 && VisionPreference.enabled(id: id, controlRoot: controlRoot)
+            slots = fixed ?? SplashContextPreference.automaticLanes(for: totalTokens, budgetGiB: remaining, vision: visionEnabled)
+            reservationMiB = SplashContextPreference.reservationMiB(for: totalTokens, lanes: slots, vision: visionEnabled)
             info = ModelContextInfo(trainedContext: totalTokens, defaultTokens: totalTokens, kvBytesPerToken: 0,
                                     baseGiB: Double(reservationMiB) / 1024, budgetGiB: budget,
                                     draftKVBytesPerToken: 0, allowsOverrides: false, supportsQuantizedKV: false)
             cpu = false; kvCache = .f16; draftID = nil; draftURL = nil; yarn = nil; speculation = nil
             return
         }
+        visionEnabled = entry.projector != nil && VisionPreference.enabled(id: id, controlRoot: controlRoot)
         if let mlx = entry.mlx {
             draftID = nil
             draftURL = nil
@@ -493,7 +556,8 @@ private struct LaunchProfile {
             let context = ModelContextInfo(trainedContext: trained, defaultTokens: defaultTok, kvBytesPerToken: kv,
                                            baseGiB: base, budgetGiB: budget, draftKVBytesPerToken: 0, allowsOverrides: kv > 0,
                                            supportsQuantizedKV: kv > 0 && mlx.supportsQuantizedKV)
-            (info, kvCache, totalTokens, reservationMiB) = try size(context, slots: slots)
+            let pref = context.allowsOverrides ? ContextPreference.read(id: id, controlRoot: controlRoot) : .auto
+            (info, kvCache, totalTokens, reservationMiB) = try size(context, slots: slots, pref: pref)
             return
         }
         let preference = SpeculativePreference.read(id: id, controlRoot: controlRoot)
@@ -508,7 +572,8 @@ private struct LaunchProfile {
         if preference.requiresDFlash2 && draftID == nil {
             throw Unavailable("This preset needs a paired DFlash2 draft. Choose one in Model settings or switch speculative decoding to Auto.")
         }
-        var auxiliary = entry.projector.map { ModelFootprint.baseGiB(weightBytes: Double($0.bytes)) } ?? 0
+        let activeProjector = visionEnabled ? entry.projector : nil
+        var auxiliary = activeProjector.map { ModelFootprint.baseGiB(weightBytes: Double($0.bytes)) } ?? 0
         var draftKV = 0.0
         var extraReplayBytesPerSlot = 0.0
         var draftStrategy: SpeculationStrategy?
@@ -549,8 +614,12 @@ private struct LaunchProfile {
             context = info
             cpu = onCPU
         }
-        slots = context.allowsOverrides ? ParallelSlotsPreference.read(id: id, controlRoot: controlRoot) : 1
-        (info, kvCache, totalTokens, reservationMiB) = try size(context, slots: slots)
+        let pref = context.allowsOverrides ? ContextPreference.read(id: id, controlRoot: controlRoot) : .auto
+        if !context.allowsOverrides { slots = 1 }
+        else if let saved = ParallelSlotsPreference.saved(id: id, controlRoot: controlRoot) { slots = saved }
+        else if id.hasPrefix("hub-"), draftID == nil { slots = context.automaticSlots(for: pref) }
+        else { slots = 1 }
+        (info, kvCache, totalTokens, reservationMiB) = try size(context, slots: slots, pref: pref)
         yarn = info.yarnExtension(for: totalTokens / slots)
         let useMetalSpec = !cpu && id != CoderModel.id
         let hasMTP = useMetalSpec && meta?.hasMTP == true
@@ -559,6 +628,13 @@ private struct LaunchProfile {
         }
         if preference == .off { speculation = .off }
         else if let draftStrategy { speculation = draftStrategy }
+        else if useMetalSpec, preference == .auto,
+                let measured = MeasuredStrategy.preferred(id: id, path: entry.url.path, context: totalTokens / slots,
+                                                          slots: slots, kv: kvCache, projector: activeProjector?.url.path,
+                                                          controlRoot: controlRoot, hasMTP: hasMTP,
+                                                          publisher: meta?.publisherSamplingDefaults ?? "default") {
+            speculation = measured
+        }
         else if hasMTP && preference != .ngramOnly { speculation = preference == .mtpK1 ? .mtp1 : .mtp2 }
         else { speculation = useMetalSpec ? .ngram : nil }
 
@@ -591,7 +667,8 @@ private struct LaunchProfile {
         let cache = package != nil ? "bf16" : kvCache.rawValue
         let projector = package.flatMap { $0.hasVision ? $0.root.appendingPathComponent(SplashPackage.visionCompanion.destination) : nil }
             ?? entry.projector?.url
-        return "\(reservationMiB) \(mode) \(totalTokens) \(slots) \(cache) \(draftID ?? "none") \(yarnField)\(specField)\n\(entry.url.path)\n\(draftURL?.path ?? "-")\n\(projector?.path ?? "-")" + (package.map { "\n\($0.root.path)" } ?? "")
+        let projectorField = projector.map { visionEnabled ? $0.path : "off" } ?? "-"
+        return "\(reservationMiB) \(mode) \(totalTokens) \(slots) \(cache) \(draftID ?? "none") \(yarnField)\(specField)\n\(entry.url.path)\n\(draftURL?.path ?? "-")\n\(projectorField)" + (package.map { "\n\($0.root.path)" } ?? "")
     }
 }
 
@@ -607,6 +684,18 @@ private struct GGUFMetadata {
                                  ".hyper_connection.count", ".ple.layers"]
     private var architecture = "", numbers: [String: [Int]] = [:]
     private var recurrentMasks: [String: Data] = [:]
+    private enum SamplingKey: String {
+        case temp = "general.sampling.temp"
+        case topP = "general.sampling.top_p"
+        case minP = "general.sampling.min_p"
+        case repeatPenalty = "general.sampling.penalty_repeat"
+    }
+    private var sampling: [SamplingKey: Double] = [:]
+
+    var publisherSamplingDefaults: String {
+        guard let temp = sampling[.temp], let topP = sampling[.topP] else { return "default" }
+        return samplingLine(temp: temp, topP: topP, minP: sampling[.minP], repeatPenalty: sampling[.repeatPenalty])
+    }
 
     private var tokenizerFields = [String: SHA256.Digest]()
     private(set) var kvBytesPerToken: Double?
@@ -718,6 +807,18 @@ private struct GGUFMetadata {
             var kept: [Int]? = field == nil ? nil : []
             let start = offset
             guard read(type, into: &kept) else { return nil }
+            if let key = SamplingKey(rawValue: key) {
+                // A malformed or duplicate field invalidates sampling, not the
+                // independent tokenizer and memory metadata in this file.
+                if sampling[key] != nil { sampling[key] = .nan }
+                else if type == 6 {
+                    let bits = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: start, as: UInt32.self) }
+                    sampling[key] = Double(Float(bitPattern: UInt32(littleEndian: bits)))
+                } else if type == 12 {
+                    let bits = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: start, as: UInt64.self) }
+                    sampling[key] = Double(bitPattern: UInt64(littleEndian: bits))
+                } else { sampling[key] = .nan }
+            }
             if tokenizer, ["tokenizer.ggml.model", "tokenizer.ggml.pre", "tokenizer.ggml.tokens", "tokenizer.ggml.bos_token_id",
                            "tokenizer.ggml.eos_token_id", "tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token"].contains(key) {
                 tokenizerFields[key] = SHA256.hash(data: data[start..<offset])
@@ -769,10 +870,13 @@ private struct GGUFMetadata {
 
     var isLlama: Bool { architecture == "llama" }
     var trainedContext: Int? { one(".context_length").flatMap { $0 > 0 ? $0 : nil } }
-    var hasMTP: Bool { (one(".nextn_predict_layers") ?? 0) > 0 }
+    var hasMTP: Bool {
+        guard let layers = one(".nextn_predict_layers"), let blocks = one(".block_count") else { return false }
+        return layers > 0 && layers < blocks && kvBytesPerToken != nil && trainedContext != nil
+    }
     var isSparseMoE: Bool {
         guard let total = one(".expert_count"), let used = one(".expert_used_count"),
-              total >= 4, used > 0, used * 2 <= total else { return false }
+              total >= 4, used > 0, used <= total / 2 else { return false }
         return true
     }
 
@@ -871,6 +975,10 @@ struct AdmissionMain {
         }
         #endif
         guard setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF) == 0 else { exit(1) }
+        if args.count == 2, args[0] == "--sampling-defaults" {
+            print(publisherSamplingDefaults(id: args[1]))
+            return
+        }
         func reservationGiB(_ text: String) throws -> Double {
             guard let mib = Int(text), mib > 0 else { throw Unavailable("Cannot verify a registered memory reservation.") }
             return Double(mib) / 1024

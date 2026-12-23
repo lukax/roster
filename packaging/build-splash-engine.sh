@@ -17,6 +17,7 @@ asset "$archive" "$sha" "https://codeload.github.com/incoai/splash/tar.gz/$commi
 /usr/bin/tar -xzf "$cache/$archive" --strip-components 1 -C "$work"
 /usr/bin/patch -F0 -p1 -d "$work" < "$(dirname "$0")/splash-live-timings.patch"
 /usr/bin/patch -F0 -p1 -d "$work" < "$(dirname "$0")/splash-rotation.patch"
+/usr/bin/patch -F0 -p1 -d "$work" < "$(dirname "$0")/splash-text-only.patch"
 if [ -z "${DEVELOPER_DIR:-}" ] && [ -d /Applications/Xcode.app/Contents/Developer ]; then
   export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 fi
@@ -36,4 +37,4 @@ out="$2/splash-engine"
 mkdir "$out"
 /usr/bin/install -m 755 "$work/build/splash" "$out/splash"
 /usr/bin/install -m 644 "$work/build/splash.metallib" "$work/build/host-step.metallib" "$work/LICENSE" "$work/THIRD_PARTY_NOTICES" "$out/"
-printf '\nRoster builds Splash 1.8.1 (%s) with native per-batch decode timing and optional rotation of resident requests across Metal batches.\n' "$commit" >> "$out/THIRD_PARTY_NOTICES"
+printf '\nRoster builds Splash 1.8.1 (%s) with native per-batch decode timing, optional text-only loading and rotation of resident requests across Metal batches.\n' "$commit" >> "$out/THIRD_PARTY_NOTICES"

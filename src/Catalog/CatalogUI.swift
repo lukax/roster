@@ -191,6 +191,13 @@ final class CatalogModel: ObservableObject {
             if confirming {
                 splashStatus = splashVariant.map(Hub.SplashStatus.init)
                 includeVision = splashStatus?.hasVision == true
+                includedProjectors.removeAll()
+                var seen = Set<String>()
+                offeredProjectors = modelFiles.compactMap { file in
+                    guard chosen.contains(file.path), let projector = projectors[file.path],
+                          seen.insert(projector.path).inserted else { return nil }
+                    return projector
+                }
             }
         }
     }
@@ -198,6 +205,9 @@ final class CatalogModel: ObservableObject {
     @Published private(set) var splashVariant: SplashPackage.Variant?
     @Published var includeSplash = true
     @Published var includeVision = false
+    @Published var includedProjectors = Set<String>()
+    private(set) var offeredProjectors: [HubFile] = []
+    private(set) var projectors: [String: HubFile] = [:]
     private(set) var splashStatus: Hub.SplashStatus?
     var offersSplash: Bool { splashVariant.map { chosen.contains($0.path) } == true }
     var installingSplash: Bool { offersSplash && includeSplash }
@@ -216,7 +226,11 @@ final class CatalogModel: ObservableObject {
     @Published private(set) var repo: String?
     @Published private(set) var revision: HubRevision? {
         didSet {
-            modelFiles = revision.map(Hub.modelFiles) ?? []
+            var pairs = [String: HubFile]()
+            modelFiles = revision.map { revision in
+                Hub.modelFiles(revision) { pairs[$0] = $1 }
+            } ?? []
+            projectors = pairs
             qualityCaptions = revision.map { CatalogQuality.captions(for: $0, files: modelFiles) } ?? [:]
             cachedBestFit = nil
             updateVisibleFiles()
@@ -398,6 +412,10 @@ final class CatalogModel: ObservableObject {
     // contain unrelated weights; a cheaper file alone doesn't make it an alternative.
     private static let quantName = #/(?i)(.+?)[.-]((?:(?:AD|UD)-)?(?:I?Q[1-8][A-Z0-9_]*|BF16|F16|F32))(?:-\d+-of-\d+)?\.gguf/#
 
+    static func quantLabel(_ path: String) -> String? {
+        path.wholeMatch(of: quantName).map { String($0.2) }
+    }
+
     private static func quantFamily(_ path: String) -> String? {
         guard let m = path.wholeMatch(of: quantName) else { return nil }
         // Split sets often live under a directory named for the quant itself.
@@ -476,21 +494,40 @@ final class CatalogModel: ObservableObject {
         totalBytes = bytes
     }
 
+    var reviewBytes: Int64? {
+        guard confirming else { return totalBytes }
+        var bytes = totalBytes
+        if installingSplash, let file = modelFiles.first(where: { $0.path == splashVariant?.path }), let pinned = splashBytes(file) {
+            let extra = pinned + (splashStatus?.companionBytes(vision: includeVision) ?? 0)
+            guard bytes - file.bytes <= Int64.max - extra else { return nil }
+            bytes = bytes - file.bytes + extra
+        }
+        for projector in offeredProjectors where includedProjectors.contains(projector.path) {
+            guard bytes <= Int64.max - projector.bytes else { return nil }
+            bytes += projector.bytes
+        }
+        return bytes
+    }
+
     var summary: String {
-        let count = chosen.count
-        let bytes: Int64
-        if confirming, let file = modelFiles.first(where: { splashBytes($0) != nil }), let pinned = splashBytes(file) {
-            bytes = totalBytes - file.bytes + pinned + (splashStatus?.companionBytes(vision: includeVision) ?? 0)
-        } else { bytes = totalBytes }
+        guard let bytes = reviewBytes else { return "Selection too large" }
+        let count = chosen.count + (confirming ? includedProjectors.count : 0)
         return "\(count) \(count == 1 ? "file" : "files") · \(SizeText.bytes(bytes))"
     }
 
+    var reviewedSource: Downloads.Source? {
+        guard confirming, let revision, !chosen.isEmpty, reviewBytes != nil else { return nil }
+        var paths = modelFiles.compactMap { chosen.contains($0.path) ? $0.path : nil }
+        for projector in offeredProjectors where includedProjectors.contains(projector.path) {
+            paths.append(projector.path)
+        }
+        return installingSplash ? .splash(revision, paths, vision: includeVision) : .catalog(revision, paths)
+    }
+
     func install() {
-        guard let revision, !chosen.isEmpty else { return }
+        guard let revision, let source = reviewedSource else { return }
         confirming = false
-        let paths = modelFiles.compactMap { chosen.contains($0.path) ? $0.path : nil }
         destination = nil
-        let source: Downloads.Source = installingSplash ? .splash(revision, paths, vision: includeVision) : .catalog(revision, paths)
         inspectedDownload = Downloads.shared.start(source) { [weak self] url in
             if self?.revision?.sha == revision.sha && self?.revision?.repo == revision.repo { self?.destination = url }
             self?.onInstall()
@@ -605,6 +642,7 @@ struct RepositorySearchInput: NSViewRepresentable {
 struct CatalogBrowser: View {
     @ObservedObject var model: CatalogModel
     @ObservedObject private var discovery: RepositorySearch
+    @ObservedObject private var downloads = Downloads.shared
     @StateObject private var interaction = CatalogInteraction()
 
     private let budget: () -> Double?
@@ -825,8 +863,11 @@ struct CatalogBrowser: View {
                 if discovery.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     recommendations.panelColumn().padding()
                 } else {
-                    RepositoryResults(search: discovery, budget: budget(), open: model.select, edit: { interaction.searchFocusRequest += 1 })
-                        .panelColumn().padding(.horizontal, 14).padding(.vertical, 10)
+                    VStack(alignment: .leading, spacing: 8) {
+                        DownloadActivity.externalStarters(installed: recommendations.installed)
+                        RepositoryResults(search: discovery, budget: budget(), transfers: downloads.items, open: model.select,
+                                          edit: { interaction.searchFocusRequest += 1 })
+                    }.panelColumn().padding(.horizontal, 14).padding(.vertical, 10)
                 }
             }
         }
@@ -874,7 +915,7 @@ struct CatalogBrowser: View {
                             ForEach(files, id: \.path) { file in
                                 CatalogFileRow(file: file, fit: CatalogFit(bytes: file.bytes, budget: budget, workload: model.workload),
                                                badges: model.badges(for: file.path, budget: budget),
-                                               projector: model.revision.flatMap { Hub.pairedProjector(for: file.path, in: $0) },
+                                               projector: model.projectors[file.path],
                                                quality: model.qualityCaptions[file.path],
                                                splash: file.path == model.splashVariant?.path,
                                                selected: model.chosen.contains(file.path)) {
@@ -927,6 +968,22 @@ struct CatalogBrowser: View {
         return "\(low)–\(high) GiB"
     }
 
+    private func visionOption(_ projector: HubFile) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle("Include vision projector (mmproj)", isOn: Binding(
+                get: { model.includedProjectors.contains(projector.path) },
+                set: { include in
+                    if include { model.includedProjectors.insert(projector.path) }
+                    else { model.includedProjectors.remove(projector.path) }
+                }))
+                .accessibilityHint(projector.path)
+            Text(verbatim: "\(projector.path) · \(SizeText.bytes(projector.bytes))")
+                .font(.caption).textSelection(.enabled)
+            Text("Matches by filename. Downloaded once for all matching selections. Image support is checked at launch.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }.padding(9).rowSurface()
+    }
+
     private func confirmation(_ revision: HubRevision) -> some View {
         let budget = self.budget()
         return VStack(alignment: .leading, spacing: 0) {
@@ -943,7 +1000,7 @@ struct CatalogBrowser: View {
                                 .help(revision.repo)
                         }
                     }
-                    Text("Files download to your Mac. Nothing is run. Download sizes include all required shards and paired vision projectors.")
+                    Text("Files download to your Mac. Nothing is run. Sizes include all required shards.")
                         .font(.callout).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     if model.offersSplash, let variant = model.splashVariant {
@@ -962,6 +1019,7 @@ struct CatalogBrowser: View {
                             }
                         }.padding(9).rowSurface()
                     }
+                    ForEach(model.offeredProjectors, id: \.path) { visionOption($0) }
                     VStack(alignment: .leading, spacing: 3) {
                         Label("Save to", systemImage: "folder").font(.caption.weight(.semibold))
                         ForEach(model.reviewRevisions(revision), id: \.self) { sha in
@@ -986,7 +1044,8 @@ struct CatalogBrowser: View {
                                     Text("Depending on context, Splash reserves \(splashReservationRange(lanes: SplashContextPreference.rotationLanes)) with rotation or \(splashReservationRange(lanes: ParallelSlotsPreference.splashDefault)) with \(ParallelSlotsPreference.splashDefault) slots.")
                                         .font(.caption).foregroundStyle(.secondary)
                                 } else {
-                                    let fit = CatalogFit(bytes: file.bytes, budget: budget, workload: model.workload)
+                                    let extra = model.projectors[file.path].flatMap { model.includedProjectors.contains($0.path) ? $0.bytes : nil } ?? 0
+                                    let fit = CatalogFit(bytes: file.bytes <= Int64.max - extra ? file.bytes + extra : 0, budget: budget, workload: model.workload)
                                     if let remaining = fit.remaining, remaining < 0 {
                                         Label("Over budget for this Mac. You can install these files, but the model may not start.", systemImage: "exclamationmark.triangle")
                                             .font(.caption.weight(.medium)).foregroundStyle(.orange)
@@ -996,8 +1055,8 @@ struct CatalogBrowser: View {
                                         Text(quality).font(.caption).foregroundStyle(.secondary)
                                     }
                                 }
-                                if let projector = Hub.pairedProjector(for: file.path, in: revision) {
-                                    Label("Includes vision projector: \(projector.path) (\(SizeText.bytes(projector.bytes)))", systemImage: "eye")
+                                if let projector = model.projectors[file.path], model.includedProjectors.contains(projector.path) {
+                                    Label("Paired with \(projector.path)", systemImage: "eye")
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
                             }.padding(.vertical, 8).accessibilityElement(children: .combine)
@@ -1011,7 +1070,7 @@ struct CatalogBrowser: View {
                 Button("Edit Selection") { model.confirming = false }
                 Spacer(minLength: 0)
                 Text(model.summary).font(.caption).foregroundStyle(.secondary)
-                Button("Install") { model.install() }.buttonStyle(.borderedProminent)
+                Button("Install") { model.install() }.buttonStyle(.borderedProminent).disabled(model.reviewBytes == nil)
             }.padding(.horizontal, 14).padding(.vertical, 9)
         }
     }
@@ -1038,11 +1097,6 @@ struct CatalogBrowser: View {
 }
 
 private extension Downloads.Item {
-    func belongs(to repo: String, sha: String? = nil) -> Bool {
-        guard let (revision, _) = source.catalogSelection else { return false }
-        return revision.repo.caseInsensitiveCompare(repo) == .orderedSame && (sha == nil || revision.sha == sha)
-    }
-
     var catalogStatus: String {
         if state == .running, let progress, progress.total > 0 { return "\(Int(progress.fraction * 100))%" }
         return state.displayName
@@ -1051,17 +1105,28 @@ private extension Downloads.Item {
 
 @MainActor struct CatalogResultRow: View {
     let hit: HubHit
+    let transfers: [Downloads.Item]
     let open: (String) -> Void
-    @ObservedObject private var downloads = Downloads.shared
     var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            repositoryButton
+            ForEach(transfers) { job in
+                Divider().padding(.leading, 28)
+                DownloadActivity.nativeRow(job, nested: true).padding(.leading, 28).padding(.vertical, 8)
+            }
+        }.settingsGroup()
+    }
+
+    private var repositoryButton: some View {
         let id = hit.id
-        Button { open(id) } label: {
+        return Button { open(id) } label: {
             HStack(spacing: 8) {
+                IconTile(symbol: "shippingbox", size: 20, corner: 5).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     if let slash = id.firstIndex(of: "/") {
-                        Text(id[id.index(after: slash)...]).fontWeight(.medium).lineLimit(2)
+                        Text(id[id.index(after: slash)...]).font(.callout.weight(.medium)).lineLimit(2)
                     } else {
-                        Text(id).fontWeight(.medium).lineLimit(2)
+                        Text(id).font(.callout.weight(.medium)).lineLimit(2)
                     }
                     HStack(spacing: 6) {
                         if let slash = id.firstIndex(of: "/") { Text(id[..<slash]) }
@@ -1082,14 +1147,9 @@ private extension Downloads.Item {
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .tintedPill(.green)
                 }
-                if let job = downloads.items.first(where: { $0.belongs(to: id) }) {
-                    Label(job.catalogStatus, systemImage: job.state.symbol).font(.caption)
-                        .padding(.horizontal, 7).padding(.vertical, 2).pillSurface()
-                }
                 Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
                     .accessibilityHidden(true)
-            }.padding(9).contentShape(Rectangle())
-                .hoverSurface(cornerRadius: 10).rowSurface()
+            }.padding(.vertical, 8).settingsRowHover()
         }.buttonStyle(.plain).help(id).accessibilityHint("Browse repository files")
     }
 }
@@ -1138,7 +1198,7 @@ private extension Downloads.Item {
                             .help("Speculative draft model — pair it under a target model’s settings")
                     }
                     if let projector {
-                        Image(systemName: "eye").modelPill()
+                        Image(systemName: "eye").font(.caption).foregroundStyle(.secondary)
                             .accessibilityLabel("Vision option")
                             .help("Vision projector: \(projector.path) (\(SizeText.bytes(projector.bytes))). Select this model to review the projector before installation.")
                     }
@@ -1194,21 +1254,34 @@ private extension Downloads.Item {
     }
 
     var body: some View {
-        let jobs = downloads.items.filter { $0.belongs(to: repo, sha: sha) }
+        // A repository's head may have moved since a saved transfer was reviewed.
+        let jobs = downloads.items.filter { $0.source.belongs(to: repo) }
         VStack(alignment: .leading, spacing: 4) {
-            if !jobs.isEmpty {
-                let index = jobs.firstIndex { $0.id == inspected } ?? 0
-                DownloadActivity.nativeRow(jobs[index], title: repo)
-                if jobs.count > 1 {
-                    Button("Next Download (\(index + 1) of \(jobs.count))") {
-                        inspected = jobs[(index + 1) % jobs.count].id
-                    }.controlSize(.small).accessibilityHint("Shows the next download for this revision")
-                }
-            } else {
-                Text(repo).font(.headline).lineLimit(2).truncationMode(.middle).help(repo)
-            }
+            Text(verbatim: repo).font(.headline).lineLimit(2).truncationMode(.middle)
+                .fixedSize(horizontal: false, vertical: true).help(repo)
             if let sha {
                 Text("Revision \(sha.prefix(12))").font(.caption.monospaced()).foregroundStyle(.secondary).help(sha)
+            }
+            if let selected = jobs.first(where: { $0.id == inspected }) ?? jobs.first {
+                if jobs.count > 1 {
+                    Menu {
+                        Picker("Download", selection: Binding(get: { selected.id }, set: { inspected = $0 })) {
+                            ForEach(jobs) { job in
+                                let revision = job.source.revisionLabel.map { " · \($0)" } ?? ""
+                                Text(verbatim: "\(job.source.selectionLabel)\(revision) · \(job.catalogStatus)").tag(job.id)
+                                    .help(job.source.selectedFile)
+                            }
+                        }.pickerStyle(.inline)
+                    } label: {
+                        Label("Choose download (\(jobs.count))", systemImage: "arrow.down.circle")
+                    }.controlSize(.small).fixedSize()
+                        .help("Show progress and controls for a download from this repository")
+                        .accessibilityValue(selected.source.selectionLabel)
+                }
+                if let revision = selected.source.revisionLabel, sha?.hasPrefix(revision) != true {
+                    Text("Download revision \(revision)").font(.caption.monospaced()).foregroundStyle(.secondary)
+                }
+                DownloadActivity.nativeRow(selected, nested: true)
             }
             if let destination {
                 HStack(spacing: 8) {

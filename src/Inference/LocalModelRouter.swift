@@ -50,6 +50,8 @@ final class LocalModelRouter: ObservableObject {
         var hasVision: Bool = false
         var decodeTokPerSec: Double? = nil
         var startPlan: String? = nil
+        var toolCallValid: Bool? = nil
+        var prefillTokPerSec: Double? = nil
     }
 
     struct Worker: Hashable, Sendable {
@@ -97,7 +99,7 @@ final class LocalModelRouter: ObservableObject {
             var body = payload
             body["model"] = wireID
             if let budget, path == "/v1/chat/completions" || path == "/v1/completions" {
-                if budget == .off && capabilities.thinking == false {
+                if budget == .off && capabilities.thinking != true {
                     // A numeric server budget doesn't imply an enable_thinking template switch.
                     body["reasoning_budget_tokens"] = 0
                 } else {
@@ -200,22 +202,82 @@ final class LocalModelRouter: ObservableObject {
         }
     }
 
-    private func resolveLocalTarget(for tier: ClientTier) -> String? {
-        if let assigned = roleAliases[tier.role.aliasID],
-           installed[assigned] != nil || routes.contains(where: { $0.id == assigned }) {
-            return assigned
+    // Unknown tools on a stopped model can be probed after launch. A measured pass can
+    // establish support on older workers, but never override a live negative /props.
+    private func compatibleCapabilities(for workload: LocalWorkload, id: String, info: ModelInfo?,
+                                        allowProbe: Bool = false) -> ModelCapabilities? {
+        let features = capabilities(id: id, info: info)
+        guard !workload.unsupportedMedia, !workload.needsVision || features.vision == true else { return nil }
+        if workload.needsTools {
+            if features.tools == false { return nil }
+            if features.tools == nil, installed[id]?.toolCallValid != true, !(allowProbe && info == nil) { return nil }
         }
-        if tier != .code, let code = roleAliases[ModelRole.code.aliasID],
-           installed[code] != nil || routes.contains(where: { $0.id == code }) {
-            return code
+        return features
+    }
+
+    private struct Candidate {
+        let id: String
+        let context: Int
+        let assignment: Int
+        let availability: Int
+        let tools: Int
+        let thinking: Bool
+        let decode: Double
+        let prefill: Double
+
+        func preferred(to other: Candidate, for tier: ClientTier, workload: LocalWorkload) -> Bool {
+            // Rank fit before speed. A requested output limit is a ceiling, not a reason
+            // to reject a model or send the request to the cloud.
+            func fit(_ size: Int) -> Int {
+                if size == 0 { return 1 }
+                if workload.nearContextLimit(size) { return 0 }
+                return workload.outputLimit <= size - workload.inputTokens ? 3 : 2
+            }
+            let fitHere = fit(context), fitThere = fit(other.context)
+            if fitHere != fitThere { return fitHere > fitThere }
+            if fitHere < 3, context != other.context { return context > other.context }
+            if assignment != other.assignment { return assignment > other.assignment }
+            if (tier == .code || workload.needsTools), tools != other.tools { return tools > other.tools }
+            if workload.thinkingEnabled ?? (tier == .deep), thinking != other.thinking { return thinking }
+            if availability != other.availability { return availability > other.availability }
+            if tier != .fast, context != other.context { return context > other.context }
+            if workload.inputTokens >= 2048, prefill != other.prefill { return prefill > other.prefill }
+            if decode != other.decode { return decode > other.decode }
+            if prefill != other.prefill { return prefill > other.prefill }
+            return id < other.id
         }
-        if let ready = routes.first(where: { metadata[$0.worker] != nil }) {
-            return ready.id
+    }
+
+    private func resolveLocalTarget(for tier: ClientTier, workload: LocalWorkload) -> String? {
+        var best: Candidate?
+        let assigned = roleAliases[tier.role.aliasID]
+        let vision = workload.needsVision ? roleAliases[ModelRole.vision.aliasID] : nil
+        forEachListedModel { id, _, context, info, status, route in
+            let model = installed[id]
+            if info == nil, let plan = model?.startPlan, plan != "start" { return }
+            guard let caps = compatibleCapabilities(for: workload, id: id, info: info, allowProbe: true) else { return }
+            let tools: Int
+            if caps.tools == false || model?.toolCallValid == false { tools = 0 }
+            else if model?.toolCallValid == true { tools = 3 }
+            else { tools = caps.tools == true ? 2 : 1 }
+            let decode = model?.decodeTokPerSec ?? stats(for: id, isSplash: model?.isSplash == true)?.lastDecodeTokPerSec
+            let thinking = caps.thinking == true && route?.reasoningBudget != .off
+            let candidate = Candidate(id: id, context: context ?? 0,
+                                      assignment: id == assigned ? 2 : id == vision ? 1 : 0,
+                                      availability: info == nil ? 0 : status == "sleep" ? 1 : 2,
+                                      tools: tools, thinking: thinking,
+                                      decode: decode ?? 0, prefill: model?.prefillTokPerSec ?? 0)
+            if let best, !candidate.preferred(to: best, for: tier, workload: workload) { return }
+            best = candidate
         }
-        return installed.values
-            .filter { $0.startPlan == nil || $0.startPlan == "start" }
-            .sorted { ($0.decodeTokPerSec ?? 0) > ($1.decodeTokPerSec ?? 0) }
-            .first?.id
+        return best?.id
+    }
+
+    private func noCompatibleModel(_ client: Client) {
+        sendJSON(to: client, status: 503, object: ["error": [
+            "code": "no_compatible_local_model",
+            "message": "No available local model supports this request. Check input modalities and tool support in /v1/models."
+        ]])
     }
 
     private func recordAutopilot(clientName: String, tier: String, destination: String, modelName: String,
@@ -360,24 +422,24 @@ final class LocalModelRouter: ObservableObject {
                              contextTokens: context, capabilities: capabilities(id: worker.id, info: info))
     }
 
-    // Both discovery surfaces use the same catalog. Planned slot sizes are for
-    // client configuration only; a request still needs a verified wire ID.
-    private func forEachListedModel(_ visit: (String, String, Int?, ModelInfo?, String) -> Void) {
+    // Discovery and automatic selection share the catalog. Plans can rank cold
+    // starts, but forwarding always requires a verified worker and wire ID.
+    private func forEachListedModel(_ visit: (String, String, Int?, ModelInfo?, String, Route?) -> Void) {
         var listed = Set<String>()
         for route in routes {
             guard let info = metadata[route.worker], listed.insert(route.id).inserted else { continue }
             let model = installed[route.id]
-            visit(route.id, model?.name ?? route.alias, info.context ?? model?.context, info, route.sleeping ? "sleep" : "ready")
+            visit(route.id, model?.name ?? route.alias, info.context ?? model?.context, info, route.sleeping ? "sleep" : "ready", route)
         }
         for id in installed.keys.sorted() where !listed.contains(id) {
-            if let model = installed[id] { visit(id, model.name, model.context, nil, model.status) }
+            if let model = installed[id] { visit(id, model.name, model.context, nil, model.status, nil) }
         }
     }
 
     func openCodeProvider() -> [String: Any]? {
         guard running else { return nil }
         var models: [String: [String: Any]] = [:]
-        forEachListedModel { id, name, context, info, _ in
+        forEachListedModel { id, name, context, info, _, _ in
             if let context {
                 models[id] = ClientSnippet.openCodeModel(name: name, context: context, capabilities: capabilities(id: id, info: info))
             }
@@ -674,7 +736,7 @@ final class LocalModelRouter: ObservableObject {
         if head.method == "GET" && head.path == "/v1/models" {
             var rows: [[String: Any]] = []
             var listedByID: [String: [String: Any]] = [:]
-            forEachListedModel { id, name, context, info, status in
+            forEachListedModel { id, name, context, info, status, _ in
                 var row = info?.advertised ?? ["id": id, "object": "model", "owned_by": "roster"]
                 row["roster_name"] = name
                 row["roster_status"] = status
@@ -748,11 +810,16 @@ final class LocalModelRouter: ObservableObject {
                 }
             }
 
+            let workload = classified != nil || autopilotMode == .localFirst ? LocalWorkload(payload) : nil
             let resolvedID: String?
             if let exactID {
                 resolvedID = exactID
-            } else if classified != nil {
-                resolvedID = resolveLocalTarget(for: tier)
+            } else if classified != nil, let workload {
+                guard let target = resolveLocalTarget(for: tier, workload: workload) else {
+                    noCompatibleModel(client)
+                    return
+                }
+                resolvedID = target
             } else {
                 resolvedID = nil
             }
@@ -774,21 +841,29 @@ final class LocalModelRouter: ObservableObject {
 
             let loopVerdict = RouterToolLoop.verdict(path: head.path, payload: payload)
             var escalationReason: String? = nil
-            if autopilotMode == .localFirst {
-                if manualEscalate { escalationReason = "manual" }
-                else if tier == .deep { escalationReason = "deep_tier" }
-                else if case .block = loopVerdict { escalationReason = "tool_loop" }
-                else if let localCtx = routes.first(where: { $0.id == id }).flatMap({ metadata[$0.worker]?.context }) ?? installed[id]?.context,
-                        localCtx > 0, TierClassifier.estimatedInputTokens(path: head.path, payload: payload) > (localCtx * 92 / 100) {
-                    escalationReason = "context_limit"
+            if autopilotMode == .localFirst, let workload {
+                let info = routes.first(where: { $0.id == id }).flatMap { metadata[$0.worker] }
+                if manualEscalate {
+                    escalationReason = "manual"
+                } else if compatibleCapabilities(for: workload, id: id, info: info) != nil {
+                    if case .block = loopVerdict { escalationReason = "tool_loop" }
+                    else if let localCtx = info?.context ?? installed[id]?.context,
+                            workload.nearContextLimit(localCtx) {
+                        escalationReason = "context_limit"
+                    }
                 }
             }
 
-            if let reason = escalationReason {
+            if let reason = escalationReason, let workload {
                 if manualEscalate { escalateNextTurn = false }
                 if let deepID = roleAliases[ModelRole.deep.aliasID],
                    deepID != id,
                    installed[deepID] != nil || routes.contains(where: { $0.id == deepID }) {
+                    let info = routes.first(where: { $0.id == deepID }).flatMap { metadata[$0.worker] }
+                    guard compatibleCapabilities(for: workload, id: deepID, info: info, allowProbe: true) != nil else {
+                        noCompatibleModel(client)
+                        return
+                    }
                     id = deepID
                     client.responseHeaders += "X-Roster-Route: local-escalated; reason=\(reason)\r\n"
                 } else {
@@ -836,6 +911,7 @@ final class LocalModelRouter: ObservableObject {
 
             let isFastRole = requested == ModelRole.fast.aliasID || tier == .fast
             let routeMeta = LocalRouteContext(clientName: clientName, tier: tier.rawValue,
+                                              automaticWorkload: classified != nil || id != resolvedID ? workload : nil,
                                               destination: isShieldOffload ? "Shield" : (escalationReason != nil ? "Escalated" : "Local"),
                                               subagentOffloaded: isShieldOffload,
                                               loopRescued: escalationReason == "tool_loop",
@@ -876,6 +952,7 @@ final class LocalModelRouter: ObservableObject {
     private struct LocalRouteContext: Sendable {
         let clientName: String
         let tier: String
+        let automaticWorkload: LocalWorkload?
         let destination: String
         let subagentOffloaded: Bool
         let loopRescued: Bool
@@ -893,6 +970,11 @@ final class LocalModelRouter: ObservableObject {
             client.pendingID = nil
             switch readiness {
             case .ready(let route, let info):
+                if let workload = routeMeta.automaticWorkload,
+                   self.compatibleCapabilities(for: workload, id: route.id, info: info) == nil {
+                    self.noCompatibleModel(client)
+                    return
+                }
                 self.forward(payload, path: path, extraHeaders: extraHeaders, client: client, route: route, info: info,
                              disableThinkingByDefault: disableThinkingByDefault, routeMeta: routeMeta)
             case .unavailable(let message):
@@ -949,14 +1031,14 @@ final class LocalModelRouter: ObservableObject {
     private func forward(_ payload: [String: Any], path: String, extraHeaders: [(String, String)], client: Client, route: Route, info: ModelInfo,
                          disableThinkingByDefault: Bool = false, routeMeta: LocalRouteContext) {
         let callerSetThinking = payload["enable_thinking"] != nil ||
-            payload["reasoning_effort"] != nil ||
+            payload["reasoning_effort"] != nil || payload["reasoning"] != nil || payload["thinking"] != nil ||
             payload["reasoning_budget_tokens"] != nil ||
             payload["thinking_budget_tokens"] != nil ||
             (payload["chat_template_kwargs"] as? [String: Any])?["enable_thinking"] != nil
-        let effectiveBudget: ReasoningBudget? = (disableThinkingByDefault && route.reasoningBudget == .runtimeDefault && !callerSetThinking)
-            ? .off : route.reasoningBudget
-        // Splash has no numeric thinking-budget control; never synthesize one.
-        guard let body = try? JSONSerialization.data(withJSONObject: info.forwarding(payload, budget: route.isSplash ? nil : effectiveBudget, path: path)) else {
+        // Caller controls win, and Splash has no numeric thinking-budget contract.
+        var budget = route.isSplash || callerSetThinking ? nil : route.reasoningBudget
+        if disableThinkingByDefault && budget == .runtimeDefault { budget = .off }
+        guard let body = try? JSONSerialization.data(withJSONObject: info.forwarding(payload, budget: budget, path: path)) else {
             sendJSON(to: client, status: 500, object: ["error": ["message": "Failed to encode routed request"]])
             return
         }

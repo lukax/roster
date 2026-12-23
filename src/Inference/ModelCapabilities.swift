@@ -8,6 +8,8 @@ struct ModelCapabilities: Equatable, Sendable {
     var thinking: Bool?
     var webUI: Bool?
     var slots: Int?
+    var contextTokens: Int?
+    var reasoningBudget: ReasoningBudget?
 
     // `capabilities` in /v1/models can be replaced by the user's advertising
     // preferences. Only /props describes the actual loaded worker and template.
@@ -65,7 +67,8 @@ struct ModelCapabilities: Equatable, Sendable {
 
     func resolvingUnknowns(from fallback: Self) -> Self {
         Self(vision: vision ?? fallback.vision, tools: tools ?? fallback.tools, thinking: thinking ?? fallback.thinking,
-             webUI: webUI ?? fallback.webUI, slots: slots ?? fallback.slots)
+             webUI: webUI ?? fallback.webUI, slots: slots ?? fallback.slots,
+             contextTokens: contextTokens ?? fallback.contextTokens, reasoningBudget: reasoningBudget ?? fallback.reasoningBudget)
     }
 
     var discovery: [String: Bool] {

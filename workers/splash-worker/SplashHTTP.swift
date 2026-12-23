@@ -1,6 +1,5 @@
 import Darwin
 import Foundation
-import Network
 
 private func flag(_ value: Any?, _ fallback: Bool) throws -> Bool {
     guard let value else { return fallback }
@@ -89,23 +88,37 @@ private struct SplashRequest {
     }
 }
 
-// The serial Network queue never blocks on Metal or socket backpressure. Each dispatched request
-// writes from its own worker thread; await kernel acceptance before consuming the next engine event.
+// The serial receive queue never blocks on Metal or socket backpressure. Only the
+// request thread writes, with a bounded wait for the kernel to accept each chunk.
 private final class SplashPeer: @unchecked Sendable {
-    let connection: NWConnection
-    private let lock = NSLock()
-    private var closed = false
-    var cancelled: Bool { lock.withLock { closed } }
+    let fd: Int32
+    let reader: DispatchSourceRead
+    var framer: WorkerHTTPFramer? = WorkerHTTPFramer() // receive queue only
+    var cancelled: Bool { reader.isCancelled }
     private(set) var streaming = false // request thread only
-    init(_ connection: NWConnection) { self.connection = connection }
-    func close() { lock.withLock { closed = true }; connection.cancel() }
+
+    init(_ fd: Int32, queue: DispatchQueue) {
+        self.fd = fd
+        reader = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+    }
+    // A cancelled read source and an in-flight send can both still own this peer.
+    // Do not let the descriptor number be reused until both release it.
+    deinit { Darwin.close(fd) }
+    func close() {
+        reader.cancel()
+        shutdown(fd, SHUT_RDWR)
+    }
     func send(_ data: Data) throws {
-        guard !cancelled else { throw CancellationError() }
-        let sent = DispatchSemaphore(value: 0)
-        connection.send(content: data, completion: .contentProcessed { error in
-            if error != nil { self.close() }; sent.signal()
-        })
-        guard sent.wait(timeout: .now() + 15) == .success, !cancelled else { close(); throw CancellationError() }
+        try data.withUnsafeBytes { bytes in
+            var sent = 0
+            while sent < bytes.count {
+                guard !cancelled else { throw CancellationError() }
+                let n = Darwin.send(fd, bytes.baseAddress!.advanced(by: sent), bytes.count - sent, 0)
+                if n < 0 && errno == EINTR { continue }
+                guard n > 0 else { close(); throw CancellationError() }
+                sent += n
+            }
+        }
     }
     func json(_ status: Int, _ obj: SplashObject) throws {
         let body = try JSONSerialization.data(withJSONObject: obj, options: .withoutEscapingSlashes)
@@ -124,52 +137,72 @@ private final class SplashPeer: @unchecked Sendable {
 }
 
 final class SplashHTTPServer: @unchecked Sendable {
-    private let config: SplashConfig, lanes: SplashLanes, listener: NWListener, sampling: SplashSampling
+    private let config: SplashConfig, lanes: SplashLanes, listener: DispatchSourceRead, sampling: SplashSampling
     private let queue = DispatchQueue(label: "local.roster.splash.http")
     private let vision = SplashVision()
     private var connections = 0 // receive queue only
     init(config: SplashConfig, lanes: SplashLanes, sampling: SplashSampling) throws {
         self.config = config; self.lanes = lanes; self.sampling = sampling
-        let params = NWParameters.tcp
-        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: config.port)!)
-        listener = try NWListener(using: params)
+        // NWListener cannot reclaim llama.cpp's TIME_WAIT connections on macOS.
+        // SO_REUSEADDR permits that handoff without sharing a live listening port.
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        var reuse: Int32 = 1
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = config.port.bigEndian
+        address.sin_addr.s_addr = INADDR_LOOPBACK.bigEndian
+        let length = socklen_t(address.sin_len)
+        guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0, fcntl(fd, F_SETFL, O_NONBLOCK) == 0,
+              setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout.size(ofValue: reuse))) == 0,
+              withUnsafePointer(to: &address, { ptr in
+                  ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, length) }
+              }) == 0, listen(fd, SOMAXCONN) == 0 else {
+            let failure = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            Darwin.close(fd)
+            throw failure
+        }
+        listener = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        listener.setCancelHandler { Darwin.close(fd) }
     }
     func start() {
-        listener.stateUpdateHandler = { state in
-            if case .failed = state { fputs("splash-worker: loopback listener failed\n", stderr); self.lanes.stop(); exit(1) }
-        }
-        listener.newConnectionHandler = { conn in
-            guard self.connections < SplashContextPreference.rotationResidents else { conn.cancel(); return }; self.connections += 1
-            let peer = SplashPeer(conn)
-            let timeout = DispatchWorkItem { peer.close() }
-            self.queue.asyncAfter(deadline: .now() + 15, execute: timeout)
-            conn.stateUpdateHandler = { state in
-                switch state {
-                case .failed: peer.close()
-                case .cancelled: timeout.cancel(); conn.stateUpdateHandler = nil; self.connections -= 1
-                default: break
-                }
+        listener.setEventHandler { [self] in
+            let fd = accept(Int32(listener.handle), nil, nil)
+            guard fd >= 0 else { return }
+            var wait = timeval(tv_sec: 15, tv_usec: 0)
+            guard connections < SplashContextPreference.rotationResidents,
+                  fcntl(fd, F_SETFD, FD_CLOEXEC) == 0, fcntl(fd, F_SETFL, 0) == 0,
+                  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wait, socklen_t(MemoryLayout.size(ofValue: wait))) == 0 else {
+                Darwin.close(fd); return
             }
-            conn.start(queue: self.queue); self.receive(peer, WorkerHTTPFramer(), timeout: timeout)
+            connections += 1
+            let peer = SplashPeer(fd, queue: queue)
+            let timeout = DispatchWorkItem { [weak peer] in peer?.close() }
+            queue.asyncAfter(deadline: .now() + 15, execute: timeout)
+            peer.reader.setCancelHandler { self.connections -= 1; timeout.cancel() }
+            peer.reader.setEventHandler { self.receive(peer, timeout: timeout) }
+            peer.reader.resume()
         }
-        listener.start(queue: queue)
+        listener.resume()
     }
-    private func receive(_ peer: SplashPeer, _ framer: WorkerHTTPFramer, timeout: DispatchWorkItem) {
-        peer.connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { data, _, eof, error in
-            guard error == nil else { peer.close(); return }
-            do throws(WorkerHTTPFramer.Rejection) {
-                if let data, let (head, body) = try framer.append(data) {
-                    timeout.cancel()
-                    // A streaming client's cancellation closes its HTTP connection even while native
-                    // prefill or hidden reasoning has produced no visible bytes to send yet.
-                    if !eof { peer.connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, _, _ in peer.close() } }
-                    DispatchQueue.global(qos: .userInitiated).async { self.handle(head, body, peer) }; return
-                }
-                guard !eof, data?.isEmpty == false else { throw .malformed }
-                self.receive(peer, framer, timeout: timeout)
-            } catch {
-                timeout.cancel(); DispatchQueue.global().async { try? peer.json(error.rawValue, ["error": ["message": error.message]]); peer.close() }
-            }
+    private func receive(_ peer: SplashPeer, timeout: DispatchWorkItem) {
+        // After the one request, keep watching for disconnects during prefill/generation.
+        guard let framer = peer.framer else { peer.close(); return }
+        var chunk = Data(count: Int(min(max(peer.reader.data, 1), 64 * 1024)))
+        let n = chunk.withUnsafeMutableBytes { recv(peer.fd, $0.baseAddress, $0.count, MSG_DONTWAIT) }
+        if n < 0 && (errno == EINTR || errno == EAGAIN) { return }
+        guard n > 0 else { peer.close(); return }
+        chunk.count = n
+        do {
+            guard let (head, body) = try framer.append(chunk) else { return }
+            timeout.cancel()
+            peer.framer = nil
+            DispatchQueue.global(qos: .userInitiated).async { self.handle(head, body, peer) }
+        } catch {
+            timeout.cancel()
+            peer.framer = nil
+            DispatchQueue.global().async { try? peer.json(error.rawValue, ["error": ["message": error.message]]); peer.close() }
         }
     }
     private func handle(_ head: WorkerHTTPFramer.Head, _ body: Data, _ peer: SplashPeer) {

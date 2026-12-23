@@ -24,15 +24,18 @@ import zlib
 class Worker:
     """A private foreground worker and the requests the checks send it."""
 
-    def __init__(self, worker, model, package, port=0, lanes=1):
+    def __init__(self, worker, model, package, port=0, lanes=1, *, text_only=False):
         worker, model, package = map(lambda p: str(Path(p).absolute()), (worker, model, package))
-        self.vision = json.loads((Path(package) / 'model.json').read_text())['vision_format'] == 'gguf'
+        self.vision = not text_only and json.loads((Path(package) / 'model.json').read_text())['vision_format'] == 'gguf'
         self.alias, self.token = 'splash-test-' + secrets.token_hex(8), secrets.token_hex(32)
         with socket.socket() as bound:
             bound.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # a port this test has just used
             bound.bind(('127.0.0.1', int(port)))
             self.port = bound.getsockname()[1]
         env = dict(os.environ, ROSTER_IDLE_SWITCH_TOKEN=self.token)
+        if text_only:
+            # Admitted 4K, one lane, no vision allowance.
+            env['ROSTER_RESERVATION_MIB'] = '25600'
         self.proc = subprocess.Popen([worker, '--model', model, '--package', package, '--alias', self.alias,
                                       '--host', '127.0.0.1', '--port', str(self.port), '--ctx-size', '4096',
                                       '--sleep-idle-seconds', '3'] + (['--parallel', str(lanes)] if lanes > 1 else [])
@@ -374,7 +377,35 @@ def parallel(w):
         w.close()
 
 
+def check_text_only(worker, model, package):
+    # Reuse a previous backend's port while its server-side socket is still in TIME_WAIT.
+    with socket.socket() as previous:
+        previous.bind(('127.0.0.1', 0))
+        previous.listen()
+        address = previous.getsockname()
+        with socket.create_connection(address, timeout=5) as client:
+            accepted, _ = previous.accept()
+            accepted.close()
+            assert client.recv(1) == b''
+    w = Worker(worker, model, package, address[1], text_only=True)
+    try:
+        w.until(w.started, 180)
+        assert not w.fetch('/props')['modalities']['vision']
+        assert 'vision' not in w.fetch('/v1/models')['models'][0]['capabilities']
+        check_images(w)
+        query = dict(model=w.alias, prompt='The capital of France is', max_tokens=4, temperature=0)
+        assert w.fetch('/v1/completions', query)['choices'][0]['text']
+        w.until(lambda: w.fetch('/props')['is_sleeping'], 15)
+        assert w.fetch('/v1/completions', query)['choices'][0]['text']
+        assert not w.fetch('/props')['modalities']['vision']
+        print('Verified text-only Splash at the lower reservation, image rejection and wake')
+    finally:
+        w.close()
+
+
 def main(worker, model, package, port=0):
+    if (Path(package) / 'vision/mmproj.gguf').is_file():
+        check_text_only(worker, model, package)
     single(Worker(worker, model, package, port))
     parallel(Worker(worker, model, package, int(port) and int(port) + 1, lanes=2))
 

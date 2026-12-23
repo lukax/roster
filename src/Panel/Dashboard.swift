@@ -216,25 +216,14 @@ struct Dashboard: View {
         _discovery = StateObject(wrappedValue: search ?? RepositorySearch())
     }
 
-    private func transferRows() -> (matched: [String: Downloads.Item], pending: [Downloads.Item]) {
-        var matched = [String: Downloads.Item](), pending = [Downloads.Item]()
-        for item in downloads.items {
-            guard item.source.catalogSelection != nil else { continue }
-            let entries = downloads.entryIDs(for: item)
-            if let model = models.first(where: { entries.contains($0.id) && matched[$0.id] == nil }) {
-                matched[model.id] = item
-            } else { pending.append(item) }
-        }
-        return (matched, pending)
-    }
     var body: some View {
-        let (matched, pending) = transferRows()
+        let (matched, pending) = downloads.libraryRows(for: models)
         let ordered = models.indices.sorted { a, b in
             let ra = models[a].endpointVerified ? 0 : 1, rb = models[b].endpointVerified ? 0 : 1
             return ra == rb ? a < b : ra < rb
         }
         let term = discovery.query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let visible = term.isEmpty ? ordered : ordered.filter { models[$0].matchesFilter(term) }
+        let visible = term.isEmpty ? ordered : ordered.filter { matched[models[$0].id] != nil || models[$0].matchesFilter(term) }
         GeometryReader { geometry in
             let inset: CGFloat = geometry.size.width >= 650 ? 24 : 16
             // Below ~430pt the labelled toolbar would squeeze the search field to
@@ -271,7 +260,7 @@ struct Dashboard: View {
                             AutopilotDashboardCard(compact: compactRows)
                             AgentQuickConnectCard()
                         }
-                        if models.isEmpty && term.isEmpty {
+                        if models.isEmpty && pending.isEmpty && term.isEmpty {
                             Button { act(.addModel) } label: {
                                 PanelEmptyState(symbol: hover.dropping ? "arrow.down.doc" : "plus",
                                                 title: "Add your first model",
@@ -307,20 +296,13 @@ struct Dashboard: View {
                             let allStopped = visible.allSatisfy { !models[$0].endpointVerified }
                             modelList(visible, matched: matched, compact: compactRows, grouped: allStopped && visible.count > 1)
                         }
-                        if !term.isEmpty {
-                            RepositoryResults(search: discovery, budget: budget, open: { act(.reviewRepository($0, discovery)) },
+                        DownloadActivity.externalStarters(installed: models)
+                        if term.isEmpty {
+                            DownloadActivity.cards(pending)
+                        } else {
+                            RepositoryResults(search: discovery, budget: budget, transfers: pending,
+                                              open: { act(.reviewRepository($0, discovery)) },
                                               edit: { hover.searchFocusRequest += 1 })
-                        }
-                        if !pending.isEmpty {
-                            PanelSection("Downloads", symbol: "arrow.down.circle", trailing: {
-                                countLabel(pending.count)
-                            }) {
-                                VStack(alignment: .leading, spacing: 8) {
-                                    ForEach(pending) { job in
-                                        secondaryCard { DownloadActivity.nativeRow(job) }
-                                    }
-                                }
-                            }
                         }
                     }.panelColumn()
                         .padding(.horizontal, inset).padding(.bottom, 16)
@@ -388,54 +370,41 @@ struct Dashboard: View {
         }
     }
 
-    @ViewBuilder private func modelList(_ indices: [Int], matched: [String: Downloads.Item], compact: Bool, grouped: Bool = false) -> some View {
+    @ViewBuilder private func modelList(_ indices: [Int], matched: [String: [Downloads.Item]], compact: Bool, grouped: Bool = false) -> some View {
         if grouped {
             VStack(spacing: 0) {
-                ForEach(Array(indices.enumerated()), id: \.element) { offset, i in
+                ForEach(indices, id: \.self) { i in
                     let m = models[i]
-                    if offset > 0 { Divider().padding(.leading, 54) }
-                    Group {
-                        if let job = matched[m.id] {
-                            DownloadActivity.nativeRow(job, title: m.name).lineLimit(1).padding(10)
-                        } else {
-                            modelRow(i, m, compact: compact)
-                        }
-                    }
-                    .contextMenu { rowMenuItems(m) }
+                    if i != indices.first { Divider().padding(.leading, 28) }
+                    modelRow(i, m, compact: compact, jobs: matched[m.id] ?? [])
+                        .contextMenu { rowMenuItems(m) }
                 }
-            }.groupedListSurface()
+            }.settingsGroup()
         } else {
             LazyVStack(alignment: .leading, spacing: 8) {
                 ForEach(indices, id: \.self) { i in
                     let m = models[i]
-                    VStack(spacing: 0) {
-                        if let job = matched[m.id] {
-                            DownloadActivity.nativeRow(job, title: m.name).lineLimit(1).padding(10)
-                        } else {
-                            modelRow(i, m, compact: compact)
-                        }
-                    }
-                    .modifier(RowCardStyle(serving: m.endpointVerified))
-                    .contextMenu {
-                        rowMenuItems(m)
-                    }
+                    modelRow(i, m, compact: compact, jobs: matched[m.id] ?? [])
+                        .padding(.horizontal, 12)
+                        .modifier(RowCardStyle(serving: m.endpointVerified))
+                        .contextMenu { rowMenuItems(m) }
                 }
             }
         }
     }
 
-    @ViewBuilder private func modelRow(_ i: Int, _ m: PanelModel, compact: Bool) -> some View {
+    @ViewBuilder private func modelRow(_ i: Int, _ m: PanelModel, compact: Bool, jobs: [Downloads.Item]) -> some View {
         let canStart = !busy && m.canRequestStart
         let showReport = m.stopped && !m.needsSetup && m.decision == "blocked"
         let transitioning = m.isStarting || (m.state == "checking" && !m.endpointVerified)
         let lowMemory = m.stopped && (m.decision == "trial" || m.decision == "start-anyway")
         let highlighted = hover.modelID == m.id
-        let rowContent = HStack(spacing: 10) {
-            statusTile(m, i)
+        let rowContent = HStack(spacing: 8) {
+            statusTile(m)
             VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: m.name).font(.headline).tracking(-0.01)
-                    .lineLimit(compact ? 2 : 1).truncationMode(.middle)
-                    .fixedSize(horizontal: false, vertical: compact).help(m.name)
+                Text(verbatim: m.name).font(.callout.weight(.semibold))
+                    .lineLimit(2).truncationMode(.middle)
+                    .fixedSize(horizontal: false, vertical: true).help(m.name)
                 if m.endpointVerified {
                     let cache = m.routerStats?.cacheHitPercent.map { " · cache \($0)%" } ?? ""
                     let statsHelp: String = {
@@ -482,8 +451,7 @@ struct Dashboard: View {
                       : m.decision == "switch" ? "Switch to \(m.name)" : "Start \(m.name)")
                 .accessibilityHidden(true)
             }
-        }.padding(.leading, 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        }.frame(maxWidth: .infinity, alignment: .leading)
         let trailingMenu = Menu {
             rowMenuItems(m)
         } label: {
@@ -493,7 +461,6 @@ struct Dashboard: View {
         .menuStyle(.borderlessButton).menuIndicator(.hidden)
         .frame(width: 26, height: 24).contentShape(Rectangle())
         .hoverSurface(cornerRadius: 6)
-        .padding(.trailing, 8)
         .help("Model actions for \(m.name)")
         .accessibilityLabel("Actions for \(m.name)")
         // Menu and pill clicks must never also trigger the row's Chat or Start action.
@@ -522,44 +489,39 @@ struct Dashboard: View {
             Group {
                 modelPills?(m)
                 statusLine(m, i)
-            }.padding(.leading, compact ? 10 : 54).padding(.trailing, 10)
+                ForEach(jobs) { job in
+                    Divider()
+                    DownloadActivity.nativeRow(job, nested: true)
+                }
+            }.padding(.leading, 28)
         }
-        .padding(.vertical, 10)
+        .padding(.vertical, 8)
         .accessibilityElement(children: .contain)
         .hoverSurface(cornerRadius: 10, highlighted: highlighted)
     }
 
 
-    @ViewBuilder private func statusTile(_ m: PanelModel, _ i: Int) -> some View {
+    private func statusTile(_ m: PanelModel) -> some View {
         let lowMemory = m.stopped && (m.decision == "trial" || m.decision == "start-anyway")
         let alertBadge = lowMemory || m.failed
         let badgeColor: Color = lowMemory ? .orange : m.tint
-        let tile = IconTile(symbol: m.icon, color: m.tint, size: 34, corner: 8)
+        let detail = lowMemory ? "\(m.caption). Starting may cause swapping." : m.caption
+        return IconTile(symbol: m.icon, color: m.tint, size: 20, corner: 5)
             .overlay(alignment: .bottomTrailing) {
                 if alertBadge {
                     Image(systemName: "exclamationmark").font(.system(size: 8, weight: .bold))
-                        .foregroundStyle(badgeColor).frame(width: 14, height: 14)
+                        .foregroundStyle(badgeColor).frame(width: 11, height: 11)
                         .background(.background, in: Circle())
                         .overlay { Circle().strokeBorder(badgeColor, lineWidth: 1) }
                         .offset(x: 2, y: 2)
                 } else {
-                    Circle().fill(badgeColor).frame(width: 10, height: 10)
+                    Circle().fill(badgeColor).frame(width: 8, height: 8)
                         .overlay { Circle().strokeBorder(.background, lineWidth: 1.5) }
                         .offset(x: 1, y: 1)
                 }
             }
-            .contentShape(Rectangle())
-        if m.endpointVerified {
-            tile.help(m.caption)
-        } else if !m.stopped && !m.unavailable {
-            Button { act(.log(i)) } label: { tile }.buttonStyle(.plain)
-                .accessibilityLabel("\(m.caption). Show log for \(m.name)").help("\(m.caption) · Show log")
-        } else {
-            let detail = lowMemory ? "\(m.caption). Starting may cause swapping." : m.caption
-            tile.accessibilityElement(children: .ignore)
-                .accessibilityLabel("\(m.name): \(detail)")
-                .help(detail)
-        }
+            .accessibilityHidden(true)
+            .help(detail)
     }
 
     @ViewBuilder private func statusLine(_ m: PanelModel, _ i: Int) -> some View {
@@ -570,14 +532,12 @@ struct Dashboard: View {
                 .help("Open Model Controls to review context and thinking budget")
         }
         if m.failed {
-            Button("Launch failed · Show log") { act(.explain(i)) }.buttonStyle(.link).font(.caption)
-                .help(m.state).accessibilityLabel("\(m.state). Show log for \(m.name)")
+            Button("Launch failed · Failure details") { act(.explain(i)) }.buttonStyle(.link).font(.caption)
+                .help(m.state).accessibilityLabel("Failure details for \(m.name)").accessibilityHint(m.state)
+        } else if !m.endpointVerified && !m.stopped && !m.unavailable {
+            Button("Show log") { act(.log(i)) }.buttonStyle(.link).font(.caption)
+                .help("Show the startup log for \(m.name)").accessibilityLabel("Show log for \(m.name)")
         }
-    }
-
-    private var rowChevron: some View {
-        Image(systemName: "chevron.right").font(.body.weight(.semibold))
-            .foregroundStyle(.secondary).frame(width: 32, height: 32).accessibilityHidden(true)
     }
 
     private func countLabel(_ count: Int) -> some View {
@@ -586,12 +546,6 @@ struct Dashboard: View {
             .foregroundStyle(.tertiary)
     }
 
-    private func secondaryCard<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 7, content: content)
-            .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-            .rowSurface()
-            .accessibilityElement(children: .contain)
-    }
 }
 
 

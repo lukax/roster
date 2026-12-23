@@ -226,6 +226,19 @@ class SplashAdmission(unittest.TestCase):
             vision[0] = f'{splash_reservation_mib(8192, 4) + 3072} splash 8192 4 bf16 none none'
             vision[3] = str(bundle / vision_path)
             self.assertEqual(call('--profile', model_id).splitlines(), vision)
+            (control / 'vision').mkdir()
+            disabled = control / 'vision' / model_id
+            disabled.write_text('off\n')
+            text = four(8192)
+            text[3] = 'off'
+            self.assertEqual(call('--profile', model_id).splitlines(), text)
+            disabled.unlink()
+            # The same installed package can start with or without its tower.
+            remaining = int(budget * 1024) - int(vision[0].split()[0])
+            self.assertEqual(call('--preflight', model_id, str(remaining)).splitlines(), vision)
+            self.assertEqual(call('--preflight', model_id, str(remaining + 1)).splitlines(), text)
+            self.assertIn('blocked ', call('--preflight', model_id, str(remaining + 3073), ok=False))
+            self.assertEqual(call('--profile', model_id).splitlines(), vision)
             choice.write_text('llama\n')
             llama_profile()
             choice.unlink()

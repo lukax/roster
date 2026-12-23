@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-// Fetch and read preferences belong to the model. Creating a file is never a saved grant.
+// Tool preferences belong to the model. Creating a file is never a saved grant.
 enum ModelToolAccess {
     case fetch, read, fileRequests
 
@@ -11,6 +11,14 @@ enum ModelToolAccess {
 
     static func readEnabled(_ modelID: String) -> Bool {
         UserDefaults.standard.object(forKey: "ModelWorkspaceReadEnabled.\(modelID)") as? Bool ?? true
+    }
+
+    static func computerUseDisabled(_ modelID: String) -> Bool {
+        UserDefaults.standard.bool(forKey: "ModelComputerUseDisabled.\(modelID)")
+    }
+
+    static func setComputerUseDisabled(_ disabled: Bool, for modelID: String) {
+        UserDefaults.standard.set(disabled, forKey: "ModelComputerUseDisabled.\(modelID)")
     }
 
     static func setFetchEnabled(_ enabled: Bool, for modelID: String) {
@@ -24,6 +32,7 @@ enum ModelToolAccess {
     static func forget(_ modelID: String) {
         UserDefaults.standard.removeObject(forKey: "ModelFetchEnabled.\(modelID)")
         UserDefaults.standard.removeObject(forKey: "ModelWorkspaceReadEnabled.\(modelID)")
+        UserDefaults.standard.removeObject(forKey: "ModelComputerUseDisabled.\(modelID)")
     }
 }
 

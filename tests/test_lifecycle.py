@@ -135,9 +135,10 @@ echo "$IDLE_MINUTES"''')
         executable(self.helpers / 'llama-server', '[ "$1" = --help ]')
         executable(self.helpers / 'model-admission', '''
 case "$1" in
- --profile|--preflight) [ -z "$FILE_ADMISSION" ] || exec "$FILE_ADMISSION" "$@";;
+ --profile|--preflight|--sampling-defaults|--speculation-options) [ -z "$FILE_ADMISSION" ] || exec "$FILE_ADMISSION" "$@";;
 esac
 case "$1" in
+ --sampling-defaults) echo "${PUBLISHER:-default}";;
  --profile|--preflight)
    if [ "$1" = --preflight ]; then
      echo "check $2" >> "$HOME/events"
@@ -728,10 +729,17 @@ esac''')
         self.assert_command('start', A)
         argv = self.home / 'job-argv' / (PREFIX + A)
         self.assertNotIn('--temp', argv.read_text().splitlines())
+        publisher = '0.48 0.85 0.01 1.02'
+        self.assert_command('restart', A, PUBLISHER=publisher)
+        args = argv.read_text().splitlines()
+        self.assertEqual([args[args.index(flag) + 1] for flag in ('--temp', '--top-p', '--min-p', '--repeat-penalty')], publisher.split())
         sampler = self.control / 'sampling' / A
         sampler.parent.mkdir()
+        sampler.write_text('default\n')
+        self.assert_command('restart', A, PUBLISHER=publisher)
+        self.assertNotIn('--temp', argv.read_text().splitlines())
         sampler.write_text('0.75 0.90 0.02 1.15 custom\n')
-        self.assert_command('restart', A)
+        self.assert_command('restart', A, PUBLISHER=publisher)
         args = argv.read_text().splitlines()
         for flag, value in [('--temp', '0.75'), ('--top-p', '0.90'), ('--min-p', '0.02'), ('--repeat-penalty', '1.15')]:
             self.assertEqual(args[args.index(flag) + 1], value)
@@ -750,6 +758,7 @@ case "$1" in
   --admit)
     printf '%s\\n' "$@" > "$HOME/last-admission"
     if [ "$3" = splash-rotation ]; then echo "${ROTATION:-start fits}"
+    elif [ -n "$LIVE_MIB" ] && [ "$4" -gt "$LIVE_MIB" ]; then echo 'start-anyway insufficient'
     else echo "${COMPACT:-start fits}"; fi;;
   *) exit 1;;
 esac''')
@@ -792,6 +801,19 @@ esac''')
         self.assertEqual(args[1], f'ROSTER_RESERVATION_MIB={splash_reservation_mib(65536, 2) + 3072}')
         self.assertEqual(args[args.index('--mmproj') + 1], projector)
         self.assertIn('vision=1', self.assert_command('inspect-library-kv', A))
+        self.assert_command('stop', A)
+        text_mib = splash_reservation_mib(65536, 2)
+        for path, live in [('off', 65536), (projector, text_mib)]:
+            self.assert_command('start', A, ROTATION='compact', CHARGE=str(int(charge) - (3072 if path == 'off' else 0)),
+                                PROJECTOR=path, LIVE_MIB=str(live), **profile)
+            args = (self.home / 'job-argv' / (PREFIX + A)).read_text().splitlines()
+            self.assertEqual(args[1], f'ROSTER_RESERVATION_MIB={text_mib}')
+            self.assertNotIn('--mmproj', args)
+            self.assertIn('vision=0', self.assert_command('inspect-library-kv', A))
+            self.assert_command('stop', A)
+        self.assertIn('start-anyway', self.assert_command('start', A, code=1, ROTATION='compact', CHARGE=charge,
+                                                         PROJECTOR=projector, LIVE_MIB=str(text_mib - 1), **profile))
+        self.assertIn('vision=1', self.assert_command('plan-library-kv', A, CHARGE=charge, PROJECTOR=projector, **profile))
 
     def test_splash_admits_only_supported_windows_and_applies_only_sampling(self):
         weights, worker = self.splash_runtime()
@@ -911,9 +933,19 @@ esac''')
         receipt.update(mmprojPath=str(projector), mmprojBytes=projector.stat().st_size)
         write_record()
         self.assertGreater(charge(), text_charge)
+        setting('vision', 'off')
+        self.assertEqual(charge(), text_charge)
+        self.assertIn('vision=0', self.assert_command('plan-library-kv', target).splitlines())
+        self.assertEqual(self.assert_command('next-profile', target).splitlines()[3], 'off')
+        self.assert_command('start', target)
+        self.assertNotIn('--mmproj', (self.home / 'job-argv' / (PREFIX + target)).read_text().splitlines())
+        self.assert_command('stop', target)
+        self.events.write_text('')
+        (self.control / 'vision' / target).unlink()
         self.assertIn('vision=1', self.assert_command('plan-library-kv', target).splitlines())
         setting('draft', B)
         setting('ctx', '65536 q8')
+        setting('parallel', '1')
         first_slot = charge()
         setting('parallel', '4')
         reserved = charge()
@@ -996,6 +1028,8 @@ esac''')
         self.assertIn('draft=1', plan.splitlines())
         self.assertIn('plan=blocked ', plan)
         self.assertIn('draft=0', self.assert_command('plan-library-kv', target).splitlines())
+        options = json.loads(self.assert_command('speculation-options', target, draft_id))
+        self.assertIn(draft_id, options['drafts'])
         self.assert_command('start', target)
         argv = (self.home / 'job-argv' / (PREFIX + target)).read_text().splitlines()
         self.assertEqual(argv[argv.index('--spec-type') + 1], 'ngram-simple,draft-dflash2')
@@ -1706,7 +1740,8 @@ class InstalledFilePreflight(unittest.TestCase):
         result = profile()
         self.assertEqual(result.returncode, 0, result.stdout)
         fields = result.stdout.splitlines()[0].split()
-        self.assertEqual(fields[1:5], ['mlx', '16384', '1', 'q8'])
+        self.assertEqual(fields[1:4], ['mlx', '16384', '1'])
+        self.assertIn(fields[4], ['f16', 'q8'])
         dense_res = int(fields[0])
 
         ctx_dir = home / 'Models/LocalModels/ctx'

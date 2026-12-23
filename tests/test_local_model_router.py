@@ -44,9 +44,10 @@ class Worker(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == '/props' and self.server.model:
             first = self.server.model['id'] == 'wire-a'
+            tools = self.server.model['id'] in ('wire-a', 'wire-c')
             return self.send_json(200, {'modalities': {'vision': first},
                                         'chat_template': '{% if enable_thinking %}' if first else '{{ messages }}',
-                                        'chat_template_caps': {'supports_tools': first, 'supports_tool_calls': first}})
+                                        'chat_template_caps': {'supports_tools': tools, 'supports_tool_calls': tools}})
         if self.path != '/v1/models': return self.send_error(404)
         if self.server.model is None:
             self.server.loading_probe.set()
@@ -485,12 +486,16 @@ def check_lazy_start(port, proc, home, second):
     model, second.model = second.model, None
     # Send the second request while the first is still waiting for admission.
     # A separate health request must also be served while both are outstanding.
-    with ThreadPoolExecutor(max_workers=1) as pool, closing(HTTPConnection(HOST, port, timeout=6)) as other:
+    with ThreadPoolExecutor(max_workers=2) as pool, closing(HTTPConnection(HOST, port, timeout=6)) as other:
+        # The assigned cold model advertises vision at launch, but its eventual /props
+        # denies it. Only requests that can actually be served should reach the worker.
+        image = chat('gpt-5-mini', [{'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AAAA'}}])
+        automatic = pool.submit(fetch, port, CHAT, image, 503)
+        until(lambda: 'start fixture-b' in events())
         # A positive max_tokens must not inject a llama.cpp thinking budget into Splash.
         first_body = chat('fixture-b', 'cold chat', max_tokens=128)
         other_body = {'model': 'Cold Writer', 'prompt': 'cold completion'}
         a = pool.submit(fetch, port, CHAT, first_body)
-        until(lambda: 'start fixture-b' in events())
         other.request('POST', COMPLETION, json.dumps(other_body), {'Content-Type': 'application/json'})
         assert fetch(port, '/health')['models'] == 1
         command('release-b')
@@ -498,6 +503,7 @@ def check_lazy_start(port, proc, home, second):
         assert len(second.calls) == before, 'Never forward using a planned context or guessed wire ID'
         model['meta']['total_slots'] = 2  # what a Splash worker started with two lanes reports
         second.model = model
+        assert automatic.result()['error']['code'] == 'no_compatible_local_model'
         assert a.result()['choices'][0]['message']['content'] == 'Réponse.'
         with other.getresponse() as response:
             assert response.status == 200 and json.load(response)['choices'][0]['text'] == 'Worker completion.'
@@ -537,6 +543,58 @@ def check_omp_config(executable, home):
                             capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
     assert result.returncode == 0 and result.stdout.strip() == 'Hello from Roster.', (result.stderr, result.stdout)
     print('omp received a streamed reply through its copied unified-router config.')
+
+
+def check_adaptive(port, proc, first, second, third, cloud):
+    def configure(command, ready):
+        proc.stdin.write((command + '\n').encode())
+        proc.stdin.flush()
+        deadline = monotonic() + 3
+        while True:
+            rows = fetch(port, '/v1/models')['data']
+            if {r['id'] for r in rows if r['roster_status'] == 'ready' and 'roster_role' not in r} == ready:
+                return
+            assert monotonic() < deadline, (command, rows)
+            sleep(.01)
+
+    configure('mode-local-first\nadaptive', {'fixture-a', 'fixture-b', 'fixture-c'})
+    auth = {'x-api-key': 'fixture-cloud-key'}
+    before = len(cloud.calls)
+    # Three ready workers: B decodes fastest, C prefills fastest with the widest slot
+    # but failed the tool benchmark, A supports thinking and validated tool calls.
+    assert fetch(port, CHAT, chat('gpt-5-mini', 'brief'))['model'] == 'wire-b'
+    thinking = chat('gpt-5-mini', 'reason', chat_template_kwargs={'enable_thinking': True})
+    assert fetch(port, CHAT, thinking)['model'] == 'wire-a'
+    assert first.calls[-1] == (CHAT, dict(thinking, model='wire-a'))
+    assert fetch(port, CHAT, chat('gpt-5-mini', 'long' * 3000))['model'] == 'wire-c'
+    assert fetch(port, RESPONSES, {'model': 'gpt-5-mini', 'input': 'answer',
+                                   'max_output_tokens': 10000})['model'] == 'wire-c'
+    assert third.calls[-1][1]['max_output_tokens'] == 10000
+    assert fetch(port, CHAT, chat('gpt-5-codex', 'edit'))['model'] == 'wire-a'
+    assert fetch(port, MESSAGES, chat('claude-opus-4-6', 'reason'), extra_headers=auth)['model'] == 'wire-a'
+    tools = [{'type': 'function', 'function': {'name': 'read_file'}}]
+    assert fetch(port, CHAT, chat('gpt-5-mini', 'tool', tools=tools))['model'] == 'wire-a'
+    assert fetch(port, CHAT, chat('gpt-5-mini', 'plain', tools=tools, tool_choice='none'))['model'] == 'wire-b'
+    assert fetch(port, RESPONSES, {'model': 'gpt-5-mini', 'input': [
+        {'type': 'function_call_output', 'call_id': 'abc', 'output': 'done'}]})['model'] == 'wire-a'
+    image = [{'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'A' * 100000}}]
+    assert fetch(port, MESSAGES, chat('claude-haiku-4-5', image), extra_headers=auth)['model'] == 'wire-a'
+    # Neither a configured budget nor a fast-tier default rewrites caller-specified controls.
+    explicit = chat('gpt-5-mini', 'keep my controls', max_tokens=32, reasoning_budget_tokens=27,
+                    temperature=0.31, chat_template_kwargs={'enable_thinking': True}, tools=tools)
+    fetch(port, CHAT, explicit)
+    assert first.calls[-1] == (CHAT, dict(explicit, model='wire-a'))
+    # An explicit ID is never replaced with the faster or better-scoring installation.
+    assert fetch(port, CHAT, chat('fixture-c', 'edit', tools=tools))['model'] == 'wire-c'
+
+    configure('text-only', {'fixture-b'})
+    previous_calls = len(second.calls)
+    for body in (chat('claude-haiku-4-5', image), chat('claude-sonnet-4-6', 'use tools', tools=tools),
+                 chat('claude-opus-4-6', [{'type': 'input_audio', 'input_audio': {'data': 'AAAA'}}])):
+        error = fetch(port, MESSAGES, body, status=503, extra_headers=auth)
+        assert error['error']['code'] == 'no_compatible_local_model', error
+    assert len(second.calls) == previous_calls and len(cloud.calls) == before
+    configure('mode-local\nreset-adaptive', {'fixture-a', 'fixture-b'})
 
 
 def check_autopilot(port, proc, first, second, cloud):
@@ -630,6 +688,16 @@ def check_autopilot(port, proc, first, second, cloud):
     assert len(second.calls) == second_before + 1, 'roster/deep should handle local escalation'
     assert len(cloud.calls) == cloud_before, 'local deep escalation must not touch cloud'
 
+    # A classified deep request respects the pin, not the better reasoning score or cloud auth.
+    auth = {'x-api-key': 'fixture-cloud-key'}
+    assert fetch(port, MESSAGES, chat('claude-opus-4-6', 'pinned'), extra_headers=auth)['model'] == 'wire-b'
+    # The smaller fast pin cannot fit this input. A fits, so no context escalation is needed.
+    assert fetch(port, MESSAGES, chat('claude-haiku-4-5', 'text' * 9000), extra_headers=auth)['model'] == 'wire-a'
+    # An incompatible Deep assignment is not permission to move a tool payload to the cloud.
+    tool_turn = chat('roster/code', '@frontier use tools', tools=[{'name': 'read_file'}])
+    assert fetch(port, MESSAGES, tool_turn, 503, extra_headers=auth)['error']['code'] == 'no_compatible_local_model'
+    assert len(cloud.calls) == cloud_before
+
     # Check GET /v1/roster/autopilot telemetry endpoint
     ap = fetch(port, '/v1/roster/autopilot')
     assert ap['mode'] == 'local-first' and ap['uses_cloud'] is True, ap
@@ -641,14 +709,16 @@ def check_autopilot(port, proc, first, second, cloud):
 
 def exercise(executable, opencode, omp):
     with tempfile.TemporaryDirectory() as home, worker('wire-a', 16384) as first, \
-            worker('wire-b', 8192) as second, worker() as loading, worker('cloud-a', 200000) as cloud:
+            worker('wire-b', 8192) as second, worker() as loading, worker('cloud-a', 200000) as cloud, \
+            worker('wire-c', 32768) as third:
         # sync(enabled:port:) requires a concrete unprivileged port. Let the OS
         # choose one; the Swift host announces readiness only after its own bind.
         with socket.socket() as reservation:
             reservation.bind((HOST, 0))
             port = reservation.getsockname()[1]
         config = Path(home).resolve() / 'ready.json'
-        args = [executable, str(port), *(str(w.server_port) for w in (first, second, loading)), str(config), str(cloud.server_port)]
+        args = [executable, str(port), *(str(w.server_port) for w in (first, second, loading)),
+                str(config), str(cloud.server_port), str(third.server_port)]
         env = dict(os.environ, HOME=home, CFFIXED_USER_HOME=home)
         with subprocess.Popen(args, stdin=subprocess.PIPE, env=env) as proc:
             try:
@@ -658,6 +728,7 @@ def exercise(executable, opencode, omp):
                     assert monotonic() < deadline, 'Timed out starting router'
                     sleep(.02)
                 check_http(port, first, second, loading)
+                check_adaptive(port, proc, first, second, third, cloud)
                 check_autopilot(port, proc, first, second, cloud)
                 if opencode:
                     from opencode_client import check_opencode

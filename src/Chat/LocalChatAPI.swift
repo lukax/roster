@@ -213,12 +213,80 @@ final class ChatTextBuffer: @unchecked Sendable {
     }
 }
 
+// Request limits, not token estimates. Only the worker can count a rendered
+// prompt (including the template, tool schemas and any image embeddings).
+struct ChatGeneration: Sendable {
+    enum Workload {
+        case quick, general, document, coding, reasoning, parallel, researchPlan, research, computer
+
+        // Look only at the user's request, never untrusted files, tool results,
+        // window labels, model names or previous turns.
+        static func conversation(_ question: String, hasAttachments: Bool) -> Self {
+            if question.range(of: #"```|\b(?:code|coding|debug|refactor|implement|unit tests?|stack trace)\b"#,
+                              options: [.caseInsensitive, .regularExpression]) != nil { return .coding }
+            if question.range(of: #"\b(?:prove|derive|step[ -]by[ -]step|reason through|think (?:carefully|through|deeply))\b"#,
+                              options: [.caseInsensitive, .regularExpression]) != nil { return .reasoning }
+            return hasAttachments ? .document : .general
+        }
+
+        fileprivate var limits: (output: Int, thinking: Int) {
+            switch self {
+            case .researchPlan: return (512, 0)
+            case .quick, .computer: return (1024, 0)
+            case .general: return (2048, 0)
+            case .document: return (4096, 0)
+            case .parallel, .research: return (4096, 1024)
+            case .coding: return (8192, 2048)
+            case .reasoning: return (8192, 4096)
+            }
+        }
+    }
+
+    let maxTokens: Int
+    let thinking: Bool?
+    let reasoningTokens: Int?
+
+    init(_ workload: Workload, capabilities: ModelCapabilities) {
+        let limits = workload.limits
+        // Context is already per slot. Reserve at least half for input and
+        // let the worker enforce exact fit. Stay conservative before discovery.
+        let ceiling = capabilities.contextTokens.map { max(1, $0 / 2) } ?? 2048
+        guard capabilities.thinking == true else {
+            maxTokens = min(ceiling, limits.output)
+            thinking = nil
+            reasoningTokens = nil
+            return
+        }
+        let budget: Int
+        switch capabilities.reasoningBudget ?? .runtimeDefault {
+        case .runtimeDefault:
+            maxTokens = min(ceiling, limits.output)
+            budget = min(limits.thinking, maxTokens / 2)
+        case .off:
+            maxTokens = min(ceiling, limits.output)
+            budget = 0
+        case .tokens(let configured):
+            // Keep an explicit worker budget, adding room for the visible answer.
+            maxTokens = min(ceiling, limits.output + configured)
+            budget = configured
+        case .unlimited:
+            maxTokens = min(ceiling, max(8192, limits.output))
+            budget = -1
+        }
+        thinking = budget != 0
+        // A template switch alone doesn't imply a numeric budget contract.
+        reasoningTokens = capabilities.reasoningBudget == nil ? nil : budget
+    }
+}
+
 // Neither a model ID nor a tool argument ever participates in constructing a URL.
 final class LocalChatAPI {
     private let port: Int
     private let session: URLSession
     private let fitToolResults: Bool
-    init(port: Int, fitToolResults: Bool = false) {
+    private let worker: ModelCapabilities
+    init(port: Int, fitToolResults: Bool = false, capabilities: ModelCapabilities = .init()) {
+        self.worker = capabilities
         self.fitToolResults = fitToolResults
         self.port = port
         session = LoopbackHTTP.session(timeout: 180, resourceTimeout: 300)
@@ -226,10 +294,8 @@ final class LocalChatAPI {
     deinit { session.invalidateAndCancel() }
 
     private static let responseLimit = 512 * 1024
-    // Each of up to 1536 tokens can carry its own JSON envelope and timings.
-    private static let streamLimit = 2 * 1024 * 1024
 
-    private func open(_ route: String, body: Data? = nil) async throws -> URLSession.AsyncBytes {
+    private func open(_ route: String, body: Data? = nil, responseLimit: Int = LocalChatAPI.responseLimit) async throws -> URLSession.AsyncBytes {
         try Task.checkCancellation()
         guard (1...65535).contains(port), let url = URL(string: "http://127.0.0.1:\(port)/\(route)") else {
             throw ChatFailure("Invalid local server port.")
@@ -245,7 +311,7 @@ final class LocalChatAPI {
         do {
             guard let http = response as? HTTPURLResponse else { throw ChatFailure("Invalid local server response.") }
             if (300..<400).contains(http.statusCode) { throw ChatFailure("The local server requested a redirect. No redirect was followed.") }
-            let limit = body != nil && (200..<300).contains(http.statusCode) ? Self.streamLimit : Self.responseLimit
+            let limit = (200..<300).contains(http.statusCode) ? responseLimit : Self.responseLimit
             guard response.expectedContentLength <= limit else { throw ChatFailure("The local server response was too large.") }
             guard (200..<300).contains(http.statusCode) else {
                 struct APIError: Decodable { struct Detail: Decodable { let message: String }; let error: Detail }
@@ -318,8 +384,18 @@ final class LocalChatAPI {
                                          "One visible, non-sensitive .txt or .md filename directly in the approved folder. No subdirectories.",
                                          content: ["type": "string", "maxLength": 8192, "description": "Exact UTF-8 text to create (up to 8192 UTF-8 bytes)."])
 
-    func complete(model: String, messages: [[String: Any]], tools: ChatTools, into output: ChatTextBuffer) async throws -> [ChatToolCall] {
-        var payload: [String: Any] = ["model": model, "messages": messages, "max_tokens": 1536, "stream": true, "timings_per_token": true]
+    func complete(model: String, messages: [[String: Any]], tools: ChatTools, generation: ChatGeneration? = nil,
+                  into output: ChatTextBuffer) async throws -> [ChatToolCall] {
+        // Standalone Shortcuts use the verified worker snapshot; sessions pass
+        // their live profile for each request. Sampling stays worker-owned.
+        let profile = generation ?? ChatGeneration(.quick, capabilities: worker)
+        var payload: [String: Any] = ["model": model, "messages": messages, "max_tokens": profile.maxTokens,
+                                      "stream": true, "timings_per_token": true]
+        if let thinking = profile.thinking {
+            payload["enable_thinking"] = thinking
+            payload["chat_template_kwargs"] = ["enable_thinking": thinking]
+            if let budget = profile.reasoningTokens { payload["reasoning_budget_tokens"] = budget }
+        }
         // Native chat may shorten explicitly marked tool excerpts in the 4K
         // Splash profile. External API clients retain strict prompt-fit semantics.
         if fitToolResults && messages.contains(where: { $0["role"] as? String == "tool" }) {
@@ -331,13 +407,15 @@ final class LocalChatAPI {
             if tools.contains(.create) { schemas.append(Self.proposalTool) }
             payload["tools"] = schemas
         }
-        let bytes = try await open("v1/chat/completions", body: JSONSerialization.data(withJSONObject: payload))
+        // Each output token can carry its own JSON envelope and timings.
+        let streamLimit = min(65_536, max(2048, profile.maxTokens)) * 1024
+        let bytes = try await open("v1/chat/completions", body: JSONSerialization.data(withJSONObject: payload), responseLimit: streamLimit)
         defer { bytes.task.cancel() }
         return try await withTaskCancellationHandler {
             var reader = ChatEventReader(), reply = ChatStreamReply(capabilities: tools), count = 0
             for try await byte in bytes {
                 count += 1
-                guard count <= Self.streamLimit else { throw ChatFailure("The local model response was too large.") }
+                guard count <= streamLimit else { throw ChatFailure("The local model response was too large.") }
                 guard let event = reader.consume(byte) else { continue }
                 try Task.checkCancellation()
                 if event.elementsEqual("[DONE]".utf8) { return try reply.finish(into: output) }

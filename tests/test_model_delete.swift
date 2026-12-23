@@ -367,18 +367,19 @@ struct TestModelDelete {
         try ParallelSlotsPreference.write(2, id: id, controlRoot: control)
         expect(ParallelSlotsPreference.read(id: id, controlRoot: control) == 2, "parallel 2 round-trip failed")
         try ParallelSlotsPreference.write(1, id: id, controlRoot: control)
-        expect(ParallelSlotsPreference.read(id: id, controlRoot: control) == 1, "parallel reset failed")
+        expect(ParallelSlotsPreference.saved(id: id, controlRoot: control) == 1, "explicit single slot must override Auto")
+        try ParallelSlotsPreference.write(nil, id: id, controlRoot: control)
         expect(ParallelSlotsPreference.saved(id: id, controlRoot: control) == nil, "reset left a fixed slot count")
         for saved in [1, 4, 2] {
-            try ParallelSlotsPreference.write(saved, id: id, controlRoot: control, splash: true)
+            try ParallelSlotsPreference.write(saved, id: id, controlRoot: control)
             expect(ParallelSlotsPreference.read(id: id, controlRoot: control, splash: true) == saved, "Splash slots \(saved) round-trip failed")
         }
         expect(ParallelSlotsPreference.saved(id: id, controlRoot: control) == 2, "explicit two was lost")
-        try ParallelSlotsPreference.write(nil, id: id, controlRoot: control, splash: true)
+        try ParallelSlotsPreference.write(nil, id: id, controlRoot: control)
         expect(ParallelSlotsPreference.saved(id: id, controlRoot: control) == nil, "Splash Auto retained a fixed count")
         expect(SplashContextPreference.automaticLanes(for: 65536, budgetGiB: 36) == 8, "rotation did not fit")
         expect(SplashContextPreference.automaticLanes(for: 65536, budgetGiB: 35.9) == 2, "rotation exceeded its budget")
-        try ParallelSlotsPreference.write(1, id: id, controlRoot: control, splash: true)
+        try ParallelSlotsPreference.write(1, id: id, controlRoot: control)
         expect(ParallelSlotsPreference.read(id: id, controlRoot: control) == 1 && ParallelSlotsPreference.read(id: id, controlRoot: control, splash: true) == 1, "an explicit 1 must hold for Splash")
         let unknown = control.appendingPathComponent("parallel/\(id)")
         try "3\n".write(to: unknown, atomically: true, encoding: .utf8)
@@ -550,6 +551,36 @@ struct TestModelDelete {
         let chatOnlyAgent = ModelBenchmarkResult.AgentReadiness.make(toolCallValid: false, editAdherence: false, jsonAdherence: false)
         expect(chatOnlyAgent.rating == "Chat only" && chatOnlyAgent.passedCount == 0 && chatOnlyAgent.totalCount == 3,
                "0/3 agent checks must rate as Chat only")
+        func variant(_ mode: SpeculationStrategy, _ speed: Double, _ checks: ModelBenchmarkResult.AgentReadiness) -> ModelBenchmarkResult {
+            var result = ModelBenchmarkResult(timestamp: Date(), prefillTokPerSec: 420, decodeTokPerSec: speed,
+                                              rssGiB: nil, promptTokens: 256, predictedTokens: 96, config: benchCfg,
+                                              agentReadiness: checks, optimization: .init(toolCall: .native))
+            result.config?.speculation = mode.rawValue
+            result.config?.mtp = mode == .mtp1 || mode == .mtp2
+            return result
+        }
+        let baseline = variant(.mtp2, 40, readyAgent)
+        let quicker = variant(.mtp1, 52, readyAgent)
+        let slower = variant(.ngram, 30, readyAgent)
+        let poor = variant(.off, 100, partialAgent)
+        let trials = [baseline, quicker, slower, poor]
+        expect(MeasuredStrategy.winner(in: trials, matching: benchCfg, hasMTP: true) == .mtp1, "faster profile must preserve agent quality")
+        expect(MeasuredStrategy.winner(in: trials, matching: benchCfg, hasMTP: false) == nil, "unavailable prediction heads must never be selected")
+        expect(MeasuredStrategy.winner(in: [baseline, variant(.off, 41, readyAgent)], matching: benchCfg, hasMTP: true) == nil,
+               "measurement noise changed the launch profile")
+        expect(MeasuredStrategy.advice(for: baseline, records: trials)?.contains("52 tok/s") == true, "wrong measured profile recommended")
+        var obsolete = quicker
+        obsolete.config?.fingerprint = "previous-runtime"
+        expect(MeasuredStrategy.winner(in: [baseline, obsolete], matching: benchCfg, hasMTP: true) == nil,
+               "an obsolete measurement altered the launch profile")
+        var changed = benchCfg
+        changed.reasoningBudget = 0
+        expect(MeasuredStrategy.winner(in: trials, matching: changed, hasMTP: true) == nil,
+               "different thinking settings changed the launch profile")
+        changed = benchCfg
+        changed.sampling = "0.80 0.95 0.00 1.00"
+        expect(MeasuredStrategy.winner(in: trials, matching: changed, hasMTP: true) == nil,
+               "a changed sampling profile inherited old measurements")
         let legacyReadiness = try JSONDecoder().decode(ModelBenchmarkResult.AgentReadiness.self,
                                                        from: Data(#"{"toolCallValid":true,"editAdherence":true,"passedCount":2,"totalCount":2,"rating":"Agent Ready"}"#.utf8))
         expect(legacyReadiness.jsonAdherence == nil && legacyReadiness.checks.count == 2 && legacyReadiness.rating == "Agent Ready",
@@ -689,7 +720,7 @@ struct TestModelDelete {
             HubFile(path: "vlm-Q4_K_M.gguf", bytes: 10_000_000),
             HubFile(path: "mmproj-vlm-F16.gguf", bytes: 800_000)
         ])
-        expect(Hub.modelFiles(rev).first?.bytes == 10_800_000, "catalog choice must include its associated projector download")
+        expect(Hub.modelFiles(rev).first?.bytes == 10_000_000, "catalog choice must exclude the optional projector until selected")
         expect(Hub.pairedProjector(for: "vlm-Q4_K_M.gguf", in: rev)?.path == "mmproj-vlm-F16.gguf",
                "pairedProjector must surface the unambiguous vision projector")
         let ambiguous = HubRevision(repo: rev.repo, sha: rev.sha, files: rev.files + [

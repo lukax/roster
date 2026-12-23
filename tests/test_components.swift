@@ -95,6 +95,10 @@ import Foundation
         let files = " splash 65536 8 bf16 none none\n/model.gguf\n-\n/model.gguf.splash/vision/mmproj.gguf\n/model.gguf.splash"
         precondition(NextStartProfile("39936" + files, expectedPath: "/model.gguf")?.projectorPath != nil)
         precondition(NextStartProfile("36864" + files, expectedPath: "/model.gguf") == nil)
+        let disabled = files.replacingOccurrences(of: "/model.gguf.splash/vision/mmproj.gguf", with: "off")
+        let textOnly = NextStartProfile("36864" + disabled, expectedPath: "/model.gguf")
+        precondition(textOnly?.projectorInstalled == true && textOnly?.projectorPath == nil)
+        precondition(NextStartProfile("36863" + disabled, expectedPath: "/model.gguf") == nil)
         precondition(SplashContextPreference.automaticLanes(for: 65536, budgetGiB: 38, vision: true) == 2)
         let rawHub = "local.roster.hub-6a0b99481f04dd668f146ea7e6e4e1df5069e5eafc8dc2c277ec3b1a8dfe148e"
         let memMsg = "Cannot verify the memory reserved by \(rawHub). Stop that model before starting another."

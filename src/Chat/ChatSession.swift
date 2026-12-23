@@ -57,6 +57,11 @@ final class ChatSession: ObservableObject {
         capabilities = value
         toolAccessChanged()
     }
+
+    func generation(_ workload: ChatGeneration.Workload) -> ChatGeneration {
+        ChatGeneration(workload, capabilities: capabilities)
+    }
+
     let port: Int
     let modelID: String
     let modelName: String
@@ -341,8 +346,11 @@ final class ChatSession: ObservableObject {
     }
 
     enum HistoryAction { case save, restore(UUID?), delete(UUID), clear }
-    func manageHistory(_ action: HistoryAction) async {
-        guard !invalidated, !managingHistory else { return }
+    enum HistoryResult: Equatable { case completed, restored(UUID), failed }
+
+    @discardableResult
+    func manageHistory(_ action: HistoryAction) async -> HistoryResult {
+        guard !invalidated, !managingHistory else { return .failed }
         let generation = conversationID, scope = historyScope
         historyOperations += 1
         defer { historyOperations -= 1 }
@@ -355,28 +363,28 @@ final class ChatSession: ObservableObject {
             case .clear:
                 operation = "clear saved history"
                 try await store.clear(modelID)
-                guard current() else { return }
+                guard current() else { return .failed }
                 indexRevision += 1
                 savedSessions = []
                 historyFeedback = "Cleared saved history for this model."
             case .save:
-                guard let scope else { return }
+                guard let scope else { return .failed }
                 operation = "save snapshot"
                 try await store.save(history, modelID: modelID, scope: scope)
-                guard current() else { return }
+                guard current() else { return .failed }
                 indexRevision += 1
                 historyFeedback = "Saved conversation snapshot."
                 await refreshSavedSessions()
             case .delete(let id):
-                guard let scope else { return }
+                guard let scope else { return .failed }
                 operation = "delete snapshot"
                 try await store.delete(id, modelID: modelID, scope: scope)
-                guard current() else { return }
+                guard current() else { return .failed }
                 indexRevision += 1
                 savedSessions.removeAll { $0.id == id }
                 historyFeedback = "Deleted conversation snapshot."
             case .restore(let id):
-                guard let scope else { return }
+                guard let scope else { return .failed }
                 operation = "restore conversation"
                 let lastEntry = entries.last?.id
                 guard task == nil, !importingAttachments, browsing == nil else {
@@ -385,16 +393,19 @@ final class ChatSession: ObservableObject {
                 let turns: [SavedTurn]
                 if let id { turns = try await store.load(id, modelID: modelID, scope: scope) }
                 else { turns = try await store.recent(modelID, scope) }
-                guard current() else { return }
+                guard current() else { return .failed }
                 guard task == nil, !importingAttachments, browsing == nil, lastEntry == entries.last?.id else {
                     throw ChatFailure("The conversation changed. Try restoring again.")
                 }
-                guard !turns.isEmpty else { historyFeedback = "No saved turns for this chat."; return }
+                guard !turns.isEmpty else { historyFeedback = "No saved turns for this chat."; return .failed }
                 replaceTranscript(with: turns)
                 historyFeedback = "Restored \(turns.count) completed \(turns.count == 1 ? "turn" : "turns")."
+                return .restored(conversationID)
             }
+            return .completed
         } catch {
             if current() { historyFeedback = "Couldn’t \(operation): " + error.localizedDescription }
+            return .failed
         }
     }
 
@@ -619,7 +630,10 @@ final class ChatSession: ObservableObject {
                 if let parallel {
                     answer = try await parallelAnswer(parallel, model: model)
                 } else {
-                    answer = try await self.answer(display, parts: parts, model: model, folder: folder, tools: tools)
+                    let workload: ChatGeneration.Workload = quickAsk ? .quick : mode == .workspace ? .coding
+                        : .conversation(question, hasAttachments: parts != nil)
+                    answer = try await self.answer(display, parts: parts, model: model, folder: folder, tools: tools,
+                                                   generation: generation(workload))
                 }
                 try Task.checkCancellation()
                 provisional?.finish(answer)
@@ -709,7 +723,8 @@ final class ChatSession: ObservableObject {
         }
     }
 
-    private func answer(_ question: String, parts: AttachedContent?, model: String, folder: WorkspaceFolder?, tools: ChatTools) async throws -> String {
+    private func answer(_ question: String, parts: AttachedContent?, model: String, folder: WorkspaceFolder?,
+                        tools: ChatTools, generation: ChatGeneration) async throws -> String {
         var prompt: String
         if tools.contains(.read) {
             prompt = Self.workspacePrompt
@@ -744,7 +759,7 @@ final class ChatSession: ObservableObject {
             let entry = ChatEntry(kind: .assistant, text: "")
             provisional = entry
             let output = streamBuffer(for: entry, waiting: waiting)
-            let calls = try await api.complete(model: model, messages: messages, tools: tools, into: output)
+            let calls = try await api.complete(model: model, messages: messages, tools: tools, generation: generation, into: output)
             try Task.checkCancellation()
             output.flush()
             if calls.isEmpty {
@@ -823,7 +838,7 @@ final class ChatSession: ObservableObject {
         _ = try await api.complete(model: model, messages: [
             ["role": "system", "content": instruction],
             ["role": "user", "content": contract]
-        ], tools: .none, into: buffer)
+        ], tools: .none, generation: generation(.parallel), into: buffer)
         try Task.checkCancellation()
         buffer.flush()
         return text
@@ -891,7 +906,7 @@ final class ChatSession: ObservableObject {
             _ = try await api.complete(model: model, messages: [
                 ["role": "system", "content": Self.researchPlanPrompt],
                 ["role": "user", "content": topic]
-            ], tools: .none, into: planOutput)
+            ], tools: .none, generation: generation(.researchPlan), into: planOutput)
             planOutput.flush()
             try Task.checkCancellation()
             var seen = Set(candidates.map { $0.lowercased() })
@@ -937,7 +952,7 @@ final class ChatSession: ObservableObject {
         let entry = ChatEntry(kind: .assistant, text: "")
         provisional = entry
         let output = streamBuffer(for: entry, waiting: "Reading sources")
-        _ = try await api.complete(model: model, messages: messages, tools: .none, into: output)
+        _ = try await api.complete(model: model, messages: messages, tools: .none, generation: generation(.research), into: output)
         try Task.checkCancellation()
         output.flush()
         let text = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)

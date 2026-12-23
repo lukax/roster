@@ -3,7 +3,7 @@ import Foundation
 // Standalone: compile alongside SplashCapacity.swift, SplashChat.swift and SplashLifecycle.swift.
 // Stand-ins for the engine and its package, so the worker's own admission runs without a model.
 struct SplashPackage {
-    let hasVision = false
+    var hasVision: Bool { root.lastPathComponent == "vision.gguf.splash" }
     static let visionCompanion = (destination: "vision/mmproj.gguf", bytes: 0)
     let root: URL
     init(validating model: URL) throws { root = model.appendingPathExtension("splash") }
@@ -18,7 +18,7 @@ final class SplashEngine: @unchecked Sendable {
     static var peaks: (loading: Int, alive: Int) { lock.withLock { (mostLoading, mostAlive) } }
     private var running = true
     let lanes: Int
-    init(package: SplashPackage, contextSize: Int, lanes: Int) throws {
+    init(package: SplashPackage, contextSize: Int, lanes: Int, hasVision: Bool) throws {
         self.lanes = lanes
         Self.lock.withLock { Self.loading += 1; Self.mostLoading = max(Self.mostLoading, Self.loading) }
         usleep(Self.loadMicroseconds) // a load long enough for every racing request to arrive during it
@@ -72,6 +72,11 @@ final class SplashEngine: @unchecked Sendable {
         let base = ["--model", "/models/a.gguf", "--package", "/models/a.gguf.splash", "--alias", "a", "--host", "127.0.0.1",
                     "--port", "18399", "--ctx-size", "4096", "--sleep-idle-seconds", "1"]
         let preset = ["--temp", "0.7", "--top-p", "0.9", "--min-p", "0.05", "--repeat-penalty", "1.1"]
+        let vision = base.map { $0.replacingOccurrences(of: "a.gguf", with: "vision.gguf") }
+        expect(try !SplashConfig(vision).hasVision)
+        expect(try SplashConfig(vision + ["--mmproj", "/models/vision.gguf.splash/vision/mmproj.gguf"]).hasVision)
+        rejects(vision + ["--mmproj", "/models/unrelated.gguf"])
+        rejects(base + ["--mmproj", "/models/a.gguf.splash/vision/mmproj.gguf"])
         expect(try SplashConfig(base).lanes == 1 && SplashConfig(base + ["--parallel", "2"]).lanes == 2)
         expect(try SplashConfig(preset + ["--parallel", "8"] + base).sampling?.temperature == 0.7)
         for bad in ["0", "5", "7", "9", "32", "two", "-1", "2.0"] { rejects(base + ["--parallel", bad]) }

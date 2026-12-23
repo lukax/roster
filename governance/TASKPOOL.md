@@ -3,7 +3,6 @@
 Priority order (value ÷ risk). Items requiring product decision or major change are parked at the bottom.
 
 ## Active
-- [ ] Catalog `mmproj` download pairing: add an `"Include vision projector (mmproj)"` toggle in `CatalogUI.swift` **Review installation** and download/record `mmprojPath` in `Hub.install` (with shared-projector safety on Trash deletion).
 - [ ] Unified Router custom port & integration test: add custom port input in `StarterGuide.swift` plus an end-to-end loopback HTTP test for `LocalModelRouter` (`/health`, `/v1/models`, streaming `/v1/chat/completions`).
 - [ ] Unify Catalog's overlapping `"Add from Mac…"` and `"Scan folder…"` buttons (`src/Catalog/CatalogUI.swift`).
 - [ ] Live panel verification & commit: run `sh tests/check-panel.sh MODEL_ID PORT OUT` against a serving model and commit Rounds 27–33 using Conventional Commits.
@@ -14,6 +13,9 @@ Priority order (value ÷ risk). Items requiring product decision or major change
 - [ ] Overlay memory-budget and login panels as separate routes vs PresentationKit — no change unless a second entry point appears.
 
 ## Done
+- [x] Round 75: Group related controls across the popover, keep serving and download actions available together, improve keyboard selection and preserve the reader’s place in chat.
+- [x] Round 74: Per-model Vision controls, projector setup guidance and text-only launches.
+- [x] Round 73: Adaptive model settings, capability-aware local routing, benchmark-guided optimization, and optional vision projector pairing through catalog review.
 - [x] Round 72: Derive available features from verified launches, template properties and GGUF metadata, independently of aliases and tool permissions.
 - [x] Round 71: No-selection Quick Ask Service and explicit team signing for native Spotlight actions.
 - [x] Round 70: Opt-in Qwen4 Splash vision, package upgrades, memory admission, local image requests and live color checks.

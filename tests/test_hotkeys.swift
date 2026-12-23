@@ -51,6 +51,9 @@ import Carbon.HIToolbox
         hotkeys.startRecording(.quickAsk)
         hotkeys.setEnabled(false)
         hotkeys.applySaved()
+        precondition(hotkeys.savedShortcut(for: .quickAsk) == quick && hotkeys.savedShortcut(for: .selection) == selection)
+        precondition(hotkeys.shortcut(for: .quickAsk) == nil && hotkeys.shortcut(for: .selection) == nil,
+                     "Inspecting saved assignments must not activate disabled shortcuts")
         hotkeys.trigger(.quickAsk)
         hotkeys.trigger(.selection)
         precondition(!hotkeys.enabled && hotkeys.recording == nil && calls.isEmpty && reserved == [spotlight.storedValue])
@@ -82,6 +85,10 @@ import Carbon.HIToolbox
         hotkeys.trigger(.selection)
         precondition(calls == [.selection, .quickAsk], "A cleared shortcut must not invoke its action")
         hotkeys.unregister()
+        reserved.insert(custom.storedValue)
+        hotkeys.applySaved()
+        precondition(hotkeys.failures[.quickAsk] != nil && hotkeys.shortcut(for: .quickAsk) == nil &&
+                     hotkeys.savedShortcut(for: .quickAsk) == custom, "A startup conflict must keep the saved shortcut inspectable")
         print("Global shortcut checks passed")
     }
 }

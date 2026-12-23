@@ -3,6 +3,7 @@ import json
 import math
 import os
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -64,7 +65,7 @@ class AutomaticContext(unittest.TestCase):
 
     def test_last_affordable_step_agrees_across_context_profile_and_preflight(self):
         weight = self.install(A, profile_gguf('llama', heads=8))
-        self.assertEqual(self.run_helper('--profile')[1:5], ['metal', '65536', '1', 'q8'])
+        self.assertEqual(self.run_helper('--profile')[1:5], ['metal', '131072', '2', 'q8'])
         kv = 8 * 8 * 128 * 4
         boundary = self.cost([weight], kv, 32*K, 0.55)
         self.budget_mib = boundary
@@ -81,10 +82,44 @@ class AutomaticContext(unittest.TestCase):
         self.budget_mib -= 0.25
         self.assertEqual(self.run_helper('--profile')[2], str(31*K))
 
+    def test_optional_concurrency_preserves_native_window_and_explicit_slots(self):
+        weight = self.install(A, profile_gguf('new_arch', heads=8, context_length=65519))
+        kv = 8 * 8 * 128 * 4
+        slots = self.control / 'parallel' / A
+        pair = self.cost([weight], kv, 2 * 65519, 0.55)
+        single = self.cost([weight], kv, 65519, 0.55)
+        self.assertEqual(self.run_helper('--preflight')[:5], [str(pair), 'metal', '131038', '2', 'q8'])
+        self.assertEqual(self.run_helper('--context-info')[1], '65519')
+        self.assertFalse(slots.exists())
+        slots.write_text('1\n')
+        self.assertEqual(self.run_helper('--preflight')[:5], [str(single), 'metal', '65519', '1', 'q8'])
+        slots.unlink()
+        for self.budget_mib in (pair, pair - 1):
+            # No margin or no fit: skip concurrency, don't halve the window.
+            self.assertEqual(self.run_helper('--profile')[:5], [str(single), 'metal', '65519', '1', 'q8'])
+
+    def test_precision_tracks_cost_and_headroom_not_architecture(self):
+        weight = self.install(A, profile_gguf('new_arch', heads=8, context_length=8192))
+        self.budget_mib = self.cost([weight], 32768, 8192, 1)
+        self.assertEqual(self.run_helper('--preflight')[2:5], ['8192', '1', 'f16'])
+        weight = self.install(A, profile_gguf('new_arch', heads=8, context_length=16384))
+        self.budget_mib = self.cost([weight], 32768, 16384, 0.55)
+        self.assertEqual(self.run_helper('--preflight')[2:5], ['16384', '1', 'q8'])
+        self.budget_mib = 96*K
+        full = self.cost([weight], 32768, 2*16384, 1)
+        self.assertEqual(self.run_helper('--preflight')[:5], [str(full), 'metal', '32768', '2', 'f16'])
+        ctx = self.control / 'ctx' / A
+        ctx.write_text('16384 q8\n')
+        self.assertEqual(self.run_helper('--preflight')[2:5], ['32768', '2', 'q8'])
+        ctx.write_text('32768 q4\n')
+        self.assertEqual(self.run_helper('--preflight')[2:7], ['32768', '1', 'q4', 'none', '2:16384'])
+        (self.control / 'parallel' / A).write_text('2\n')
+        self.assertEqual(self.run_helper('--preflight')[2:7], ['65536', '2', 'q4', 'none', '2:16384'])
+
     def test_nonfitting_base_and_explicit_context_are_not_optimized_away(self):
         weight = self.install(A, profile_gguf('llama', heads=8))
         self.budget_mib = 4*K
-        self.assertEqual(self.run_helper('--profile')[:5], [str(5*K + 1), 'metal', '4096', '1', 'q8'])
+        self.assertEqual(self.run_helper('--profile')[:5], [str(5*K + 1), 'metal', '4096', '1', 'f16'])
         self.run_helper('--preflight', blocked=True)
         self.assertEqual(self.run_helper('--admit', 'metal', 5*K + 1)[0], 'blocked')
         self.budget_mib = self.cost([weight], 32768, 24*K, 0.55)
@@ -103,7 +138,7 @@ class AutomaticContext(unittest.TestCase):
 
     def test_tokenizer_larger_than_metadata_read_chunk(self):
         self.install(A, profile_gguf('llama', token=b'x' * 160000, context_length=32768))
-        self.assertEqual(self.run_helper('--profile')[1:5], ['metal', '32768', '1', 'q8'])
+        self.assertEqual(self.run_helper('--profile')[1:5], ['metal', '65536', '2', 'f16'])
 
     def test_unaligned_gguf_cache_is_priced_at_full_precision(self):
         weight = self.install(A, profile_gguf('llama', heads=8, extra_uint32={'embedding_length': 8 * 80}))
@@ -152,7 +187,59 @@ class AutomaticContext(unittest.TestCase):
             self.assertEqual(self.run_helper('--profile')[1:5], ['mlx', tokens, '1', 'f16'])
         (self.control / 'ctx' / A).unlink()
         self.mlx(max_position_embeddings=18433, num_hidden_layers=8, num_key_value_heads=8, head_dim=128)
-        self.assertEqual(self.run_helper('--profile')[1:5], ['mlx', '18433', '1', 'q8'])
+        self.assertEqual(self.run_helper('--profile')[1:5], ['mlx', '18433', '1', 'f16'])
+
+    def install_sampling(self, fields):
+        data = profile_gguf('unknown_arch')
+        count = struct.unpack_from('<Q', data, 16)[0]
+        encoded = []
+        for key, fmt, value in fields:
+            name = ('general.sampling.' + key).encode()
+            kind = {'f': 6, 'd': 12, '?': 7}[fmt]
+            encoded.append(struct.pack('<Q', len(name)) + name + struct.pack('<I' + fmt, kind, value))
+        self.install(A, data[:16] + struct.pack('<Q', count + len(encoded)) + b''.join(encoded) + data[24:])
+
+    def test_gguf_sampling_uses_publisher_distribution_and_validates_every_field(self):
+        base = [('temp', 'f', 0.6), ('top_p', 'd', 0.95)]
+        self.install_sampling(base)
+        self.assertEqual(self.run_helper('--sampling-defaults'), ['0.60', '0.95', '0.00', '1.00'])
+        self.install_sampling(base + [('min_p', 'd', 0.015), ('penalty_repeat', 'f', 1.1)])
+        self.assertEqual(self.run_helper('--sampling-defaults'), ['0.60', '0.95', '0.015', '1.10'])
+        for fields in ([], base[:1], base + [base[0]], base + [('min_p', '?', True)],
+                       base + [('min_p', 'f', math.nan)], base + [('penalty_repeat', 'd', math.inf)],
+                       base + [('min_p', 'f', -0.01)], base + [('penalty_repeat', 'f', 0.4)],
+                       [('temp', 'd', 2.1), base[1]], [base[0], ('top_p', 'f', 1.01)]):
+            with self.subTest(fields=fields):
+                self.install_sampling(fields)
+                self.assertEqual(self.run_helper('--sampling-defaults'), ['default'])
+        self.assertEqual(self.run_helper('--context-info')[6], 'adjustable')
+
+    def test_mlx_generation_config_is_optional_typed_bounded_and_local(self):
+        self.mlx(temperature=0.2, top_p=0.8)
+        config = self.hub / 'mlx' / 'generation_config.json'
+        self.assertEqual(self.run_helper('--sampling-defaults'), ['default'])
+        settings = dict(temperature=0.72, top_p=0.92, repetition_penalty=1.12, min_p=0.005, do_sample=True)
+        config.write_text(json.dumps(settings))
+        self.assertEqual(self.run_helper('--sampling-defaults'), ['0.72', '0.92', '0.005', '1.12'])
+        for bad in [dict(do_sample=False), dict(temperature=True), dict(top_p='0.8'), dict(min_p=1.5),
+                    dict(repetition_penalty=0), dict(temperature=-0.6), dict(top_p=None)]:
+            with self.subTest(bad=bad):
+                config.write_text(json.dumps({**settings, **bad}))
+                self.assertEqual(self.run_helper('--sampling-defaults'), ['default'])
+        config.write_text(json.dumps(settings) + ' ' * 65536)
+        self.assertEqual(self.run_helper('--sampling-defaults'), ['default'])
+        other = self.home / 'publisher.json'
+        other.write_text(json.dumps(settings))
+        config.unlink()
+        config.symlink_to(other)
+        self.assertEqual(self.run_helper('--sampling-defaults'), ['default'])
+        config.unlink()
+        os.link(other, config)
+        self.assertEqual(self.run_helper('--sampling-defaults'), ['default'])
+        config.unlink()
+        os.mkfifo(config)
+        self.assertEqual(self.run_helper('--sampling-defaults'), ['default'])
+        self.assertEqual(self.run_helper('--profile')[1:5], ['mlx', '8192', '1', 'f16'])
 
 
 if __name__ == '__main__':

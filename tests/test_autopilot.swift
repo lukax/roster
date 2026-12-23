@@ -56,6 +56,30 @@ private func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
         expect(fResp.triggered && (fResp.strippedPayload["input"] as? String) == "Refactor parser",
                "@frontier responses extraction failed")
 
+        // Modality and tool requirements come from protocol blocks, not prose or schema examples.
+        let disabled = LocalWorkload([
+            "tools": [["type": "function", "function": ["name": "image", "example": ["type": "image"]]]],
+            "tool_choice": "none", "input": "Explain input_image and function_call."
+        ])
+        expect(!disabled.needsVision && !disabled.needsTools, "disabled tools and prose are not live calls or images")
+        let screenshot = String(repeating: "A", count: 100_000)
+        let nestedImage = LocalWorkload(["messages": [
+            ["role": "user", "content": [["type": "tool_result", "content": [
+                ["type": "image", "source": ["type": "base64", "data": screenshot]]
+            ]]]]
+        ]])
+        expect(nestedImage.needsVision && nestedImage.needsTools && nestedImage.inputTokens < 100,
+               "Anthropic tool screenshots require both capabilities, not 25K tokens of text")
+        let responseImage = LocalWorkload(["input": [
+            ["type": "function_call_output", "output": [["type": "input_image", "image_url": screenshot]]]
+        ], "max_output_tokens": 4096])
+        expect(responseImage.needsVision && responseImage.needsTools && responseImage.outputLimit == 4096,
+               "Responses function outputs may carry images and a separate completion cap")
+        let chatHistory = LocalWorkload(["messages": [["role": "assistant", "tool_calls": [["id": "one"]]]]])
+        expect(chatHistory.needsTools && !chatHistory.needsVision, "tool history matters even without new definitions")
+        let audio = LocalWorkload(["messages": [["role": "user", "content": [["type": "input_audio"]]]]])
+        expect(audio.unsupportedMedia, "vision evidence must not be treated as audio support")
+
         // 4. PayloadNormalizer.forLocal strips cache_control and signed thinking blocks
         let cloudMsg: [String: Any] = [
             "model": "claude-sonnet-4-6",

@@ -62,6 +62,29 @@ import Foundation
             case "mode-local-first": router.setAutopilotMode(.localFirst)
             case "assign-fast": router.updateRoleAliases(["roster/code": first.id, "roster/fast": second.id])
             case "assign-deep": router.updateRoleAliases(["roster/code": first.id, "roster/fast": second.id, "roster/deep": second.id])
+            case "adaptive", "text-only":
+                let third = LocalModelRouter.Route(worker: .init(id: "fixture-c", port: Int(args[7])!, pid: 4),
+                                                   alias: "Third", originalName: "Third", reasoningBudget: .runtimeDefault)
+                let adaptive = command == "adaptive"
+                router.updateRoleAliases([:])
+                router.updateRoutes(adaptive ? [third, second, first] : [second])
+                // Plans deliberately disagree with the running workers. Live evidence wins.
+                var models: [LocalModelRouter.Installed] = [
+                    .init(id: second.id, name: second.alias, context: 65536, hasVision: true,
+                          decodeTokPerSec: 100, toolCallValid: true, prefillTokPerSec: 250),
+                    .init(id: "blocked", name: "Blocked", context: 65536, isSplash: true, hasVision: true,
+                          decodeTokPerSec: 200, startPlan: "blocked", toolCallValid: true)
+                ]
+                if adaptive {
+                    models.append(.init(id: first.id, name: first.alias, context: 4096,
+                                        decodeTokPerSec: 20, toolCallValid: true, prefillTokPerSec: 400))
+                    models.append(.init(id: third.id, name: third.alias, context: 4096,
+                                        decodeTokPerSec: 60, toolCallValid: false, prefillTokPerSec: 1200))
+                }
+                router.updateInstalled(models) { id in preconditionFailure("Unexpected automatic start: \(id)") }
+            case "reset-adaptive":
+                router.updateInstalled([]) { id in preconditionFailure("Unexpected launch: \(id)") }
+                router.updateRoutes([first, second, unavailable])
             case "retire-b":
                 router.updateRoutes([first, unavailable])
                 precondition(router.stats(for: second.id)?.lastDecodeTokPerSec == nil,

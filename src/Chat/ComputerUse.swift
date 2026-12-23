@@ -31,6 +31,9 @@ struct ComputerStep: Identifiable {
 @MainActor final class ComputerUse: ObservableObject {
     enum Mode: String, CaseIterable { case guide = "Guide", act = "Act" }
     enum Vision { case unknown, checking, supported, unsupported, failed }
+    enum AccessAction: String {
+        case request = "Request access…", settings = "Open Settings…", manage = "Manage…"
+    }
     let chat: ChatSession
     private let api: LocalChatAPI
     private let permission: (ComputerPermission) -> Bool
@@ -55,6 +58,7 @@ struct ComputerStep: Identifiable {
     @Published var showingLabels = false
     private var task: Task<Void, Never>?
     private var generation = UUID()
+    @Published private var requested: Set<ComputerPermission> = []
     private(set) var returningFromSettings = false
 
     init(chat: ChatSession, permission: @escaping (ComputerPermission) -> Bool = { $0.granted },
@@ -63,19 +67,30 @@ struct ComputerStep: Identifiable {
         self.permission = permission
         self.inspectWindow = inspect
         api = LocalChatAPI(port: chat.port)
-        checkAccess()
+        refreshPermissions()
+        showingAccess = !ready
     }
 
     var ready: Bool { enabled && accessibility && (!screenshots || (screen && vision == .supported)) && !chat.invalidated }
     var canAsk: Bool { ready && window != nil && status == nil && step == nil && !request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     func setEnabled(_ value: Bool) {
+        ModelToolAccess.setComputerUseDisabled(!value, for: chat.modelID)
+        end()
+        if value && !chat.invalidated {
+            enabled = true
+            checkAccess()
+            showingAccess = !ready
+        }
+    }
+
+    // Closing a task is not an explicit opt-out for this model.
+    func end() {
         reset()
-        enabled = value && !chat.invalidated
-        screenshots = false; vision = .unknown; request = ""; mode = .guide
+        enabled = false; screenshots = false; screen = false
+        vision = .unknown; request = ""; mode = .guide
         app = nil; apps = []; returningFromSettings = false
-        checkAccess()
-        showingAccess = !ready
+        showingAccess = true
     }
 
     func setScreenshots(_ value: Bool) {
@@ -86,19 +101,34 @@ struct ComputerStep: Identifiable {
         checkAccess()
     }
 
-    func checkAccess() {
-        returningFromSettings = false
-        let ax = permission(.accessibility), capture = permission(.screen)
-        if (accessibility && !ax) || (screenshots && screen && !capture) || chat.invalidated {
+    // Polling must not reset a preview, enumerate apps or query the model on every tick.
+    func refreshPermissions(reloadApps: Bool = false) {
+        guard !chat.invalidated else { end(); return }
+        let ax = permission(.accessibility), capture = screenshots && permission(.screen)
+        let gainedAccess = ax && !accessibility
+        if (accessibility && !ax) || (screenshots && screen && !capture) {
             reset(); showingAccess = true
         }
-        accessibility = ax; screen = capture
-        if enabled && ax {
-            apps = NSWorkspace.shared.runningApplications.filter {
-                $0.activationPolicy == .regular && !$0.isTerminated && !$0.isHidden && $0.processIdentifier != getpid()
-            }.sorted { ($0.localizedName ?? "").localizedStandardCompare($1.localizedName ?? "") == .orderedAscending }
-            if let app, !apps.contains(app) { select(nil) }
+        if accessibility != ax { accessibility = ax }
+        if screen != capture { screen = capture }
+        if gainedAccess && !enabled && !ModelToolAccess.computerUseDisabled(chat.modelID) {
+            enabled = true
+            showingAccess = false
         }
+        if gainedAccess || reloadApps { refreshApps() }
+    }
+
+    func refreshApps() {
+        guard enabled, accessibility else { return }
+        apps = NSWorkspace.shared.runningApplications.filter {
+            $0.activationPolicy == .regular && !$0.isTerminated && !$0.isHidden && $0.processIdentifier != getpid()
+        }.sorted { ($0.localizedName ?? "").localizedStandardCompare($1.localizedName ?? "") == .orderedAscending }
+        if let app, !apps.contains(app) { select(nil) }
+    }
+
+    func checkAccess() {
+        returningFromSettings = false
+        refreshPermissions(reloadApps: true)
         if screenshots && status == nil && vision != .supported && !chat.invalidated {
             vision = .checking
             run("Checking model vision…") { session in
@@ -109,19 +139,30 @@ struct ComputerStep: Identifiable {
         }
     }
 
-    func resolve(_ item: ComputerPermission, settings: Bool) {
-        guard enabled, item == .accessibility || screenshots else { return }
+    func accessAction(for item: ComputerPermission) -> AccessAction? {
+        guard enabled, item == .accessibility || screenshots else { return nil }
+        if item == .accessibility ? accessibility : screen { return .manage }
+        return requested.contains(item) ? .settings : .request
+    }
+
+    func resolve(_ item: ComputerPermission, request: @MainActor (ComputerPermission) -> Void = { $0.request() }) {
+        guard status == nil, let action = accessAction(for: item) else { return }
         reset()
         returningFromSettings = true
-        if settings {
-            if !item.openSettings() { failure = "Open System Settings → Privacy & Security manually." }
-        } else { item.request() }
+        requested.insert(item)
+        if action == .request {
+            request(item)
+            refreshPermissions()
+        } else if !item.openSettings() {
+            returningFromSettings = false
+            failure = "Open System Settings → Privacy & Security manually."
+        }
     }
 
     func close() {
         if returningFromSettings {
             reset(); request = ""; app = nil; apps = []; mode = .guide; showingAccess = true
-        } else { setEnabled(false) }
+        } else { end() }
     }
 
     func select(_ selected: NSRunningApplication?) {
@@ -164,7 +205,8 @@ struct ComputerStep: Identifiable {
                 if let timing { session.timing = timing.label }
             }
             let messages = try Self.messages(mode: mode, question: question, window: window)
-            _ = try await session.api.complete(model: model, messages: messages, tools: .none, into: output)
+            _ = try await session.api.complete(model: model, messages: messages, tools: .none,
+                                               generation: session.chat.generation(.computer), into: output)
             try Task.checkCancellation()
             try session.requireAccess()
             output.flush()

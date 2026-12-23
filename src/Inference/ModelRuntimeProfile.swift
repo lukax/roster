@@ -59,6 +59,16 @@ private enum SafeProfileFile {
     }
 }
 
+enum VisionPreference {
+    static func enabled(id: String, controlRoot: URL) -> Bool {
+        SafeProfileFile.readLine(subdirectory: "vision", id: id, controlRoot: controlRoot) != "off"
+    }
+
+    static func write(_ enabled: Bool, id: String, controlRoot: URL) throws {
+        try SafeProfileFile.writeLine(enabled ? nil : "off", subdirectory: "vision", id: id, controlRoot: controlRoot)
+    }
+}
+
 enum SplashPreference: String {
     case automatic, llama, splash
 
@@ -69,6 +79,18 @@ enum SplashPreference: String {
 
     static func write(_ choice: Self, id: String, controlRoot: URL) throws {
         try SafeProfileFile.writeLine(choice == .automatic ? nil : choice.rawValue, subdirectory: "backend", id: id, controlRoot: controlRoot)
+    }
+
+    // Splash is the qualified default. A measured llama.cpp win is specific to this Mac and these weights.
+    static func measuredLlama(id: String, controlRoot: URL, artifact: @autoclosure () -> String?) -> Bool {
+        guard let saved = SafeProfileFile.readLine(subdirectory: "backend-auto", id: id, controlRoot: controlRoot),
+              let artifact = artifact() else { return false }
+        return saved == MeasuredStrategy.backendKey(artifact)
+    }
+
+    static func saveWinner(llama: Bool, artifact: String, id: String, controlRoot: URL) throws {
+        try SafeProfileFile.writeLine(llama ? MeasuredStrategy.backendKey(artifact) : nil,
+                                      subdirectory: "backend-auto", id: id, controlRoot: controlRoot)
     }
 }
 
@@ -247,6 +269,7 @@ struct NextStartProfile {
     let context: Int, slots: Int, kv: String, reservedMiB: Int
     let speculation: SpeculationStrategy?
     let draftPath: String?, projectorPath: String?, packagePath: String?
+    let projectorInstalled: Bool
 
     init?(_ manifest: String, expectedPath: String?) {
         self.init(lines: manifest.split(separator: "\n")[...], expectedPath: expectedPath)
@@ -266,8 +289,8 @@ struct NextStartProfile {
         switch backend {
         case .splash:
             guard SplashContextPreference.options.contains(pool),
-                  projector == "-" || projector == target + ".splash/vision/mmproj.gguf",
-                  mib >= SplashContextPreference.reservationMiB(for: pool, lanes: slots, vision: projector != "-"),
+                  projector == "-" || projector == "off" || projector == target + ".splash/vision/mmproj.gguf",
+                  mib >= SplashContextPreference.reservationMiB(for: pool, lanes: slots, vision: projector != "-" && projector != "off"),
                   parts[4] == "bf16", files.last == target + ".splash" else { return nil }
         case .cpu: guard slots == 1, parts[4] == "f16" else { return nil }
         case .metal, .mlx:
@@ -279,7 +302,8 @@ struct NextStartProfile {
         // llama.cpp divides its pool among the slots; every Splash lane may hold the whole window.
         context = backend == .splash ? pool : pool / slots; kv = parts[4].uppercased(); speculation = strategy
         draftPath = draft == "-" ? nil : String(draft)
-        projectorPath = projector == "-" ? nil : String(projector)
+        projectorInstalled = projector != "-"
+        projectorPath = projectorInstalled && projector != "off" ? String(projector) : nil
         packagePath = backend == .splash ? files.last.map(String.init) : nil
     }
 }
@@ -341,45 +365,70 @@ struct ModelContextInfo: Equatable, Sendable {
         return (scale, trainedContext)
     }
 
-    func effectiveCache(for pref: ContextPreference) -> KVCacheQuantization {
-        guard supportsQuantizedKV else { return .f16 }
-        switch pref {
-        case .auto: return .q8
-        case let .fixed(_, kv): return kv
-        }
+    typealias Estimate = (tokens: Int, totalGiB: Double, kvDeltaGiB: Double, fitsBudget: Bool, cache: KVCacheQuantization)
+
+    // Optional improvements leave a fifth of the model budget (at least 2 GiB)
+    // spare. This is not a discount on the reservation sent to live admission.
+    private func hasHeadroom(_ totalGiB: Double) -> Bool {
+        ceil(totalGiB * 1024) <= (budgetGiB - max(2, budgetGiB * 0.2)) * 1024
     }
 
-    typealias Estimate = (tokens: Int, totalGiB: Double, kvDeltaGiB: Double, fitsBudget: Bool)
+    private var automaticCeiling: Int { min(trainedContext, 65_536) }
+
+    // A second slot lets a side request run alongside a long generation. Never
+    // trade away a native window to get it; four slots are an explicit choice.
+    func automaticSlots(for pref: ContextPreference) -> Int {
+        guard allowsOverrides else { return 1 }
+        // Never multiply a manually enlarged window automatically. Price the
+        // whole native ceiling rather than searching for a smaller two-slot fit.
+        if case let .fixed(tokens, _) = pref, tokens > automaticCeiling { return 1 }
+        let window = pref == .auto ? ContextPreference.fixed(tokens: automaticCeiling, kv: .q8) : pref
+        return hasHeadroom(estimate(for: window, parallel: 2).totalGiB) ? 2 : 1
+    }
 
     func estimate(for pref: ContextPreference, parallel: Int = 1) -> Estimate {
         let slots = Double(allowsOverrides ? max(1, parallel) : 1)
-        let perToken = kvBytesPerToken * effectiveCache(for: pref).memoryMultiplier
         let coveredKV = kvBytesPerToken * 8192
         let baseWithReplay = baseGiB + extraReplayBytesPerSlot * slots / ModelFootprint.gib
-        func price(_ tokens: Int) -> Estimate {
+        func price(_ tokens: Int, _ cache: KVCacheQuantization) -> Estimate {
             let pool = Double(tokens) * slots
+            let perToken = kvBytesPerToken * cache.memoryMultiplier
             let delta = (max(0, perToken * pool - coveredKV) + draftKVBytesPerToken * pool) / ModelFootprint.gib
             let total = baseWithReplay + delta
             // Preflight and live admission receive whole MiB, rounded up.
-            return (tokens, total, delta, ceil(total * 1024) <= budgetGiB * 1024)
+            return (tokens, total, delta, ceil(total * 1024) <= budgetGiB * 1024, cache)
         }
 
-        guard allowsOverrides else { return price(defaultTokens) }
-        if case let .fixed(tokens, _) = pref { return price(min(tokens, maxSelectableTokens)) }
+        guard allowsOverrides else { return price(defaultTokens, .f16) }
+        if case let .fixed(tokens, cache) = pref {
+            return price(min(tokens, maxSelectableTokens), supportsQuantizedKV ? cache : .f16)
+        }
+
+        // Full precision when the base covers it, or on shorter windows with
+        // room to spare. Keep Q8's lower bandwidth cost for long contexts.
+        let compact: KVCacheQuantization = supportsQuantizedKV ? .q8 : .f16
+        func automatic(_ tokens: Int) -> Estimate {
+            if !supportsQuantizedKV || Double(tokens) * slots <= 8192 { return price(tokens, .f16) }
+            let reduced = price(tokens, .q8)
+            let full = price(tokens, .f16)
+            if ceil(full.totalGiB * 1024) == ceil(reduced.totalGiB * 1024)
+                || (tokens <= 32_768 && hasHeadroom(full.totalGiB)) { return full }
+            return reduced
+        }
 
         // Preserve a native (possibly non-aligned) ceiling if affordable. Below
         // it, search in 1K steps without ever trying an extended context or Q4.
-        let ceiling = min(trainedContext, 65_536)
-        let full = price(ceiling)
+        let ceiling = automaticCeiling
+        let full = automatic(ceiling)
         if full.fitsBudget || ceiling <= ContextPreference.minTokens { return full }
         var low = ContextPreference.minTokens / 1024, high = (ceiling - 1) / 1024
         while low < high {
             let mid = (low + high + 1) / 2
-            if price(mid * 1024).fitsBudget { low = mid } else { high = mid - 1 }
+            if price(mid * 1024, compact).fitsBudget { low = mid } else { high = mid - 1 }
         }
         // If even the minimum cannot fit, return its actual cost; don't discount
         // weights, replay, or the draft to manufacture a positive admission.
-        return price(low * 1024)
+        return automatic(low * 1024)
     }
 }
 
@@ -400,11 +449,9 @@ enum ParallelSlotsPreference: Equatable, Sendable {
         saved(id: id, controlRoot: controlRoot) ?? fallback(splash: splash)
     }
 
-    static func write(_ slots: Int?, id: String, controlRoot: URL, splash: Bool = false) throws {
+    static func write(_ slots: Int?, id: String, controlRoot: URL) throws {
         if let slots, !options.contains(slots) { throw ModelRuntimeProfileError.invalidIdentifier }
-        // An explicit two must not become Automatic on the next start.
-        let choice = !splash && slots == 1 ? nil : slots
-        try SafeProfileFile.writeLine(choice.map(String.init), subdirectory: "parallel", id: id, controlRoot: controlRoot)
+        try SafeProfileFile.writeLine(slots.map(String.init), subdirectory: "parallel", id: id, controlRoot: controlRoot)
     }
 }
 
@@ -579,7 +626,7 @@ enum SamplingPreset: Equatable, Hashable, Sendable {
         return String(format: "temp %.2f · top-p %.2f · min-p %.2f · repeat %.2f", p.temp, p.topP, p.minP, p.repeatPenalty)
     }
 
-    private static func valid(_ temp: Double, _ topP: Double, _ minP: Double, _ repeatPenalty: Double) -> Bool {
+    static func valid(_ temp: Double, _ topP: Double, _ minP: Double, _ repeatPenalty: Double) -> Bool {
         temp.isFinite && (0.0...2.0).contains(temp) &&
         topP.isFinite && (0.0...1.0).contains(topP) &&
         minP.isFinite && (0.0...1.0).contains(minP) &&

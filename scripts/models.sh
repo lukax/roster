@@ -321,7 +321,7 @@ splash_charge() {
   residents=$1
   if [ "$residents" = 8 ]; then residents=32; fi
   splash_min_mib=$(((23234 + (ctx * 165 + 8191) / 8192 + 825 + 512 + (residents - 1) * 320 + 512 + 1023) / 1024 * 1024))
-  if [ "$mmproj_file" != - ]; then splash_min_mib=$((splash_min_mib + 3072)); fi
+  if [ "$vision_enabled" = 1 ]; then splash_min_mib=$((splash_min_mib + 3072)); fi
 }
 
 capture_profile() {
@@ -369,7 +369,7 @@ EOF
     case "$weights" in /*.[gG][gG][uU][fF]) ;; *) return 1;; esac
   fi
   case "$draft_id:$draft_weights" in none:-|qwen:/*|hub-*:/*) ;; *) return 1;; esac
-  case "$mmproj_file" in -|/*) ;; *) return 1;; esac
+  case "$mmproj_file" in -|off) vision_enabled=0;; /*) vision_enabled=1;; *) return 1;; esac
   if [ "$mode_kind" = splash ]; then
     case "$id" in hub-*) ;; *) return 1;; esac
     [ ! -L "$helpers" ] && [ ! -L "$helpers/model-admission" ] &&
@@ -383,7 +383,7 @@ EOF
     [ "$reservation" -ge "$splash_min_mib" ] &&
       [ "$draft_id:$draft_weights:$yarn:$spec_hint" = "none:-:none:" ] &&
       [ "$splash_package" = "$weights.splash" ] &&
-      { [ "$mmproj_file" = - ] || [ "$mmproj_file" = "$splash_package/vision/mmproj.gguf" ]; } || return 1
+      { [ "$mmproj_file" = - ] || [ "$mmproj_file" = off ] || [ "$mmproj_file" = "$splash_package/vision/mmproj.gguf" ]; } || return 1
     # Before evicting or submitting any job, verify all signed runtime resources.
     if [ -n "${action:-}" ]; then
       verdict=$("$helpers/model-admission" --verify-splash-runtime) || {
@@ -441,6 +441,17 @@ EOF
     esac
   fi
   result=$("$helpers/model-admission" "$@") || { verdict='blocked Cannot estimate model memory.'; return 1; }
+  # A projector is optional. Before asking to swap or stop another model,
+  # re-admit text only with the same window, slots and peer claims.
+  case "$mode_kind:$vision_enabled:$result" in
+    splash:1:start-anyway\ *|splash:1:switch\ *|splash:1:blocked\ needs\ *)
+      shift 4
+      vision_enabled=0
+      splash_charge "$slots"
+      reservation=$splash_min_mib
+      result=$("$helpers/model-admission" --admit "$id" splash "$reservation" "$@") ||
+        { verdict='blocked Cannot estimate text-only Splash memory.'; return 1; };;
+  esac
 }
 
 plan() {
@@ -732,7 +743,7 @@ submit_job() {
     esac
     if [ "$mode_kind" = splash ]; then
       set -- "$helpers/splash-worker" --model "$weights" --package "$splash_package" --alias "$alias" --host 127.0.0.1 --port "$port" --ctx-size "$ctx" --parallel "$slots"
-      if [ "$mmproj_file" != - ]; then set -- "$@" --mmproj "$mmproj_file"; fi
+      if [ "$vision_enabled" = 1 ]; then set -- "$@" --mmproj "$mmproj_file"; fi
     elif [ "$mode_kind" = mlx ]; then
       case "$cache_type" in
         q4) kv_bits=4;;
@@ -778,9 +789,13 @@ submit_job() {
   esac
   set -- "$@" --sleep-idle-seconds "$sleep_seconds"
   sfile="$control/sampling/$id"
+  sfirst=default
   if [ -f "$sfile" ] && [ ! -L "$sfile" ] && [ -s "$sfile" ]; then
     sfirst=$(/usr/bin/head -n 1 "$sfile")
-    if [ "$sfirst" != default ]; then
+  elif [ ! -e "$sfile" ] && [ ! -L "$sfile" ]; then
+    sfirst=$("$helpers/model-admission" --sampling-defaults "$id") || sfirst=default
+  fi
+  if [ "$sfirst" != default ] && [ -n "$sfirst" ]; then
       svals=$(printf '%s\n' "$sfirst" | LC_ALL=C awk '
         function num(v) { return v ~ /^[0-9]+(\.[0-9]+)?$/ }
         (NF == 4 || NF == 5) && num($1) && num($2) && num($3) && num($4) &&
@@ -795,7 +810,6 @@ submit_job() {
         srest=${srest#* }
         set -- "$@" --min-p "${srest%% *}" --repeat-penalty "${srest#* }"
       fi
-    fi
   fi
   metal_expert_tiles=
   if [ "$mode_kind" = splash ]; then
@@ -836,7 +850,7 @@ submit_job() {
       off) set -- "$@" --spec-type none;;
       ngram-simple) set -- "$@" --spec-type ngram-simple;;
   esac
-  if [ "$mmproj_file" != - ]; then set -- "$@" --mmproj "$mmproj_file"; fi
+  if [ "$vision_enabled" = 1 ]; then set -- "$@" --mmproj "$mmproj_file"; fi
   rfile="$control/reasoning/$id"
   if [ "$mode_kind" != mlx ] && [ -f "$rfile" ] && [ ! -L "$rfile" ] && [ -s "$rfile" ]; then
     rbudget=$(/usr/bin/head -n 1 "$rfile" | /usr/bin/tr -d '[:space:]')
@@ -962,7 +976,7 @@ if [ "$#" -gt 0 ]; then
     next-profile)
       if runtime_available && capture_profile; then printf '%s\n' "$profile"
       else printf '%s\n' "$verdict"; exit 1; fi;;
-    context-info|recommendation-info) runtime_available >/dev/null 2>&1 && "$helpers/model-admission" "--$1" "$id";;
+    context-info|recommendation-info|sampling-defaults) runtime_available >/dev/null 2>&1 && "$helpers/model-admission" "--$1" "$id";;
     splash-available)
       [ -x "$helpers/splash-worker" ] || { echo 'blocked This Roster build does not include the optional Splash worker.'; exit 1; }
       runtime_available || { printf '%s\n' "$verdict"; exit 1; }
@@ -981,7 +995,7 @@ if [ "$#" -gt 0 ]; then
       profile_slot=0
       plan
       vision=0
-      if [ "$profile_slot" -gt 0 ] && [ "${mmproj_file:--}" != - ]; then vision=1; fi
+      if [ "$profile_slot" -gt 0 ]; then vision=$vision_enabled; fi
       printf 'context=%s\nbackend=%s\nslots=%s\nvision=%s\ndraft=%s\nplan=%s\n' "$profile_slot" "${mode_kind:-default}" "${slots:-}" "$vision" "${draft_only:-0}" "$verdict";;
     start|start-anyway|restart|switch|switch-sleeping|stop) mutate "$1";;
     trial) [ "$id" = deepseek41-coder ] || exit 2; mutate trial;;

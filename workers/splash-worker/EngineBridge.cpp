@@ -108,13 +108,14 @@ int32_t splash_single_special(const SplashVocab * state, const char * text) {
 }
 
 int splash_spawn(const char * executable, const char * package, const char * home,
-                 const char * context, const char * budget, const char * lanes, int input, int output, int * pid) {
+                 const char * context, const char * budget, const char * lanes, bool vision, int input, int output, int * pid) {
     std::string homeEnv = std::string("HOME=") + home;
     const char * argv[] = { "/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)",
         executable, "serve-native", package, context, budget, "0", "--weights", "original", "--ane", "off",
         "--max-concurrent-requests", lanes, "--kv-format", "bf16", "--idle-release", "off",
         "--decode-share", std::strcmp(lanes, "8") == 0 ? "0" : "0.5", "--persistent-cache", "off", nullptr };
-    const char * env[] = { homeEnv.c_str(), "PATH=/nonexistent", "LC_ALL=C", nullptr };
+    const char * env[] = { homeEnv.c_str(), "PATH=/nonexistent", "LC_ALL=C",
+                          vision ? nullptr : "ROSTER_SPLASH_TEXT_ONLY=1", nullptr };
     posix_spawnattr_t attr;
     int error = posix_spawnattr_init(&attr);
     if (error) return error;

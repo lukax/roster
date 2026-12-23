@@ -152,13 +152,14 @@ struct MacFitToggle: View {
             Text(budget.map { "\(SizeText.gib($0)) base budget" } ?? "Memory budget unavailable")
                 .font(.caption).foregroundStyle(.secondary)
         }.controlSize(.small)
-            .help("Estimates memory for complete GGUF or native MLX files, including paired projectors. Context and live memory are checked at launch.")
+            .help("Estimates memory for complete GGUF or native MLX files, before optional vision projectors. Context and live memory are checked at launch.")
     }
 }
 
 struct RepositoryResults: View {
     @ObservedObject var search: RepositorySearch
     let budget: Double?
+    let transfers: [Downloads.Item]
     let open: (String) -> Void
     let edit: () -> Void
 
@@ -166,6 +167,10 @@ struct RepositoryResults: View {
         let visible = search.visibleResults(budget: budget)
         let check = search.fitsOnly && budget != nil && !search.results.isEmpty
         LazyVStack(alignment: .leading, spacing: 8) {
+            // Keep unmatched transfers reachable while results load or filters change.
+            DownloadActivity.cards(transfers.filter { job in
+                search.searching || search.issue != nil || !visible.contains { job.source.belongs(to: $0.id) }
+            })
             HStack {
                 Text("Hugging Face").font(.headline)
                 if !search.results.isEmpty {
@@ -220,7 +225,7 @@ struct RepositoryResults: View {
                         .controlSize(.small)
                 }
                 ForEach(visible) { hit in
-                    CatalogResultRow(hit: hit, open: open)
+                    CatalogResultRow(hit: hit, transfers: transfers.filter { $0.source.belongs(to: hit.id) }, open: open)
                 }
             }
         }

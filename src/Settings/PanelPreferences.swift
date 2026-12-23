@@ -47,7 +47,7 @@ import SwiftUI
     }
 }
 
-private struct PreferenceDisclosure: View {
+struct PreferenceDisclosure: View {
     let title: String, icon: String
     let expanded: Bool
     var value: String? = nil
@@ -74,6 +74,11 @@ struct PanelTransparencyRow: View {
     private final class Expansion: ObservableObject { @Published var open = false }
     @StateObject private var expansion = Expansion()
     private var transparency = PanelTransparency()
+    let revealForSearch: Bool
+
+    init(revealForSearch: Bool = false) {
+        self.revealForSearch = revealForSearch
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -84,14 +89,19 @@ struct PanelTransparencyRow: View {
                 }.help("Customize panel transparency")
                 Toggle("Panel transparency", isOn: Binding(get: { transparency.isOn }, set: { transparency.isOn = $0 }))
                     .labelsHidden().toggleStyle(.switch).controlSize(.small)
-            }.settingsRowHover().disabled(transparency.overrideReason != nil)
+                    .disabled(transparency.overrideReason != nil)
+                    .help("Turn panel transparency on or off without changing the saved level.")
+            }.settingsRowHover()
             if let reason = transparency.overrideReason {
                 Text("The panel stays solid while \(reason) is on in macOS. Your setting is saved.")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.bottom, 8)
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 28).padding(.bottom, 8)
             } else if expansion.open && !transparency.isOn {
-                Text("Turn on panel transparency to adjust the level.").font(.caption).foregroundStyle(.secondary).padding(.bottom, 8)
-            } else if expansion.open {
-                Divider()
+                Text("Turn on panel transparency to adjust the level.")
+                    .font(.caption).foregroundStyle(.secondary).padding(.leading, 28).padding(.bottom, 8)
+            }
+            if expansion.open {
+                Divider().padding(.leading, 28)
                 HStack(spacing: 8) {
                     Slider(value: transparency.$percent, in: 1...100, step: 1)
                         .accessibilityLabel("Transparency level")
@@ -101,8 +111,11 @@ struct PanelTransparencyRow: View {
                     Button("Reset") { transparency.percent = PanelTransparency.defaultPercent }
                         .controlSize(.small).disabled(transparency.percent == PanelTransparency.defaultPercent)
                         .help("Reset panel transparency to \(Int(PanelTransparency.defaultPercent))%.")
-                }.padding(.vertical, 8)
+                }.controlSize(.small).padding(.leading, 28).padding(.vertical, 8)
+                    .disabled(!transparency.isOn || transparency.overrideReason != nil)
             }
+        }.onChange(of: revealForSearch, initial: true) { _, reveal in
+            if reveal { expansion.open = true }
         }
     }
 }
@@ -176,10 +189,11 @@ struct PanelPreferences: View {
     let capsDirectory: URL?
     let model: PanelModel?
     let restartModel: (String) -> Void
+    let revealForSearch: Bool
     @StateObject private var form = PreferenceForm()
 
     init(kind: PreferenceKind, current: @escaping () -> SettingsStatus, changed: @escaping () -> Void,
-         capsDirectory: URL? = nil, model: PanelModel? = nil,
+         capsDirectory: URL? = nil, model: PanelModel? = nil, revealForSearch: Bool = false,
          restartModel: @escaping (String) -> Void = { _ in }) {
         self.kind = kind
         self.current = current
@@ -187,6 +201,7 @@ struct PanelPreferences: View {
         self.capsDirectory = capsDirectory
         self.model = model
         self.restartModel = restartModel
+        self.revealForSearch = revealForSearch
     }
 
     private static let gib: UInt64 = 1 << 30
@@ -218,8 +233,17 @@ struct PanelPreferences: View {
                             .disabled(status.wiredMB == nil)
                             .help("Off lets macOS manage GPU memory. On lets you choose a custom limit.")
                     }.settingsRowHover()
-                    if form.expanded { Divider(); memory(status).padding(.vertical, 8) }
+                    if form.expanded {
+                        Divider().padding(.leading, 28)
+                        memory(status).padding(.leading, 28).padding(.vertical, 8)
+                    }
                 }.font(.callout)
+                    .onChange(of: revealForSearch, initial: true) { _, reveal in
+                        if reveal && !form.expanded {
+                            form.expanded = true
+                            reset()
+                        }
+                    }
             } else if kind == .login {
                 VStack(alignment: .leading, spacing: 4) {
                     let status = current()
@@ -259,17 +283,19 @@ struct PanelPreferences: View {
     private func memory(_ status: SettingsStatus) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             if let previous = form.originalBudgetMB, status.wiredMB != nil {
-                let target = form.customBudget ? UInt64(form.draftGiB * 1024) : 0
-                if form.customBudget {
-                    let label = SettingsStatus.wiredLabel(for: target)
+                let draft = UInt64(form.draftGiB * 1024)
+                let target = form.customBudget ? draft : 0
+                if form.customBudget || revealForSearch {
+                    let label = SettingsStatus.wiredLabel(for: draft)
                     HStack(spacing: 8) {
                         Slider(value: $form.draftGiB, in: 1...Double(Self.maximum), step: 1)
                             .accessibilityLabel("Custom GPU memory budget").accessibilityValue(label)
                             .help("Choose a limit from 1 to \(Self.maximum) GiB.")
                         Text(label).monospacedDigit().fixedSize()
-                    }
-                } else {
-                    Text("Let macOS manage the GPU memory limit.")
+                    }.controlSize(.small).disabled(!form.customBudget)
+                }
+                if !form.customBudget {
+                    Text(revealForSearch ? "Turn on a custom budget to adjust the limit." : "Let macOS manage the GPU memory limit.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 HStack(spacing: 6) {

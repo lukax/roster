@@ -50,7 +50,7 @@ import WebKit
     guard try await status("state", bearer: UUID().uuidString) >= 400,
           try await status("stop", method: "POST", origin: "https://example.org") >= 400 else { throw Failure("Unauthorized browser request accepted") }
     // A short list can finish before llama.cpp emits its first cumulative timings.
-    // Ask for more than the 1536-token response budget; clear as soon as the browser shows metrics.
+    // Request a long response; clear as soon as the browser shows metrics.
     guard session.sendMessage("Write a field guide to 200 distinct animals. Number each entry and give two complete sentences about its habitat and diet. Begin immediately and keep going without summarizing.") else { throw Failure("Could not start telemetry check") }
     let deadline = ContinuousClock.now.advanced(by: .seconds(90))
     var displayed = ""

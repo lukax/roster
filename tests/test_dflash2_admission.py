@@ -112,6 +112,19 @@ class DFlash2Admission(unittest.TestCase):
         self.assertEqual(set(options['targetModes']), {'auto', 'off', 'ngram-only'})
         self.assertEqual(self.call('--context-info').split()[-1], 'fixed')
 
+    def test_mtp_requires_real_target_layers_and_sized_cache(self):
+        self.pair.unlink()
+        for layers, heads in [(0, 1), (8, 1), (9, 1), (1, 0)]:
+            with self.subTest(layers=layers, heads=heads):
+                self.install(A, profile_gguf('unfamiliar', heads=heads, extra_uint32={'nextn_predict_layers': layers}))
+                self.assertEqual(self.call('--profile').split()[-1], 'ngram-simple')
+                self.assertNotIn('mtp-k2', self.options()['targetModes'])
+                self.spec.write_text('mtp-k2')
+                self.assertIn('prediction heads', self.call('--preflight', blocked=True))
+                self.spec.unlink()
+        self.install(A, profile_gguf('unfamiliar', extra_uint32={'nextn_predict_layers': 1}))
+        self.assertEqual(self.call('--profile').split()[-1], 'mtp')
+
     def test_specialized_drafter_is_not_a_standalone_chat_model(self):
         for architecture in ['dflash', 'dflash2', 'eagle3', 'dspark']:
             with self.subTest(architecture=architecture):

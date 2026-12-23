@@ -114,6 +114,10 @@ final class GlobalHotkey: ObservableObject {
 
     func shortcut(for action: Action) -> GlobalShortcut? { active[action]?.shortcut }
 
+    func savedShortcut(for action: Action) -> GlobalShortcut? {
+        defaults.string(forKey: action.defaultsKey).flatMap(GlobalShortcut.init(storedValue:))
+    }
+
     func setEnabled(_ value: Bool) {
         defaults.set(value, forKey: Self.enabledKey)
         applySaved()
@@ -121,16 +125,14 @@ final class GlobalHotkey: ObservableObject {
 
     func applySaved() {
         // Before the master switch, a saved binding was the opt-in.
-        enabled = defaults.object(forKey: Self.enabledKey) as? Bool ?? Action.allCases.contains { action in
-            defaults.string(forKey: action.defaultsKey).flatMap(GlobalShortcut.init(storedValue:)) != nil
-        }
+        enabled = defaults.object(forKey: Self.enabledKey) as? Bool ?? Action.allCases.contains { savedShortcut(for: $0) != nil }
         guard enabled else {
             unregister()
             failures.removeAll()
             return
         }
         for action in Action.allCases {
-            if let value = defaults.string(forKey: action.defaultsKey), let shortcut = GlobalShortcut(storedValue: value) {
+            if let shortcut = savedShortcut(for: action) {
                 apply(shortcut, to: action)
             }
         }

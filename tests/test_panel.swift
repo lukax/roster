@@ -75,7 +75,7 @@ import AppIntents
         }
     }
 
-    func pressPill(_ tooltip: String) async {
+    func pillRegion(_ tooltip: String) -> NSView? {
         func findIcon(_ parent: NSView) -> NSView? {
             if parent.toolTip?.hasPrefix(tooltip) == true { return parent }
             for child in parent.subviews {
@@ -84,7 +84,11 @@ import AppIntents
             return nil
         }
         view.layoutSubtreeIfNeeded()
-        guard let icon = findIcon(view) else { print("Missing pill tooltip: \(tooltip)"); exit(1) }
+        return findIcon(view)
+    }
+
+    func pressPill(_ tooltip: String) async {
+        guard let icon = pillRegion(tooltip) else { print("Missing pill tooltip: \(tooltip)"); exit(1) }
         let frame = view.convert(icon.bounds, from: icon)
         click(at: NSPoint(x: frame.midX, y: frame.midY))
         try? await Task.sleep(for: .milliseconds(150))
@@ -136,7 +140,7 @@ import AppIntents
         }
     }
 
-    func selectPopup(_ title: String, excluding: String? = nil, item: String, unavailable: [String] = []) async {
+    func selectPopup(_ title: String, excluding: String? = nil, item: String, unavailable: [String] = [], right: Bool = false) async {
         let center = NotificationCenter.default
         let observer = MenuSelection()
         observer.action = item
@@ -144,7 +148,7 @@ import AppIntents
         center.addObserver(observer, selector: #selector(MenuSelection.began(_:)),
                            name: NSMenu.didBeginTrackingNotification, object: nil)
         defer { center.removeObserver(observer) }
-        await press(title, excluding: excluding)
+        await press(title, excluding: excluding, right: right)
         try? await Task.sleep(for: .milliseconds(200))
     }
 
@@ -225,6 +229,12 @@ import AppIntents
             if let scroll = scrollView(in: child) { return scroll }
         }
         return nil
+    }
+
+    func scrollToFirstRow() {
+        guard let document = scrollView(in: view)?.documentView else { return }
+        let bounds = document.bounds
+        document.scrollToVisible(NSRect(x: bounds.midX, y: document.isFlipped ? bounds.minY : bounds.maxY - 1, width: 1, height: 1))
     }
 
     func scrollToLastRow() {
@@ -323,6 +333,7 @@ import AppIntents
             await ui.press("Fetch public URLs")
             guard ModelToolAccess.fetchEnabled(expectedID) != initialFetch else { print("Fetch switch did not change access"); exit(1) }
             await ui.press("Fetch public URLs")
+            await ui.press("Workspace folder")
             if !initialRead { await ui.press("Read Workspace files") }
             await ui.press("Request a new file")
             guard session.allowsFileCreation else { print("Workspace opt-in failed"); exit(1) }
@@ -342,6 +353,7 @@ import AppIntents
             guard !session.allowsFileCreation else { print("Workspace retained file requests on exit"); exit(1) }
             dashboard.act(.modelSettings(expectedID))
             await ui.waitForToolRows()
+            await ui.press("Workspace folder")
             await ui.press("Request a new file")
             guard host.rootView.notice?.button == "Open Workspace", !session.allowsFileCreation else {
                 print("Model Controls bypassed Workspace opt-in"); exit(1)
@@ -378,11 +390,7 @@ import AppIntents
             if !host.rootView.expanded { host.rootView.toggleSize() }
             let ui = PanelControls(view: host.view), updates = RuntimeUpdates.shared
             guard let installed = updates.installed else { print("Missing bundled build marker"); exit(1) }
-            await ui.press("Roster app")
-            await ui.expect("auto updates and app version inside Roster app", scrolling: true) { rows in
-                let text = rows.joined(separator: " ")
-                return text.contains("Auto updates") && text.contains("Installed version")
-            }
+            await ui.expect("shared Auto updates switch", scrolling: true) { $0.joined().contains("Auto updates") }
             let initial = updates.automatic
             await ui.press("Auto updates")
             guard updates.automatic != initial && AppUpdates.shared.automatic != initial else {
@@ -392,6 +400,8 @@ import AppIntents
             guard updates.automatic == initial && AppUpdates.shared.automatic == initial else {
                 print("Auto updates did not restore both feeds"); exit(1)
             }
+            await ui.press("Roster app")
+            await ui.expect("installed app version", scrolling: true) { $0.joined().contains("Installed version") }
             let app = AppUpdates.shared
             if let pending = app.currentCheck { await pending.value }
             let before = app.result.verified
@@ -419,15 +429,6 @@ import AppIntents
             }
             ui.requireRow("Installed build", value: "b\(installed)")
             ui.requireRow("Latest stable build", value: "b\(latest)")
-            await ui.expect("automatic check status", scrolling: true) { $0.joined().contains("Automatic checks") }
-            await ui.press("Automatic checks")
-            guard updates.automatic != initial && app.automatic != initial else {
-                print("Runtime switch did not change both feeds"); exit(1)
-            }
-            await ui.press("Automatic checks")
-            guard updates.automatic == initial && app.automatic == initial else {
-                print("Runtime switch did not restore both feeds"); exit(1)
-            }
             guard let bitmap = host.view.bitmapImageRepForCachingDisplay(in: host.view.bounds) else { exit(1) }
             host.view.cacheDisplay(in: host.view.bounds, to: bitmap)
             guard let png = bitmap.representation(using: .png, properties: [:]) else { exit(1) }
@@ -629,6 +630,20 @@ import AppIntents
                 let ui = PanelControls(view: host.view)
                 try await Task.sleep(for: .milliseconds(300))
                 await ui.openAppSettings()
+                let router = LocalModelRouter.shared, port = router.port
+                await ui.expect("running router settings", scrolling: true) { rows in
+                    let text = rows.joined()
+                    return text.contains("Running") && text.contains("Endpoint") && text.contains("Tool-call JSON repair")
+                }
+                await ui.press(String(port), excluding: "127.0.0.1")
+                guard let field = host.view.window?.firstResponder as? NSTextView, field.isEditable else {
+                    print("Router port did not focus"); exit(1)
+                }
+                field.insertText("65536", replacementRange: NSRange(location: 0, length: field.string.utf16.count))
+                await ui.press("Apply")
+                await ui.expect("invalid router port", scrolling: true) { $0.joined().contains("1024 to 65535") }
+                await ui.press("Cancel")
+                guard router.running && router.port == port else { print("Invalid port changed the active router"); exit(1) }
                 await ui.press("Back")
                 guard case .chat = host.rootView.route else { print("App Settings did not return to chat"); exit(1) }
                 dashboard.act(.modelSettings(expectedID))
@@ -667,9 +682,10 @@ import AppIntents
                 await ui.expect("missing helper diagnosis", scrolling: true) { $0.joined(separator: " ").contains("model-admission is missing") }
             } else {
                 await ui.press("Model connections")
+                guard let worker = dashboard.models.first(where: { $0.id == expectedID }) else { exit(1) }
                 await ui.expect("verified loopback connection", scrolling: true) {
                     let text = $0.joined(separator: " ")
-                    return text.contains("127.0.0.1:\(expectedPort)/v1") && text.contains("Open Web UI")
+                    return text.contains("127.0.0.1:\(expectedPort)/v1") && (!worker.offersWorkerWebUI || text.contains("Open Web UI"))
                 }
                 await ui.press("Set up omp plugin")
                 await ui.expect("plugin setup requires an installed copy", scrolling: true) { $0.joined().contains("Open Roster from") }
@@ -780,6 +796,7 @@ import AppIntents
             guard host.rootView.route == .modelSettings(expectedID) else {
                 print("Chat menu opened settings for the wrong model: \(host.rootView.route)"); exit(1)
             }
+            await ui.press("Workspace folder")
             await ui.expect("compact Workspace switches", scrolling: true) { rows in
                 let text = rows.joined(separator: " ")
                 return text.contains("Read Workspace files") && text.contains("Request a new file") && !text.contains("Workspace only")
@@ -980,10 +997,13 @@ import AppIntents
         }
         return
     }
+    let controlRows = ProcessInfo.processInfo.environment["PANEL_TEST_CONTROL_ROWS"] == "1"
     let computerCheck = ProcessInfo.processInfo.environment["PANEL_TEST_COMPUTER"] == "1"
     let quickCheck = ProcessInfo.processInfo.environment["PANEL_TEST_QUICK_ASK"] == "1"
     let benchmarkCheck = ProcessInfo.processInfo.environment["PANEL_TEST_BENCHMARK"] == "1"
-    let acceptsSleeping = computerCheck || quickCheck || benchmarkCheck
+    let autoBackend = ProcessInfo.processInfo.environment["PANEL_TEST_AUTO_BACKEND"] == "1"
+    let acceptsSleeping = controlRows || computerCheck || quickCheck || benchmarkCheck || autoBackend ||
+        ProcessInfo.processInfo.environment["PANEL_TEST_OPTIMIZE"] == "1" || ProcessInfo.processInfo.environment["PANEL_TEST_SPLASH"] == "1"
     guard !inspecting, panel.isShown, let window = host.view.window, window.isVisible,
           let ready = dashboard.models.first(where: { $0.id == expectedID && $0.port == expectedPort && ($0.running || (acceptsSleeping && $0.state == "sleeping")) }),
           acceptsSleeping || label == "Serving " + ready.name else { return }
@@ -1001,6 +1021,96 @@ import AppIntents
             v.cacheDisplay(in: v.bounds, to: bitmap)
             try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: output + suffix))
         }
+        #if PANEL_TEST
+        if controlRows {
+            do {
+                let ui = PanelControls(view: host.view)
+                if !host.rootView.expanded { host.rootView.toggleSize() }
+                dashboard.act(.selectChat(expectedID))
+                guard let chat = host.rootView.localChat else { print("Missing verified chat"); exit(1) }
+                let route = PanelRoute.chat(id: expectedID, name: ready.name, port: expectedPort)
+                chat.draft = "Preserved draft"
+                host.rootView.openHistory()
+                await ui.press("Restore recent")
+                require(host.rootView.notice?.button == "Restore", "Restore skipped its confirmation")
+                host.rootView.confirm()
+                await ui.expect("empty history stays on screen") { $0.joined().contains("No saved turns") }
+                verify(.history)
+                for index in 1...18 {
+                    try await ChatHistory.shared.append(SavedTurn(question: "Question \(index)",
+                        answer: index == 18 ? "Final response" : "This is an earlier reply."), modelID: expectedID, scope: .general)
+                }
+                await ui.press("Restore recent")
+                require(host.rootView.notice?.button == "Restore", "Second restore skipped its confirmation")
+                host.rootView.confirm()
+                await ui.expect("restored conversation at the latest turn") { $0.joined().contains("Final response") }
+                verify(route)
+                require(chat.draft == "Preserved draft", "Restoring history lost the composer")
+                ui.scrollToFirstRow()
+                await ui.expect("manual reading position") { rows in
+                    let text = rows.joined()
+                    return text.contains("Jump to latest") && text.contains("Question 1") && !text.contains("Final response")
+                }
+                try capture(".reading.png")
+                await ui.press("Jump to latest")
+                await ui.expect("returned to latest turn") { rows in
+                    let text = rows.joined()
+                    return text.contains("Final response") && !text.contains("Jump to latest")
+                }
+                chat.draft = "List 60 tree species with their scientific names, one per line. No introduction."
+                chat.send()
+                try await waitForLiveTurn(chat, until: {
+                    chat.entries.count > 37 && chat.entries.last?.kind == .assistant && (chat.entries.last?.text.count ?? 0) > 50
+                })
+                require(chat.status != nil, "No streamed answer for reading check: \(chat.entries.last?.text.prefix(160) ?? "empty")")
+                ui.scrollToFirstRow()
+                await ui.expect("reading earlier turns during generation") { rows in
+                    rows.joined().contains("Jump to latest") && rows.joined().contains("Question 1")
+                }
+                try await waitForLiveTurn(chat)
+                require(chat.entries.last?.kind == .assistant, "Generation failed: \(chat.entries.last?.text.prefix(160) ?? "empty")")
+                await ui.expect("reading position after completion") { rows in
+                    rows.joined().contains("Jump to latest") && rows.joined().contains("Question 1")
+                }
+                await ui.press("Jump to latest")
+                await ui.expect("latest reply after streaming") { rows in
+                    !rows.joined().contains("Jump to latest") && !rows.joined().contains("Question 1")
+                }
+                await ui.openAppSettings()
+                await ui.expect("Settings search field") { $0.joined().contains("Search") }
+                guard let search = window.firstResponder as? NSTextView, search.isEditable else {
+                    print("Settings filter not focused"); exit(1)
+                }
+                @MainActor func filter(_ term: String) async throws {
+                    search.insertText(term, replacementRange: NSRange(location: 0, length: search.string.utf16.count))
+                    try await Task.sleep(for: .milliseconds(200))
+                }
+                let routerEnabled = UserDefaults.standard.bool(forKey: LocalModelRouter.enabledKey)
+                try await filter("JSON repair")
+                await ui.expect("router prerequisite in search", scrolling: true) { $0.joined().contains("Tool-call JSON repair") }
+                require(UserDefaults.standard.bool(forKey: LocalModelRouter.enabledKey) == routerEnabled, "Search changed router policy")
+                try capture(".router.png")
+                try await filter("Check now")
+                await ui.expect("both release checks in search", scrolling: true) { rows in
+                    let text = rows.joined()
+                    return text.contains("Installed version") && text.contains("Installed build") && text.contains("Auto updates")
+                }
+                try capture(".updates.png")
+                try await filter("Component checks")
+                await ui.expect("visible diagnostic controls", scrolling: true) { rows in
+                    let text = rows.joined().lowercased()
+                    return text.contains("check again") && text.contains("copy report") && text.contains("recovery")
+                }
+                try capture(".diagnostics.png")
+                await ui.press("Check again")
+                await ui.expect("finished component check", scrolling: true) { rows in
+                    ToolInventory.shared.healthy && !ToolInventory.shared.checking && rows.joined().contains("Copy report")
+                }
+                print("Verified History failure and restore, draft preservation, streaming scroll, Jump to latest, Settings search and diagnostics.")
+                exit(0)
+            } catch { print(error); exit(1) }
+        }
+        #endif
         if quickCheck {
             do {
                 let ui = PanelControls(view: host.view)
@@ -1122,6 +1232,7 @@ import AppIntents
                 try await key(126, "\u{f700}", flags: [.function, .numericPad])
                 try await key(126, "\u{f700}", flags: [.function, .numericPad])
                 require(draft.highlight == 2, "Arrow navigation didn't wrap to clipboard: \(String(describing: draft.highlight))")
+                try capture(".keyboard-selection.png")
                 try await key(36, "\r")
                 require(draft.source?.text == "Clipboard preview only" && chat.entries.count == initial, "Clipboard wasn't staged privately")
                 draft.clear()
@@ -1168,10 +1279,11 @@ import AppIntents
                 let hotkey = GlobalHotkey.shared
                 let initiallyEnabled = hotkey.enabled
                 if initiallyEnabled { await ui.press("Global shortcuts") }
-                await ui.expect("collapsed shortcuts", scrolling: true) { rows in
+                await ui.expect("saved shortcuts while disabled", scrolling: true) { rows in
                     let text = rows.joined()
-                    return text.contains("Global shortcuts") && !text.contains("Ask About Selection")
+                    return text.contains("Quick Ask") && text.contains("Ask About Selection")
                 }
+                require(!hotkey.enabled, "Inspecting assignments enabled shortcuts")
                 await ui.press("Global shortcuts")
                 require(hotkey.enabled, "Global shortcuts did not turn on")
                 for pass in 0...1 {
@@ -1197,6 +1309,118 @@ import AppIntents
                 for _ in 0..<50 where panel.isShown { try await Task.sleep(for: .milliseconds(40)) }
                 require(!panel.isShown, "Escape did not dismiss Quick Ask: visible=\(window.isVisible), key=\(window.isKeyWindow)")
                 print("Verified shortcut recording, Quick Ask keyboard, clipboard, selection review, draft preservation, live model responses and all six intents.")
+                exit(0)
+            } catch { print(error); exit(1) }
+        }
+        if autoBackend {
+            do {
+                let root = host.rootView.capsDirectory.deletingLastPathComponent()
+                let ui = PanelControls(view: host.view)
+                dashboard.act(.selectChat(expectedID))
+                guard let chat = host.rootView.localChat else { throw ChatFailure("No verified chat") }
+                let draft = "Unsent backend comparison draft"
+                chat.draft = draft
+                if !host.rootView.expanded { host.rootView.toggleSize() }
+                host.rootView.guide.openModel(expectedID)
+                verify(.modelSettings(expectedID))
+                await ui.expect("available backend menu") { rows in
+                    let text = rows.joined()
+                    return text.contains("Backend") && !text.contains("Checking settings")
+                }
+                try capture(".before.png")
+                await ui.selectPopup(ready.isSplash ? "Splash" : "llama.cpp", item: "Auto")
+                require(host.rootView.notice?.button == "Optimize", "Auto did not ask before restarting")
+                try capture(".confirm.png")
+                let started = Date()
+                host.rootView.confirm()
+                await ui.expect("live Auto progress", scrolling: true) { $0.joined().contains("Cancel") }
+                try capture(".comparing.png")
+                var lastPID = ready.workerPID
+                var launches = 0
+                var results = [ModelBenchmarkResult]()
+                var finished: PanelModel?
+                for _ in 0..<600 {
+                    try await Task.sleep(for: .milliseconds(500))
+                    if let notice = host.rootView.notice { throw ChatFailure("\(notice.title): \(notice.detail)") }
+                    guard let row = host.rootView.dashboard.models.first(where: { $0.id == expectedID }) else { continue }
+                    if row.endpointVerified && row.workerPID != lastPID {
+                        lastPID = row.workerPID; launches += 1
+                        print("Restart \(launches): \(row.isSplash ? "Splash" : "llama.cpp") PID \(row.workerPID)"); fflush(stdout)
+                    }
+                    let fresh = ModelBenchmarkResult.load(id: expectedID, controlRoot: root)
+                        .filter { $0.timestamp >= started && $0.optimization != nil }
+                    if fresh.count != results.count {
+                        results = fresh.sorted { $0.timestamp < $1.timestamp }
+                        for result in results { print(result.config?.backend ?? "unknown", result.shortDecode, result.optimization!.summary) }
+                        fflush(stdout)
+                        try capture(".measured-\(results.count).png")
+                    }
+                    if results.count == 2, row.endpointVerified, !host.rootView.dashboard.busy,
+                       SplashPreference.read(id: expectedID, controlRoot: root) == .automatic,
+                       row.benchmark?.optimization != nil {
+                        finished = row; break
+                    }
+                    if !ModelBenchmark.isMeasuring && !host.rootView.dashboard.busy && row.endpointVerified &&
+                        Date().timeIntervalSince(started) > 15 && results.count < 2 && row.workerPID == ready.workerPID {
+                        try capture(".interrupted.png")
+                        throw ChatFailure("Auto interrupted before switching workers")
+                    }
+                }
+                guard let finished, results.count == 2 else { throw ChatFailure("Missing completed backend comparison") }
+                let backend = finished.isSplash ? "Splash" : "llama.cpp"
+                await ui.expect("Auto and resolved backend") { rows in
+                    rows.contains { $0.contains("Auto") && $0.contains(backend) }
+                }
+                try capture(".finished.png")
+                let first = results[0], second = results[1]
+                require(Set(results.compactMap { $0.config?.backend }) == ["splash", "metal"], "Did not measure both runtimes")
+                let useSecond = MeasuredStrategy.faster(second, than: first)
+                let winner = useSecond ? second : first
+                require(launches == (useSecond ? 1 : 2) && finished.benchmark?.timestamp == winner.timestamp &&
+                        finished.isSplash == (winner.config?.backend == "splash"), "Wrong running winner")
+                let (ok, manifest) = control("next-profile", LocalModel(id: expectedID, name: ready.name, logPath: ""))
+                require(ok && NextStartProfile(manifest, expectedPath: ready.weightsPath)?.backend.rawValue == winner.config?.backend,
+                        "Auto did not persist the winning backend")
+                verify(.modelSettings(expectedID))
+                host.rootView.back()
+                guard let restored = host.rootView.localChat, restored.draft == draft else { throw ChatFailure("Restart lost the draft") }
+                restored.draft = "What is 27 plus 16? Answer with digits only."
+                restored.send()
+                for _ in 0..<600 where restored.status != nil { try await Task.sleep(for: .milliseconds(100)) }
+                require(restored.entries.last?.kind == .assistant && restored.entries.last?.text.contains("43") == true,
+                        "The winning worker did not answer in the restored chat")
+                try capture(".reply.png")
+                print("Verified Auto, both live measurements, winner on next launch, restored draft and native reply.")
+                exit(0)
+            } catch { print(error); exit(1) }
+        }
+        if ProcessInfo.processInfo.environment["PANEL_TEST_OPTIMIZE"] == "1" {
+            do {
+                dashboard.act(.selectChat(expectedID))
+                guard let chat = host.rootView.localChat else { print("No verified chat"); exit(1) }
+                chat.draft = "Unsent optimization test"
+                host.rootView.guide.openModel(expectedID)
+                verify(.modelSettings(expectedID))
+                let ui = PanelControls(view: host.view)
+                await ui.expect("loaded inference controls") { rows in
+                    let text = rows.joined()
+                    return text.contains("Inference") && !text.contains("Checking settings")
+                }
+                await ui.selectPopup("tok/s", item: "Optimize for this Mac…", right: true)
+                for _ in 0..<1800 where ModelBenchmark.isMeasuring {
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+                try await Task.sleep(for: .milliseconds(350))
+                try capture(".optimized.png")
+                guard let current = host.rootView.dashboard.models.first(where: { $0.id == expectedID }),
+                      current.workerPID == ready.workerPID, let result = current.benchmark,
+                      result.timestamp != ready.benchmark?.timestamp, let probe = result.optimization,
+                      result.agentReadiness != nil, result.decodeTokPerSec > 0, (probe.ttftMS ?? 0) > 0 else {
+                    print("Missing measurements or worker changed. See the optimization screenshot."); exit(1)
+                }
+                host.rootView.back()
+                require(host.rootView.localChat === chat && chat.draft == "Unsent optimization test", "Optimization lost the draft")
+                print("Verified optimization without restart:", probe.summary)
                 exit(0)
             } catch { print(error); exit(1) }
         }
@@ -1277,7 +1501,9 @@ import AppIntents
                 await ui.selectPopup(current.chatReadiness, item: "Computer Use…")
                 verify(.computerUse)
                 guard let computer = host.rootView.computerUse else { print("Missing Computer Use session"); exit(1) }
-                require(!computer.enabled && !computer.screenshots && computer.request.isEmpty, "Computer Use inherited access or chat data")
+                require(computer.enabled == (computer.accessibility && !ModelToolAccess.computerUseDisabled(expectedID)) &&
+                        !computer.screenshots && computer.request.isEmpty, "Computer Use ignored permissions or inherited chat data")
+                computer.showingAccess = true
                 await ui.expect("Computer Use permission status") { rows in rows.joined().contains("Accessibility") }
                 try capture(".computer-use.png")
                 computer.setEnabled(true)
@@ -1294,27 +1520,51 @@ import AppIntents
                 try await Task.sleep(for: .milliseconds(300))
                 await ui.openModelControls()
                 verify(.modelSettings(expectedID))
-                require(host.rootView.computerUse == nil, "Opened access without opting in")
+                require((host.rootView.computerUse != nil) == computer.accessibility, "Computer Use did not follow Accessibility")
                 await ui.waitForToolRows()
                 await ui.expect("grouped Computer Use") { $0.joined().contains("Computer Use") }
                 try capture(".model-controls.png")
+                if host.rootView.computerUse != nil {
+                    await ui.press("Computer Use")
+                    require(host.rootView.computerUse == nil && ModelToolAccess.computerUseDisabled(expectedID), "Explicit Off did not stick")
+                }
                 await ui.press("Computer Use")
                 verify(.modelSettings(expectedID))
-                guard let setup = host.rootView.computerUse, setup.enabled, setup.chat === conversation,
-                      !setup.screenshots, setup.window == nil else { print("Incorrect inline setup"); exit(1) }
-                await ui.expect("inline permission status", scrolling: true) { $0.joined().contains("Accessibility") }
+                guard let setup = host.rootView.computerUse else {
+                    try capture(".inline-missing.png")
+                    print("Computer Use did not expand after clicking the row"); exit(1)
+                }
+                require(setup.enabled && setup.chat === conversation, "Inline setup did not reuse the verified chat")
+                require(!setup.screenshots && setup.window == nil, "Inline setup reused private window data")
+                await ui.expect("inline permission and screenshot rows", scrolling: true) { rows in
+                    let text = rows.joined()
+                    return text.contains("Accessibility") && text.contains("Window screenshots") && !text.contains("Screen Recording")
+                }
                 try capture(".inline-access.png")
+                if setup.chat.supportsScreenshots {
+                    await ui.press("Window screenshots")
+                    await ui.expect("screen permission row", scrolling: true) { $0.joined().contains("Screen Recording") }
+                    try capture(".inline-screenshots.png")
+                    await ui.press("Window screenshots")
+                    await ui.expect("labels only") { rows in
+                        let text = rows.joined()
+                        return text.contains("Window screenshots") && !text.contains("Screen Recording")
+                    }
+                }
                 if setup.ready {
                     await ui.press("Open Computer Use")
                 } else {
-                    await ui.expect("inline recovery", scrolling: true) { $0.joined().contains("Request access") }
+                    await ui.expect("single inline access action", scrolling: true) { rows in
+                        let text = rows.joined()
+                        return text.contains("Request access") && !text.contains("Privacy settings") && !text.contains("Check again")
+                    }
                     host.rootView.openComputerUse()
                 }
                 verify(.computerUse)
                 require(host.rootView.computerUse === setup, "Lost opt-in when opening the task")
                 host.rootView.back()
                 verify(.modelSettings(expectedID))
-                require(!setup.enabled && host.rootView.computerUse == nil, "Back kept Computer Use enabled")
+                require(!setup.enabled && host.rootView.computerUse !== setup, "Back kept the previous Computer Use task")
                 print("Verified Computer Use menu, permission UI, resize and Back without granting permissions.")
                 exit(0)
             } catch { print(error); exit(1) }
@@ -1639,8 +1889,9 @@ import AppIntents
         try (root.appendingPathComponent(SplashPackage.original.first).path + "\n").write(to: root.appendingPathComponent("splash-path"), atomically: true, encoding: .utf8)
         var settingsRestarts: [String] = []
         var actions: [PanelAction] = []
+        var optimizationReview: PanelNotice?
         func panel(_ id: String, state: String = "sleeping", mlx: Bool = false, launchPending: Bool = false, source: URL? = nil,
-                   vision: Bool = false, library: Bool = false) -> some View {
+                   vision: Bool = false, measured: Bool = false) -> some View {
             let name = UserDefaults.standard.string(forKey: PanelModel.aliasKey(id)) ?? "Fixture model"
             var model = PanelModel(id: id, name: name, state: state, port: 48000, originalName: "Fixture model")
             model.isMLX = mlx
@@ -1651,18 +1902,31 @@ import AppIntents
             model.source = source.map { ("Fixture-Q4_K_M.gguf", $0) }
             if source != nil { model.weightsPath = root.appendingPathComponent("Fixture-Q4_K_M.gguf").path }
             model.capabilities.vision = vision
-            return ModelPanel(route: library ? .dashboard : .modelSettings(id), dashboard: Dashboard(models: [model], busy: false) { actions.append($0) },
+            var models = [model]
+            if measured {
+                models.append(PanelModel(id: "peer", name: "Matching context", state: "stopped", port: 0))
+                models.append(PanelModel(id: "different", name: "Different context", state: "stopped", port: 0))
+                for index in models.indices {
+                    let config = ModelBenchmarkResult.Config(modelID: models[index].id, artifact: "test", backend: "metal",
+                        contextTokens: index == 2 ? 8192 : 16384, kvCache: "q8", parallelSlots: 2, draftPath: nil, mtp: false)
+                    models[index].benchmark = ModelBenchmarkResult(timestamp: Date(), prefillTokPerSec: 300,
+                        decodeTokPerSec: 50 + Double(index), rssGiB: 10, promptTokens: 30, predictedTokens: 10, config: config,
+                        agentReadiness: .make(toolCallValid: true, editAdherence: false, jsonAdherence: true))
+                }
+            }
+            return ModelPanel(route: .modelSettings(id), dashboard: Dashboard(models: models, busy: false) { actions.append($0) },
                 guide: guide, focusLocalServices: false, catalog: catalog, workspace: nil, localChat: nil, historyChat: nil,
                 settingsOrigin: nil, settings: guide.settings, changed: {}, notice: nil, banner: nil, back: {}, confirm: {},
                 expanded: false, size: size, capsDirectory: root.appendingPathComponent("caps"),
                 capsRestart: { _ in preconditionFailure("Unexpected restart") },
-                applySettingsRestart: { settingsRestarts.append($0) }, toggleSize: {}, resize: { _ in }, resizeCommit: {},
+                applySettingsRestart: { settingsRestarts.append($0) },
+                switchForBenchmark: { _, _ in preconditionFailure("No live worker") }, toggleSize: {}, resize: { _ in }, resizeCommit: {},
                 presentFilePanel: { _, _ in }, webLocation: { _ in throw CancellationError() }, webFailure: { _ in },
                 shareFolder: { _, _ in }, openActivity: {}, openHistory: {}, computerUse: nil,
                 openComputerUse: { preconditionFailure("Not a chat") },
                 configureComputerUse: { _, _ in preconditionFailure("No live worker") },
                 quickAsk: QuickAskDraft(), quickModel: nil, openQuickAsk: { preconditionFailure("Unexpected navigation") },
-                quickCommand: { _ in preconditionFailure("Unexpected command") }, lastControlFailure: nil, review: { _ in })
+                quickCommand: { _ in preconditionFailure("Unexpected command") }, lastControlFailure: nil, review: { optimizationReview = $0 })
                 .background(Color(nsColor: .windowBackgroundColor))
         }
         try ParallelSlotsPreference.write(2, id: "hub-metal", controlRoot: root)
@@ -1676,27 +1940,25 @@ import AppIntents
             }
             editor.insertText(name, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
         }
-        host.rootView = panel("hub-vision", state: "ready", vision: true, library: true)
-        await ui.expect("vision model in library") { $0.joined().contains("Fixture model") }
-        await ui.pressPill("Vision: Image input enabled")
-        guard case .modelSettings("hub-vision") = actions.last else { preconditionFailure("Vision did not open its model controls") }
         host.rootView = panel("hub-vision", state: "ready", vision: true)
-        await ui.expect("enabled Vision guidance") { $0.joined().contains("Attach or drop") }
-        host.rootView = panel("hub-vision", state: "ready")
-        await ui.expect("pending projector restart") { $0.joined().contains("Restart the model to enable") }
-        await ui.press("Restart model")
-        guard case .restart("hub-vision") = actions.last else { preconditionFailure("Restart did not target the vision model") }
-        host.rootView = panel("hub-vision", state: "stopped", vision: true)
-        await ui.expect("stopped model Vision guidance") { $0.joined().contains("when the model starts") }
-        await ui.pressPill("Vision:")
-        await ui.expect("collapsed Vision guidance") { !$0.joined().contains("when the model starts") }
+        await ui.expect("loaded serving vision model") { rows in
+            let text = rows.joined()
+            return text.contains("8K") && text.contains("Vision") && text.contains("Serving")
+        }
+        await ui.press("Vision", actionLabel: true)
+        await ui.expect("saved vision setting pending restart") { $0.joined().contains("Restart to apply") }
+        precondition(!VisionPreference.enabled(id: "hub-vision", controlRoot: root) && settingsRestarts == ["hub-vision"])
+        host.rootView = panel("hub-vision", state: "stopped")
+        await ui.expect("stopped model with disabled vision") { !$0.joined().contains("Restart to apply") }
+        await ui.press("Vision", actionLabel: true)
+        await ui.expect("vision re-enabled without starting") { _ in VisionPreference.enabled(id: "hub-vision", controlRoot: root) }
+        precondition(settingsRestarts == ["hub-vision"] && actions.isEmpty)
+        settingsRestarts.removeAll()
         host.rootView = panel("hub-metal")
-        await ui.expect("model without a projector") { $0.joined().contains("Fixture model") }
-        await ui.pressPill("Vision: Image input not enabled")
         await ui.expect("projector installation") { $0.joined().contains("matching vision projector") }
-        await ui.press("Browse models")
-        guard case .addModel = actions.last else { preconditionFailure("Missing in-app Vision setup") }
-        await ui.pressPill("Vision:")
+        await ui.press("Vision", actionLabel: true)
+        await ui.press("Find a projector")
+        guard actions.count == 1, case .addModel = actions.last, settingsRestarts.isEmpty else { preconditionFailure("Missing projector should offer setup, not restart") }
         actions.removeAll()
         let key = PanelModel.aliasKey("hub-metal")
         await ui.press("Fixture model")
@@ -1745,8 +2007,17 @@ import AppIntents
         await ui.expect("per-chat context and expanded controls") { rows in
             let text = rows.joined(separator: " ")
             return text.contains("16K") && text.contains("Parallel slots") && text.contains("Thinking budget") &&
-                text.contains("Sampling preset") && !text.contains("Next start") && !text.contains("Advanced inference")
+                text.contains("Publisher") && !text.contains("Optimize for this Mac") && text.contains("KV cache") &&
+                !text.contains("Next start") && text.contains("Advanced decoding") && !text.contains("Warm KV")
         }
+        await ui.press("Advanced decoding")
+        await ui.expect("expanded decoding options") { rows in
+            let text = rows.joined()
+            return text.contains("Warm KV") && text.contains("Speculative decoding")
+        }
+        await ui.press("Advanced decoding")
+        await ui.expect("decoding collapsed without applying any defaults") { !$0.joined().contains("Warm KV") }
+        precondition(settingsRestarts.isEmpty)
         await ui.selectPopup("16K", excluding: "context per chat", item: "24K")
         await ui.expect("header context chip applies") { _ in ContextPreference.read(id: "hub-metal", controlRoot: root) == .fixed(tokens: 24_576, kv: .q8) }
         precondition(settingsRestarts == ["hub-metal"])
@@ -1781,7 +2052,7 @@ import AppIntents
         host.rootView = panel("hub-blocked")
         await ui.expect("blocked preview without stale pool") { rows in
             let text = rows.joined(separator: " ")
-            return text.contains("Profile cannot fit") && !text.contains("16K context")
+            return text.contains("Profile cannot fit") && ui.pillRegion("Context window:") == nil
         }
         await ui.press("Reset to Auto")
         await ui.expect("refreshed profile after resetting context") { $0.joined().contains("8K") && !$0.joined().contains("Profile cannot fit") }
@@ -1816,15 +2087,16 @@ import AppIntents
         precondition(SpeculativePreference.read(id: "hub-draft", controlRoot: root) == .auto)
         precondition(ParallelSlotsPreference.read(id: "hub-draft", controlRoot: root) == 2)
         precondition(settingsRestarts == ["hub-draft"], "expected immediate restart on draft reset, got \(settingsRestarts)")
+        await ui.press("Advanced decoding")
         await ui.press("Use performance defaults")
-        await ui.expect("restored performance defaults") { _ in ParallelSlotsPreference.read(id: "hub-draft", controlRoot: root) == 1 }
+        await ui.expect("restored performance defaults") { _ in ParallelSlotsPreference.saved(id: "hub-draft", controlRoot: root) == nil }
         precondition(settingsRestarts == ["hub-draft", "hub-draft"])
 
         let budgetFile = root.appendingPathComponent("splash-budget")
         try "88\n".write(to: budgetFile, atomically: true, encoding: .utf8)
         let llamaContext = ContextPreference.fixed(tokens: 32_768, kv: .q4)
         try ContextPreference.write(llamaContext, id: "hub-splash", controlRoot: root)
-        try ParallelSlotsPreference.write(2, id: "hub-splash", controlRoot: root, splash: true)
+        try ParallelSlotsPreference.write(2, id: "hub-splash", controlRoot: root)
         settingsRestarts.removeAll()
         for id in ["hub-splash", "hub-mlx"] {
             host.rootView = panel(id, mlx: id == "hub-mlx")
@@ -1834,6 +2106,13 @@ import AppIntents
                 return text.contains("Sampling preset") && text.contains(id == "hub-splash" ? "2 slots" : "MLX")
             }
             if id == "hub-splash" {
+                await ui.selectPopup("Splash", item: "Auto")
+                precondition(optimizationReview?.button == "Optimize" && settingsRestarts.isEmpty)
+                try SplashPreference.saveWinner(llama: true, artifact: "first", id: id, controlRoot: root)
+                precondition(SplashPreference.measuredLlama(id: id, controlRoot: root, artifact: "first"))
+                precondition(!SplashPreference.measuredLlama(id: id, controlRoot: root, artifact: "changed"))
+                try SplashPreference.saveWinner(llama: false, artifact: "first", id: id, controlRoot: root)
+                precondition(!SplashPreference.measuredLlama(id: id, controlRoot: root, artifact: "first"))
                 await ui.selectPopup("Splash", item: "Splash")
                 await ui.expect("backend chip updates the inference row") { _ in SplashPreference.read(id: id, controlRoot: root) == .splash }
                 precondition(settingsRestarts.isEmpty)
@@ -1886,6 +2165,8 @@ import AppIntents
                 }
                 precondition(settingsRestarts == [id] && SplashContextPreference.read(id: id, controlRoot: root) == 524_288)
                 await ui.expect("over-budget Splash context recovery", scrolling: true) { $0.joined().contains("Saved context exceeds") }
+                guard let context = ui.pillRegion("Context window: \(524_288.formatted()) tokens per chat"),
+                      context.bounds.width < 75 else { preconditionFailure("Missing compact 512K pill or context tooltip") }
                 await ui.selectPopup("512K", excluding: "context per chat", item: "256K · 30 GiB · over budget")
                 precondition(settingsRestarts == [id] && SplashContextPreference.read(id: id, controlRoot: root) == 262_144)
                 await ui.selectPopup("256K", excluding: "context per chat", item: "Auto (8K) · 25 GiB")
@@ -1906,6 +2187,29 @@ import AppIntents
                 precondition(ContextPreference.read(id: id, controlRoot: root) == llamaContext)
             }
         }
+        host.rootView = panel("hub-metal", measured: true)
+        // Wait for the Metal profile to replace the Splash rows above the benchmark.
+        await ui.expect("loaded Metal profile", scrolling: true) { rows in
+            let text = rows.joined()
+            return text.contains("Advanced decoding") && text.contains("Thinking budget")
+        }
+        await ui.expect("collapsed benchmark", scrolling: true) { rows in
+            let text = rows.joined()
+            return text.contains("Benchmark") && text.contains("50 tok/s") && !text.contains("Strict JSON")
+        }
+        await ui.press("Benchmark")
+        await ui.expect("expanded benchmark quality and rank", scrolling: true) { rows in
+            let text = rows.joined()
+            return text.contains("Strict JSON") && text.contains("2 of 2") && text.contains("Compare")
+        }
+        await ui.press("Compare")
+        await ui.expect("only same-context comparisons", scrolling: true) { rows in
+            let text = rows.joined()
+            return text.contains("Matching context") && text.contains("51 tok/s") && !text.contains("Different context")
+        }
+        let comparison = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+        host.cacheDisplay(in: host.bounds, to: comparison)
+        try comparison.representation(using: .png, properties: [:])!.write(to: output.appendingPathExtension("comparison.png"))
     }
 }
 #endif

@@ -3,17 +3,19 @@ import Darwin
 
 // Run with a fresh CFFIXED_USER_HOME under $HOME, not under the /var symlink.
 // All requests use the in-process transport; no network or real model files.
-private let fixture: Data = {
+private func gguf(_ architecture: String) -> Data {
     var data = Data("GGUF".utf8)
     func number<T: FixedWidthInteger>(_ n: T) { withUnsafeBytes(of: n.littleEndian) { data.append(contentsOf: $0) } }
     func string(_ s: String) { number(UInt64(s.utf8.count)); data.append(contentsOf: s.utf8) }
     number(UInt32(3)); number(UInt64(1)); number(UInt64(1))
-    string("general.architecture"); number(UInt32(8)); string("llama")
+    string("general.architecture"); number(UInt32(8)); string(architecture)
     string("weight"); number(UInt32(1)); number(UInt64(16_384)); number(UInt32(0)); number(UInt64(0))
     data.append(Data(repeating: 0, count: (32 - data.count % 32) % 32 + 65_536))
     return data
-}()
+}
 
+private let fixture = gguf("llama")
+private let projectorFixture = gguf("clip")
 private let partialCount = 32_768
 
 private final class QueueTransport: URLProtocol {
@@ -32,6 +34,16 @@ private final class QueueTransport: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
+        if let url = request.url, url.lastPathComponent.hasPrefix("mmproj-") {
+            Self.log.append(url.lastPathComponent)
+            let data = url.lastPathComponent == "mmproj-bad.gguf" ? fixture : projectorFixture
+            let reply = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                                        headerFields: ["Content-Length": "\(data.count)"])!
+            client!.urlProtocol(self, didReceive: reply, cacheStoragePolicy: .notAllowed)
+            client!.urlProtocol(self, didLoad: data)
+            client!.urlProtocolDidFinishLoading(self)
+            return
+        }
         let range = request.value(forHTTPHeaderField: "Range")
         Self.log.append(range ?? "full")
         var headers = ["Content-Type": "application/octet-stream"]
@@ -123,6 +135,85 @@ private final class QueueTransport: URLProtocol {
         let status = Hub.SplashStatus(variant)
         precondition(status.targetInstalled && status.companionBytes(vision: true) == SplashPackage.visionCompanion.bytes)
         print("Verified paused upgrade recovery and completed upgrade removal")
+    }
+
+    @MainActor static func checkProjectors(home: URL) async throws {
+        let repo = "fixture/vision", sha = String(repeating: "c", count: 40)
+        let first = "tiny-Q4_K_M.gguf", other = "tiny-Q8_0.gguf", projector = "mmproj-tiny-F16.gguf"
+        let bytes = Int64(fixture.count), extra = Int64(projectorFixture.count)
+        let files = [HubFile(path: first, bytes: bytes), HubFile(path: other, bytes: bytes),
+                     HubFile(path: projector, bytes: extra)]
+        let revision = HubRevision(repo: repo, sha: sha, files: files)
+        let fm = FileManager.default, root = Hub.models.appendingPathComponent("Hub/\(repo)/\(sha)")
+        let url = root.appendingPathComponent(projector)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        for path in [first, other] { try fixture.write(to: root.appendingPathComponent(path)) }
+        let original = QueueTransport.log.requests
+        let text = Downloads.Source.catalog(revision, [first])
+        let vision = Downloads.Source.catalog(revision, [first, projector])
+        func receipt(_ path: String) -> Hub.RegistryEntry? {
+            let key = ModelFolderGrant.registryKey(for: root.appendingPathComponent(path).path)
+            return Hub.registryEntry(at: Hub.models.appendingPathComponent("LocalModels/installed/\(key).json"))
+        }
+        func review(_ path: String) throws -> Hub.ModelRemovalPlan {
+            let weights = root.appendingPathComponent(path).path
+            return try Hub.removalPlan(for: "hub-" + ModelFolderGrant.registryKey(for: weights), weightsPath: weights, sourceRoot: nil)
+        }
+        _ = try await Hub.install(revision, paths: [first], configuration: QueueTransport.configuration()) { _ in }
+        precondition(text.alreadyInstalled && !vision.alreadyInstalled && !text.matches(vision))
+        precondition(QueueTransport.log.requests == original && !fm.fileExists(atPath: url.path) && receipt(first)?.mmprojPath == nil)
+        for paths in [[], [projector]] {
+            precondition(Hub.selectedEntryIDs(revision, paths: paths).isEmpty)
+        }
+        for candidate in [HubFile(path: "mmproj-F16.gguf", bytes: extra), HubFile(path: "sub/mmproj-tiny.gguf", bytes: extra),
+                          HubFile(path: "mmproj-other.gguf", bytes: extra), HubFile(path: projector, bytes: 0)] {
+            let listing = HubRevision(repo: repo, sha: sha, files: [files[0], candidate])
+            precondition(Hub.pairedProjector(for: first, in: listing) == nil)
+            precondition(Hub.selectedEntryIDs(listing, paths: [first, candidate.path]).isEmpty)
+        }
+        let ambiguous = HubRevision(repo: repo, sha: sha, files: files + [HubFile(path: "mmproj-tiny-Q8_0.gguf", bytes: -1)])
+        precondition(Hub.pairedProjector(for: first, in: ambiguous) == nil)
+        precondition(Hub.selectedEntryIDs(ambiguous, paths: [first, projector]).isEmpty)
+
+        let store = home.appendingPathComponent("vision-queue.json")
+        let upgrade = Downloads.Item(id: UUID(), source: vision)
+        try JSONEncoder().encode([Downloads.Item(id: UUID(), source: text), upgrade]).write(to: store)
+        let restored = Downloads(file: store, configuration: QueueTransport.configuration)
+        precondition(restored.items.map(\.id) == [upgrade.id] && restored.items[0].source.matches(vision))
+        precondition(QueueTransport.log.requests == original)
+        restored.resume(upgrade.id)
+        try await waitFor("projector upgrade") { restored.items.isEmpty || restored.items.first?.state == .failed }
+        guard restored.items.isEmpty, vision.alreadyInstalled else { throw Failure(message: restored.items.first?.error ?? "Vision upgrade lost") }
+        precondition(receipt(first)?.mmprojPath == url.path && receipt(first)?.mmprojBytes == extra)
+        let stalePlan = try review(first)
+        precondition(stalePlan.totalBytes == bytes + extra)
+        _ = try await Hub.install(revision, paths: [first, other, projector], configuration: QueueTransport.configuration()) { transfer in
+            precondition(transfer.total == 2 * bytes + extra)
+        }
+        precondition(QueueTransport.log.requests == original + [projector] && receipt(other)?.mmprojPath == url.path)
+        do {
+            try Hub.trashManagedModel(stalePlan, drain: { _ in preconditionFailure("Stopped a model after ownership changed") },
+                                      moveToTrash: { _ in preconditionFailure("Moved a newly shared projector") })
+            throw Failure(message: "Accepted stale projector ownership")
+        } catch where error.localizedDescription.contains("reviewed files changed") {}
+        let shared = try review(first)
+        precondition(shared.totalBytes == bytes)
+        try Hub.trashManagedModel(shared, drain: { _ in }, moveToTrash: { try fm.moveItem(at: $0, to: home.appendingPathComponent("first-trash")) })
+        precondition(Hub.alreadyInstalled(revision, paths: [other, projector]))
+        let last = try review(other), trash = home.appendingPathComponent("last-trash")
+        precondition(last.totalBytes == bytes + extra)
+        try Hub.trashManagedModel(last, drain: { _ in }, moveToTrash: { try fm.moveItem(at: $0, to: trash) })
+        let recovered = try Data(contentsOf: trash.appendingPathComponent("Weights/\(projector)"))
+        precondition(!fm.fileExists(atPath: url.path) && recovered == projectorFixture)
+
+        let bad = "mmproj-bad.gguf", model = "bad.gguf"
+        let invalid = HubRevision(repo: repo, sha: sha, files: [HubFile(path: model, bytes: bytes), HubFile(path: bad, bytes: bytes)])
+        try fixture.write(to: root.appendingPathComponent(model))
+        do {
+            _ = try await Hub.install(invalid, paths: [model, bad], configuration: QueueTransport.configuration()) { _ in }
+            throw Failure(message: "Accepted model weights as a CLIP projector")
+        } catch where error.localizedDescription.contains("Invalid multimodal projector") {}
+        precondition(receipt(model) == nil && !fm.fileExists(atPath: root.appendingPathComponent(bad).path))
     }
 
     @MainActor static func main() async throws {
@@ -220,6 +311,7 @@ private final class QueueTransport: URLProtocol {
         guard !Hub.installedEntry(shard1.path, sizes: [bytes, bytes]) else { throw Failure(message: "Truncated sibling treated as installed") }
         try Data(repeating: 0, count: fixture.count).write(to: shard2)
         guard !Hub.installedEntry(shard1.path), !Hub.installedEntry(shard1.path, sizes: [bytes, bytes]) else { throw Failure(message: "Invalid GGUF header accepted") }
+        try await checkProjectors(home: URL(fileURLWithPath: home))
         let fifo = registry.appendingPathComponent("bad.json")
         guard mkfifo(fifo.path, 0o600) == 0, Hub.registryEntry(at: fifo) == nil else { throw Failure(message: "Nonregular registry entry must not block discovery") }
 

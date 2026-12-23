@@ -75,6 +75,30 @@ import PDFKit
             print("Live workspace: first visible \(chars) characters at \(preview); complete \(final.text.count) characters at \(start.duration(to: .now)).")
             return
         }
+        // Change the worker profile under one conversation. The fixture checks the
+        // actual wire limits, including the distinction between switch and budget.
+        let automatic = ModelCapabilities(thinking: true, slots: 4, contextTokens: 32_768, reasoningBudget: .runtimeDefault)
+        do {
+            let adaptive = session(.general, id: "adaptive")
+            func ask(_ question: String, _ worker: ModelCapabilities) async throws {
+                adaptive.updateCapabilities(worker)
+                precondition(adaptive.sendMessage("adaptive:" + question))
+                try await waitFor(question, in: adaptive) { adaptive.status == nil }
+                precondition(adaptive.entries.last?.kind == .assistant && adaptive.entries.last?.text == "Visible answer.")
+                precondition(!adaptive.exportMarkdown().contains("private reasoning"))
+            }
+            try await ask("unknown Debug this", .init())
+            try await ask("unsupported Debug this", .init(thinking: false, contextTokens: 32_768, reasoningBudget: .tokens(2048)))
+            try await ask("ordinary Hello", automatic)
+            try await ask("development Implement this function", automatic)
+            try await ask("reason Prove this theorem", automatic)
+            try await ask("small Debug this", .init(thinking: true, slots: 4, contextTokens: 1024, reasoningBudget: .runtimeDefault))
+            try await ask("switch Debug this", .init(thinking: true, contextTokens: 4096))
+            try await ask("disabled Debug this", .init(thinking: true, contextTokens: 32_768, reasoningBudget: .off))
+            try await ask("manual Hello", .init(thinking: true, contextTokens: 32_768, reasoningBudget: .tokens(3072)))
+            try await ask("unlimited Hello", .init(thinking: true, contextTokens: 32_768, reasoningBudget: .unlimited))
+        }
+        chat.updateCapabilities(automatic)
         // The two models share a display name, port and approved folder, but not tool settings.
         do {
             let id = "access-model", peerID = "access-peer"
@@ -193,6 +217,7 @@ import PDFKit
         quick.clear()
         precondition(service("explain", snippet) == nil)
         let quickChat = session(.general, id: "quick")
+        quickChat.updateCapabilities(automatic)
         quickChat.draft = "unsent private draft"
         let pending = ChatAttachment(name: "pending", content: .text("unsent private file"))
         quickChat.attachments = [pending]
@@ -206,7 +231,7 @@ import PDFKit
         precondition(!quickChat.exportMarkdown().contains("example.com"))
         quickChat.invalidate()
         precondition(!quickChat.sendQuickAsk("retired", source: nil))
-        let api = LocalChatAPI(port: port)
+        let api = LocalChatAPI(port: port, capabilities: automatic)
         for summarize in [false, true] {
             let result = try await LocalAutomation.answer(summarize ? "automation-summary" : "automation-ask", summarize: summarize, api: api)
             precondition(result == "Visible answer.", "Shortcuts exposed hidden reasoning or dropped a delta")
@@ -256,6 +281,7 @@ import PDFKit
         }
         for scenario in ["success", "failure"] {
             let workers = session(.workspace)
+            workers.updateCapabilities(automatic)
             precondition(workers.folder?.path == root.path)
             let tag = "chat-parallel-" + scenario
             var visibleAnswers: [String] = []
@@ -366,7 +392,9 @@ import PDFKit
         precondition(caps == ["chat", "tools"])
         let general = session(.general)
         await general.refreshSavedSessions()
-        await general.manageHistory(.restore(nil))
+        let emptyID = general.conversationID
+        let emptyRestore = await general.manageHistory(.restore(nil))
+        precondition(emptyRestore == .failed && general.conversationID == emptyID && general.historyFeedback != nil)
         precondition(general.savedSessions.isEmpty && general.entries.isEmpty, "Unscoped or Workspace history leaked to general chat")
         precondition(general.folder == nil && general.entries.isEmpty)
         general.setFileCreation(true); precondition(!general.allowsFileCreation)
@@ -376,6 +404,7 @@ import PDFKit
         try? general.approveFolder(root)
         precondition(general.folder == nil)
 
+        general.updateCapabilities(automatic)
         send("general-stream", to: general)
         try await waitFor("decoder metrics before visible output", in: general) {
             general.status?.contains("37 tokens") == true && general.status?.contains("58.2 tok/s") == true
@@ -415,6 +444,7 @@ import PDFKit
 
         // Import real files, then check what actually crosses the session's loopback API.
         let media = session(.general, id: "media")
+        media.updateCapabilities(automatic)
         let imageURL = root.appendingPathComponent("diagram.png")
         let picture = NSImage(size: NSSize(width: 500, height: 100), flipped: false) { bounds in
             NSColor.white.setFill(); NSBezierPath(rect: bounds).fill()
@@ -448,6 +478,18 @@ import PDFKit
         let computerChat = session(.general, id: "computer")
         computerChat.draft = "unsent private chat"
         var ax = false, capture = false, inspections = 0
+        defer { ModelToolAccess.forget(computerChat.modelID) }
+        let initial = ComputerUse(chat: computerChat, permission: { _ in true })
+        precondition(initial.ready && !initial.screenshots && initial.window == nil)
+        initial.close()
+        precondition(ComputerUse(chat: computerChat, permission: { _ in true }).ready)
+        initial.setEnabled(false)
+        let optedOut = ComputerUse(chat: computerChat, permission: { _ in ax })
+        ax = true; optedOut.refreshPermissions()
+        precondition(!optedOut.enabled && !ComputerUse(chat: computerChat, permission: { _ in true }).enabled)
+        optedOut.setEnabled(true)
+        precondition(ComputerUse(chat: computerChat, permission: { _ in true }).ready)
+        ax = false
         var edits: [String] = []
         let search = ComputerWindow.Control(role: "TextField", label: "Search albums", action: .fill)
         let jpeg = NSBitmapImageRep(data: png)!.representation(using: .jpeg, properties: [:])!
@@ -461,25 +503,37 @@ import PDFKit
         func settle() async throws {
             try await waitFor("computer use", in: computerChat) { computer.status == nil }
         }
+        computerChat.updateCapabilities(automatic)
         computer.setScreenshots(true)
         computer.inspect()
         precondition(!computer.enabled && !computer.screenshots && inspections == 0)
+        precondition(computer.accessAction(for: .accessibility) == nil)
         computer.setEnabled(true)
+        precondition(computer.accessAction(for: .accessibility) == .request && computer.accessAction(for: .screen) == nil)
+        computer.resolve(.accessibility) { _ in }
+        computer.close()
+        computer.checkAccess()
+        precondition(computer.enabled && computer.accessAction(for: .accessibility) == .settings)
         computer.select(.current); computer.inspect()
         precondition(!computer.ready && inspections == 0)
-        ax = true; computer.checkAccess()
-        precondition(computer.ready && !computer.screenshots)
+        ax = true; computer.refreshPermissions()
+        precondition(computer.ready && !computer.screenshots && computer.accessAction(for: .accessibility) == .manage)
         computer.setScreenshots(true)
         try await settle()
         precondition(!computer.ready && computer.vision == .supported && !computer.screen)
-        capture = true; computer.checkAccess()
+        precondition(computer.accessAction(for: .screen) == .request)
+        capture = true; computer.refreshPermissions()
+        precondition(computer.ready && computer.accessAction(for: .screen) == .manage)
         computer.select(.current); computer.inspect()
         try await settle()
+        computer.refreshPermissions()
         precondition(computer.window?.jpeg == jpeg && inspections == 1)
         computer.request = "computer-guide"; computer.ask()
         try await waitFor("computer timings", in: computerChat) { computer.timing == "17 tokens · 32.0 tok/s" }
         try release("computer-timing"); try await settle()
         precondition(computer.guidance != nil && computer.step == nil && edits.isEmpty)
+        capture = false; computer.refreshPermissions()
+        precondition(!computer.ready && computer.window == nil && computer.guidance == nil && computer.accessibility)
         computer.setScreenshots(false)
         precondition(computer.window == nil && computer.guidance == nil)
         computer.choose(.act)
@@ -566,10 +620,14 @@ import PDFKit
         browser.suspendedForUpdate = false
         let (unchanged, _) = try await browserState(oldURL, since: revision)
         precondition(unchanged == 204 && browser.blocksUpdateRestart, "A polling browser is active even without transcript changes")
+        let originalID = general.conversationID
+        let busyRestore = await general.manageHistory(.restore(snapshot.id))
+        precondition(busyRestore == .failed && general.conversationID == originalID && general.status != nil)
         try release("history-stream")
         try await waitFor("complete history stream", in: general) { general.status == nil }
         precondition(general.entries.count == 26 && Set(general.entries.map(\.id)).count == 26)
-        await general.manageHistory(.restore(snapshot.id))
+        let snapshotRestore = await general.manageHistory(.restore(snapshot.id))
+        precondition(snapshotRestore == .restored(general.conversationID) && general.conversationID != originalID)
         let (expired, _) = try await browserState(oldURL)
         precondition(expired == 410 && general.entries.count == 24 && general.entries.first?.text == "history-0"
                      && general.entries.last?.blocks != nil && general.attachments.map(\.id) == attachmentIDs
@@ -578,7 +636,8 @@ import PDFKit
         await general.manageHistory(.delete(snapshot.id))
         let savedGeneral = session(.general)
         await savedGeneral.refreshSavedSessions()
-        await savedGeneral.manageHistory(.restore(nil))
+        let recentRestore = await savedGeneral.manageHistory(.restore(nil))
+        precondition(recentRestore == .restored(savedGeneral.conversationID))
         precondition(savedGeneral.savedSessions.isEmpty && savedGeneral.entries.last?.text == "First second."
                      && !savedGeneral.entries.contains { $0.text == "Read the Swift source." })
         let replacedURL = try await browser.url(for: savedGeneral)
@@ -646,8 +705,8 @@ import PDFKit
         await chat.refreshSavedSessions()
         await chat.manageHistory(.restore(nil))
         precondition(chat.savedSessions.isEmpty && chat.entries.isEmpty)
-        await chat.manageHistory(.restore(workspaceSnapshot.id))
-        precondition(chat.entries.isEmpty && chat.historyFeedback?.contains("Couldn’t restore") == true)
+        let staleRestore = await chat.manageHistory(.restore(workspaceSnapshot.id))
+        precondition(staleRestore == .failed && chat.entries.isEmpty && chat.historyFeedback?.contains("Couldn’t restore") == true)
 
         await general.manageHistory(.save)
         let oldScope = ChatHistory.Scope.workspace(saved.grantID)

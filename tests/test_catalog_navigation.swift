@@ -7,6 +7,7 @@ import Vision
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         Task { @MainActor in
+            await checkRestoredTransfers()
             checkLinks()
             checkQualityEvidence()
             await checkNavigation()
@@ -19,6 +20,77 @@ import Vision
             exit(0)
         }
         app.run()
+    }
+
+    // Seed the real shared queue before its first access. Never replace a user's queue.
+    private static func checkRestoredTransfers() async {
+        let fm = FileManager.default
+        let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        guard let home = ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"],
+              fm.homeDirectoryForCurrentUser.path == home, support.path.hasPrefix(home + "/") else {
+            preconditionFailure("Run the catalog checks with a fresh isolated HOME and CFFIXED_USER_HOME")
+        }
+        let store = support.appendingPathComponent("Local Models/downloads.json")
+        let names = ["Amber.gguf", "Jade.gguf"]
+        let revision = HubRevision(repo: "lab/Quants", sha: String(repeating: "c", count: 40),
+                                   files: names.map { HubFile(path: $0, bytes: 1024) })
+        let mixed = Downloads.Item(id: UUID(), source: .catalog(revision, names), state: .running,
+                                   progress: Hub.Transfer(file: "obsolete", received: 512, total: 1024))
+        let starter = Downloads.Item(id: UUID(), source: .starter("deepseek"), state: .paused)
+        let second = Downloads.Item(id: UUID(), source: .catalog(revision, [names[1]]), state: .paused)
+        try! fm.createDirectory(at: store.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try! JSONEncoder().encode([mixed, starter, second]).write(to: store, options: .withoutOverwriting)
+        let queue = Downloads.shared
+        defer {
+            for item in queue.items { queue.dismiss(item.id) }
+            try? fm.removeItem(at: store)
+        }
+        let stopped = PanelModel(id: Hub.selectedEntryIDs(revision, paths: [names[0]]).first!,
+                                 name: "Idle model", state: "stopped", port: 0)
+        let ready = PanelModel(id: Hub.selectedEntryIDs(revision, paths: [names[1]]).first!,
+                               name: "Serving model", state: "ready", port: 9101)
+        let rows = queue.libraryRows(for: [stopped, ready])
+        precondition(rows.pending.map(\.id) == [starter.id] && rows.matched[stopped.id] == nil)
+        precondition(rows.matched[ready.id]?.map(\.id) == [mixed.id, second.id])
+        precondition(queue.items.allSatisfy { $0.state == .paused && $0.progress == nil })
+        let search = RepositorySearch(lookup: { _ in [] })
+        search.update("unrelated", immediately: true)
+        var opened: Int?
+        let host = NSHostingView(rootView: Dashboard(models: [stopped, ready], busy: false, search: search) { action in
+            if case .chat(let index) = action { opened = index }
+        }.background(Color(nsColor: .windowBackgroundColor)))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 580), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+        let lines = await capture(host, label: "filtered-restored-transfers")
+        let text = lines.map(\.string).joined(separator: " ")
+        precondition(text.contains("Amber") && text.contains("Jade") && text.contains("more") && text.contains("Resume")
+                     && text.contains("DeepSeek") && !text.contains("obsolete") && !text.contains("Downloads"), text)
+        click("Serving model", in: lines, host: host)
+        await until("Restored transfers displaced the serving model's Chat action") { opened == 1 }
+        precondition(queue.items.allSatisfy { $0.state == .paused }, "Opening Chat must not resume a transfer")
+
+        let catalog = CatalogModel(loadRevision: { _ in
+            HubRevision(repo: revision.repo, sha: String(repeating: "d", count: 40), files: revision.files)
+        }, onInstall: { preconditionFailure("Unexpected install") }, requestScanFolder: {})
+        catalog.select(revision.repo)
+        await until("Missing new head revision") { !catalog.loading }
+        catalog.filter = "unrelated"
+        let setup = StarterSetup(root: Hub.models, onInstall: { preconditionFailure("Unexpected install") })
+        let recommendations = RecommendedModels(setup: setup, catalog: catalog, installed: [],
+            settings: { SettingsStatus(login: "", wiredMB: 1024) }, review: { _ in }, openChat: { _ in }, browse: { _, _ in })
+        let browser = NSHostingView(rootView: CatalogBrowser(model: catalog, budget: { 1 }, recommendations: recommendations)
+            .background(Color(nsColor: .windowBackgroundColor)))
+        window.contentView = browser
+        let header = await capture(browser, label: "restored-variants").map(\.string).joined(separator: " ")
+        precondition(header.contains("Choose download") && header.contains("Amber") && header.contains("Resume"), header)
+        catalog.inspectedDownload = second.id
+        let selected = await capture(browser, label: "restored-selection").map(\.string).joined(separator: " ")
+        precondition(selected.contains("Jade") && !selected.contains("Amber"), selected)
+        catalog.select(nil)
+        let unlisted = await capture(browser, label: "unlisted-transfers").map(\.string).joined(separator: " ")
+        precondition(unlisted.contains("DeepSeek") && unlisted.contains("Resume"), unlisted)
     }
 
     private static func checkQualityEvidence() {
@@ -204,7 +276,8 @@ import Vision
             precondition(search.visibleResults(budget: 8).isEmpty)
             let native = mlx ? ["mlx-community/tiny"] : []
             search.order = .downloads
-            precondition(search.visibleResults(budget: 11).map(\.id) == native + ["lab/split", "lab/mixed"])
+            precondition(search.visibleResults(budget: 11).map(\.id) == native + ["lab/split", "lab/mixed", "lab/vision"],
+                         "An optional projector must not disqualify a model that fits for text")
             precondition(search.visibleResults(budget: 10).map(\.id) == native + ["lab/mixed"])
             search.order = .recent
             precondition(search.visibleResults(budget: 11).first?.id == "lab/mixed")
@@ -246,6 +319,15 @@ import Vision
         precondition(largeSplash[1].pick.name == "Qwen4-35B-A3B (Splash)")
         precondition(largeSplash[2].pick.name == "Qwen4-35B-A3B (MLX MTP)")
         precondition(largeSplash[3].pick.name == "Gemma 4 E4B")
+        let variant = SplashPackage.variants[0]
+        let source = Hub.splashRevision(variant)
+        let accelerated = Downloads.Source.splash(source, [variant.path])
+        let ordinary = Downloads.Source.catalog(source, [variant.path])
+        let vision = Downloads.Source.splash(source, [variant.path], vision: true)
+        precondition(largeSplash[0].pick.matches(ordinary) && !largeSplash[0].pick.matches(accelerated))
+        precondition(largeSplash[1].pick.matches(accelerated) && !largeSplash[1].pick.matches(ordinary))
+        precondition(Set([ordinary, accelerated, vision].map { $0.selectionLabel }).count == 3,
+                     "Restored transfers for the same file need distinct variant labels")
 
         let largeNoSplash = RecommendedModels.categoryPicks(budget: 64, workload: .automatic, physical: 128, hasMLX: true, supportsSplash: false)
         precondition(largeNoSplash[1].pick.name == "Gemma 4 26B-A4B")
@@ -272,10 +354,15 @@ import Vision
     // Exercise the actual Add model screen without a signed helper, network, or inference.
     private static func checkRecommendationView() async {
         let setup = StarterSetup(root: FileManager.default.temporaryDirectory, onInstall: { preconditionFailure("Unexpected install") })
+        let visionFiles = [HubFile(path: "tiny-Q4_K_M-00001-of-00002.gguf", bytes: 2 << 30),
+                           HubFile(path: "tiny-Q4_K_M-00002-of-00002.gguf", bytes: 3 << 30),
+                           HubFile(path: "tiny-Q8_0.gguf", bytes: 8 << 30),
+                           HubFile(path: "mmproj-tiny-F16.gguf", bytes: 1 << 30)]
         let catalog = CatalogModel(searchRepositories: { _ in preconditionFailure("Unexpected search") },
                                    loadRevision: { id in
                                        HubRevision(repo: id, sha: String(repeating: "a", count: 40),
-                                                   files: id == SplashPackage.uncensored.repo ? Hub.splashRevision(SplashPackage.uncensored).files : [])
+                                                   files: id == SplashPackage.uncensored.repo ? Hub.splashRevision(SplashPackage.uncensored).files :
+                                                       (id == "lab/vision" ? visionFiles : []))
                                    }, splashSupport: { _ in true },
                                    onInstall: { preconditionFailure("Unexpected install") }, requestScanFolder: {})
         var opened: String?
@@ -300,15 +387,7 @@ import Vision
         let live = await snapshot("live")
         let words = live.map(\.string).joined(separator: " ")
         precondition(words.contains("Small Splash") && words.contains("Open chat") && !words.contains("Review files"), words)
-        func press(_ title: String, in lines: [VNRecognizedText]) {
-            let line = lines.first { $0.string.contains(title) }!
-            let box = try! line.boundingBox(for: line.string.range(of: title)!)!.boundingBox
-            let point = host.convert(NSPoint(x: host.bounds.width * box.midX, y: host.bounds.height * (host.isFlipped ? 1 - box.midY : box.midY)), to: nil)
-            for kind: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
-                NSApp.postEvent(NSEvent.mouseEvent(with: kind, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                                                   windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!, atStart: false)
-            }
-        }
+        func press(_ title: String, in lines: [VNRecognizedText]) { click(title, in: lines, host: host) }
         press("Open chat", in: live)
         await until("Automatic didn't reuse the verified short-context endpoint") { opened == splash.id }
         precondition(words.contains("Filters") && !words.contains("Coding"), words)
@@ -328,14 +407,37 @@ import Vision
         let first = candidate.map(\.string).joined(separator: " ")
         precondition(first.contains("Review files") && first.localizedCaseInsensitiveContains("unverified") && !first.contains("Open chat"), first)
         precondition(catalog.chosen.isEmpty && catalog.repo == nil && setup.pending == nil, "Opening recommendations selected files")
+        window.setContentSize(NSSize(width: 320, height: 640))
+        let compact = await snapshot("compact-recommendations")
+        let labels = compact.map(\.string).joined(separator: " ")
+        precondition(labels.contains("Best by category") && labels.contains("GiB memory") && labels.contains("download"), labels)
         let queued = Downloads.shared.items.map(\.id)
-        press("Review files", in: candidate)
+        press("Review files", in: compact)
         await until("Recommended candidate didn't open file review") { setup.pending != nil || catalog.revision != nil }
+        window.setContentSize(NSSize(width: 480, height: 460))
         precondition(Downloads.shared.items.map(\.id) == queued && catalog.chosen.isEmpty, "Review started a download or preselected files")
         if let pending = setup.pending {
             let review = await snapshot("review").map(\.string).joined(separator: " ")
             precondition(review.contains("Review download") && pending.detail.contains(pending.model.artifacts[0].file), review)
         }
+
+        catalog.select("lab/vision")
+        await until("Missing catalog projector selection") { !catalog.loading }
+        catalog.selectAll()
+        catalog.confirming = true
+        let weights = [visionFiles[0].path, visionFiles[2].path], projector = visionFiles[3].path
+        precondition(catalog.offeredProjectors.map(\.path) == [projector] && catalog.includedProjectors.isEmpty)
+        precondition(catalog.reviewedSource?.catalogSelection?.1 == weights && catalog.reviewBytes == 13 << 30)
+        let optional = await snapshot("catalog-vision")
+        press("Include vision projector", in: optional)
+        await until("Optional projector not selected") { catalog.includedProjectors == [projector] }
+        precondition(catalog.reviewedSource?.catalogSelection?.1 == weights + [projector] && catalog.reviewBytes == 14 << 30,
+                     "Two quants should download the same projector only once")
+        catalog.confirming = false
+        catalog.confirming = true
+        precondition(catalog.reviewedSource?.catalogSelection?.1 == weights && catalog.reviewBytes == 13 << 30,
+                     "Opening another review must require fresh consent")
+        precondition(Downloads.shared.items.map(\.id) == queued)
 
         // Opening or opting out of a pinned accelerator review must not transfer bytes.
         catalog.select(SplashPackage.uncensored.repo)
@@ -474,6 +576,18 @@ import Vision
         precondition(library.results.first?.id == "owner/Kimi" && lookups == 1)
         library.update("  ")
         precondition(library.results.isEmpty && !library.searching)
+    }
+
+    private static func click(_ title: String, in lines: [VNRecognizedText], host: NSView) {
+        guard let window = host.window, let line = lines.first(where: { $0.string.contains(title) }) else {
+            preconditionFailure("Missing \(title): \(lines.map(\.string))")
+        }
+        let box = try! line.boundingBox(for: line.string.range(of: title)!)!.boundingBox
+        let point = host.convert(NSPoint(x: host.bounds.width * box.midX, y: host.bounds.height * (host.isFlipped ? 1 - box.midY : box.midY)), to: nil)
+        for kind: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+            NSApp.postEvent(NSEvent.mouseEvent(with: kind, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                               windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!, atStart: false)
+        }
     }
 
     private static func capture(_ host: NSView, label: String) async -> [VNRecognizedText] {

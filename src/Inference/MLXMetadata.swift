@@ -20,7 +20,7 @@ struct MLXMetadata: Equatable, Sendable {
         var root = stat()
         guard fstat(fd, &root) == 0, root.st_flags & UInt32(SF_DATALESS) == 0,
               device == nil || device == root.st_dev,
-              let config = readConfig(in: fd, device: root.st_dev),
+              let config = readJSON(Config.self, name: "config.json", in: fd, device: root.st_dev, limit: 1 << 20),
               let dir = fdopendir(fd) else {
             Darwin.close(fd)
             return nil
@@ -80,16 +80,31 @@ struct MLXMetadata: Equatable, Sendable {
         )
     }
 
-    private static func readConfig(in directory: Int32, device: dev_t) -> Config? {
-        let fd = openat(directory, "config.json", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_NOCTTY)
+    struct GenerationConfig: Decodable {
+        let temperature: Double, top_p: Double
+        let min_p: Double?, repetition_penalty: Double?, do_sample: Bool?
+    }
+
+    static func generationConfig(directory: URL, device: dev_t?) -> GenerationConfig? {
+        let fd = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        var root = stat()
+        guard fstat(fd, &root) == 0, root.st_flags & UInt32(SF_DATALESS) == 0,
+              device == nil || root.st_dev == device else { return nil }
+        return readJSON(GenerationConfig.self, name: "generation_config.json", in: fd, device: root.st_dev, limit: 64 << 10)
+    }
+
+    private static func readJSON<T: Decodable>(_ type: T.Type, name: String, in directory: Int32, device: dev_t, limit: Int) -> T? {
+        let fd = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_NOCTTY)
         guard fd >= 0 else { return nil }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
         var st = stat()
         guard fstat(fd, &st) == 0, ModelFolderGrant.matches(st, device: device),
-              st.st_size > 0, st.st_size <= 1 << 20,
+              st.st_size > 0, st.st_size <= limit,
               let data = try? handle.read(upToCount: Int(st.st_size) + 1), data.count == Int(st.st_size) else { return nil }
-        return try? JSONDecoder().decode(Config.self, from: data)
+        return try? JSONDecoder().decode(type, from: data)
     }
 
     private struct Config: Decodable {
@@ -151,7 +166,7 @@ struct MLXMetadata: Equatable, Sendable {
                 ?? positiveExpert(.num_local_experts, in: root)
             let activeExperts = positiveExpert(.num_experts_per_tok, in: text)
                 ?? positiveExpert(.num_experts_per_tok, in: root)
-            if let totalExperts, let activeExperts, totalExperts >= 4, activeExperts * 2 <= totalExperts {
+            if let totalExperts, let activeExperts, totalExperts >= 4, activeExperts <= totalExperts / 2 {
                 isSparseMoE = true
             } else {
                 isSparseMoE = false

@@ -77,18 +77,19 @@ struct ChatHistoryView: View {
         }))
     }
 
-    private func perform(_ action: ChatSession.HistoryAction, returnToChat: Bool = false) {
+    private func perform(_ action: ChatSession.HistoryAction) {
         let generation = chat.conversationID
         Task { @MainActor in
             guard chat.conversationID == generation else { return }
-            await chat.manageHistory(action)
-            if returnToChat && chat.conversationID == generation { onRestored() }
+            if case let .restored(id) = await chat.manageHistory(action), chat.conversationID == id {
+                onRestored()
+            }
         }
     }
 
     private func restore(_ id: UUID?, title: String) {
         confirm("Restore \(title)?", "Replace the open transcript with these completed turns and disconnect any browser continuation. Your unsent draft and attachments stay in the composer.", button: "Restore") {
-            perform(.restore(id), returnToChat: true)
+            perform(.restore(id))
         }
     }
 
@@ -198,6 +199,7 @@ struct NativeChatView: View {
     let setTool: (ModelToolAccess, Bool) -> Void
     @FocusState private var composing: Bool
     @StateObject private var dropTarget = DropTarget()
+    @StateObject private var transcriptScroll = TranscriptScroll()
     private var importing: Bool { dropTarget.receiving || chat.importingAttachments }
     private var canSend: Bool {
         !importing && !needsFolder && chat.status == nil &&
@@ -331,12 +333,17 @@ struct NativeChatView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 20) {
                     ForEach(chat.entries) { entry in
-                        NativeChatRow(entry: entry, modelName: chat.modelName) { proxy.scrollTo("bottom", anchor: .bottom) }
+                        NativeChatRow(entry: entry, modelName: chat.modelName)
                     }
-                    Color.clear.frame(height: 1).id("bottom")
+                    Color.clear.frame(height: 13).id("bottom")
                 }
-                .frame(maxWidth: 620, alignment: .leading).padding(.horizontal, 22).padding(.top, 20).padding(.bottom, 12)
+                .frame(maxWidth: 620, alignment: .leading).padding(.horizontal, 22).padding(.top, 20)
                 .frame(maxWidth: .infinity)
+                .onGeometryChange(for: TranscriptScroll.Position.self) { geometry in
+                    TranscriptScroll.Position(height: geometry.size.height, visible: geometry.bounds(of: .scrollView) ?? .zero)
+                } action: { position in
+                    transcriptScroll.update(position, proxy: proxy)
+                }
             }
             .scrollContentBackground(.hidden)
             .mask {
@@ -346,9 +353,24 @@ struct NativeChatView: View {
                         .frame(height: 14)
                 }
             }
-            .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
-            .onChange(of: chat.entries.last?.id) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
-            .onChange(of: chat.status != nil) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
+            .overlay(alignment: .bottom) {
+                if !transcriptScroll.following {
+                    Button { transcriptScroll.jump(proxy) } label: {
+                        Label("Jump to latest", systemImage: "arrow.down")
+                    }
+                    .buttonStyle(.borderedProminent).controlSize(.small)
+                    .keyboardShortcut(.downArrow, modifiers: [.command, .option])
+                    .help("Jump to latest (⌥⌘↓)")
+                    .accessibilityHint("Scrolls to the latest message and follows new replies")
+                    .padding(.bottom, 8)
+                }
+            }
+            .onAppear {
+                if transcriptScroll.following { transcriptScroll.jump(proxy) }
+            }
+            .onChange(of: chat.status != nil) { _, started in
+                if started { transcriptScroll.jump(proxy) }
+            }
         }
     }
 
@@ -728,10 +750,10 @@ struct NativeChatView: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: file.name).font(.callout.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
                 Text(verbatim: URL(fileURLWithPath: folder.path).appendingPathComponent(file.name).path)
                     .font(.caption.monospaced()).foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                    .lineLimit(2).truncationMode(.middle)
+                    .textSelection(.enabled).lineLimit(nil)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 0)
@@ -840,10 +862,43 @@ private struct ChatEyebrow: View {
     }
 }
 
+@MainActor private final class TranscriptScroll: ObservableObject {
+    struct Position: Equatable {
+        let height: CGFloat
+        let visible: CGRect
+    }
+
+    @Published private(set) var following = true
+    private var previous: Position?
+
+    func jump(_ proxy: ScrollViewProxy) {
+        if !following { following = true }
+        proxy.scrollTo("bottom", anchor: .bottom)
+    }
+
+    func update(_ position: Position, proxy: ScrollViewProxy) {
+        // A detached or relayouting scroll view has no meaningful bottom.
+        guard position.height > 0, !position.visible.isEmpty else { return }
+        let old = previous
+        previous = position
+        let remaining = position.height - position.visible.maxY
+        let resized = old?.visible.size != position.visible.size
+        // Growing the last row moves the bottom, not the reader. Only an
+        // upward scroll away from the bottom should disengage following.
+        if remaining <= 24 {
+            if !following { following = true }
+        } else if following, !resized, let old, position.visible.minY < old.visible.minY {
+            following = false
+        }
+        if following, remaining > 1, resized || old?.height != position.height {
+            proxy.scrollTo("bottom", anchor: .bottom)
+        }
+    }
+}
+
 private struct NativeChatRow: View {
     @ObservedObject var entry: ChatEntry
     let modelName: String
-    let scroll: () -> Void
     @StateObject private var hover = HoverState()
 
     @ViewBuilder var body: some View {
@@ -885,7 +940,6 @@ private struct NativeChatRow: View {
             }.frame(maxWidth: .infinity, alignment: .leading)
                 .onHover { hover.over = $0 }
                 .onDisappear { hover.over = false }
-                .onChange(of: entry.revision) { _, _ in scroll() }
         case .access:
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Image(systemName: "doc.text.magnifyingglass")

@@ -86,9 +86,11 @@ struct InstalledRecommendation {
         if !evidence.isEmpty, mtp == "on" || mtp == "off",
            let artifact = Hub.benchmarkIdentity(path: input.path, mlx: profile.backend == .mlx,
                                                  draft: profile.draftPath, projector: profile.projectorPath) {
-            let config = ModelBenchmarkResult.Config(modelID: input.id, artifact: artifact, backend: profile.backend.rawValue,
+            var config = ModelBenchmarkResult.Config(modelID: input.id, artifact: artifact, backend: profile.backend.rawValue,
                 contextTokens: profile.context, kvCache: profile.kv.lowercased(), parallelSlots: profile.slots,
                 draftPath: profile.packagePath ?? profile.draftPath, mtp: mtp == "on", speculation: profile.speculation?.rawValue)
+            config.resolveSettings(controlRoot: root, publisher: evidence.contains { $0.config?.sampling != nil }
+                ? ModelBenchmarkResult.Config.publisherDefaults(id: input.id) : nil)
             benchmark = evidence.first { $0.matches(config) }
         }
         return Self(id: input.id, info: info, kv: profile.kv, slots: profile.slots, plannedTokens: profile.context,
@@ -183,6 +185,23 @@ struct RecommendedModels: View {
         var sparse = false
         var subtitle = ""
         var fixedNeedGiB: Double? = nil
+        var splash = false
+
+        var starter: StarterModel? {
+            StarterModel.defaults.first { $0.repo == id && $0.artifacts.first?.file == file }
+        }
+
+        func matches(_ source: Downloads.Source) -> Bool {
+            switch source {
+            case .starter(let key): return starter?.id == key
+            case .catalog(let revision, let paths):
+                return !splash && revision.repo == id && paths.contains(file)
+            case .splash(let revision, let paths, _):
+                guard revision.repo == id, paths.contains(file) else { return false }
+                // A Splash review may also include ordinary quants from this repo.
+                return splash == SplashPackage.variants.contains { $0.repo == id && $0.path == file }
+            }
+        }
 
         func need(_ workload: ModelWorkload, physical: Double) -> Double? {
             if let fixedNeedGiB {
@@ -212,7 +231,7 @@ struct RecommendedModels: View {
         name: "Qwen4-35B-A3B (Splash)", id: SplashPackage.variants[0].repo,
         file: SplashPackage.variants[0].path, bytes: Hub.splashTargetBytes(SplashPackage.variants[0]),
         nativeContext: 4096, layers: 10, kvHeads: 2, width: 256,
-        sparse: true, subtitle: "Splash Metal + DFlash2 · up to 64K auto · fastest decode", fixedNeedGiB: 52.0)
+        sparse: true, subtitle: "Splash Metal + DFlash2 · up to 64K auto · fastest decode", fixedNeedGiB: 52.0, splash: true)
     private static let gemma4MoE = DownloadPick(
         name: "Gemma 4 26B-A4B", id: "unsloth/gemma-4-26B-A4B-it-GGUF",
         file: "gemma-4-26B-A4B-it-UD-IQ4_XS.gguf",
@@ -319,22 +338,14 @@ struct RecommendedModels: View {
 
     private func installedMatch(for pick: DownloadPick) -> PanelModel? {
         let mlx = pick.file == "config.json"
+        let starterID = pick.starter?.id
         return installed.first { model in
-            guard !model.needsSetup, let path = model.weightsPath else { return false }
+            guard !model.needsSetup else { return false }
+            if model.id == starterID { return true }
+            guard let path = model.weightsPath else { return false }
             if mlx { return model.isMLX && (model.source?.url.path.hasPrefix("/\(pick.id)/") == true || path.contains("/Hub/\(pick.id)/")) }
-            return (path as NSString).lastPathComponent.localizedCaseInsensitiveContains(pick.file) &&
-                (pick.file.hasSuffix(".gguf") || model.source?.url.path.hasPrefix("/\(pick.id)/") == true)
-        }
-    }
-
-    private func queuedDownload(for pick: DownloadPick) -> Downloads.Item? {
-        let starter = StarterModel.defaults.first { $0.repo == pick.id && $0.artifacts.first?.file == pick.file }
-        return downloads.items.first { item in
-            switch item.source {
-            case .starter(let id): return starter?.id == id
-            case .catalog(let revision, let paths), .splash(let revision, let paths, _):
-                return revision.repo == pick.id && paths.contains { $0.localizedCaseInsensitiveContains(pick.file) }
-            }
+            return (!pick.splash || model.isSplash) &&
+                path.range(of: "/" + pick.file, options: [.caseInsensitive, .anchored, .backwards]) != nil
         }
     }
 
@@ -433,21 +444,12 @@ struct RecommendedModels: View {
             } else if current == nil && !inputs.isEmpty {
                 ProgressView("Checking installed launch plans…").controlSize(.small)
             } else if gpu > 0, let (pick, need) = suggested(workload, budget: budget) {
-                let starter = StarterModel.defaults.first { $0.repo == pick.id && $0.artifacts.first?.file == pick.file }
-                if let queued = downloads.items.first(where: { item in
-                    switch item.source {
-                    case .starter(let id): return starter?.id == id
-                    case .catalog(let revision, let paths), .splash(let revision, let paths, _):
-                        return revision.repo == pick.id && paths.contains { $0.localizedCaseInsensitiveContains(pick.file) }
-                    }
-                }) {
-                    DownloadActivity.nativeRow(queued)
-                } else {
+                if !downloads.items.contains(where: { pick.matches($0.source) }) {
                     let localNote = hasLocal ? "No installed fit verified. " : ""
                     RecommendationCard(eyebrow: "Download candidate · Unverified", tint: .accentColor, title: pick.name,
                         detail: "\(localNote)About \(SizeText.gib(need)) to run at \(workload.contextLabel), based on catalog data. \(SizeText.gib(Double(pick.bytes) / ModelFootprint.gib)) download. Local fit and speed are unverified.",
                         action: "Review files", perform: {
-                            if let starter { setup.install(starter) } else { browse(pick.id, pick.file) }
+                            if let starter = pick.starter { setup.install(starter) } else { browse(pick.id, pick.file) }
                         })
                 }
             } else {
@@ -456,19 +458,7 @@ struct RecommendedModels: View {
                         : "Without a memory budget, Roster can’t recommend a download. Add local files or search the catalog.",
                     action: "Add from Mac…", perform: { catalog.showingLocalImport = true })
             }
-            if setup.pending == nil {
-                let picks = Self.categoryPicks(budget: gpu > 0 ? budget : 0, workload: workload)
-                if !picks.isEmpty {
-                    PanelSection("Best by category", symbol: "sparkles") {
-                        VStack(alignment: .leading, spacing: 0) {
-                            ForEach(Array(picks.enumerated()), id: \.element.category.id) { index, entry in
-                                if index > 0 { Divider().padding(.leading, 40) }
-                                categoryRow(entry.category, pick: entry.pick, need: entry.need)
-                            }
-                        }.padding(.horizontal, 10).padding(.vertical, 4).rowSurface()
-                    }
-                }
-            }
+            recommendations(budget: gpu > 0 && setup.pending == nil ? budget : 0, workload: workload)
             if let error = downloads.storageError { Text(error).font(.caption).foregroundStyle(.red) }
             if !setup.status.isEmpty { Text(setup.status).font(.callout).textSelection(.enabled) }
         }.task(id: key) {
@@ -484,59 +474,98 @@ struct RecommendedModels: View {
         }
     }
 
+    private func recommendations(budget: Double, workload: ModelWorkload) -> some View {
+        let picks = Self.categoryPicks(budget: budget, workload: workload)
+        let transfers = Dictionary(grouping: downloads.items) { job -> Category? in
+            picks.first(where: { $0.pick.matches(job.source) })?.category
+        }
+        let restart: ((StarterModel) -> Void)?
+        if setup.pending == nil { restart = { setup.install($0) } } else { restart = nil }
+        return Group {
+            DownloadActivity.cards(transfers[nil] ?? [])
+            DownloadActivity.externalStarters(installed: installed, recommended: { starter in
+                picks.contains { $0.pick.starter?.id == starter.id }
+            }, restart: restart)
+            if !picks.isEmpty {
+                PanelSection("Best by category", symbol: "sparkles") {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(picks, id: \.category.id) { entry in
+                            if entry.category != picks.first?.category { Divider().padding(.leading, 28) }
+                            categoryRow(entry.category, pick: entry.pick, need: entry.need, jobs: transfers[entry.category] ?? [])
+                        }
+                    }.settingsGroup()
+                }
+            }
+        }
+    }
+
     private func installedRow(_ model: PanelModel, action: String, summary: String, tint: Color = .green,
                               detail: String, perform: @escaping () -> Void) -> some View {
         recommendationRow(title: model.name, subtitle: "\(action) · \(summary)",
                           symbol: model.icon, tint: tint, installed: true, perform: perform)
-            .padding(.horizontal, 10).rowSurface()
+            .settingsGroup()
             .help("\(model.name) — \(detail)")
             .accessibilityHint(detail)
     }
 
     @ViewBuilder
-    private func categoryRow(_ category: Category, pick: DownloadPick, need: Double) -> some View {
-        if let queued = queuedDownload(for: pick) {
-            DownloadActivity.nativeRow(queued).padding(.vertical, 6)
+    private func categoryRow(_ category: Category, pick: DownloadPick, need: Double, jobs: [Downloads.Item]) -> some View {
+        let match = installedMatch(for: pick)
+        let starter = pick.starter
+        let cost = "\(SizeText.bytes(pick.bytes)) download · ~\(SizeText.gib(need)) memory"
+        let row = recommendationRow(title: pick.name, subtitle: pick.subtitle, symbol: category.symbol, tint: category.tint,
+                                    category: category.title, cost: cost, installed: match != nil, queued: !jobs.isEmpty) {
+            if let match { review(match.id) }
+            else if let starter { setup.install(starter) }
+            else { browse(pick.id, pick.file) }
+        }
+        if let starter, match == nil {
+            ModelInstallRow(starter, restart: setup.install) { row }
         } else {
-            let match = installedMatch(for: pick)
-            let starter = StarterModel.defaults.first { $0.repo == pick.id && $0.artifacts.first?.file == pick.file }
-            recommendationRow(title: pick.name,
-                              subtitle: "\(pick.subtitle) · \(SizeText.bytes(pick.bytes)) · ~\(SizeText.gib(need))",
-                              symbol: category.symbol, tint: category.tint, category: category.title, installed: match != nil) {
-                if let match { review(match.id) }
-                else if let starter { setup.install(starter) }
-                else { browse(pick.id, pick.file) }
-            }
+            row
+        }
+        ForEach(jobs) { job in
+            DownloadActivity.nativeRow(job, nested: true).padding(.leading, 28).padding(.bottom, 8)
         }
     }
 
-    private func recommendationRow(title: String, subtitle: String, symbol: String, tint: Color,
-                                   category: String? = nil, installed: Bool, perform: @escaping () -> Void) -> some View {
-        Button(action: perform) {
-            HStack(spacing: 10) {
-                IconTile(symbol: symbol, color: tint, size: 28, corner: 7).accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(verbatim: title).font(.callout.weight(.semibold)).lineLimit(1)
-                        if let category {
-                            Text(category).font(.caption2.weight(.semibold)).foregroundStyle(tint)
-                                .padding(.horizontal, 6).padding(.vertical, 1.5).tintedPill(tint)
-                        }
-                        if installed {
-                            Text("Installed").font(.caption2.weight(.semibold)).foregroundStyle(.green)
-                                .padding(.horizontal, 6).padding(.vertical, 1.5).tintedPill(.green)
-                        }
+    @ViewBuilder private func recommendationRow(title: String, subtitle: String, symbol: String, tint: Color,
+                                                 category: String? = nil, cost: String? = nil, installed: Bool,
+                                                 queued: Bool = false, perform: @escaping () -> Void) -> some View {
+        let actionable = installed || !queued
+        let label = HStack(spacing: 8) {
+            IconTile(symbol: symbol, color: tint, size: 20, corner: 5).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                FlowLayout(spacing: 6, lineSpacing: 3) {
+                    Text(verbatim: title).font(.callout.weight(.semibold)).lineLimit(2)
+                        .truncationMode(.middle).fixedSize(horizontal: false, vertical: true)
+                    if let category {
+                        Text(category).font(.caption2.weight(.semibold)).foregroundStyle(tint)
+                            .padding(.horizontal, 6).padding(.vertical, 1.5).tintedPill(tint)
                     }
-                    Text(verbatim: subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    if installed {
+                        Text("Installed").font(.caption2.weight(.semibold)).foregroundStyle(.green)
+                            .padding(.horizontal, 6).padding(.vertical, 1.5).tintedPill(.green)
+                    }
                 }
-                Spacer(minLength: 4)
+                if let cost {
+                    Text(verbatim: cost).font(.caption.monospacedDigit()).foregroundStyle(Color.panelDetail)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Text(verbatim: subtitle).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+            if actionable {
                 Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary).accessibilityHidden(true)
             }
-            .padding(.vertical, 8).padding(.horizontal, 4)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-            .hoverSurface(cornerRadius: 8)
-        }.buttonStyle(.plain)
+        }.padding(.vertical, 8)
+        if actionable {
+            Button(action: perform) { label.settingsRowHover() }.buttonStyle(.plain)
+                .help(installed ? "Open \(title)" : "Review files for \(title) before downloading")
+        } else {
+            label
+        }
     }
 }
 

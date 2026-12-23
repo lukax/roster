@@ -18,6 +18,9 @@ if [ "$2" = hub-draft ] && [ -f "$INFERENCE_FIXTURE_ROOT/draft/$2" ]; then
 fi
 case "$1" in
     splash-available) exit 0;;
+    speculation-options)
+        printf '{"path":"%s/%s","targetModes":["auto","off","ngram-only"],"drafts":{}}\n' "$INFERENCE_FIXTURE_ROOT" "$2";;
+    sampling-defaults) echo '0.75 0.92 0.00 1.00';;
     context-info)
         if [ "$2" = hub-splash ]; then
             budget=$(cat "$INFERENCE_FIXTURE_ROOT/splash-budget")
@@ -48,7 +51,10 @@ case "$1" in
         esac
         if [ "$2" = hub-splash ]; then cat "$INFERENCE_FIXTURE_ROOT/splash-path"
         else printf '%s\n' "$INFERENCE_FIXTURE_ROOT/$2"; fi
-        if [ "$2" = hub-vision ]; then printf '%s\n' - "$INFERENCE_FIXTURE_ROOT/mmproj.gguf"
+        if [ "$2" = hub-vision ]; then
+            projector="$INFERENCE_FIXTURE_ROOT/mmproj.gguf"
+            if [ -f "$INFERENCE_FIXTURE_ROOT/vision/$2" ]; then projector=off; fi
+            printf '%s\n' - "$projector"
         else printf '%s\n' - -; fi
         if [ "$2" = hub-splash ]; then printf '%s.splash\n' "$(cat "$INFERENCE_FIXTURE_ROOT/splash-path")"; fi;;
     *) exit 2;;

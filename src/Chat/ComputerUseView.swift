@@ -11,11 +11,11 @@ struct ComputerUseSettings: View {
             SettingsSwitchRow("Computer Use", icon: "macwindow",
                               isOn: Binding(get: { session != nil }, set: setEnabled))
                 .disabled(!available)
-                .accessibilityLabel("Computer Use for this session")
-                .help(available ? "Guide or act in one app for this session. Each action requires approval." : "Start the model to use Computer Use.")
+                .accessibilityLabel("Computer Use")
+                .help(available ? "On when Accessibility is allowed unless you turn it off for this model. Each action requires approval." : "Start the model to use Computer Use.")
             if let session {
                 Divider().padding(.leading, 28)
-                ComputerAccess(session: session, open: open).padding(.vertical, 10)
+                ComputerAccess(session: session, open: open).padding(.leading, 28)
             }
         }
     }
@@ -57,9 +57,9 @@ struct ComputerUseView: View {
                             ChatMarkdownView(blocks: guidance).padding(12).rowSurface()
                         }
                         if session.enabled && session.ready { taskControls }
-                        ComputerAccess(session: session, open: nil).padding(12).rowSurface()
+                        ComputerAccess(session: session, open: nil).settingsGroup()
                         if !session.enabled {
-                            detail("Off by default. Roster won’t inspect anything until you choose an app and click Inspect. Turning this off clears the preview, not your macOS permissions.")
+                            detail("Roster won’t inspect anything until you choose an app and click Inspect. Turning this off is remembered for this model and doesn’t change macOS permissions.")
                         }
                     }
                 }.panelColumn().padding(.horizontal, 14).padding(.bottom, 14)
@@ -90,90 +90,97 @@ private struct ComputerAccess: View {
     let open: (() -> Void)?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if open != nil, let failure = session.failure {
-                Text(verbatim: failure).font(.caption).foregroundStyle(.orange)
-            }
-            HStack {
-                if open != nil {
-                    Text("Session permissions").font(.callout.weight(.medium))
-                } else if session.ready {
-                    Button { session.showingAccess.toggle() } label: {
-                        Label(session.screenshots ? "Access · With screenshots" : "Access · Labels only", systemImage: session.showingAccess ? "chevron.down" : "chevron.right")
-                            .font(.callout.weight(.medium))
-                    }.buttonStyle(.plain)
-                } else {
-                    Label("Permissions", systemImage: "lock.shield").font(.headline)
-                }
-                Spacer(minLength: 4)
-                Button("Check again", action: session.checkAccess).controlSize(.small).disabled(session.status != nil)
+        VStack(alignment: .leading, spacing: 0) {
+            if open == nil && session.ready {
+                Button { session.showingAccess.toggle() } label: {
+                    Label(session.screenshots ? "Access · With screenshots" : "Access · Labels only", systemImage: session.showingAccess ? "chevron.down" : "chevron.right")
+                        .font(.callout.weight(.medium)).padding(.vertical, 8).settingsRowHover()
+                }.buttonStyle(.plain)
+                if session.showingAccess { separator }
             }
             if open != nil || !session.ready || session.showingAccess {
-                Divider()
-                permission(.accessibility, allowed: session.accessibility, requested: session.enabled)
-                Divider()
-                Toggle("Include window screenshots", isOn: Binding(get: { session.screenshots }, set: session.setScreenshots))
-                    .toggleStyle(SettingsToggleStyle()).font(.callout)
+                permission(.accessibility, allowed: session.accessibility)
+                separator
+                SettingsSwitchRow("Window screenshots", icon: "camera.viewfinder",
+                                  isOn: Binding(get: { session.screenshots }, set: session.setScreenshots),
+                                  detail: screenshotStatus)
                     .disabled(!session.enabled || (!session.chat.supportsScreenshots && !session.screenshots))
-                if !session.chat.supportsScreenshots && !session.screenshots {
-                    detail("This worker accepts labels only. Choose a vision model for screenshots.")
-                } else if open == nil || session.screenshots {
-                    permission(.screen, allowed: session.screen, requested: session.screenshots)
-                } else {
-                    detail("Optional · Requires a vision model and Screen Recording.")
-                }
+                    .help("Include one image of the selected window per inspection. Requires Vision and Screen Recording. No audio is captured.")
                 if session.screenshots {
-                    switch session.vision {
-                    case .unknown: detail("Select Check again to verify model vision.")
-                    case .checking: detail("Checking whether the running model can see images…")
-                    case .supported: Label("Model supports images", systemImage: "checkmark.circle").font(.caption).foregroundStyle(.green)
-                    case .unsupported, .failed:
-                        detail("Vision not confirmed. Turn off screenshots to use labels, or choose a vision model in the library and try again.")
+                    if session.vision == .failed {
+                        Button("Retry vision check", action: session.checkAccess)
+                            .controlSize(.small).padding(.leading, 28).padding(.bottom, 8)
                     }
+                    separator
+                    permission(.screen, allowed: session.screen)
                 }
-                if session.enabled && (!session.accessibility || (session.screenshots && !session.screen)) {
-                    detail("Manage Roster in System Settings → Privacy & Security. macOS may ask you to authenticate or restart Roster. Reopen this panel and check again.")
+                if open != nil, let failure = session.failure {
+                    Text(verbatim: failure).font(.caption).foregroundStyle(.orange)
+                        .padding(.leading, 28).padding(.bottom, 8)
                 }
                 if let open, session.ready {
-                    Divider()
-                    FlowLayout(spacing: 8) {
-                        Button("Open Computer Use", action: open).buttonStyle(.borderedProminent).controlSize(.small)
-                        detail("Back or closing the panel ends the session.")
-                    }
+                    separator
+                    Button(action: open) {
+                        HStack(spacing: 8) {
+                            icon("macwindow.badge.plus")
+                            Text("Open Computer Use")
+                            Spacer(minLength: 6)
+                            Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary).accessibilityHidden(true)
+                        }.font(.callout).padding(.vertical, 8).settingsRowHover()
+                    }.buttonStyle(.plain)
+                        .help("Choose an app to inspect. Back or closing the panel ends the session.")
                 }
             }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            if session.returningFromSettings { session.checkAccess() }
         }
     }
 
-    private func permission(_ item: ComputerPermission, allowed: Bool, requested: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Text(item.rawValue).font(.callout.weight(.medium))
-                Spacer(minLength: 4)
-                let color: Color = allowed ? .green : requested ? .orange : .secondary
-                HStack(spacing: 5) {
-                    StatusDot(color: color, size: 6)
-                    Text(allowed ? "Allowed" : requested ? "Needs access" : "Not granted")
-                }.font(.caption).foregroundStyle(color)
-            }
-            if item == .accessibility {
-                detail("Required for control labels and approved actions. macOS grants broad access. Choose only the intended app if offered.")
-            } else {
-                detail("Optional · One image per inspection, including covered or sensitive content. Requires a vision model.")
-            }
-            if requested {
-                if !allowed {
-                    detail(item == .accessibility ? "Enable Roster under Accessibility or Device Control and Data Access." : "Enable Roster under Screen & System Audio Recording. No audio is captured.")
-                }
-                HStack {
-                    if !allowed { Button("Request access") { session.resolve(item, settings: false) } }
-                    Button(allowed ? "Manage access…" : "Privacy settings…") { session.resolve(item, settings: true) }
-                }.controlSize(.small).disabled(session.status != nil)
-            }
+    private var separator: some View { Divider().padding(.leading, 28) }
+
+    private func icon(_ name: String) -> some View {
+        Image(systemName: name).frame(width: 20).foregroundStyle(.secondary).accessibilityHidden(true)
+    }
+
+    private var screenshotStatus: String? {
+        guard session.screenshots else { return session.chat.supportsScreenshots ? nil : "Requires a vision model." }
+        switch session.vision {
+        case .unknown, .checking: return "Checking model vision…"
+        case .supported: return nil
+        case .unsupported: return "This model can’t use images. Turn off screenshots to use labels only."
+        case .failed: return "Couldn’t verify model vision."
         }
+    }
+
+    private func permission(_ item: ComputerPermission, allowed: Bool) -> some View {
+        let action = session.accessAction(for: item)
+        let explanation = item == .accessibility
+            ? "Reads window labels and performs actions you approve. macOS may grant access to other apps."
+            : "Screenshots may include sensitive content, even in covered windows. No audio is captured."
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                icon(item == .accessibility ? "accessibility" : "record.circle")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.rawValue).font(.callout)
+                    HStack(spacing: 5) {
+                        StatusDot(color: allowed ? .green : action == nil ? .secondary : .orange, size: 6)
+                        Text(allowed ? "Allowed" : action == nil ? "Not granted" : "Needs access")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 0)
+                if let action {
+                    Button(action.rawValue) { session.resolve(item) }
+                        .controlSize(.small).disabled(session.status != nil)
+                        .accessibilityHint("Opens macOS privacy controls for \(item.rawValue).")
+                }
+            }
+            if action == .settings {
+                detail(item == .accessibility ? "Enable Roster in Device Control and Data Access (Accessibility). Already on? Remove Roster and add this copy again." : "Enable Roster in Screen & System Audio Recording. Restart Roster if asked.")
+                    .padding(.leading, 28)
+            } else if !allowed {
+                detail(explanation).padding(.leading, 28)
+            }
+        }.padding(.vertical, 8).settingsRowHover().help(explanation)
     }
 
 }
@@ -187,7 +194,7 @@ private extension ComputerUseView {
                         Button(app.localizedName ?? "App \(app.processIdentifier)") { session.select(app) }
                     }
                     Divider()
-                    Button("Refresh apps", action: session.checkAccess)
+                    Button("Refresh apps", action: session.refreshApps)
                 } label: { Text(verbatim: session.app?.localizedName ?? "Choose an app").lineLimit(1) }
                 Button(session.window == nil ? "Inspect" : "Refresh window", action: session.inspect)
                     .disabled(session.app == nil)

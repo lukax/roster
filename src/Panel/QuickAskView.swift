@@ -76,10 +76,17 @@ struct QuickAskView: View {
                                     }.font(.callout).padding(.horizontal, 9).padding(.vertical, 8).contentShape(Rectangle())
                                         .background(draft.highlight == index ? Color.accentColor.opacity(0.15) : .clear, in: RoundedRectangle(cornerRadius: 8))
                                         .hoverSurface(cornerRadius: 8)
-                                }.buttonStyle(.plain).keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command).id(index)
+                                }.buttonStyle(.plain)
+                                    .accessibilityLabel(choice.0)
+                                    .accessibilityAddTraits(draft.highlight == index ? .isSelected : [])
+                                    .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command).id(index)
                             }
                         }
-                    }.onChange(of: draft.highlight) { if let row = draft.highlight { scroll.scrollTo(row) } }
+                    }.onChange(of: draft.highlight) { _, row in
+                        guard let row else { return }
+                        scroll.scrollTo(row)
+                        AccessibilityNotification.Announcement(Self.choices[row].0).post()
+                    }
                 }
             } else { Spacer(minLength: 0) }
             Divider()

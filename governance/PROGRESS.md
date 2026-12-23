@@ -146,6 +146,11 @@ One app module, no framework or package dependency for the directory layout. `sc
 
 - Round 72: The launch profile and per-worker properties supply capabilities to chat, Model Controls, roles and clients. The GGUF admission reader identifies draft-only models and compatible speculative modes; names are not evidence of runtime support. Workspace file requests remain session opt-in in both access menus.
 
+- Round 73: Adaptive generation and routing use live model capabilities, workload and local benchmark evidence. Model Controls shows resolved launch defaults and opt-in on-device comparisons. Catalog vision companions are included only with approval.
+- Round 74: Model Controls replaces the Vision pill with a per-model image input switch. Splash skips the tower and its 3 GiB reservation when turned off or when memory is tight, without changing the installed package.
+
+- Round 75: Nested Workspace, Computer Use, router and advanced decoding controls; searchable Settings with one update policy, shortcut assignments and component checks. Benchmarks expand in place and downloads retain model actions. Native chat keeps the reader’s place, shows complete file destinations and returns from History only on a successful restore.
+
 ## Offline recovery on this Mac
 
 Keep **both** the trusted `dist/Local Models-this-Mac.zip` and a separate backup of `~/Models` (including `LocalModels/installed` and every model shard). The ZIP contains the app and its inference runtime, not the weights. Protect that backup: it can include chat history.
