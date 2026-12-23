@@ -576,20 +576,6 @@ struct SettingsSwitchRow: View {
     }
 }
 
-struct ModelIndicator: View {
-    let symbol: String
-    let title: String
-    let detail: String
-
-    var body: some View {
-        Image(systemName: symbol)
-            .font(.callout).foregroundStyle(.secondary)
-            .frame(width: 20, height: 20).contentShape(Rectangle())
-            .accessibilityLabel(title).accessibilityValue(detail)
-            .help("\(title): \(detail)")
-    }
-}
-
 struct PanelInput<Field: View>: View {
     let symbol: String
     let clearLabel: String

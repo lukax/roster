@@ -1138,7 +1138,9 @@ private extension Downloads.Item {
                             .help("Speculative draft model — pair it under a target model’s settings")
                     }
                     if let projector {
-                        ModelIndicator(symbol: "eye", title: "Vision", detail: "Includes vision projector: \(projector.path) (\(SizeText.bytes(projector.bytes)))")
+                        Image(systemName: "eye").modelPill()
+                            .accessibilityLabel("Vision option")
+                            .help("Vision projector: \(projector.path) (\(SizeText.bytes(projector.bytes))). Select this model to review the projector before installation.")
                     }
                     Spacer(minLength: 0)
                     Text(size).font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()

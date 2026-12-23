@@ -75,16 +75,16 @@ import AppIntents
         }
     }
 
-    func pressSpeedIcon() async {
+    func pressPill(_ tooltip: String) async {
         func findIcon(_ parent: NSView) -> NSView? {
-            if parent.toolTip == "Measure output speed (tok/s)" { return parent }
+            if parent.toolTip?.hasPrefix(tooltip) == true { return parent }
             for child in parent.subviews {
                 if let icon = findIcon(child) { return icon }
             }
             return nil
         }
         view.layoutSubtreeIfNeeded()
-        guard let icon = findIcon(view) else { print("Missing speed icon tooltip"); exit(1) }
+        guard let icon = findIcon(view) else { print("Missing pill tooltip: \(tooltip)"); exit(1) }
         let frame = view.convert(icon.bounds, from: icon)
         click(at: NSPoint(x: frame.midX, y: frame.midY))
         try? await Task.sleep(for: .milliseconds(150))
@@ -1216,7 +1216,7 @@ import AppIntents
                             rows.joined().contains("tok/s") && !rows.joined().contains("Model Controls")
                         }
                     }
-                    if previous == nil { await ui.pressSpeedIcon() }
+                    if previous == nil { await ui.pressPill("Measure output speed (tok/s)") }
                     else { await ui.press("tok/s") }
                     for _ in 0..<1200 {
                         if benchmark()?.timestamp != previous?.timestamp || !ModelBenchmark.isMeasuring { break }
@@ -1639,7 +1639,8 @@ import AppIntents
         try (root.appendingPathComponent(SplashPackage.original.first).path + "\n").write(to: root.appendingPathComponent("splash-path"), atomically: true, encoding: .utf8)
         var settingsRestarts: [String] = []
         var actions: [PanelAction] = []
-        func panel(_ id: String, state: String = "sleeping", mlx: Bool = false, launchPending: Bool = false, source: URL? = nil) -> some View {
+        func panel(_ id: String, state: String = "sleeping", mlx: Bool = false, launchPending: Bool = false, source: URL? = nil,
+                   vision: Bool = false, library: Bool = false) -> some View {
             let name = UserDefaults.standard.string(forKey: PanelModel.aliasKey(id)) ?? "Fixture model"
             var model = PanelModel(id: id, name: name, state: state, port: 48000, originalName: "Fixture model")
             model.isMLX = mlx
@@ -1649,7 +1650,8 @@ import AppIntents
             model.weightsPath = root.appendingPathComponent(id == "hub-splash" ? SplashPackage.original.first : id).path
             model.source = source.map { ("Fixture-Q4_K_M.gguf", $0) }
             if source != nil { model.weightsPath = root.appendingPathComponent("Fixture-Q4_K_M.gguf").path }
-            return ModelPanel(route: .modelSettings(id), dashboard: Dashboard(models: [model], busy: false) { actions.append($0) },
+            model.capabilities.vision = vision
+            return ModelPanel(route: library ? .dashboard : .modelSettings(id), dashboard: Dashboard(models: [model], busy: false) { actions.append($0) },
                 guide: guide, focusLocalServices: false, catalog: catalog, workspace: nil, localChat: nil, historyChat: nil,
                 settingsOrigin: nil, settings: guide.settings, changed: {}, notice: nil, banner: nil, back: {}, confirm: {},
                 expanded: false, size: size, capsDirectory: root.appendingPathComponent("caps"),
@@ -1674,6 +1676,28 @@ import AppIntents
             }
             editor.insertText(name, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
         }
+        host.rootView = panel("hub-vision", state: "ready", vision: true, library: true)
+        await ui.expect("vision model in library") { $0.joined().contains("Fixture model") }
+        await ui.pressPill("Vision: Image input enabled")
+        guard case .modelSettings("hub-vision") = actions.last else { preconditionFailure("Vision did not open its model controls") }
+        host.rootView = panel("hub-vision", state: "ready", vision: true)
+        await ui.expect("enabled Vision guidance") { $0.joined().contains("Attach or drop") }
+        host.rootView = panel("hub-vision", state: "ready")
+        await ui.expect("pending projector restart") { $0.joined().contains("Restart the model to enable") }
+        await ui.press("Restart model")
+        guard case .restart("hub-vision") = actions.last else { preconditionFailure("Restart did not target the vision model") }
+        host.rootView = panel("hub-vision", state: "stopped", vision: true)
+        await ui.expect("stopped model Vision guidance") { $0.joined().contains("when the model starts") }
+        await ui.pressPill("Vision:")
+        await ui.expect("collapsed Vision guidance") { !$0.joined().contains("when the model starts") }
+        host.rootView = panel("hub-metal")
+        await ui.expect("model without a projector") { $0.joined().contains("Fixture model") }
+        await ui.pressPill("Vision: Image input not enabled")
+        await ui.expect("projector installation") { $0.joined().contains("matching vision projector") }
+        await ui.press("Browse models")
+        guard case .addModel = actions.last else { preconditionFailure("Missing in-app Vision setup") }
+        await ui.pressPill("Vision:")
+        actions.removeAll()
         let key = PanelModel.aliasKey("hub-metal")
         await ui.press("Fixture model")
         replaceName("Discard this")

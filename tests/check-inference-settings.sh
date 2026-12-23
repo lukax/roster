@@ -26,7 +26,7 @@ case "$1" in
     next-profile)
         case "$2" in
             hub-metal) echo '8192 metal 32768 2 q8 none none mtp-k1';;
-            hub-blocked|hub-draft) echo '7168 metal 8192 1 q8 none none';;
+            hub-blocked|hub-draft|hub-vision) echo '7168 metal 8192 1 q8 none none';;
             hub-splash)
                 budget=$(cat "$INFERENCE_FIXTURE_ROOT/splash-budget"); tokens=4096; lanes=2
                 if [ -f "$INFERENCE_FIXTURE_ROOT/parallel/$2" ]; then lanes=$(cat "$INFERENCE_FIXTURE_ROOT/parallel/$2"); fi
@@ -48,7 +48,8 @@ case "$1" in
         esac
         if [ "$2" = hub-splash ]; then cat "$INFERENCE_FIXTURE_ROOT/splash-path"
         else printf '%s\n' "$INFERENCE_FIXTURE_ROOT/$2"; fi
-        printf '%s\n' - -
+        if [ "$2" = hub-vision ]; then printf '%s\n' - "$INFERENCE_FIXTURE_ROOT/mmproj.gguf"
+        else printf '%s\n' - -; fi
         if [ "$2" = hub-splash ]; then printf '%s.splash\n' "$(cat "$INFERENCE_FIXTURE_ROOT/splash-path")"; fi;;
     *) exit 2;;
 esac

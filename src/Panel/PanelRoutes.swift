@@ -40,6 +40,8 @@ struct ModelPanel: View {
     @ObservedObject private var inventory = ToolInventory.shared
     @ObservedObject private var router = LocalModelRouter.shared
     @StateObject private var measurement = BenchmarkMeasurement()
+    private final class VisionDisclosure: ObservableObject { @Published var modelID: String? }
+    @StateObject private var vision = VisionDisclosure()
     let focusLocalServices: Bool
     let catalog: CatalogModel, workspace: ChatSession?, localChat: ChatSession?, historyChat: ChatSession?
     let settingsOrigin: ChatSession.Mode?
@@ -370,6 +372,9 @@ struct ModelPanel: View {
                 ActivityStatusView(open: openActivity)
             }
         }.frame(width: width, height: height, alignment: .top)
+        .onChange(of: route) { _, destination in
+            if let id = vision.modelID, destination != .modelSettings(id) { vision.modelID = nil }
+        }
         .background { PanelBackdrop() }
         .background {
             if notice == nil, let chat = headerChat {
@@ -494,6 +499,9 @@ struct ModelPanel: View {
                     HStack(alignment: .center, spacing: 12) {
                         IconTile(symbol: model.icon, color: model.tint, size: 42, corner: 10)
                         titleBlock
+                    }
+                    if vision.modelID == model.id {
+                        visionSettings(model, preview: preview)
                     }
                     modelActions(model, registered: registered)
                     if let profile = preview.profile, let info = preview.contextInfo, info.budgetGiB > 0 {
@@ -664,6 +672,45 @@ struct ModelPanel: View {
                 }
             }.panelColumn().padding(16)
         }
+    }
+
+    private func visionSettings(_ model: PanelModel, preview: ModelLaunchPreview) -> some View {
+        let ready = model.endpointVerified && model.hasVision
+        let projector = preview.profile?.projectorPath
+        let splash = preview.profile.map { $0.backend == .splash } ?? model.isSplash
+        return VStack(alignment: .leading, spacing: 4) {
+            Divider()
+            Text("Vision").font(.callout.weight(.medium))
+            if ready {
+                Text("Image input is enabled. Attach or drop an image in chat. No extra permission is needed.")
+                if let profile = preview.profile, projector == nil {
+                    Text("The next \(profile.backend.title) launch has no vision projector.").foregroundStyle(.orange)
+                }
+            } else if preview.loading {
+                Text("Checking image support…")
+            } else if let projector {
+                Text(model.endpointVerified ? "Restart the model to enable image input." : "Image input will be enabled when the model starts.")
+                Text(verbatim: URL(fileURLWithPath: projector).lastPathComponent)
+                    .lineLimit(1).truncationMode(.middle).help(projector)
+                if model.endpointVerified {
+                    Button("Restart model…") { dashboard.act(.restart(model.id)) }
+                        .buttonStyle(.link).disabled(dashboard.busy)
+                }
+            } else if preview.profile == nil {
+                Text("Couldn’t verify image support. Check the inference settings below.")
+            } else {
+                Text(splash
+                     ? "Select this model in Add model. In installation review, keep Splash acceleration on and include the vision projector. It adds 3 GiB to the memory reservation."
+                     : "Image input needs a matching vision projector (mmproj). Select this model in Add model and include the projector in installation review if offered.")
+                if let url = model.source?.url, Hub.repositoryID(from: url) != nil {
+                    Button("View model files…") { dashboard.act(.addModelURL(url)) }
+                        .buttonStyle(.link).disabled(dashboard.busy)
+                } else {
+                    Button("Browse models…") { dashboard.act(.addModel) }.buttonStyle(.link).disabled(dashboard.busy)
+                }
+            }
+        }
+        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
 
     private func nativeChat(_ chat: ChatSession) -> some View {
@@ -860,8 +907,14 @@ struct ModelPanel: View {
             .accessibilityLabel(running ? "Cancel benchmark" : "Measure output speed")
             .accessibilityValue(model.benchmark?.compactDecode ?? "Not measured")
         }
-        if model.hasVision {
-            ModelIndicator(symbol: "eye", title: "Vision", detail: model.endpointVerified ? "This worker accepts image input." : "The selected launch profile includes image input.")
+        let inSettings = route == .modelSettings(model.id)
+        if !model.isMLX && !model.isDraftHelper && (model.hasVision || model.isSplash || preview?.profile?.projectorPath != nil || inSettings) {
+            let expanded = inSettings && vision.modelID == model.id
+            let status = model.hasVision ? (model.endpointVerified ? "Image input enabled" : "Image input configured") : "Image input not enabled"
+            ModelIconPill(symbol: model.hasVision ? "eye" : "eye.slash", title: "Vision", detail: "\(status) · \(expanded ? "Hide details" : "View settings")") {
+                vision.modelID = expanded ? nil : model.id
+                if !inSettings { dashboard.act(.modelSettings(model.id)) }
+            }
         }
         ForEach(model.roles) { role in
             Text(role.rawValue).modelPill()
@@ -885,13 +938,11 @@ struct ModelPanel: View {
                         let access = WorkspaceFolder.accessEnabled
                         let readable = access && ModelToolAccess.readEnabled(model.id)
                         let hint = access ? "Click to change folder" : "Enable Workspace folder access in App Settings"
-                        Button {
+                        ModelIconPill(symbol: readable ? "folder" : "folder.badge.minus", title: "Workspace folder",
+                                      detail: "\(path) · \(readable ? "Read-only" : "Access off")\n\(hint)") {
                             FolderSetting.chooseFolder(for: model, presentFilePanel: presentFilePanel) { shareFolder(model.id, $0) }
-                        } label: {
-                            ModelIndicator(symbol: readable ? "folder" : "folder.badge.minus", title: "Workspace folder",
-                                           detail: "\(path) · \(readable ? "Read-only" : "Access off")\n\(hint)")
                         }
-                        .buttonStyle(.plain).disabled(!access)
+                        .disabled(!access)
                         .accessibilityLabel("Change Workspace folder for \(model.name)")
                     }
                 }
@@ -1522,6 +1573,20 @@ private struct ModelActionPill<Content: View>: View {
             .modelPill(highlighted: hover.active, interactive: true)
             .onHover { hover.active = $0 }
             .onDisappear { hover.active = false }
+    }
+}
+
+private struct ModelIconPill: View {
+    let symbol: String, title: String, detail: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            ModelActionPill { _ in Image(systemName: symbol).frame(width: 14) }
+        }
+        .buttonStyle(.plain).fixedSize()
+        .overlay { PillTooltip("\(title): \(detail)") }
+        .accessibilityLabel(title).accessibilityValue(detail)
     }
 }
 
