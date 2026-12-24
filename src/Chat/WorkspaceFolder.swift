@@ -21,6 +21,14 @@ enum ModelToolAccess {
         UserDefaults.standard.set(disabled, forKey: "ModelComputerUseDisabled.\(modelID)")
     }
 
+    static func screenshotsDisabled(_ modelID: String) -> Bool {
+        UserDefaults.standard.bool(forKey: "ModelScreenshotsDisabled.\(modelID)")
+    }
+
+    static func setScreenshotsDisabled(_ disabled: Bool, for modelID: String) {
+        UserDefaults.standard.set(disabled, forKey: "ModelScreenshotsDisabled.\(modelID)")
+    }
+
     static func setFetchEnabled(_ enabled: Bool, for modelID: String) {
         UserDefaults.standard.set(enabled, forKey: "ModelFetchEnabled.\(modelID)")
     }
@@ -33,6 +41,7 @@ enum ModelToolAccess {
         UserDefaults.standard.removeObject(forKey: "ModelFetchEnabled.\(modelID)")
         UserDefaults.standard.removeObject(forKey: "ModelWorkspaceReadEnabled.\(modelID)")
         UserDefaults.standard.removeObject(forKey: "ModelComputerUseDisabled.\(modelID)")
+        UserDefaults.standard.removeObject(forKey: "ModelScreenshotsDisabled.\(modelID)")
     }
 }
 

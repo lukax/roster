@@ -385,12 +385,15 @@ final class LocalChatAPI {
                                          content: ["type": "string", "maxLength": 8192, "description": "Exact UTF-8 text to create (up to 8192 UTF-8 bytes)."])
 
     func complete(model: String, messages: [[String: Any]], tools: ChatTools, generation: ChatGeneration? = nil,
-                  into output: ChatTextBuffer) async throws -> [ChatToolCall] {
+                  responseSchema: [String: Any]? = nil, into output: ChatTextBuffer) async throws -> [ChatToolCall] {
         // Standalone Shortcuts use the verified worker snapshot; sessions pass
         // their live profile for each request. Sampling stays worker-owned.
         let profile = generation ?? ChatGeneration(.quick, capabilities: worker)
         var payload: [String: Any] = ["model": model, "messages": messages, "max_tokens": profile.maxTokens,
                                       "stream": true, "timings_per_token": true]
+        if let responseSchema {
+            payload["response_format"] = ["type": "json_schema", "json_schema": responseSchema] as [String: Any]
+        }
         if let thinking = profile.thinking {
             payload["enable_thinking"] = thinking
             payload["chat_template_kwargs"] = ["enable_thinking": thinking]

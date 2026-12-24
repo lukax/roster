@@ -3,7 +3,7 @@ import ServiceManagement
 
 // App-owned destinations belong here, not in new windows or browser tabs.
 enum PanelRoute: Equatable {
-    case dashboard, settings, workspace, catalog, repair, activity, history, computerUse, quickAsk
+    case dashboard, settings, workspace, catalog, repair, activity, history, quickAsk
     case modelSettings(String)
     case chat(id: String, name: String, port: Int)
     case log(name: String, url: URL)
@@ -17,7 +17,6 @@ enum PanelRoute: Equatable {
         case .repair: return "Repair assistant"
         case .activity: return "Model activity"
         case .history: return "Chat history"
-        case .computerUse: return "Computer Use"
         case .quickAsk: return "Quick Ask"
         case .chat(_, let name, _): return name
         case .log(let name, _): return "Log · " + name
@@ -56,8 +55,8 @@ struct ModelPanel: View {
     let shareFolder: (String, String) -> Void
     let openActivity: () -> Void
     let openHistory: () -> Void
-    let computerUse: ComputerUse?, openComputerUse: () -> Void
-    let configureComputerUse: (String, Bool) -> Void
+    let computerUse: ComputerUse?, focusComputerUse: Bool
+    let openComputerUse: (String) -> Void
     let quickAsk: QuickAskDraft, quickModel: PanelModel?
     let openQuickAsk: () -> Void, quickCommand: (QuickAskView.Command) -> Void
     let lastControlFailure: PanelNotice?
@@ -142,7 +141,6 @@ struct ModelPanel: View {
         case .repair: return "repair"
         case .activity: return "activity"
         case .history: return "history"
-        case .computerUse: return "computer-use"
         case .quickAsk: return "quick-ask"
         case .modelSettings(let id): return "model-\(id)"
         case .chat(let id, _, _): return "chat-\(id)"
@@ -225,7 +223,7 @@ struct ModelPanel: View {
                     Button { dashboard.act(.modelSettings(model.id)) } label: { Image(systemName: "slider.horizontal.3") }
                         .frame(width: 26, height: 24).contentShape(Rectangle())
                         .hoverSurface(cornerRadius: 6)
-                        .help("Model Controls").accessibilityLabel("Model Controls")
+                        .help("Model Controls").accessibilityLabel("Model Controls for \(model.name)")
                 }
                 if notice == nil, route != .settings {
                     Button { dashboard.act(.settings) } label: { Image(systemName: "gearshape") }
@@ -295,7 +293,14 @@ struct ModelPanel: View {
                         ModelBackendSettings(model: model, controlRoot: capsDirectory.deletingLastPathComponent(),
                                              restartModel: applySettingsRestart, changed: changed, optimize: optimizer(model),
                                              comparing: measurement.comparing && measurement.isRunning(for: model)) { preview, editor in
-                            modelSettings(model, index: i, preview: preview, backendEditor: editor)
+                            ScrollViewReader { scroll in
+                                modelSettings(model, index: i, preview: preview, backendEditor: editor, scroll: scroll)
+                                    .task(id: preview.loading) {
+                                        if focusComputerUse && !preview.loading && preview.revision == 0 {
+                                            scroll.scrollTo("tools", anchor: .top)
+                                        }
+                                    }
+                            }
                         }.id(ModelProfileIdentity(model))
                     } else {
                         PanelEmptyState(symbol: "questionmark.folder", title: "This model is no longer in the library",
@@ -317,13 +322,6 @@ struct ModelPanel: View {
                             .frame(maxWidth: .infinity, alignment: .trailing).padding(8)
                     }
                     ActivityLogView(runningModels: dashboard.models.filter(\.running).map { (id: $0.id, name: $0.name, port: $0.port) })
-                case .computerUse:
-                    if let computerUse {
-                        ComputerUseView(session: computerUse)
-                    } else {
-                        PanelEmptyState(symbol: "bolt.slash", title: "Computer Use stopped",
-                                        detail: "Return to a connected chat to start a new session.")
-                    }
                 case .history:
                     if let historyChat {
                         ChatHistoryView(chat: historyChat, review: review, presentFilePanel: presentFilePanel, onRestored: back)
@@ -367,7 +365,7 @@ struct ModelPanel: View {
             .id(notice == nil ? routeTransitionKey : "notice")
             .transition(reduceMotion ? AnyTransition.opacity : AnyTransition.opacity.combined(with: .offset(x: 5)))
             .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: routeTransitionKey)
-            if route != .activity && route != .history && route != .computerUse && route != .quickAsk && headerChat == nil {
+            if route != .activity && route != .history && route != .quickAsk && headerChat == nil {
                 Divider()
                 ActivityStatusView(open: openActivity)
             }
@@ -453,7 +451,8 @@ struct ModelPanel: View {
         }
     }
 
-    private func modelSettings(_ model: PanelModel, index: Int, preview: ModelLaunchPreview, backendEditor: SplashBackendEditor?) -> some View {
+    private func modelSettings(_ model: PanelModel, index: Int, preview: ModelLaunchPreview, backendEditor: SplashBackendEditor?,
+                               scroll: ScrollViewProxy) -> some View {
         let controlRoot = capsDirectory.deletingLastPathComponent()
         let registered = PanelModel.registered(model.state)
         return ScrollView {
@@ -466,6 +465,8 @@ struct ModelPanel: View {
                         } else if model.endpointVerified {
                             Menu {
                                 Button("Chat") { dashboard.act(.chat(index)) }
+                                Button("Restart…") { dashboard.act(.restart(model.id)) }
+                                    .disabled(model.needsSetup)
                                 Button("Stop…") { dashboard.act(.stop(model.id)) }
                             } label: {
                                 ModelActionPill { _ in
@@ -478,7 +479,7 @@ struct ModelPanel: View {
                             }
                             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
                             .disabled(dashboard.busy)
-                            .help("Chat with or stop \(model.name)")
+                            .help("Chat with, restart or stop \(model.name)")
                         } else if !model.isStarting {
                             HStack(spacing: 4) {
                                 StatusDot(color: model.tint, size: 6)
@@ -537,34 +538,45 @@ struct ModelPanel: View {
                         }
                     }.settingsGroup()
                 }
-                if !model.isDraftHelper { toolAccess(model) }
+                if !model.isDraftHelper { toolAccess(model, scroll: scroll).id("tools") }
                 PanelSection("Server", symbol: "server.rack") {
                     VStack(alignment: .leading, spacing: 0) {
                         HStack(spacing: 8) {
                             Image(systemName: "server.rack").frame(width: 20).foregroundStyle(.secondary)
                             if model.endpointVerified {
+                                let address = "127.0.0.1:\(model.port)/v1"
                                 Button { dashboard.act(.copy(index)) } label: {
-                                    HStack(spacing: 5) {
-                                        Text(verbatim: "http://127.0.0.1:\(model.port)/v1")
-                                            .font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
-                                        Image(systemName: "doc.on.doc").font(.caption).foregroundStyle(.secondary)
-                                    }.padding(.horizontal, 5).padding(.vertical, 2).contentShape(Rectangle())
-                                }.buttonStyle(.plain).hoverSurface(cornerRadius: 5).padding(.leading, -5).help("Copy API URL")
+                                    ViewThatFits(in: .horizontal) {
+                                        Text(verbatim: "http://\(address)").fixedSize()
+                                        Text(verbatim: address).minimumScaleFactor(0.8)
+                                    }
+                                    .font(.callout.monospaced()).lineLimit(1)
+                                    .frame(minHeight: 20).contentShape(Rectangle())
+                                }.buttonStyle(.plain).help("Copy http://\(address)").accessibilityHint("Copy API URL")
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                             } else {
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text("Local API endpoint").font(.callout)
-                                    Text("No verified endpoint").font(.caption).foregroundStyle(.secondary)
-                                }
+                                Text(model.stopped ? "Server stopped" : "No verified endpoint")
+                                    .font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            Spacer(minLength: 4)
                             if model.stopped && model.decision == "blocked" {
                                 serverAction("Why can’t this model start?", "exclamationmark.triangle") { dashboard.act(.explain(index)) }
                             } else if registered && !model.needsSetup {
-                                serverAction("Restart model…", "arrow.clockwise") { dashboard.act(.restart(model.id)) }.disabled(dashboard.busy)
+                                Button("Restart") { dashboard.act(.restart(model.id)) }
+                                    .fixedSize().disabled(dashboard.busy).help("Restart this model")
                             }
-                        }.controlSize(.small).padding(.vertical, 9)
+                            Toggle("Server", isOn: Binding(
+                                get: { model.endpointVerified },
+                                set: { start in
+                                    dashboard.act(start ? .confirmStart(model.id) : .stop(model.id))
+                                }
+                            ))
+                            .labelsHidden().toggleStyle(.switch).fixedSize()
+                            .disabled(dashboard.busy || (!model.endpointVerified && !model.canRequestStart))
+                            .help(model.endpointVerified ? "Stop this model’s server" : "Start this model’s server")
+                        }.controlSize(.small).frame(minHeight: 36).settingsRowHover()
                         Divider().padding(.leading, 28)
-                        ModelPortEditor(model: model) { dashboard.act(.setPort(model.id, $0)) }
+                        ModelPortEditor(model: model, compact: width < 390) { dashboard.act(.setPort(model.id, $0)) }
                             .disabled(dashboard.busy || model.needsSetup || (!model.stopped && !registered))
                         if model.running {
                             ModelTelemetryRow(name: nil, port: model.port).id(model.workerPID)
@@ -583,7 +595,7 @@ struct ModelPanel: View {
                                               run: { measure(model, check: .full) }).disabled(dashboard.busy)
                                 .id("\(model.id)-\(model.workerPID)")
                         }
-                    }.padding(.horizontal, 12).padding(.vertical, 2).rowSurface()
+                    }.settingsGroup()
                 }
                 PanelSection("Configuration", symbol: "wrench.and.screwdriver") {
                     VStack(alignment: .leading, spacing: 0) {
@@ -683,7 +695,7 @@ struct ModelPanel: View {
         }
     }
 
-    private func toolAccess(_ model: PanelModel) -> some View {
+    private func toolAccess(_ model: PanelModel, scroll: ScrollViewProxy) -> some View {
         let access = WorkspaceFolder.accessEnabled
         let current = settingsOrigin == .workspace && workspace?.modelID == model.id ? workspace : nil
         let toolSupport = model.capabilities.tools != false
@@ -703,8 +715,8 @@ struct ModelPanel: View {
 
         return PanelSection("Tools & Access", symbol: "lock.shield") {
             VStack(alignment: .leading, spacing: 0) {
-                ComputerUseSettings(available: model.endpointVerified, session: computerUse,
-                                    setEnabled: { configureComputerUse(model.id, $0) }, open: openComputerUse)
+                ComputerUseSettings(session: computerUse,
+                                    revealTask: { scroll.scrollTo("computer-task", anchor: .top) })
                 Divider().padding(.leading, 28)
                 SettingsSwitchRow("Fetch public URLs", icon: "globe", isOn: Binding(
                     get: { ModelToolAccess.fetchEnabled(model.id) },
@@ -778,7 +790,7 @@ struct ModelPanel: View {
         if case .chat(_, _, let port) = route {
             Button(action: openQuickAsk) { Label("Quick Ask…", systemImage: "sparkle.magnifyingglass") }
             conversationActions(chat, port: port)
-            Button(action: openComputerUse) { Label("Computer Use…", systemImage: "macwindow") }
+            Button { openComputerUse(chat.modelID) } label: { Label("Computer Use…", systemImage: "macwindow") }
         }
         chatModelActions(chat)
         Divider()
@@ -809,7 +821,7 @@ struct ModelPanel: View {
             } else {
                 Text(ContextPreference.formatTokens(ctx)).modelPill()
                     .overlay { PillTooltip(contextHelp(ctx)) }
-                    .accessibilityLabel(contextHelp(ctx))
+                    .accessibilityLabel("\(contextLabel(model)): \(ContextPreference.formatTokens(ctx))")
             }
         }
     }
@@ -841,7 +853,7 @@ struct ModelPanel: View {
                                          backendEditor: SplashBackendEditor?, showControls: Bool) -> some View {
         if let quant = model.quantTag {
             if let source = model.source, Hub.repositoryID(from: source.url) != nil {
-                SettingsChipMenu(title: quant, help: "Browse other quantizations") {
+                SettingsChipMenu(title: quant, label: "Quantization", help: "Browse other quantizations") {
                     Text(PanelModel.quantHelp(quant))
                     Divider()
                     Button("Browse quantizations…") { dashboard.act(.addModelURL(source.url)) }
@@ -904,6 +916,7 @@ struct ModelPanel: View {
             Button { dashboard.act(.modelSettings(model.id)) } label: {
                 ModelActionPill { _ in Label("Model Controls", systemImage: "slider.horizontal.3") }
             }.buttonStyle(.plain).fixedSize()
+                .accessibilityLabel("Model Controls")
         }
     }
 
@@ -1133,7 +1146,9 @@ private struct ModelPortEditor: View {
         @Published var number = ""
     }
     @StateObject private var draft = Draft()
+    @FocusState private var editing: Bool
     let model: PanelModel
+    let compact: Bool
     let apply: (Int?) -> Void
 
     private var port: Int? {
@@ -1141,63 +1156,70 @@ private struct ModelPortEditor: View {
               let value = Int(draft.number), (1024...65535).contains(value) else { return nil }
         return value
     }
+    private var changed: Bool {
+        !draft.automatic && draft.number != (model.portMode == "auto" ? "" : model.portMode)
+    }
+
+    private func submit() {
+        guard changed, let port else { return }
+        reset()
+        apply(port)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Image(systemName: "network").frame(width: 20).foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Auto port").font(.callout)
-                    if !draft.automatic {
-                        Text("Fixed loopback port (1024–65535)").font(.caption).foregroundStyle(.secondary)
-                    } else if model.port > 0 {
-                        Text("Currently assigned :\(String(model.port))").font(.caption).monospacedDigit().foregroundStyle(.secondary)
-                    }
+        SettingsSwitchRow("Auto port", icon: "network", isOn: Binding(
+            get: { draft.automatic },
+            set: { automatic in
+                if automatic {
+                    reset()
+                    if model.portMode != "auto" { apply(nil) }
+                } else {
+                    draft.automatic = false
                 }
-                Spacer(minLength: 8)
-                if !draft.automatic {
-                    TextField("1024–65535", text: $draft.number)
-                        .textFieldStyle(.roundedBorder)
-                        .monospacedDigit()
-                        .frame(width: 84).accessibilityLabel("Custom port")
-                        .onSubmit {
-                            if let port, draft.number != model.portMode {
-                                let selection = port
-                                reset()
-                                apply(selection)
+            }
+        )) {
+            if !draft.automatic {
+                HStack(spacing: 6) {
+                    TextField(model.port > 0 ? String(model.port) : "Port", text: $draft.number)
+                        .textFieldStyle(.roundedBorder).monospacedDigit().focused($editing)
+                        .onAppear { if model.portMode == "auto" { editing = true } }
+                        .frame(width: compact ? 56 : 64).accessibilityLabel("Custom port")
+                        .overlay {
+                            if changed && port == nil {
+                                RoundedRectangle(cornerRadius: 5).strokeBorder(Color.orange)
+                                    .allowsHitTesting(false)
                             }
                         }
-                }
-                Toggle("Auto port", isOn: Binding(
-                    get: { draft.automatic },
-                    set: { enable in
-                        draft.automatic = enable
-                        if enable && model.portMode != "auto" {
-                            reset()
-                            apply(nil)
+                        .help("Enter a loopback port between 1024 and 65535.")
+                        .accessibilityHint("Enter a loopback port between 1024 and 65535.")
+                        .onSubmit(submit)
+                    if changed {
+                        if compact {
+                            actions.labelStyle(.iconOnly).buttonBorderShape(.circle).fixedSize()
+                        } else {
+                            actions.labelStyle(.titleOnly).fixedSize()
                         }
                     }
-                )).labelsHidden().toggleStyle(.switch)
+                }.controlSize(.small).frame(height: 20)
             }
-            if !draft.automatic && (model.portMode == "auto" || draft.number != model.portMode) {
-                if port == nil {
-                    Text("Enter a port between 1024 and 65535.").font(.caption).foregroundStyle(.orange).padding(.leading, 28)
-                }
-                HStack(spacing: 6) {
-                    Spacer()
-                    Button("Cancel", action: reset)
-                    Button("Apply") {
-                        let selection = port
-                        reset()
-                        apply(selection)
-                    }.buttonStyle(.borderedProminent).disabled(port == nil)
-                }.padding(.top, 2)
-            }
-        }.controlSize(.small).padding(.vertical, 9)
-            .onAppear(perform: reset).onChange(of: model.portMode) { _, _ in reset() }
+        }
+        .help("Automatically assign an available loopback port. Turn off to choose a fixed port.")
+        .onAppear(perform: reset)
+        .onChange(of: model.portMode) { _, _ in reset() }
     }
+
+    private var actions: some View {
+        HStack(spacing: 5) {
+            Button(action: reset) { Label("Cancel", systemImage: "xmark") }.help("Cancel")
+            Button(action: submit) { Label("Apply", systemImage: "checkmark") }
+                .buttonStyle(.borderedProminent).disabled(port == nil)
+                .help(port == nil ? "Enter a port between 1024 and 65535." : "Apply port")
+        }
+    }
+
     private func reset() {
         draft.automatic = model.portMode == "auto"
-        draft.number = draft.automatic ? (model.port > 0 ? String(model.port) : "") : model.portMode
+        draft.number = draft.automatic ? "" : model.portMode
     }
 }
 
@@ -1520,7 +1542,7 @@ private struct ModelBenchmarkRow: View {
                 } else {
                     Text("Stopped").font(.caption).foregroundStyle(.secondary).help("Start the model to run again.")
                 }
-            }.font(.callout).settingsRowHover()
+            }.font(.callout).frame(minHeight: 36).settingsRowHover()
             if measurement.isRunning(for: model), measurement.check != .optimize, let phase = measurement.phase {
                 Text(phase).font(.caption).foregroundStyle(.secondary).padding(.leading, 28).padding(.bottom, 8)
             }
@@ -1900,24 +1922,29 @@ private final class SplashBackendForm: ObservableObject {
     }
 }
 
+private func contextLabel(_ model: PanelModel) -> String {
+    model.endpointVerified && model.contextTokens != nil ? "Active context per chat" : "Planned context per chat"
+}
+
 private func contextHelp(_ tokens: Int) -> String {
     "Context window: \(tokens.formatted()) tokens per chat, shared by messages, attachments and replies."
 }
 
 private struct SettingsChipMenu<Items: View>: View {
-    let title: String, help: String
+    let title: String, label: String, help: String
     @ViewBuilder let items: () -> Items
     var body: some View {
         Menu(content: items) {
             ModelActionPill { _ in
                 HStack(spacing: 3) {
                     Text(verbatim: title).monospacedDigit()
-                    Image(systemName: "chevron.down")
+                    Image(systemName: "chevron.down").accessibilityHidden(true)
                 }
             }
         }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
             .overlay { PillTooltip(help) }
-            .accessibilityLabel(help).accessibilityValue(title)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("\(label): \(title)").accessibilityHint(help)
     }
 }
 
@@ -1973,7 +2000,7 @@ private struct SplashBackendEditor: View {
     }
 
     func chip(title: String) -> some View {
-        SettingsChipMenu(title: title, help: help) {
+        SettingsChipMenu(title: title, label: "Inference backend", help: help) {
             options
         }.disabled(form.saving || form.available == nil)
             .task(id: model.benchmark?.timestamp) {
@@ -2076,7 +2103,7 @@ private struct SplashContextEditor: View {
 
     var body: some View {
         if let chip {
-            SettingsChipMenu(title: ContextPreference.formatTokens(chip),
+            SettingsChipMenu(title: ContextPreference.formatTokens(chip), label: contextLabel(model),
                              help: contextHelp(chip) + "\nChange the Splash window. Changes restart a running model.") { choices }
                 .disabled(settings.budgetGiB == nil)
         } else {
@@ -2087,7 +2114,7 @@ private struct SplashContextEditor: View {
                     let size = ContextPreference.formatTokens(settings.profile.context)
                     Text(verbatim: settings.context == nil ? "Auto (\(size))" : size)
                 }
-                .accessibilityLabel("Splash context window")
+                .accessibilityLabel("Configured context window")
                 .disabled(settings.budgetGiB == nil)
             }.help("Splash uses BF16 KV and the prepared DFlash2 draft. Each option shows its memory reservation.")
             Group {
@@ -2489,7 +2516,7 @@ private struct ModelContextEditor: View {
     var body: some View {
         Group {
         if let chip {
-            SettingsChipMenu(title: ContextPreference.formatTokens(chip),
+            SettingsChipMenu(title: ContextPreference.formatTokens(chip), label: contextLabel(model),
                              help: contextHelp(chip) + "\nChange the window. Changes restart a running model.") {
                 Picker("Context window", selection: Binding(get: { draft.selectedTokens }, set: {
                     apply(tokens: $0, kv: draft.kvCache)
@@ -2504,7 +2531,7 @@ private struct ModelContextEditor: View {
         VStack(alignment: .leading, spacing: 0) {
             InferenceRow(title: "Context window", icon: "arrow.left.and.right.text.vertical") {
                 if info.allowsOverrides {
-                    Picker("Context window", selection: Binding(
+                    Picker("Configured context window", selection: Binding(
                         get: { draft.customK == nil ? draft.selectedTokens : -1 },
                         set: { tokens in
                             if tokens == -1 {
@@ -2553,9 +2580,9 @@ private struct ModelContextEditor: View {
                                 set: { kv in apply(tokens: draft.selectedTokens, kv: kv) }
                             )) {
                                 ForEach(KVCacheQuantization.allCases, id: \.self) { mode in
-                                    Text(mode.shortLabel).tag(mode)
+                                    Text(mode.label).tag(mode)
                                 }
-                            }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 168)
+                            }.labelsHidden()
                         }
                     }
                     .help("Auto favors F16 for short windows with room to spare and Q8 to fit longer contexts. Choose a fixed context to select precision manually. Q4 is never selected automatically.")

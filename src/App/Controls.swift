@@ -39,6 +39,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // Kept only in memory; the persistent activity journal contains safe categories.
     private var lastControlFailure: PanelNotice?
     private var pendingServiceLanding = false, focusLocalServices = false
+    private var focusComputerUse = false
     private var hadRequiredFailure = false
     private var bundleEvents: FSEventStreamRef?
     private var bundleRecheckTask: Task<Void, Never>?
@@ -421,12 +422,13 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         landing = nil; notice = nil; banner = nil
         path = [.dashboard, .settings]
     }
-    private func navigate(_ page: PanelRoute) {
+    private func navigate(_ page: PanelRoute, focusComputerUse: Bool = false) {
         if page == .catalog && ToolInventory.shared.hasChecked && !ToolInventory.shared.healthy {
             _ = canRunModelControls(); return
         }
         pendingServiceLanding = false
         focusLocalServices = page == .settings && hadRequiredFailure
+        self.focusComputerUse = focusComputerUse
         landing = nil
         notice = nil
         banner = nil
@@ -443,7 +445,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if panel.isShown { render() } else { presentPanel() }
     }
     private func back() {
-        if notice == nil { focusLocalServices = false }
+        if notice == nil { focusLocalServices = false; focusComputerUse = false }
         landing = nil
         if route == .repair && notice == nil && !RepairSession.shared.ready { RepairSession.shared.disconnect() }
         if notice != nil { notice = nil }
@@ -455,7 +457,6 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         else if route == .catalog && setup.pending != nil { setup.cancelReview() }
         else if path.count > 1 {
             if route == .workspace { workspace?.chat.stopInteraction() }
-            if route == .computerUse { endComputerUse() }
             path.removeLast()
         }
         render()
@@ -464,7 +465,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if route == .history { historyVisit += 1 }
         previousApp = nil
         computerUse?.close()
-        if computerUse?.enabled == false { computerUse = nil }
+        if computerUse?.returningFromSettings != true { computerUse = nil }
         if routedReview != nil { notice = nil }
         filePicker?.cancel(nil)
         if path.contains(.workspace) { workspace?.chat.stopInteraction() }
@@ -565,7 +566,7 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     quickAsk.clear()
                 }
                 perform(.chat(i))
-                if command == .window { navigate(.computerUse) }
+                if command == .window { navigate(.modelSettings(model.id), focusComputerUse: true) }
             }
         } catch { quickAsk.error = error.localizedDescription }
     }
@@ -768,32 +769,22 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return chat
     }
 
-    private func endComputerUse() {
-        computerUse?.end()
-        computerUse = nil
-    }
-
     @discardableResult private func restoreComputerUse() -> Bool {
         guard computerUse == nil, notice == nil, case .modelSettings(let id) = route,
-              !ModelToolAccess.computerUseDisabled(id),
-              let i = models.firstIndex(where: { $0.id == id }), PanelModel.verifiedEndpointState(states[i]),
-              ComputerPermission.accessibility.granted else { return false }
-        computerUse = ComputerUse(chat: generalChat(for: models[i]))
-        return true
-    }
-
-    private func configureComputerUse(_ id: String, enabled: Bool) {
-        guard route == .modelSettings(id), notice == nil else { return }
-        if enabled {
-            guard let i = models.firstIndex(where: { $0.id == id }), PanelModel.verifiedEndpointState(states[i]) else { return }
-            let session = ComputerUse(chat: generalChat(for: models[i]))
-            session.setEnabled(true)
-            computerUse = session
-        } else {
-            computerUse?.setEnabled(false)
-            computerUse = nil
+              let i = models.firstIndex(where: { $0.id == id }), PanelModel.verifiedEndpointState(states[i]) else { return false }
+        let model = models[i]
+        // Keep the permission controls alive while blocked, not just after a grant.
+        let chat = generalChat(for: model)
+        let supportsSchema = !model.isSplash && !model.isMLX
+        #if PANEL_TEST
+        if ProcessInfo.processInfo.environment["PANEL_TEST_COMPUTER"] == "1" {
+            computerUse = ComputerUse(chat: chat, supportsSchema: supportsSchema,
+                                      permission: PanelPrivacy.granted, openPrivacy: PanelPrivacy.open)
+            return true
         }
-        render()
+        #endif
+        computerUse = ComputerUse(chat: chat, supportsSchema: supportsSchema)
+        return true
     }
 
     private func render() {
@@ -904,13 +895,9 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             default: historyChat = nil
             }
         } else { historyChat = nil }
-        if let computerUse, notice != nil || computerUse.chat.invalidated ||
-            (route != .computerUse && route != .modelSettings(computerUse.chat.modelID)) {
-            endComputerUse()
-        } else if computerUse == nil, route == .computerUse, notice == nil,
-                  case .chat(let id, _, let port) = path.dropLast().last,
-                  let session = conversations[id], session.port == port {
-            computerUse = ComputerUse(chat: session.chat)
+        if let computerUse, notice != nil || computerUse.chat.invalidated || route != .modelSettings(computerUse.chat.modelID) {
+            computerUse.end()
+            self.computerUse = nil
         }
         if panel.isShown { restoreComputerUse() }
         // Confirmation replaces the History view. Its async restore may only
@@ -968,8 +955,8 @@ final class Controls: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             })
             self.render()
         }, openActivity: { [weak self] in self?.navigate(.activity) }, openHistory: { [weak self] in self?.navigate(.history) },
-        computerUse: computerUse, openComputerUse: { [weak self] in self?.navigate(.computerUse) },
-        configureComputerUse: { [weak self] id, enabled in self?.configureComputerUse(id, enabled: enabled) },
+        computerUse: computerUse, focusComputerUse: focusComputerUse,
+        openComputerUse: { [weak self] id in self?.navigate(.modelSettings(id), focusComputerUse: true) },
         quickAsk: quickAsk, quickModel: index.map { rows[$0] }, openQuickAsk: { [weak self] in self?.summonQuickAsk() },
         quickCommand: { [weak self] in self?.quickCommand($0) },
         lastControlFailure: lastControlFailure, review: { [weak self] notice in self?.notice = notice; self?.render() }, onBenchmark: { [weak self] id, result in self?.applyBenchmarkResult(result, for: id) })

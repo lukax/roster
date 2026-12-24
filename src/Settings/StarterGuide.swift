@@ -66,7 +66,7 @@ struct StarterGuide: View {
         case updates = "Auto updates automatic updates automatic checks Roster app updates installed version latest release GitHub releases llama.cpp runtime updates llama.cpp server updates installed build latest stable build check now"
         case connections = "Model connections integrations model API open Web UI restart server Set up omp plugin Connect OpenCode Claude Code Codex install roster CLI remove CLI link role aliases code fast deep vision"
         case external = "External llama.cpp servers"
-        case checks = "Component checks diagnostics refresh check again copy report recovery copy offline restore command copy reinstall instructions Native MLX worker"
+        case checks = "Component checks diagnostics refresh recovery copy offline restore command copy reinstall instructions Native MLX worker"
         case repair = "Repair assistant"
     }
 
@@ -288,7 +288,7 @@ struct StarterGuide: View {
                     }
                     if mlxReady { mlxWorker(ready: true, revealForSearch: revealForSearch) }
                     if inventory.hasKit { ComponentRecoveryButton(hasKit: true).controlSize(.small) }
-                }.foregroundStyle(.primary)
+                }.foregroundStyle(.primary).onAppear(perform: inventory.check)
             }
             ForEach(failed, id: \.self) { item in
                 if item != .server || includeServer {
@@ -296,10 +296,10 @@ struct StarterGuide: View {
                     component(item)
                 }
             }
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) { ComponentCheckButtons(inventory: inventory) }
-                if !failed.isEmpty { ComponentRecoveryButton(hasKit: false) }
-            }.controlSize(.small).padding(.leading, 28).padding(.bottom, 8)
+            if !failed.isEmpty {
+                ComponentRecoveryButton(hasKit: false)
+                    .controlSize(.small).padding(.leading, 28).padding(.bottom, 8)
+            }
             if !mlxReady {
                 Divider().padding(.leading, 28)
                 mlxWorker(ready: false, revealForSearch: revealForSearch)
@@ -338,8 +338,7 @@ struct StarterGuide: View {
             }
         }
         .contentShape(Rectangle())
-        .help(check.detail + "\nControl-click for component actions.")
-        .contextMenu { ComponentActions(item: item, inventory: inventory) }
+        .help(check.detail)
     }
 
     private var rosterAppRow: (status: String, color: Color) {

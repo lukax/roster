@@ -1,8 +1,8 @@
 #!/bin/sh
-# Render the production settings route with isolated controller responses, never a live server.
+# Isolate the target controller. Only --computer-use sends requests to a live local operator.
 set -eu
 cd "$(dirname "$0")/.."
-: "${1:?Usage: sh tests/check-inference-settings.sh SCREENSHOT.png}"
+: "${1:?Usage: sh tests/check-inference-settings.sh SCREENSHOT.png | --computer-use PORT splash|llama [PAIRS]}"
 work=$(mktemp -d "$HOME/roster-settings.XXXXXXXX")
 work=$(cd "$work" && pwd -P)
 trap 'rm -rf "$work"' EXIT
@@ -62,5 +62,13 @@ esac
 FIXTURE
 chmod +x "$work/scripts/models.sh"
 . ./scripts/sources.sh
+if [ "$1" = --computer-use ]; then
+    shift
+    mkdir "$work/target"
+    xcrun swiftc -j 8 -parse-as-library -import-objc-header tests/PanelAccessibility.h \
+        $(app_library_sources) tests/test_computer_use.swift -o "$work/check"
+    HOME="$work/home" CFFIXED_USER_HOME="$work/home" INFERENCE_FIXTURE_ROOT="$work/control" "$work/check" "$@"
+    exit
+fi
 xcrun swiftc -D INFERENCE_SETTINGS_TEST $(app_library_sources) tests/test_web_chat.swift tests/test_panel.swift -o "$work/check"
 HOME="$work/home" CFFIXED_USER_HOME="$work/home" INFERENCE_FIXTURE_ROOT="$work/control" INFERENCE_SCREENSHOT="$1" "$work/check"

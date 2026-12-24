@@ -36,7 +36,39 @@ struct ComputerWindow {
         enum Action: String { case press, fill }
         let role: String, label: String
         let action: Action?
-        var description: String { "\(role) · \(label)" }
+        var selectedValue: String?
+        var description: String { "\(role) · \(label)" + (selectedValue.map { ": \($0)" } ?? "") }
+
+        // Never read a field's contents for display. Only fixed-choice menus expose
+        // their selection, and a menu button isn't a new executable action.
+        static func read(role: String, allowActions: Bool, value: (String) -> Any?, writable: () -> Bool) -> Self? {
+            let field = role == kAXTextFieldRole
+            let menu = role == kAXPopUpButtonRole || role == kAXMenuButtonRole
+            let pressable = role == kAXButtonRole || role == kAXCheckBoxRole || role == kAXRadioButtonRole || role == kAXPopUpButtonRole
+            guard field || pressable || menu || role == kAXStaticTextRole || role == "AXLink" else { return nil }
+            func text(_ key: String) -> String? {
+                guard let string = value(key) as? String, !string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                return string
+            }
+            let selection = menu ? text(kAXValueAttribute) : nil
+            let title = text(kAXTitleAttribute)
+            let name = (menu ? text(kAXDescriptionAttribute) ?? title : title ?? text(kAXDescriptionAttribute))
+                ?? text(kAXPlaceholderValueAttribute)
+            guard var label = name ?? (role == kAXStaticTextRole ? text(kAXValueAttribute) : selection) else { return nil }
+            if role == kAXCheckBoxRole || role == kAXRadioButtonRole {
+                guard let state = value(kAXValueAttribute) as? NSNumber else { return nil }
+                label += state.intValue == 0 ? " (off)" : state.intValue == 1 ? " (on)" : " (mixed)"
+            }
+            var action: Action?
+            if allowActions, name != nil, (pressable || field), label.utf8.count <= 160, label.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil,
+               value(kAXEnabledAttribute) as? Bool == true {
+                if pressable { action = .press }
+                else if field, value(kAXValueAttribute) as? String == "", writable() { action = .fill }
+            }
+            let selected = menu ? selection ?? title : nil
+            return Self(role: String(role.dropFirst(2)), label: String(label.prefix(160)), action: action,
+                        selectedValue: selected == label ? nil : selected.map { String($0.prefix(160)) })
+        }
     }
     let title: String
     let controls: [Control]
@@ -131,27 +163,11 @@ struct ComputerWindow {
         }
 
         private func control(_ element: AXUIElement, role: String) -> Control? {
-            let isField = role == kAXTextFieldRole
-            let pressable = [kAXButtonRole, kAXCheckBoxRole, kAXRadioButtonRole, kAXPopUpButtonRole].contains(role)
-            guard isField || pressable || role == kAXStaticTextRole || role == "AXLink" else { return nil }
-            var label = [kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute].lazy
-                .compactMap { element.value($0) as? String }.first { !$0.isEmpty }
-            if label == nil && role == kAXStaticTextRole { label = element.value(kAXValueAttribute) as? String }
-            guard var label, !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-            if role == kAXCheckBoxRole || role == kAXRadioButtonRole {
-                guard let state = element.value(kAXValueAttribute) as? NSNumber else { return nil }
-                label += state.intValue == 0 ? " (off)" : state.intValue == 1 ? " (on)" : " (mixed)"
-            }
-            var action: Control.Action?
-            if label.utf8.count <= 160, label.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil,
-               app.bundleIdentifier != "com.apple.systempreferences", element.value(kAXEnabledAttribute) as? Bool == true {
+            Control.read(role: role, allowActions: app.bundleIdentifier != "com.apple.systempreferences",
+                         value: { element.value($0) }) {
                 var settable = DarwinBoolean(false)
-                if pressable { action = .press }
-                else if isField, element.value(kAXValueAttribute) as? String == "",
-                        AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable) == .success,
-                        settable.boolValue { action = .fill }
+                return AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue
             }
-            return Control(role: String(role.dropFirst(2)), label: String(label.prefix(160)), action: action)
         }
 
         func capture() async throws -> Data {

@@ -102,7 +102,14 @@ class Stream(BaseHTTPRequestHandler):
             event({'reasoning_content': 'hidden'}, timings={'predicted_n': 17, 'predicted_per_second': 32.0})
             if question.endswith('computer-guide'):
                 release('computer-timing')
-            event({'content': '{"guidance":"Find the search field.","action":"fill","target":1,"text":"Café"}'})
+            if question.endswith('computer-cancel-image'):
+                release('computer-cancel-image')
+                return  # The client revoked access and canceled the stream.
+            if isinstance(messages[-1]['content'], list) and not question.endswith('computer-guide'):
+                event({'content': 'The search box is visible.'})
+            else:
+                plan = '{"guidance":"Find the search field.","action":"fill","target":1,"text":"Café"}'
+                event({'content': '```json\n' + plan + '\n```' if question.endswith('computer-text-worker') else plan})
             finish()
             return
 
@@ -290,18 +297,44 @@ def check_requests(requests):
             assert ('summarize' in payload['messages'][0]['content'].lower()) == (question == 'automation-summary')
     requests = [(q, p) for q, p in requests if not q.startswith(('Attached document: Selected text', 'automation-'))]
     computer = [(q, p) for q, p in requests if q.startswith('Window data:')]
-    assert [q.split('User request: ')[-1] for q, _ in computer] == ['computer-guide', 'computer-decline', 'computer-fill', 'computer-revoke', 'computer-close']
+    assert [q.split('User request: ')[-1] for q, _ in computer] == [
+        'computer-guide', 'computer-image', 'computer-image', 'computer-cancel-image',
+        'computer-decline', 'computer-fill', 'computer-revoke', 'computer-close', 'computer-text-worker']
     for q, p in computer:
         thinking(p, False)
         assert p['max_tokens'] < ordinary
         assert 'tools' not in p and 'tool_choice' not in p and p['model'] == 'fixture'
         assert [m['role'] for m in p['messages']] == ['system', 'user']
-        assert 'unsent private' not in json.dumps(p) and 'Search albums' in q
+        assert 'unsent private' not in json.dumps(p)
         content = p['messages'][-1]['content']
-        if q.endswith('computer-guide'):
+        context = json.loads(q.split('\nUser request: ')[0].removeprefix('Window data: '))
+        if isinstance(content, list):
             assert len(content) == 2 and content[1]['image_url']['url'].startswith('data:image/jpeg;base64,/9j/')
+            assert 'response_format' not in p
+            if q.endswith('computer-guide'):
+                assert context['controls'][0]['action'] == 'none'
+            else:
+                assert 'controls' not in context
         else:
-            assert isinstance(content, str) and 'data:image' not in content
+            assert 'data:image' not in content and 'Search albums' in q
+            assert context['controls'][0]['action'] == 'fill'
+            if q.endswith('computer-image'):
+                assert context['observations'] == 'The search box is visible.'
+            else:
+                assert 'observations' not in context
+            if q.endswith('computer-text-worker'):
+                assert 'response_format' not in p and '16K' in q
+            else:
+                fmt = p['response_format']
+                assert fmt['type'] == 'json_schema' and fmt['json_schema']['strict']
+                cases = fmt['json_schema']['schema']['anyOf']
+                assert all(not c['additionalProperties'] and set(c['required']) == set(c['properties']) for c in cases)
+                assert {tuple(sorted(c['properties'])) for c in cases} == {
+                    ('guidance',), ('action', 'guidance', 'target'), ('action', 'guidance', 'target', 'text')}
+                targets = {c['properties']['action']['const']: c['properties']['target']['enum']
+                           for c in cases if 'target' in c['properties']}
+                assert targets == {'fill': [1], 'press': [4]}
+                assert [c['action'] for c in context['controls']] == ['fill', 'none', 'none', 'press']
     requests = [(q, p) for q, p in requests if not q.startswith('Window data:')]
     parallel = [(q, p) for q, p in requests if 'chat-parallel-' in q]
     assert len(parallel) == 4, [q for q, _ in parallel]  # No calls for invalid or general.
@@ -390,6 +423,10 @@ if __name__ == '__main__':
         server.requests = []
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            subprocess.run([sys.argv[1], str(server.server_port)], env=dict(os.environ, HOME=tmp, CFFIXED_USER_HOME=tmp), timeout=45, check=True)
+            command = [sys.argv[1], str(server.server_port)]
+            env = dict(os.environ, HOME=tmp, CFFIXED_USER_HOME=tmp)
+            for phase in ('blocked', 'screen', 'pending', 'save', 'restore'):
+                subprocess.run([*command, '--preferences-' + phase], env=env, timeout=10, check=True)
+            subprocess.run(command, env=env, timeout=45, check=True)
             check_requests(server.requests)
         finally: server.shutdown()

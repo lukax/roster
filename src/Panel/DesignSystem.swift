@@ -533,7 +533,10 @@ struct FlowLayout: Layout {
 }
 
 /// Settings labels remain clickable; the switch is the single keyboard and VoiceOver control.
-struct SettingsToggleStyle: ToggleStyle {
+struct SettingsToggleStyle<Accessory: View>: ToggleStyle {
+    let accessory: Accessory
+
+    init(_ accessory: Accessory = EmptyView()) { self.accessory = accessory }
     func makeBody(configuration: Configuration) -> some View {
         HStack(spacing: 8) {
             configuration.label
@@ -541,18 +544,22 @@ struct SettingsToggleStyle: ToggleStyle {
                 .contentShape(Rectangle())
                 .onTapGesture { configuration.isOn.toggle() }
                 .accessibilityHidden(true)
+            accessory
             Toggle(isOn: configuration.$isOn) { configuration.label }
                 .labelsHidden().toggleStyle(.switch).controlSize(.small)
         }
     }
 }
 
-struct SettingsSwitchRow: View {
+struct SettingsSwitchRow<Accessory: View>: View {
     let title: String, icon: String
     @Binding var isOn: Bool
     let detail: String?
+    let accessory: Accessory
 
-    init(_ title: String, icon: String, isOn: Binding<Bool>, detail: String? = nil) {
+    init(_ title: String, icon: String, isOn: Binding<Bool>, detail: String? = nil,
+         @ViewBuilder accessory: () -> Accessory = { EmptyView() }) {
+        self.accessory = accessory()
         self.title = title
         self.icon = icon
         self._isOn = isOn
@@ -572,7 +579,7 @@ struct SettingsSwitchRow: View {
                 }
             }
         }
-        .toggleStyle(SettingsToggleStyle()).padding(.vertical, 8).settingsRowHover()
+        .toggleStyle(SettingsToggleStyle(accessory)).padding(.vertical, 8).settingsRowHover()
     }
 }
 

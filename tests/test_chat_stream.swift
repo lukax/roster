@@ -12,6 +12,59 @@ import PDFKit
         func session(_ mode: ChatSession.Mode, id: String = "model-a") -> ChatSession {
             ChatSession(port: port, modelID: id, modelName: "Stream check", mode: mode, history: store)
         }
+        // Simulate macOS relaunching Roster with grants arriving independently.
+        if let phase = CommandLine.arguments.dropFirst(2).first, phase.hasPrefix("--preferences-") {
+            let model = session(.general, id: root.lastPathComponent)
+            var grants: Set<ComputerPermission> = [.accessibility, .screen]
+            var panes: [ComputerPermission] = []
+            if phase == "--preferences-blocked" { grants = [] }
+            if phase == "--preferences-screen" { grants = [.accessibility] }
+            if phase == "--preferences-pending" { grants = [.screen] }
+            let computer = ComputerUse(chat: model, supportsSchema: false, permission: { grants.contains($0) },
+                                       openPrivacy: { item, _ in panes.append(item); return true })
+            func settlePreferences() async throws {
+                let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+                while computer.status != nil {
+                    precondition(ContinuousClock.now < deadline)
+                    try await Task.sleep(for: .milliseconds(5))
+                }
+            }
+            if phase == "--preferences-blocked" {
+                computer.setEnabled(true)
+                precondition(!computer.enabled && !computer.ready && !computer.screenshots && panes == [.accessibility])
+            } else if phase == "--preferences-screen" {
+                precondition(computer.ready && !computer.screenshots)
+                computer.setScreenshots(true)
+                precondition(computer.ready && !computer.screenshots && panes == [.screen])
+            } else if phase == "--preferences-pending" {
+                precondition(!computer.enabled && !computer.screenshots && !computer.ready)
+                grants.insert(.accessibility)
+                computer.refreshPermissions()
+                try await settlePreferences()
+                precondition(computer.ready && computer.screenshots && panes.isEmpty)
+            } else if phase == "--preferences-save" {
+                try await settlePreferences()
+                precondition(computer.enabled && computer.screenshots && computer.window == nil)
+                computer.setScreenshots(false)
+                computer.setEnabled(false)
+                precondition(UserDefaults.standard.synchronize())
+            } else {
+                defer { ModelToolAccess.forget(model.modelID) }
+                precondition(!computer.enabled && !computer.screenshots)
+                computer.setEnabled(true)
+                try await settlePreferences()
+                precondition(computer.ready && !computer.screenshots)
+                computer.setScreenshots(true)
+                try await settlePreferences()
+                precondition(computer.ready && computer.screenshots)
+                computer.setEnabled(false)
+                computer.setEnabled(true)
+                try await settlePreferences()
+                precondition(computer.ready && computer.screenshots && computer.window == nil)
+                print("Verified blocked switches, delayed privacy grants and per-model opt-outs across process restarts.")
+            }
+            return
+        }
         let legacy = storeRoot.appendingPathComponent("history")
         let legacyJournal = legacy.appendingPathComponent("model-a.jsonl")
         let legacySnapshots = legacy.appendingPathComponent("model-a")
@@ -478,24 +531,49 @@ import PDFKit
         let computerChat = session(.general, id: "computer")
         computerChat.draft = "unsent private chat"
         var ax = false, capture = false, inspections = 0
-        defer { ModelToolAccess.forget(computerChat.modelID) }
-        let initial = ComputerUse(chat: computerChat, permission: { _ in true })
-        precondition(initial.ready && !initial.screenshots && initial.window == nil)
+        let peerChat = session(.general, id: "computer-peer")
+        func clearComputerPreferences() {
+            ModelToolAccess.forget(computerChat.modelID)
+            ModelToolAccess.forget(peerChat.modelID)
+        }
+        clearComputerPreferences()
+        defer { clearComputerPreferences() }
+        func restoredComputer(_ chat: ChatSession) async throws -> ComputerUse {
+            let restored = ComputerUse(chat: chat, supportsSchema: false, permission: { _ in true }, inspect: { _, _ in
+                preconditionFailure("Restoring settings must never inspect a window")
+            })
+            try await waitFor("restore automatic screenshots", in: chat) { restored.status == nil }
+            precondition(restored.window == nil && restored.request.isEmpty && restored.app == nil)
+            return restored
+        }
+        let initial = try await restoredComputer(computerChat)
+        precondition(initial.ready && initial.screenshots && initial.vision == .supported)
+        initial.setScreenshots(false)
         initial.close()
-        precondition(ComputerUse(chat: computerChat, permission: { _ in true }).ready)
-        initial.setEnabled(false)
-        let optedOut = ComputerUse(chat: computerChat, permission: { _ in ax })
+        let labels = try await restoredComputer(computerChat)
+        let peer = try await restoredComputer(peerChat)
+        precondition(labels.ready && !labels.screenshots && peer.ready && peer.screenshots)
+        labels.setEnabled(false)
+        let optedOut = ComputerUse(chat: computerChat, supportsSchema: false, permission: { _ in ax })
         ax = true; optedOut.refreshPermissions()
-        precondition(!optedOut.enabled && !ComputerUse(chat: computerChat, permission: { _ in true }).enabled)
+        let reopenedComputer = try await restoredComputer(computerChat)
+        precondition(!optedOut.enabled && !reopenedComputer.enabled)
         optedOut.setEnabled(true)
-        precondition(ComputerUse(chat: computerChat, permission: { _ in true }).ready)
+        precondition(optedOut.ready && !optedOut.screenshots)
+        ModelToolAccess.forget(computerChat.modelID)
+        let afterRemoval = try await restoredComputer(computerChat)
+        precondition(afterRemoval.ready && afterRemoval.screenshots)
         ax = false
         var edits: [String] = []
         let search = ComputerWindow.Control(role: "TextField", label: "Search albums", action: .fill)
         let jpeg = NSBitmapImageRep(data: png)!.representation(using: .jpeg, properties: [:])!
-        let computer = ComputerUse(chat: computerChat, permission: { $0 == .accessibility ? ax : capture }) { _, screenshot in
+        var privacyRequests: [(ComputerPermission, Bool)] = []
+        let computer = ComputerUse(chat: computerChat, supportsSchema: true, permission: { $0 == .accessibility ? ax : capture },
+                                   openPrivacy: { privacyRequests.append(($0, $1)); return true }) { _, screenshot in
             inspections += 1
-            return ComputerWindow(title: "Albums", controls: [search], jpeg: screenshot ? jpeg : nil) { index, text in
+            let duplicate = ComputerWindow.Control(role: "Button", label: "Play", action: .press)
+            let stop = ComputerWindow.Control(role: "Button", label: "Stop", action: .press)
+            return ComputerWindow(title: "Albums", controls: [search, duplicate, duplicate, stop], jpeg: screenshot ? jpeg : nil) { index, text in
                 precondition(index == 0)
                 edits.append(text!)
             }
@@ -507,23 +585,45 @@ import PDFKit
         computer.setScreenshots(true)
         computer.inspect()
         precondition(!computer.enabled && !computer.screenshots && inspections == 0)
-        precondition(computer.accessAction(for: .accessibility) == nil)
+        precondition(privacyRequests.isEmpty)
         computer.setEnabled(true)
-        precondition(computer.accessAction(for: .accessibility) == .request && computer.accessAction(for: .screen) == nil)
-        computer.resolve(.accessibility) { _ in }
+        precondition(!computer.enabled && privacyRequests.count == 1 && privacyRequests[0] == (.accessibility, true))
         computer.close()
         computer.checkAccess()
-        precondition(computer.enabled && computer.accessAction(for: .accessibility) == .settings)
+        precondition(!computer.enabled && !computer.ready)
+        computer.setEnabled(true)
+        precondition(!computer.enabled && privacyRequests.count == 2 && privacyRequests[1] == (.accessibility, false))
         computer.select(.current); computer.inspect()
         precondition(!computer.ready && inspections == 0)
         ax = true; computer.refreshPermissions()
-        precondition(computer.ready && !computer.screenshots && computer.accessAction(for: .accessibility) == .manage)
+        precondition(computer.ready && !computer.screenshots)
+        computer.resolve(.accessibility)
+        precondition(privacyRequests[2] == (.accessibility, false))
+        capture = true; computer.refreshPermissions()
+        try await settle()
+        precondition(computer.ready && computer.screenshots && inspections == 0)
+        computerChat.updateCapabilities(.init(vision: false))
+        computer.refreshPermissions()
+        precondition(computer.ready && !computer.screenshots && inspections == 0)
+        computerChat.updateCapabilities(automatic)
+        computer.refreshPermissions()
+        try await settle()
+        precondition(computer.ready && computer.screenshots && inspections == 0)
+        ax = false; computer.refreshPermissions()
+        precondition(!computer.enabled && !computer.ready && !computer.screenshots)
+        ax = true; computer.refreshPermissions()
+        try await settle()
+        precondition(computer.ready && computer.screenshots && inspections == 0)
+        capture = false; computer.refreshPermissions()
+        precondition(computer.ready && !computer.screenshots)
         computer.setScreenshots(true)
         try await settle()
-        precondition(!computer.ready && computer.vision == .supported && !computer.screen)
-        precondition(computer.accessAction(for: .screen) == .request)
+        precondition(computer.ready && !computer.screenshots && !computer.screen && privacyRequests[3] == (.screen, true))
         capture = true; computer.refreshPermissions()
-        precondition(computer.ready && computer.accessAction(for: .screen) == .manage)
+        try await settle()
+        precondition(computer.ready && computer.screenshots && computer.vision == .supported)
+        computer.resolve(.screen)
+        precondition(privacyRequests[4] == (.screen, false))
         computer.select(.current); computer.inspect()
         try await settle()
         computer.refreshPermissions()
@@ -532,13 +632,30 @@ import PDFKit
         try await waitFor("computer timings", in: computerChat) { computer.timing == "17 tokens · 32.0 tok/s" }
         try release("computer-timing"); try await settle()
         precondition(computer.guidance != nil && computer.step == nil && edits.isEmpty)
-        capture = false; computer.refreshPermissions()
-        precondition(!computer.ready && computer.window == nil && computer.guidance == nil && computer.accessibility)
-        computer.setScreenshots(false)
-        precondition(computer.window == nil && computer.guidance == nil)
         computer.choose(.act)
+        computer.request = "computer-image"; computer.ask()
+        try await settle()
+        guard let imageStep = computer.step else { fatalError(computer.failure ?? "Missing visual proposal") }
+        precondition(imageStep.control == search && imageStep.text == "Café" && edits.isEmpty)
+        computer.decide(imageStep.id, approve: false)
+        computer.inspect()
+        try await settle()
+        computer.request = "computer-cancel-image"; computer.ask()
+        try await waitFor("visual facts before planning", in: computerChat) { computer.timing != nil }
+        capture = false; computer.refreshPermissions()
+        try release("computer-cancel-image")
+        precondition(computer.ready && !computer.screenshots && computer.window == nil && computer.guidance == nil && computer.accessibility)
+        capture = true; computer.refreshPermissions()
+        try await settle()
+        precondition(computer.screenshots && computer.window == nil && inspections == 2 && computer.step == nil && edits.isEmpty)
+        computer.setScreenshots(false)
+        capture = false; computer.refreshPermissions()
+        capture = true; computer.refreshPermissions()
+        try await settle()
+        precondition(computer.ready && !computer.screenshots && inspections == 2)
         for kind in ["decline", "fill", "revoke", "close"] {
             ax = true; computer.checkAccess()
+            computer.choose(.act)
             computer.select(.current); computer.inspect()
             try await settle()
             computer.request = "computer-" + kind; computer.ask()
@@ -552,10 +669,45 @@ import PDFKit
             computer.decide(step.id, approve: true)
             try await settle()
             precondition(computer.window == nil && computer.step == nil && edits == (kind == "decline" ? [] : ["Café"]))
+            if kind == "revoke" {
+                precondition(!computer.enabled && computer.request.isEmpty && computer.app == nil && computer.mode == .guide)
+            }
         }
         precondition(!computer.enabled && computer.request.isEmpty && computerChat.entries.isEmpty && computerChat.draft == "unsent private chat")
         let button = ComputerWindow.Control(role: "Button", label: "Next", action: .press)
         let press = #"{"guidance":"Next","action":"press","target":1}"#
+        let fenced = "```json\n\(press)\n```"
+        let wrapped = try ComputerStep.parse(fenced, controls: [button])
+        precondition(wrapped.1?.control == button)
+        for unsafe in ["Explanation\n" + fenced, fenced + "\nMore", fenced + "\n" + fenced, press + press,
+                       "```swift\n\(press)\n```", #"{"guidance":" ","action":"press","target":1}"#] {
+            precondition((try? ComputerStep.parse(unsafe, controls: [button])) == nil)
+        }
+        func control(_ role: String, _ label: String, _ value: String) -> ComputerWindow.Control {
+            let attributes: [String: Any] = ["AXDescription": label, "AXValue": value, "AXEnabled": true]
+            return ComputerWindow.Control.read(role: role, allowActions: true, value: { attributes[$0] }, writable: { true })!
+        }
+        let chip = control("AXMenuButton", "Context per chat", "16K")
+        let anonymous = control("AXPopUpButton", "", "Auto")
+        precondition(anonymous.description.contains("Auto") && anonymous.action == nil)
+        let menu = control("AXPopUpButton", "Context window", "Auto (64K)")
+        let otherMenu = control("AXPopUpButton", "Context window", "8K")
+        precondition(chip.description.contains("16K") && chip.action == nil)
+        precondition(menu.description.contains("Auto (64K)") && menu != otherMenu)
+        precondition((try? ComputerStep.parse(press, controls: [menu, otherMenu])) == nil)
+        let privateField = control("AXTextField", "Search", "private input")
+        precondition(!privateField.description.contains("private input") && privateField.action == nil)
+        let fallback = ComputerUse(chat: computerChat, supportsSchema: false, permission: { _ in true }, inspect: { _, screenshots in
+            precondition(!screenshots)
+            return ComputerWindow(title: "Albums", controls: [search, chip], jpeg: nil) { _, _ in fatalError("Unapproved action") }
+        })
+        fallback.select(.current); fallback.inspect()
+        try await waitFor("text-only worker inspection", in: computerChat) { fallback.status == nil }
+        fallback.choose(.act)
+        fallback.request = "computer-text-worker"; fallback.ask()
+        try await waitFor("text-only worker proposal", in: computerChat) { fallback.status == nil }
+        precondition(fallback.step?.control == search && fallback.step?.text == "Café")
+        fallback.close()
         let parsed = try ComputerStep.parse(press, controls: [button])
         precondition(parsed.1?.control == button && parsed.1?.text == nil)
         precondition((try? ComputerStep.parse(press, controls: [button, button])) == nil)
@@ -568,9 +720,9 @@ import PDFKit
         try release("text-only")
         computer.setEnabled(true); computer.setScreenshots(true)
         try await settle()
-        precondition(computer.vision == .unsupported && !computer.ready)
-        computer.setScreenshots(false)
-        precondition(computer.ready)
+        precondition(computer.vision == .unsupported && computer.ready && !computer.screenshots)
+        let textOnly = try await restoredComputer(computerChat)
+        precondition(textOnly.vision == .unsupported && textOnly.ready && !textOnly.screenshots)
         computer.close()
         print("Verified opt-in, vision gating, Guide isolation, reviewed actions, revocation and replay protection.")
         await media.importAttachments([imageURL])

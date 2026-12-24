@@ -219,32 +219,6 @@ struct ComponentCheck {
     }
 }
 
-struct ComponentActions: View {
-    let item: LocalComponent
-    @ObservedObject var inventory: ToolInventory
-
-    var body: some View {
-        ComponentCheckButtons(inventory: inventory)
-        if inventory.result(for: item).state == .failed || (item == .recovery && inventory.hasKit) {
-            Divider()
-            ComponentRecoveryButton(hasKit: inventory.hasKit && item == .recovery)
-        }
-    }
-}
-
-struct ComponentCheckButtons: View {
-    @ObservedObject var inventory: ToolInventory
-
-    var body: some View {
-        Button("Check again", action: inventory.check)
-            .disabled(inventory.checking).help("Refresh all local component checks.")
-        Button("Copy report") {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(inventory.report, forType: .string)
-        }.disabled(!inventory.hasChecked).help("Copy the latest local component report.")
-    }
-}
-
 struct ComponentRecoveryButton: View {
     let hasKit: Bool
     private static let restoreCommand = "\"$HOME/Library/Application Support/Local Models/Recovery/restore.command\""
