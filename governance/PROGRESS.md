@@ -157,6 +157,8 @@ One app module, no framework or package dependency for the directory layout. `sc
 
 - Round 78: Computer Use reads selected menu values, separates visual observations from validated action plans and distinguishes the two chat controls. The opt-in paired benchmark uses an isolated Roster target.
 
+- Round 79: Default builds, CI and release disk images require Roster’s Developer ID Application identity. Local contributors can explicitly select personal or ad-hoc signing. Offline recovery needs no signing key.
+
 ## Offline recovery on this Mac
 
 Keep **both** the trusted `dist/Local Models-this-Mac.zip` and a separate backup of `~/Models` (including `LocalModels/installed` and every model shard). The ZIP contains the app and its inference runtime, not the weights. Protect that backup: it can include chat history.

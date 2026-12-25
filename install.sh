@@ -25,19 +25,17 @@ done
 [ -z "$restore" ] || { [ "$reuse" = no ] && [ "$spotlight" = no ] && [ "$mode" != --package-only ]; } || usage
 cd "$(dirname "$0")"
 . ./packaging/runtime.sh
-# Never silently install an ad-hoc build when native Spotlight actions were requested.
-if [ "$spotlight" = yes ]; then
-  if [ -z "${CODESIGN_IDENTITY:-}" ]; then
-    identities=$(/usr/bin/security find-identity -v -p codesigning |
-      awk '/"(Apple Development|Developer ID Application): / {print $2}')
-    case "$identities" in
-      '') fail 'Spotlight actions need an Apple signing identity. In Xcode → Settings → Accounts → Manage Certificates, add Apple Development. Run ./install.sh without --spotlight for Services only.';;
-      *'
-'*) fail 'Multiple signing identities. Choose one from security find-identity -v -p codesigning and run CODESIGN_IDENTITY="<identity hash>" ./install.sh --spotlight.';;
-    esac
-    export CODESIGN_IDENTITY="$identities"
+official=no
+if [ -z "$restore" ]; then
+  if [ "$spotlight" = yes ] && [ "${CODESIGN_IDENTITY:-}" = - ]; then
+    fail 'Spotlight actions require an Apple Team ID, not an ad-hoc signature.'
   fi
-  [ "$CODESIGN_IDENTITY" != - ] || fail 'Spotlight actions require an Apple Team ID, not an ad-hoc signature.'
+  # Only local contributors can explicitly select a personal or ad-hoc identity.
+  if [ "${CI:-}" = true ] || [ -z "${CODESIGN_IDENTITY:-}" ]; then
+    . ./packaging/signing.sh
+    select_roster_identity
+    official=yes
+  fi
 fi
 dist="$(pwd -P)/dist"
 destination=$installed_app
@@ -75,18 +73,18 @@ fi
 /bin/sh packaging/bundle-runtime.sh "$app" "$work" "$runtime"
 cp LICENSE.md "$app/Contents/Resources/Licenses/LocalModels-LICENSE.txt"
 xcrun clang -target "arm64-apple-macosx$minimum" -std=c11 -O2 -Wall -Wextra packaging/recovery-kit.c -o "$app/Contents/Helpers/recovery-kit"
-/usr/bin/codesign --force --options runtime $timestamp --sign "${CODESIGN_IDENTITY:--}" "$app/Contents/Helpers/recovery-kit"
+/usr/bin/codesign --force --options runtime $timestamp --sign "$CODESIGN_IDENTITY" "$app/Contents/Helpers/recovery-kit"
 . ./scripts/sources.sh
 xcrun swiftc -target "arm64-apple-macosx$minimum" -swift-version 5 -O $(admission_sources) -o "$app/Contents/Helpers/model-admission"
-/usr/bin/codesign --force --options runtime $timestamp --sign "${CODESIGN_IDENTITY:--}" "$app/Contents/Helpers/model-admission"
+/usr/bin/codesign --force --options runtime $timestamp --sign "$CODESIGN_IDENTITY" "$app/Contents/Helpers/model-admission"
 mlx_cache="$HOME/Library/Caches/LocalModels-build/mlx-worker-arm64"
 if [ -x "$mlx_cache/mlx-worker" ]; then
   cp "$mlx_cache/mlx-worker" "$app/Contents/Helpers/mlx-worker"
   if [ -d "$mlx_cache/mlx-swift_Cmlx.bundle" ]; then
     cp -R "$mlx_cache/mlx-swift_Cmlx.bundle" "$app/Contents/Helpers/mlx-swift_Cmlx.bundle"
-    /usr/bin/codesign --force $timestamp --sign "${CODESIGN_IDENTITY:--}" "$app/Contents/Helpers/mlx-swift_Cmlx.bundle"
+    /usr/bin/codesign --force $timestamp --sign "$CODESIGN_IDENTITY" "$app/Contents/Helpers/mlx-swift_Cmlx.bundle"
   fi
-  /usr/bin/codesign --force --options runtime $timestamp --sign "${CODESIGN_IDENTITY:--}" "$app/Contents/Helpers/mlx-worker"
+  /usr/bin/codesign --force --options runtime $timestamp --sign "$CODESIGN_IDENTITY" "$app/Contents/Helpers/mlx-worker"
 fi
 if [ "$reuse" = no ]; then
   /bin/sh packaging/bundle-splash.sh "$app" "$work" "$network"
@@ -132,16 +130,19 @@ fi
 /usr/bin/plutil -insert CFBundleShortVersionString -string "$version" "$p"
 /usr/bin/plutil -insert CFBundleVersion -string "$version" "$p"
 /usr/bin/plutil -insert CFBundleIconFile -string AppIcon "$p"
+/usr/bin/plutil -insert NSScreenCaptureUsageDescription -string 'When you inspect or refresh a window in Computer Use, Roster captures that window so your local model can answer questions about it. No audio is recorded.' "$p"
 for location in DesktopFolder DocumentsFolder DownloadsFolder RemovableVolumes; do
   /usr/bin/plutil -insert "NS${location}UsageDescription" -string 'Roster needs access to the location you selected for local files or model scanning.' "$p"
 done
-/usr/bin/codesign --force --options runtime $timestamp --sign "${CODESIGN_IDENTITY:--}" "$app"
-if [ "${CODESIGN_IDENTITY:--}" != - ]; then
+/usr/bin/codesign --force --options runtime $timestamp --sign "$CODESIGN_IDENTITY" "$app"
+if [ "$official" = yes ]; then
+  verify_roster_signature "$app"
+elif [ "$CODESIGN_IDENTITY" != - ]; then
   /usr/bin/codesign --verify --strict -R='anchor apple generic and certificate leaf[subject.OU] exists' "$app" &&
     /usr/bin/codesign -dv "$app" 2>&1 | /usr/bin/grep -Eq '^TeamIdentifier=[A-Z0-9]{10}$' ||
     fail 'The signed app has no verified Apple Team ID for Spotlight actions.'
 else
-  echo 'Ad-hoc build: use Services → Open Quick Ask in Roster. For native Spotlight and Shortcuts actions, build with --spotlight.'
+  echo 'Ad-hoc build: use Services → Open Quick Ask in Roster. For native actions, select an Apple signing identity.'
 fi
 # Verify the ZIP after extraction, not just the bundle before compression.
 /usr/bin/ditto -c -k --norsrc --keepParent "$app" "$work/archive.zip"

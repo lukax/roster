@@ -35,7 +35,7 @@ jobs:
       - name: Check launch contracts
         working-directory: tests
         run: python3 -m unittest test_status && sh check-launch-contracts.sh
-      - name: Configure optional signing and notarization
+      - name: Require Roster Developer ID signing and configure optional notarization
         env:
           CERT: ${{ secrets.APPLE_CERTIFICATE_P12 }}
           CERT_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -45,23 +45,22 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          if [[ -n $CERT ]]; then
-            chain="$RUNNER_TEMP/release.keychain-db"
-            password=$(openssl rand -hex 24)
-            security create-keychain -p "$password" "$chain"
-            security unlock-keychain -p "$password" "$chain"
-            security set-keychain-settings -lut 7200 "$chain"
-            printf '%s' "$CERT" | base64 -D > "$RUNNER_TEMP/cert.p12"
-            security import "$RUNNER_TEMP/cert.p12" -k "$chain" -P "$CERT_PASSWORD" -T /usr/bin/codesign
-            rm "$RUNNER_TEMP/cert.p12"
-            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$chain"
-            security list-keychains -d user -s "$chain" "$HOME/Library/Keychains/login.keychain-db"
-            identity=$(security find-identity -v -p codesigning "$chain" | awk '/"Developer ID Application:/ {print $2}')
-            [[ $identity =~ ^[A-Fa-f0-9]{40}$ ]]
-            echo "CODESIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
-          fi
+          : "${CERT:?Missing APPLE_CERTIFICATE_P12}" "${CERT_PASSWORD:?Missing APPLE_CERTIFICATE_PASSWORD}"
+          chain="$RUNNER_TEMP/release.keychain-db"
+          password=$(openssl rand -hex 24)
+          security create-keychain -p "$password" "$chain"
+          security unlock-keychain -p "$password" "$chain"
+          security set-keychain-settings -lut 7200 "$chain"
+          printf '%s' "$CERT" | base64 -D > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$chain" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$chain"
+          security list-keychains -d user -s "$chain" "$HOME/Library/Keychains/login.keychain-db"
+          . ./packaging/signing.sh
+          select_roster_identity "$chain"
+          echo "CODESIGN_IDENTITY=$CODESIGN_IDENTITY" >> "$GITHUB_ENV"
           if [[ -n $KEY ]]; then
-            : "${CERT:?notarization needs a Developer ID}" "${KEY_ID:?}" "${ISSUER:?}"
+            : "${KEY_ID:?}" "${ISSUER:?}"
             printf '%s\n' "$KEY" > "$RUNNER_TEMP/notary.p8"
             printf 'NOTARY_KEY=%s\nAPPLE_API_KEY_ID=%s\nAPPLE_API_ISSUER=%s\n' "$RUNNER_TEMP/notary.p8" "$KEY_ID" "$ISSUER" >> "$GITHUB_ENV"
           else
@@ -102,6 +101,7 @@ jobs:
           "$mlx" --help >/dev/null
           echo "Bundled native MLX worker: $ver" >> "$GITHUB_STEP_SUMMARY"
       - name: Build portable app and verified DMG
+        id: package
         run: |
           test "$(uname -m)" = arm64
           /usr/bin/sandbox-exec -f tests/no-python.sb sh tests/check-runtime-tool.sh
@@ -111,10 +111,11 @@ jobs:
           LOCAL_MODELS_TEST_RECOVERY_ZIP="$PWD/dist/Local Models-macOS-arm64.zip" \
             python3 tests/test_packaging.py OfflinePackaging.test_installed_kit_restores_itself_without_checkout_or_app
           bash packaging/release-dmg.sh "${TAG#v}"
+          echo "image=dist/Roster-${TAG#v}-macOS-arm64.dmg" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: roster-mac
-          path: dist/Roster-*-macOS-arm64.dmg
+          path: ${{ steps.package.outputs.image }}
           if-no-files-found: error
           retention-days: 14
   publish:

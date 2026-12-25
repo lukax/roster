@@ -1,11 +1,13 @@
 #!/bin/bash
 # Package the portable ZIP produced by install.sh --package-only; never a host recovery kit.
 # Notarization credentials: NOTARY_PROFILE (a `notarytool store-credentials` keychain profile)
-# or NOTARY_KEY + APPLE_API_KEY_ID + APPLE_API_ISSUER (App Store Connect API key). Both need CODESIGN_IDENTITY.
+# or NOTARY_KEY + APPLE_API_KEY_ID + APPLE_API_ISSUER (App Store Connect API key).
 set -euo pipefail
 version=${1:?expected x.y.z}
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 2
 cd "$(dirname "$0")/.."
+. ./packaging/signing.sh
+select_roster_identity
 zip='dist/Local Models-macOS-arm64.zip'
 image="dist/Roster-$version-macOS-arm64.dmg"
 volname=Roster
@@ -20,8 +22,10 @@ mkdir "$work/volume"
 ditto -x -k "$zip" "$work/volume"
 app="$work/volume/Roster.app"
 grep -q '^portable ' "$app/Contents/Resources/runtime-kind"
-codesign --verify --deep --strict "$app"
 . ./packaging/runtime.sh
+recognized_app "$app" || fail 'The release archive must contain Roster.'
+verify_roster_signature "$app"
+codesign --verify --deep --strict "$app"
 [[ $(/usr/bin/plutil -extract LSMinimumSystemVersion raw -o - "$app/Contents/Info.plist") = 14.0 ]] ||
   fail 'The portable app must still run on macOS 14.'
 splash_component_intact "$app" || fail 'Release DMGs require the signed Splash worker, engine, shaders and notices.'
@@ -39,11 +43,10 @@ has_capabilities "$work/server-help" && [[ $(cat "$app/Contents/Resources/llama-
 
 notarizing=
 if [[ -n ${NOTARY_PROFILE:-} ]]; then
-  : "${CODESIGN_IDENTITY:?notarization needs a Developer ID}"
   notarizing=yes
   notarize() { xcrun notarytool submit "$1" --keychain-profile "$NOTARY_PROFILE" --wait; }
 elif [[ -n ${NOTARY_KEY:-} ]]; then
-  : "${CODESIGN_IDENTITY:?notarization needs a Developer ID}" "${APPLE_API_KEY_ID:?}" "${APPLE_API_ISSUER:?}"
+  : "${APPLE_API_KEY_ID:?}" "${APPLE_API_ISSUER:?}"
   notarizing=yes
   notarize() { xcrun notarytool submit "$1" --key "$NOTARY_KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" --wait; }
 fi
@@ -117,12 +120,13 @@ hdiutil detach "$device" -quiet
 device=
 hdiutil convert -quiet -ov "$work/layout.dmg" -format UDZO -imagekey zlib-level=9 -o "$image"
 
-if [[ -n ${CODESIGN_IDENTITY:-} ]]; then codesign --timestamp --sign "$CODESIGN_IDENTITY" "$image"; fi
+codesign --timestamp --sign "$CODESIGN_IDENTITY" "$image"
 if [[ -n $notarizing ]]; then
   notarize_checked "$image"
   xcrun stapler staple "$image"
   xcrun stapler validate "$image"
   spctl --assess --type open --context context:primary-signature "$image"
 fi
+verify_roster_signature "$image"
 hdiutil verify "$image"
 echo "$image"

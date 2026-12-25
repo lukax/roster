@@ -41,6 +41,15 @@ class OfflinePackaging(unittest.TestCase):
         self.assertIn('Apple Team ID', result.stderr)
         self.assertFalse((self.home / 'Applications/Roster.app').exists())
 
+    def test_ci_rejects_ad_hoc_and_unavailable_identity_before_packaging(self):
+        for identity in ('-', '0' * 40):
+            with self.subTest(identity=identity):
+                result = self.shell('-c', 'CI=true CODESIGN_IDENTITY="$1" exec ./install.sh --offline --package-only',
+                                    'test', identity)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('Developer ID Application', result.stderr)
+                self.assertFalse((self.home / 'Applications').exists())
+
     def test_missing_and_corrupt_archive_never_fall_back_to_a_build_or_download(self):
         archive = self.cache / f'llama-{RELEASE}-bin-macos-arm64.tar.gz'
         for corrupt in (False, True):

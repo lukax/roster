@@ -275,17 +275,17 @@ Open a new `omp` session and pick an installed model under **roster** in `/model
 
 ## Install from Source
 
-Use this path for changes not yet in a release. Install full Xcode with the macOS 26.4+ SDK and Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`), then run:
+Use this path for changes not yet in a release. Install full Xcode with the macOS 26.4+ SDK and Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`). By default the installer requires Roster’s Developer ID Application certificate. For a local contributor build without that certificate, run:
 
 ```sh
 git clone https://github.com/lukax/roster.git
 cd roster
-./install.sh
+CODESIGN_IDENTITY=- ./install.sh
 ```
 
-`./install.sh` builds, verifies, and opens `~/Applications/Roster.app` (pass `--no-open` to skip launching or `--package-only` to build without replacing your installed copy; a clean build requires internet access). To also bundle the optional native MLX worker (`mlx-worker`), run `sh packaging/build-mlx-worker.sh` before `./install.sh`. Release DMGs require the patched `llama.cpp` server with capability overrides and the checksum-verified Web UI from the matching upstream release; local source builds can fall back to the stock runtime and are ad-hoc signed by default.
+`./install.sh` builds, verifies, and opens `~/Applications/Roster.app` (pass `--no-open` to skip launching or `--package-only` to build without replacing your installed copy; a clean build requires internet access). To also bundle the optional native MLX worker (`mlx-worker`), run `sh packaging/build-mlx-worker.sh` before `./install.sh`. Release DMGs require the patched `llama.cpp` server with capability overrides and the checksum-verified Web UI from the matching upstream release; local source builds can fall back to the stock runtime.
 
-For native Spotlight and Shortcuts actions, add an **Apple Development** certificate in **Xcode → Settings → Accounts → Manage Certificates** or use a Developer ID Application identity. Run `./install.sh --spotlight` and relaunch Roster. This selects a single eligible identity and checks the signed app’s Team ID. With multiple identities, use `security find-identity -v -p codesigning`, then `CODESIGN_IDENTITY="<identity hash>" ./install.sh --spotlight`. Use the same option for subsequent builds. Apple Development builds are for local testing; use Developer ID Application for distribution.
+For native Spotlight and Shortcuts actions, use `security find-identity -v -p codesigning` and run `CODESIGN_IDENTITY="<identity hash>" ./install.sh --spotlight` with your Apple Development or Developer ID Application identity. Use the same identity for subsequent builds. Ad-hoc builds (`CODESIGN_IDENTITY=-`) support Services only and may need new privacy grants after a rebuild. CI and release DMGs require Roster’s Developer ID Application identity.
 
 <details>
 <summary><strong>Auto updates</strong></summary>

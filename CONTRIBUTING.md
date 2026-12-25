@@ -1,6 +1,6 @@
 # Contributing to Roster
 
-Fork the repository, create a branch from `main`, and follow [Install from source](README.md#install-from-source) on an Apple Silicon Mac. The installer replaces the copy in `~/Applications`; stop managed models and quit Roster first. For a build that leaves your installed copy alone, run `./install.sh --package-only`.
+Fork the repository, create a branch from `main`, and follow [Install from source](README.md#install-from-source) on an Apple Silicon Mac. The installer replaces the copy in `~/Applications`; stop managed models and quit Roster first. For a local build that leaves your installed copy alone, run `CODESIGN_IDENTITY=- ./install.sh --package-only`. Use `export CODESIGN_IDENTITY=-` for subsequent local commands if you don’t have an Apple signing identity.
 
 ## Test your change
 

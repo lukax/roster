@@ -13,6 +13,7 @@ Priority order (value ÷ risk). Items requiring product decision or major change
 - [ ] Overlay memory-budget and login panels as separate routes vs PresentationKit — no change unless a second entry point appears.
 
 ## Done
+- [x] Round 79: Require Roster Developer ID signing for CI and release DMGs, and default to it locally.
 - [x] Round 78: Structured single-step plans, visual grounding, distinct controls and selected menu values, plus a repeatable Roster-on-Roster benchmark.
 - [x] Round 77: Default Window screenshots on with verified Vision and both grants. Persist independent opt-outs without restoring window contents.
 - [x] Round 76: Run Computer Use in Model Controls with inline access buttons and separate screenshot controls. Refresh component checks when opened.
